@@ -16,14 +16,18 @@ detected.
 ## Quick start
 
 You need Python 3.10 or newer, and one friend with a computer the others
-can reach (a small server, or a home computer with a forwarded port) to run
-the relay.
+can reach (a small server, or a home computer with port 7878 forwarded) to
+run the relay.
 
-**1. Install** (everyone), from this folder:
+**1. Install** (everyone):
 
 ```sh
+git clone https://github.com/Symantas/chatty
+cd chatty
 ./install.sh
 ```
+
+If it says `~/.local/bin` is not on your PATH, run the line it prints.
 
 **2. Set up** (everyone): run `chatty` and answer three questions: a
 username, a passphrase (it locks your keys; nobody can recover it for you),
@@ -32,14 +36,16 @@ not). At the end Chatty prints **your invite code**, a line starting with
 `chatty1.`.
 
 **3. Start the relay** (one person, the host), using the address friends
-will connect to:
+will connect to (a domain name or IP address; `127.0.0.1` to try Chatty on
+one computer):
 
 ```sh
 chatty serve --name relay.example.org
 ```
 
 It asks for your passphrase and prints your invite code, now including the
-relay. Leave it running. Only you and the friends you add can log in.
+relay: send friends this one. Leave it running. Only you and the friends
+you add can log in.
 
 **4. Swap invite codes and compare safety numbers.** Send your invite code
 to each friend (chat, email, anything; it is not secret), and add theirs:
@@ -89,7 +95,8 @@ label from someone who is not in *your* group of that name is shown as
 
 **The relay.** `chatty serve --name HOST` uses TLS with a certificate of its
 own, made on the first run and kept in `~/.chatty/relay/` (the private key
-file is readable only by you; `--dir` puts it elsewhere). Friends' Chatty
+file is readable only by you; `--dir` puts it in another directory of its
+own). Friends' Chatty
 remembers its SHA-256 fingerprint from the invite code. `--name` must be
 the address your friends connect to: logins are signed for that name, so a
 signature made for one relay is useless on any other. Other options:
