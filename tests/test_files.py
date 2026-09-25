@@ -337,6 +337,14 @@ def test_a_file_that_does_not_match_its_checksum_is_refused_and_cleaned_up(recei
     assert everything_in(received) == []
 
 
+def test_a_file_is_refused_if_it_would_fill_the_disk(received):
+    # However many files friends send one after another, some space is always left.
+    inbox, shown = inbox_for(received, keep_free=2**62)  # more than any disk has
+    receive_all(inbox, parts_of(b"x" * (CHUNK_SIZE + 1)))
+    assert refused(shown, "photo.jpg", "bob", "free") and len(shown.notices) == 1
+    assert shown.files == [] and everything_in(received) == []
+
+
 def test_each_friend_may_send_only_a_few_files_at_once(received):
     inbox, shown = inbox_for(received, max_transfers=2)
     transfers = [parts_of(b"x" * (CHUNK_SIZE + 1), name=f"{i}.bin", transfer=bytes([i]) * 16) for i in range(3)]

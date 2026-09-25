@@ -251,7 +251,8 @@ and `remove-contact`.
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
    verified contacts are accepted, at most 3 at once from each, none larger
-   than 25 MB (or `--max-file-size`). The parts must add up to the size the
+   than 25 MB (or `--max-file-size`), and none that would leave less than
+   1 GB free on your disk. The parts must add up to the size the
    first one announced and arrive in order; they are written to a private
    temporary file, not kept in memory, and the file only gets its name
    once the checksum matches. The name your friend's Chatty sent is reduced

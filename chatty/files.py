@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import os
 import re
+import shutil
 import stat
 import tempfile
 from pathlib import Path
@@ -36,6 +37,7 @@ MAX_WIRE_SIZE = 2**32  # what a part may claim; receivers have limits of their o
 MAX_FILE_SIZE = 25 * 2**20  # the default limit for files sent and received
 MAX_TRANSFERS = 3  # files each friend may be sending you at once
 TRANSFER_TIMEOUT = 60.0  # seconds without a part before an unfinished file is discarded
+KEEP_FREE = 2**30  # disk space never filled by received files
 
 MAX_SAVED_NAME, MAX_SAVED_BYTES = 120, 200  # characters, and UTF-8 bytes (file systems allow 255)
 _NOT_IN_NAMES = set('<>:"|?*')  # Windows refuses these
@@ -181,17 +183,19 @@ class FileInbox:
     Call ``receive`` only with parts from verified contacts; it tells
     ``listener`` about every file saved (``on_file``) or refused. At most
     ``max_transfers`` files per friend are received at once, none larger
-    than ``max_size``, and an unfinished one is discarded after ``timeout``
-    seconds without a new part.
+    than ``max_size`` or leaving less than ``keep_free`` bytes free on the
+    disk, and an unfinished one is discarded after ``timeout`` seconds
+    without a new part.
     """
 
     def __init__(self, folder: Path, listener: ClientListener, *, max_size: int = MAX_FILE_SIZE,
-                 max_transfers: int = MAX_TRANSFERS, timeout: float = TRANSFER_TIMEOUT):
+                 max_transfers: int = MAX_TRANSFERS, timeout: float = TRANSFER_TIMEOUT, keep_free: int = KEEP_FREE):
         self._folder = Path(folder)
         self._listener = listener
         self._max_size = max_size
         self._max_transfers = max_transfers
         self._timeout = timeout
+        self._keep_free = keep_free
         self._transfers: dict[tuple[str, bytes], _Transfer] = {}  # by (sender, transfer id)
 
     def receive(self, sender: str, part: FilePart, group: str | None) -> None:
@@ -227,6 +231,10 @@ class FileInbox:
             raise FileError(f"{sender} is already sending you {self._max_transfers} files")
         self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self._folder, 0o700)
+        free = shutil.disk_usage(self._folder).free
+        if part.size > free - self._keep_free:
+            raise FileError(f"only {human_size(free)} of disk space is free, and {human_size(self._keep_free)} "
+                            f"is kept free")
         fd, temp = tempfile.mkstemp(dir=self._folder, prefix=".chatty-", suffix=".part")  # mode 0600
         return _Transfer(part, Path(temp), os.fdopen(fd, "wb"), self._countdown(key))
 
