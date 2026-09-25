@@ -23,6 +23,12 @@ from typing import Any, ClassVar
 MAX_FRAME = 64 * 1024
 MAX_CIPHERTEXT = 32 * 1024  # base64 grows data by 4/3, so this fits in a frame
 _HEADER = 4
+_AUTH_DOMAIN = b"chatty/auth/v1"
+
+
+def auth_payload(nonce: bytes, username: str) -> bytes:
+    """The bytes a client signs to prove it owns its identity key at login."""
+    return _AUTH_DOMAIN + nonce + username.encode("ascii")
 
 
 class ProtocolError(Exception):
@@ -203,6 +209,13 @@ class Welcome(Message):
 
 
 @dataclasses.dataclass(frozen=True)
+class Ping(Message):
+    """Keep-alive sent by an idle client so the server does not time it out."""
+
+    TYPE: ClassVar[str] = "ping"
+
+
+@dataclasses.dataclass(frozen=True)
 class Error(Message):
     TYPE: ClassVar[str] = "error"
     reason: str = spec(Text(max_len=200))
@@ -241,7 +254,10 @@ class Cipher(Routed):
 # --- framing ----------------------------------------------------------------
 
 class Connection:
-    """Sends and receives whole, validated messages over an asyncio stream."""
+    """Sends and receives whole, validated messages over an asyncio stream.
+
+    After any ``ProtocolError`` the stream may be out of sync: close it.
+    """
 
     def __init__(
         self,
@@ -252,7 +268,7 @@ class Connection:
     ):
         self._reader = reader
         self._writer = writer
-        self._read_timeout = read_timeout
+        self.read_timeout = read_timeout
 
     async def send(self, message: Message) -> None:
         body = message.encode()
@@ -263,7 +279,7 @@ class Connection:
 
     async def receive(self) -> Message:
         try:
-            return await asyncio.wait_for(self._receive(), self._read_timeout)
+            return await asyncio.wait_for(self._receive(), self.read_timeout)
         except asyncio.TimeoutError as exc:
             raise ConnectionClosed("read timed out") from exc
 
