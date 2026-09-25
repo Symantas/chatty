@@ -53,10 +53,16 @@ def ask_passphrase(*, confirm: bool = False) -> bytes:
     return passphrase.encode()
 
 
-def unlock(store: KeyStore):
-    """Ask for the passphrase; needed before anything in the store is trusted."""
+def unlock(store: KeyStore, *, quiet: bool = False):
+    """Ask for the passphrase; needed before anything in the store is trusted.
+
+    ``quiet`` skips the rollback warning, for everyday commands that change
+    or list a little: setup and the commands that show your contact list,
+    identity or chat say it, and that is enough to stay informed.
+    """
     identity = store.unlock(ask_passphrase())
-    warn_if_unanchored(store)
+    if not quiet:
+        warn_if_unanchored(store)
     return identity
 
 
@@ -174,6 +180,7 @@ def cmd_init(args, store: KeyStore) -> None:
     if store.exists():
         raise CliError(f"an identity already exists in {store.home}")
     identity = store.create(args.username, ask_passphrase(confirm=True))
+    warn_if_unanchored(store)
     print(f"Created your Chatty identity in {store.home}\n")
     print_identity(args.username, identity.public)
     print("\nSend your username and public key to your friends, then compare the")
@@ -235,7 +242,7 @@ def cmd_whoami(args, store: KeyStore) -> None:
 def cmd_add_contact(args, store: KeyStore) -> None:
     key = PublicIdentity.from_hex(args.key)
     confirm_safety_number(args.name, key, args.yes)
-    unlock(store)
+    unlock(store, quiet=True)
     store.add_contact(args.name, key)
     print(f"Added {args.name}.")
 
@@ -253,7 +260,7 @@ def cmd_add(args, store: KeyStore) -> None:
     except InviteError as exc:
         raise CliError(str(exc)) from exc
     verify_invite(invite, args.yes)
-    unlock(store)
+    unlock(store, quiet=True)
     add_invited(store, invite, ask=not args.yes)
 
 
@@ -280,7 +287,7 @@ def add_invited(store: KeyStore, invite: Invite, *, ask: bool) -> None:
 
 
 def cmd_relay(args, store: KeyStore) -> None:
-    unlock(store)
+    unlock(store, quiet=True)
     if args.host is None:
         relay = store.relay()
         if relay is None:
@@ -322,19 +329,19 @@ def cmd_reanchor(args, store: KeyStore) -> None:
 
 
 def cmd_group_create(args, store: KeyStore) -> None:
-    unlock(store)
+    unlock(store, quiet=True)
     store.create_group(args.name, args.members)
     print(f"Created group {args.name}.")
 
 
 def cmd_group_add(args, store: KeyStore) -> None:
-    unlock(store)
+    unlock(store, quiet=True)
     store.add_group_member(args.name, args.member)
     print(f"Added {args.member} to {args.name}.")
 
 
 def cmd_groups(args, store: KeyStore) -> None:
-    unlock(store)
+    unlock(store, quiet=True)
     groups = store.groups()
     if not groups:
         print("No groups yet. Create one with: chatty group create <name> <members...>")

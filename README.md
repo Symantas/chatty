@@ -140,8 +140,9 @@ KWallet), Chatty notices when an old copy of your contact list is put back
 `./install.sh --keyring` (it uses `requirements-keyring.lock`, which pins
 `keyring` and its dependencies by hash too). Elsewhere, regenerate that file
 with the command above plus `--extra keyring -o requirements-keyring.lock`.
-Without a keyring, every command that asks for your passphrase warns that
-rollback protection is off.
+Without a keyring, Chatty says that rollback protection is off at setup,
+when a chat or relay starts, and by `chatty invite`, `whoami`, `contacts`
+and `remove-contact`.
 
 ## How it works
 

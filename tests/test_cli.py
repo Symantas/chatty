@@ -215,6 +215,39 @@ def test_warns_once_when_rollback_protection_is_off(alice_home, monkeypatch, cap
     assert capsys.readouterr().err.count("rollback protection is off") == 1
 
 
+@pytest.mark.parametrize("argv", [
+    ["whoami"], ["invite"], ["contacts"], ["remove-contact", "bob"], ["chat"], ["reanchor"],
+])
+def test_rollback_warning_where_the_contact_list_matters(alice_home, monkeypatch, capsys, argv):
+    chatty(alice_home, "add-contact", "--yes", "bob", Identity.generate().public.hex())
+    monkeypatch.setattr(keystore, "default_anchor", lambda home: keystore.NullAnchor())
+    monkeypatch.setattr("builtins.input", lambda prompt="": "yes")
+    capsys.readouterr()
+    chatty(alice_home, *argv)
+    assert capsys.readouterr().err.count("rollback protection is off") == 1
+
+
+@pytest.mark.parametrize("argv", [
+    ["add-contact", "--yes", "carol", Identity.generate().public.hex()],
+    ["add", "--yes", Invite("dave", Identity.generate().public).encode()],
+    ["relay"], ["relay", "relay.example.org"],
+    ["group", "create", "friends", "bob"], ["groups"],
+])
+def test_no_rollback_nagging_on_everyday_commands(alice_home, monkeypatch, capsys, argv):
+    # Said at setup, and by whoami, invite, contacts, chat...: not on every command.
+    chatty(alice_home, "add-contact", "--yes", "bob", Identity.generate().public.hex())
+    monkeypatch.setattr(keystore, "default_anchor", lambda home: keystore.NullAnchor())
+    capsys.readouterr()
+    assert chatty(alice_home, *argv) == 0
+    assert "rollback" not in capsys.readouterr().err
+
+
+def test_init_warns_when_rollback_protection_is_off(home, monkeypatch, capsys):
+    monkeypatch.setattr(keystore, "default_anchor", lambda home: keystore.NullAnchor())
+    assert chatty(home, "init", "alice") == 0
+    assert capsys.readouterr().err.count("rollback protection is off") == 1
+
+
 def test_no_rollback_warning_when_protected(alice_home, capsys):
     capsys.readouterr()
     assert chatty(alice_home, "contacts") == 0
