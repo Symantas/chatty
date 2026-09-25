@@ -23,12 +23,13 @@ from chatty.protocol import (
 from chatty.server import ClientHandle, RelayServer, TokenBucket
 
 ALICE, BOB, MALLORY = Identity.generate(), Identity.generate(), Identity.generate()
+HOST = "127.0.0.1"
 
 
 @contextlib.asynccontextmanager
 async def running(**options):
-    server = RelayServer(**options)
-    await server.start("127.0.0.1", 0)
+    server = RelayServer(**{"name": HOST, **options})
+    await server.start(HOST, 0)
     try:
         yield server
     finally:
@@ -36,7 +37,7 @@ async def running(**options):
 
 
 async def connect(server) -> Connection:
-    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    reader, writer = await asyncio.open_connection(HOST, server.port)
     return Connection(reader, writer, read_timeout=2)
 
 
@@ -44,9 +45,9 @@ async def login(server, username, identity, *, sign_with=None) -> tuple[Connecti
     conn = await connect(server)
     await conn.send(Hello(username=username, identity=identity.public.raw))
     challenge = await conn.receive()
-    assert isinstance(challenge, Challenge)
+    assert isinstance(challenge, Challenge) and challenge.server == HOST  # as an honest client checks
     signer = sign_with or identity
-    await conn.send(Auth(signature=signer.sign(auth_payload(challenge.nonce, username))))
+    await conn.send(Auth(signature=signer.sign(auth_payload(challenge.nonce, username, HOST))))
     return conn, await conn.receive()
 
 
@@ -96,11 +97,32 @@ def test_signature_for_other_username_is_rejected():
             conn = await connect(server)
             await conn.send(Hello(username="alice", identity=ALICE.public.raw))
             challenge = await conn.receive()
-            await conn.send(Auth(signature=ALICE.sign(auth_payload(challenge.nonce, "bob"))))
+            await conn.send(Auth(signature=ALICE.sign(auth_payload(challenge.nonce, "bob", HOST))))
             assert isinstance(await conn.receive(), Error)
             await assert_closed(conn)
 
     run(scenario())
+
+
+def test_signature_for_another_relay_is_rejected():
+    # A malicious relay "a" that forwards relay "b"'s challenge to its users
+    # only gets signatures for "a", which "b" refuses.
+    async def scenario():
+        async with running(name="b") as server:
+            conn = await connect(server)
+            await conn.send(Hello(username="alice", identity=ALICE.public.raw))
+            challenge = await conn.receive()
+            assert challenge.server == "b"
+            await conn.send(Auth(signature=ALICE.sign(auth_payload(challenge.nonce, "alice", "a"))))
+            assert isinstance(await conn.receive(), Error)
+            await assert_closed(conn)
+
+    run(scenario())
+
+
+def test_relay_name_must_be_valid():
+    with pytest.raises(ValueError):
+        RelayServer(name="Not A Hostname")
 
 
 def test_must_start_with_hello():
@@ -236,6 +258,21 @@ def test_offline_recipient_is_reported_undeliverable():
     run(scenario())
 
 
+def test_a_refused_member_is_told_what_to_do_and_the_log_says_who(caplog):
+    # The advice is for the person refused; the operator's log names them instead.
+    async def scenario():
+        async with running(members={"alice": ALICE.public}) as server:
+            conn, reply = await login(server, "bob", BOB)
+            assert isinstance(reply, Error)
+            assert reply.reason == "not a member of this relay: ask the relay's host to add you"
+            await assert_closed(conn)
+
+    with caplog.at_level("INFO", logger="chatty.server"):
+        run(scenario())
+    [refusal] = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+    assert refusal == "login refused: bob is not a member of this relay"
+
+
 def test_sending_to_yourself_is_refused():
     async def scenario():
         async with running() as server:
@@ -300,7 +337,7 @@ def test_clients_cannot_send_undeliverable():
 def test_oversized_frame_disconnects():
     async def scenario():
         async with running() as server:
-            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            reader, writer = await asyncio.open_connection(HOST, server.port)
             writer.write((MAX_FRAME + 1).to_bytes(4, "big"))
             await writer.drain()
             assert await asyncio.wait_for(reader.read(), timeout=2) == b""  # closed by server
@@ -325,7 +362,7 @@ def test_flooding_is_rate_limited():
 def test_server_survives_misbehaving_clients():
     async def scenario():
         async with running() as server:
-            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            reader, writer = await asyncio.open_connection(HOST, server.port)
             writer.write(b"\x00\x00\x00\x05garbage")
             await writer.drain()
             writer.close()
@@ -356,27 +393,100 @@ def test_token_bucket():
     assert sum(bucket.allow() for _ in range(10)) == 3
 
 
+class StuckConnection:
+    """A client connection whose peer stopped reading: sends never complete."""
+
+    closed = False
+
+    async def send(self, message):
+        await asyncio.Event().wait()
+
+    async def close(self):
+        self.closed = True
+
+
+class RecordingConnection:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, message):
+        self.sent.append(message)
+
+    async def close(self):
+        pass
+
+
 def test_slow_reader_is_dropped_instead_of_blocking_others():
-    class StuckConnection:
+    async def scenario():
+        size = len(cipher("bob").encode())
+        conn = StuckConnection()
+        handle = ClientHandle("bob", conn, max_queue_bytes=3 * size)
+        handle.start()
+        assert handle.deliver(cipher("bob"))
+        await asyncio.sleep(0.01)  # writer takes it (freeing its bytes) and gets stuck sending
+        assert all(handle.deliver(cipher("bob")) for _ in range(3))  # budget now used up
+        assert not handle.deliver(cipher("bob"))  # over budget: bob is dropped
+        await asyncio.sleep(0.01)
+        assert conn.closed
+        assert not handle.deliver(cipher("bob"))  # stays dropped
+        await handle.stop()
+
+    run(scenario())
+
+
+def test_failed_write_drops_the_client_so_senders_are_told():
+    # If writing to bob fails but his socket is not noticed as closed (half-open),
+    # later messages must be refused - otherwise they vanish into a queue that
+    # nobody drains and senders never learn they were not delivered.
+    class BrokenConnection:
         closed = False
 
         async def send(self, message):
-            await asyncio.Event().wait()  # never completes: peer stopped reading
+            raise ConnectionResetError("peer went away")
 
         async def close(self):
             self.closed = True
 
     async def scenario():
-        conn = StuckConnection()
-        handle = ClientHandle("bob", conn, queue_size=2)
+        conn = BrokenConnection()
+        handle = ClientHandle("bob", conn)
         handle.start()
         assert handle.deliver(cipher("bob"))
-        await asyncio.sleep(0.01)  # writer takes it and gets stuck sending
-        assert handle.deliver(cipher("bob")) and handle.deliver(cipher("bob"))  # queue now full
-        assert not handle.deliver(cipher("bob"))  # overflow: bob is dropped
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.01)  # the writer hits the error
+        assert not handle.deliver(cipher("bob"))
         assert conn.closed
-        assert not handle.deliver(cipher("bob"))  # stays dropped
         await handle.stop()
+
+    run(scenario())
+
+
+def test_queue_budget_counts_bytes_not_messages():
+    async def scenario():
+        small = Undeliverable(peer="bob")
+        big = Cipher(peer="bob", counter=0, ciphertext=b"\x99" * 30_000)
+        budget = len(big.encode()) + len(small.encode())
+        handle = ClientHandle("bob", StuckConnection(), max_queue_bytes=budget)  # writer never started
+        assert handle.deliver(big) and handle.deliver(small)
+        assert not handle.deliver(small)  # one more byte than the budget allows
+        await handle.stop()
+
+        many = ClientHandle("carol", StuckConnection(), max_queue_bytes=budget)
+        assert all(many.deliver(small) for _ in range(budget // len(small.encode())))
+        assert not many.deliver(small)
+        await many.stop()
+
+    run(scenario())
+
+
+def test_sent_messages_free_their_share_of_the_budget():
+    async def scenario():
+        conn = RecordingConnection()
+        handle = ClientHandle("bob", conn, max_queue_bytes=2 * len(cipher("bob").encode()))
+        handle.start()
+        for _ in range(10):  # far more than fits at once, but the writer keeps up
+            assert handle.deliver(cipher("bob"))
+            await asyncio.sleep(0)
+        await handle.stop()
+        assert len(conn.sent) == 10
 
     run(scenario())

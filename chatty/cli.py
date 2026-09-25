@@ -12,17 +12,24 @@ import ssl
 import sys
 import threading
 import time
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Callable
 
 from .chats import Conversation, DirectChat, GroupChat
-from .client import ChattyClient, ClientError, ClientListener
+from .client import ChattyClient, ClientError, ClientListener, LoginError, PinMismatch
 from .crypto import CryptoError, PublicIdentity
-from .keystore import KeyStore, KeyStoreError
-from .protocol import USERNAME, ProtocolError
+from .files import MAX_FILE_SIZE, FileError, FileInbox, OutgoingFile, file_saved, human_size
+from .hardening import harden_process
+from .invite import Invite, InviteError
+from .keystore import KeyStore, KeyStoreError, Relay
+from .protocol import SERVER_NAME, USERNAME, ConnectionClosed, ProtocolError
+from .screen import Line, PlainScreen, RichScreen, Screen, notice
 from .server import RelayServer
+from .tls import certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint
 
 DEFAULT_PORT = 7878
+log = logging.getLogger("chatty.cli")
 MIN_PASSPHRASE = 8
 
 
@@ -37,6 +44,8 @@ def default_home() -> Path:
 
 
 def ask_passphrase(*, confirm: bool = False) -> bytes:
+    """Every command that handles secrets starts here, so harden the process first."""
+    harden_process()
     passphrase = getpass.getpass("Passphrase: ")
     if confirm:
         if len(passphrase) < MIN_PASSPHRASE:
@@ -44,6 +53,58 @@ def ask_passphrase(*, confirm: bool = False) -> bytes:
         if getpass.getpass("Repeat passphrase: ") != passphrase:
             raise CliError("passphrases do not match")
     return passphrase.encode()
+
+
+def unlock(store: KeyStore, *, quiet: bool = False):
+    """Ask for the passphrase; needed before anything in the store is trusted.
+
+    ``quiet`` skips the rollback warning, for everyday commands that change
+    or list a little: setup and the commands that show your contact list,
+    identity or chat say it, and that is enough to stay informed.
+    """
+    identity = store.unlock(ask_passphrase())
+    if not quiet:
+        warn_if_unanchored(store)
+    return identity
+
+
+def warn_if_unanchored(store: KeyStore) -> None:
+    if not store.rollback_protected:
+        print(
+            "warning: rollback protection is off (no OS keyring found). An old copy of "
+            f"store.json put back into {store.home} would not be noticed. Install the "
+            "'keyring' package with a working keyring to turn it on.",
+            file=sys.stderr,
+        )
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        raise CliError("stopped: no answer") from None
+
+
+def confirm(question: str) -> bool:
+    return ask(f"{question} [y/N] ").lower() in ("y", "yes")
+
+
+def confirm_safety_number(name: str, key: PublicIdentity, yes: bool) -> None:
+    print(f"safety number of {name}: {key.fingerprint}")
+    if not yes and not confirm(f"Have you compared this safety number with {name} in person or on a call?"):
+        raise CliError("contact not added")
+
+
+def describe_relay(relay: Relay) -> str:
+    if relay.fingerprint is None:
+        return f"{relay} (certificate checked by your system's certificate authorities)"
+    return f"{relay} (certificate {format_fingerprint(relay.fingerprint)})"
+
+
+def relay_command(relay: Relay) -> str:
+    """The command that saves ``relay``, for people to copy."""
+    pin = f" --fingerprint {format_fingerprint(relay.fingerprint)}" if relay.fingerprint else ""
+    return f"chatty relay {relay.host} --port {relay.port}{pin}"
 
 
 def print_identity(username: str, key: PublicIdentity) -> None:
@@ -70,6 +131,46 @@ def load_members(path: Path) -> dict[str, PublicIdentity]:
     return members
 
 
+def relay_name(text: str) -> str:
+    """argparse type for a relay's name: a hostname or IP address, lowercased."""
+    name = text.lower()
+    try:
+        SERVER_NAME.validate("name", name)
+    except ProtocolError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a hostname or IP address") from exc
+    return name
+
+
+def port_number(text: str) -> int:
+    """argparse type for a TCP port a relay listens on."""
+    try:
+        port = int(text)
+    except ValueError:
+        port = -1
+    if not 0 < port < 65536:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a port number (1-65535)")
+    return port
+
+
+def megabytes(text: str) -> int:
+    """argparse type for a size in MB."""
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of MB (1 or more)")
+    return int(text)
+
+
+def listen_port(text: str) -> int:
+    """argparse type for the port a relay listens on; 0 picks a free one."""
+    return 0 if text == "0" else port_number(text)
+
+
+def fingerprint_arg(text: str) -> bytes:
+    try:
+        return parse_fingerprint(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
     if not cert and not key:
         return None
@@ -77,16 +178,9 @@ def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
         raise CliError("--tls-cert and --tls-key must be given together")
     context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    harden_process()  # the relay's private key is a secret too
     context.load_cert_chain(cert, key)
     return context
-
-
-def client_tls(use_tls: bool, ca_file: str | None) -> ssl.SSLContext | None:
-    if ca_file:  # pin a self-signed relay certificate
-        return ssl.create_default_context(cafile=ca_file)
-    if use_tls:
-        return ssl.create_default_context()
-    return None
 
 
 # --- commands -----------------------------------------------------------------
@@ -95,51 +189,168 @@ def cmd_init(args, store: KeyStore) -> None:
     if store.exists():
         raise CliError(f"an identity already exists in {store.home}")
     identity = store.create(args.username, ask_passphrase(confirm=True))
+    warn_if_unanchored(store)
     print(f"Created your Chatty identity in {store.home}\n")
     print_identity(args.username, identity.public)
     print("\nSend your username and public key to your friends, then compare the")
     print("safety number with each of them in person or on a call.")
 
 
+def cmd_setup(args, store: KeyStore) -> None:
+    if store.exists():
+        raise CliError(f"you are already set up in {store.home}. Start chatting with: chatty")
+    print("Welcome to Chatty! Three questions and you are ready.")
+    username = ask_username()
+    print("Choose a passphrase of at least 8 characters. It locks your keys on this computer;")
+    print("nobody can recover it for you.")
+    identity = store.create(username, ask_passphrase(confirm=True))
+    warn_if_unanchored(store)
+    print(f"Created your identity in {store.home}.\n")
+    invite = ask_invite()
+    if invite is not None:
+        try:
+            verify_invite(invite, yes=False)
+            add_invited(store, invite, ask=True)  # the new store is unlocked already
+        except (CliError, KeyStoreError) as exc:
+            print(f"{exc}. You can add them later with: chatty add <code>")
+    print("\nAll set. This is your invite code; send it to your friends:")
+    print(Invite(username, identity.public, store.relay()).encode())
+    print(f"When they add you, compare your safety number with theirs: {identity.public.fingerprint}")
+    print("Then start chatting with: chatty" if store.relay() else
+          "To chat you need a relay: add the invite of a friend who runs one ('chatty add <code>'), "
+          "or run one yourself ('chatty serve --name <your address>').")
+
+
+def ask_invite() -> Invite | None:
+    try:
+        while code := ask("If a friend sent you an invite code, paste it here (or just press Enter): "):
+            try:
+                return Invite.decode(code)
+            except InviteError as exc:
+                print(f"{exc}. Try again.")
+    except CliError:  # input ended: your identity exists, so finish as if no code was given
+        print()
+    return None
+
+
+def ask_username() -> str:
+    while True:
+        name = ask("Pick a username (1-32 of a-z, 0-9, _): ")
+        try:
+            USERNAME.validate("username", name)
+            return name
+        except ProtocolError:
+            print(f"{name!r} does not work as a username.")
+
+
 def cmd_whoami(args, store: KeyStore) -> None:
-    print_identity(store.username, store.public_key)
+    identity = unlock(store)  # shows the key you really hold, not what a file claims
+    print_identity(store.username, identity.public)
 
 
 def cmd_add_contact(args, store: KeyStore) -> None:
     key = PublicIdentity.from_hex(args.key)
-    print(f"safety number of {args.name}: {key.fingerprint}")
-    if not args.yes:
-        answer = input(f"Have you compared this safety number with {args.name} in person or on a call? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            raise CliError("contact not added")
+    confirm_safety_number(args.name, key, args.yes)
+    unlock(store, quiet=True)
     store.add_contact(args.name, key)
     print(f"Added {args.name}.")
 
 
+def cmd_invite(args, store: KeyStore) -> None:
+    identity = unlock(store)  # the key you really hold, not what a file claims
+    print(Invite(store.username, identity.public, store.relay()).encode())
+    print(f"Send this line to your friends: they add you with 'chatty add <code>'. It is not secret. "
+          f"Then compare your safety number, {identity.public.fingerprint}, on a call or in person.")
+
+
+def cmd_add(args, store: KeyStore) -> None:
+    try:
+        invite = Invite.decode(args.code)
+    except InviteError as exc:
+        raise CliError(str(exc)) from exc
+    verify_invite(invite, args.yes)
+    unlock(store, quiet=True)
+    add_invited(store, invite, ask=not args.yes)
+
+
+def verify_invite(invite: Invite, yes: bool) -> None:
+    if invite.relay:
+        print(f"{invite.username} chats on relay {describe_relay(invite.relay)}")
+    confirm_safety_number(invite.username, invite.key, yes)
+
+
+def add_invited(store: KeyStore, invite: Invite, *, ask: bool) -> None:
+    """Add a verified invite's contact, and learn its relay if you have none."""
+    store.add_contact(invite.username, invite.key)
+    print(f"Added {invite.username}.")
+    relay, current = invite.relay, store.relay()
+    if relay is None or relay == current:
+        return
+    if current is not None:
+        print(f"Your relay is {describe_relay(current)}.")
+        if not (ask and confirm(f"Switch to {invite.username}'s relay, {describe_relay(relay)}?")):
+            print(f"Kept your relay. To switch later: {relay_command(relay)}")
+            return
+    store.set_relay(relay)
+    print(f"Your relay is now {describe_relay(relay)}.")
+
+
+def cmd_relay(args, store: KeyStore) -> None:
+    unlock(store, quiet=True)
+    if args.host is None:
+        relay = store.relay()
+        if relay is None:
+            print("No relay saved yet. Add a friend's invite with 'chatty add <code>', "
+                  "or set one with 'chatty relay HOST'.")
+        else:
+            print(f"relay: {describe_relay(relay)}")
+        return
+    relay = Relay(args.host, args.port, args.fingerprint)
+    store.set_relay(relay)
+    print(f"Your relay is now {describe_relay(relay)}.")
+
+
 def cmd_remove_contact(args, store: KeyStore) -> None:
+    unlock(store)
     store.remove_contact(args.name)
     print(f"Removed {args.name}.")
 
 
 def cmd_contacts(args, store: KeyStore) -> None:
+    unlock(store)
     contacts = store.contacts()
     if not contacts:
-        print("No contacts yet. Add one with: chatty add-contact <name> <public key>")
+        print("No contacts yet. Add a friend from their invite code: chatty add <code>")
     for name, key in contacts.items():
         print(f"{name:<16} {key.fingerprint}")
 
 
+def cmd_reanchor(args, store: KeyStore) -> None:
+    print(f"This makes Chatty trust the store.json now in {store.home} as your newest")
+    print("contact list, for example after you restored it from a backup yourself.")
+    print("If you did not restore it, someone may have put back an old copy: say no.")
+    if not confirm("Trust the contacts and groups in this file?"):
+        raise CliError("nothing changed")
+    store.reanchor(ask_passphrase())
+    warn_if_unanchored(store)
+    contacts = ", ".join(store.contacts()) or "none"
+    print(f"store.json is trusted again. Contacts: {contacts}. Check them with: chatty contacts")
+
+
 def cmd_group_create(args, store: KeyStore) -> None:
+    unlock(store, quiet=True)
     store.create_group(args.name, args.members)
     print(f"Created group {args.name}.")
 
 
 def cmd_group_add(args, store: KeyStore) -> None:
+    unlock(store, quiet=True)
     store.add_group_member(args.name, args.member)
     print(f"Added {args.member} to {args.name}.")
 
 
 def cmd_groups(args, store: KeyStore) -> None:
+    unlock(store, quiet=True)
     groups = store.groups()
     if not groups:
         print("No groups yet. Create one with: chatty group create <name> <members...>")
@@ -150,55 +361,181 @@ def cmd_groups(args, store: KeyStore) -> None:
 def cmd_serve(args, store: KeyStore) -> None:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(message)s")
-    members = load_members(args.members) if args.members else None
-    tls = server_tls(args.tls_cert, args.tls_key)
+    if args.no_tls and (args.tls_cert or args.tls_key):
+        raise CliError("--no-tls does not go with --tls-cert/--tls-key")
+    members, operator = relay_members(args, store)
+    tls, fingerprint = relay_tls(args, store)
     try:
-        asyncio.run(_serve(args.host, args.port, members, tls))
+        asyncio.run(_serve(args, members, tls, fingerprint, operator))
     except KeyboardInterrupt:
         print("\nRelay stopped.")
 
 
-async def _serve(host: str, port: int, members, tls) -> None:
-    server = RelayServer(members=members)
-    await server.start(host, port, ssl=tls)
-    access = f"{len(members)} allowed members" if members is not None else \
-        "open to anyone (use --members to allow only your friends)"
-    print(f"Chatty relay on {host}:{server.port}, {'TLS' if tls else 'no TLS'}, {access}")
+def relay_members(args, store: KeyStore) -> tuple[Mapping[str, PublicIdentity] | None, KeyStore | None]:
+    """Who may log in (None: anyone), and the operator's unlocked store if that decides it."""
+    if args.members:
+        return load_members(args.members), None
+    if args.open:
+        return None, None
+    if not store.exists():
+        raise CliError(
+            f"no Chatty identity in {store.home}, so there is no contact list to admit. Run "
+            "'chatty setup' first (then you and your contacts may use the relay), or pass "
+            "--members FILE, or --open to let anyone in"
+        )
+    unlock(store)
+    return LiveMembers(store), store
+
+
+def relay_tls(args, store: KeyStore) -> tuple[ssl.SSLContext | None, bytes | None]:
+    """The relay's TLS context, and the fingerprint friends pin (None: nothing to pin)."""
+    if args.tls_cert or args.tls_key:
+        return server_tls(args.tls_cert, args.tls_key), None  # checked by certificate authorities
+    if args.no_tls:
+        return None, None
+    harden_process()  # before the relay's private key is made or read
+    if args.dir is None:
+        store.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(store.home, 0o700)
+    cert, key = ensure_certificate(args.dir or store.home / "relay", args.name)
+    return server_tls(str(cert), str(key)), certificate_fingerprint(cert)
+
+
+async def _serve(args, members, tls, fingerprint: bytes | None, operator: KeyStore | None) -> None:
+    server = RelayServer(name=args.name, members=members)
+    await server.start(args.host, args.port, ssl=tls)
+    if isinstance(members, LiveMembers):
+        access = "for you and your contacts (checked at every login, so 'chatty add' takes effect at once)"
+    elif members is not None:
+        access = f"for {len(members)} members from {args.members}"
+    else:
+        access = "OPEN to anyone who connects"
+    print(f"Chatty relay {args.name} on {args.host}:{server.port}, {'TLS' if tls else 'no TLS'}, {access}")
+    if tls is None:
+        print(f"Friends connect with: chatty chat {args.name} --port {server.port} --no-tls")
+    else:
+        announce(Relay(args.name, server.port, fingerprint), operator)
+    if operator is not None:
+        operator.drop_private_key()  # from now on the relay only checks the contact list
     try:
         await server.serve_forever()
     finally:
         await server.stop()
 
 
+def announce(relay: Relay, operator: KeyStore | None) -> None:
+    """Tell the operator how friends use this relay; make it theirs if they have none."""
+    if relay.fingerprint is not None:
+        print(f"Certificate fingerprint: {format_fingerprint(relay.fingerprint)}")
+    print(f"Friends can set this relay with: {relay_command(relay)}")
+    if operator is None:
+        return
+    current = operator.relay()
+    if current is None:
+        operator.set_relay(relay)
+        print("Saved as your relay: 'chatty' chats on it and 'chatty invite' includes it.")
+    elif current != relay:
+        print(f"Your own relay stays {describe_relay(current)}; to change it: {relay_command(relay)}")
+    print("Your invite, with this relay (send it to friends, then compare safety numbers):")
+    print(Invite(operator.username, operator.public_key, relay).encode())
+
+
 def cmd_chat(args, store: KeyStore) -> None:
-    identity = store.unlock(ask_passphrase())
-    tls = client_tls(args.tls, args.tls_ca)
+    identity = unlock(store)
+    host, port, tls, pin = chat_destination(args, store)
     try:
-        asyncio.run(_chat(args.host, args.port, tls, store, identity))
+        asyncio.run(_chat(host, port, tls, pin, store, identity, args.max_file_size * 2**20))
     except KeyboardInterrupt:
         print()
 
 
-async def _chat(host, port, tls, store: KeyStore, identity) -> None:
-    client = ChattyClient(store.username, identity, store.contacts(), TerminalListener(groups=store.groups))
-    await client.connect(host, port, ssl=tls)
-    print(f"* connected to {host}:{port} as {store.username}. Type /help for commands.")
-    shell = ChatShell(client, store)
-    lines = _stdin_lines()
+def chat_destination(args, store: KeyStore):
+    """``(host, port, TLS context, certificate pin)``: as given, else your saved relay.
+
+    Always TLS, unless ``--no-tls`` says otherwise: pinned to a fingerprint
+    if there is one, else checked by the system's certificate authorities.
+    """
+    if args.host is None:
+        if args.port or args.fingerprint or args.tls or args.tls_ca or args.no_tls:
+            raise CliError("--port and the TLS options need a HOST; without one, your saved relay is used")
+        relay = store.relay()  # trusted: from your signed store
+        if relay is None:
+            raise CliError("no relay saved yet. Add a friend's invite with 'chatty add <code>', "
+                           "or give one: 'chatty relay HOST' or 'chatty chat HOST'")
+    else:
+        relay = Relay(args.host, args.port or DEFAULT_PORT, args.fingerprint)
+    if args.no_tls:
+        return relay.host, relay.port, None, None
+    if args.tls_ca:  # trust exactly this certificate (authority)
+        return relay.host, relay.port, ssl.create_default_context(cafile=args.tls_ca), None
+    if relay.fingerprint is None:
+        return relay.host, relay.port, ssl.create_default_context(), None
+    return relay.host, relay.port, None, relay.fingerprint
+
+
+def login_advice(exc: LoginError, *, tls: bool) -> str:
+    """What to do about a failed login, when there is something to do."""
+    cause = exc.__cause__
+    if isinstance(cause, ConnectionRefusedError):
+        return "Is the relay running? Nothing answers on that port; ask the relay's host."
+    if isinstance(exc, PinMismatch):
+        return ("If the relay's host tells you they replaced its certificate, ask them for their new "
+                "invite code and add it with 'chatty add <code>'. Otherwise do not connect: "
+                "someone may be posing as the relay.")
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return ("No certificate authority vouches for this relay's certificate. A Chatty relay makes "
+                "its own: add the host's invite code with 'chatty add <code>', or pass the "
+                "fingerprint 'chatty serve' printed: chatty chat HOST --fingerprint F")
+    if tls and isinstance(cause, (ConnectionResetError, ssl.SSLError)):
+        return ("The relay did not answer in TLS. If it runs without TLS ('chatty serve --no-tls'), "
+                "connect with: chatty chat HOST --no-tls")
+    if not tls and isinstance(cause, (ConnectionClosed, ConnectionResetError)):
+        return "If the relay uses TLS (the default for 'chatty serve'), leave out --no-tls."
+    return ""
+
+
+async def _chat(host, port, tls, pin, store: KeyStore, identity, max_file_size: int) -> None:
+    screen = open_screen()
+    listener = TerminalListener(screen.show, groups=lambda: _read_or_empty(store.groups))
+    inbox = FileInbox(downloads_folder(store.home), listener, max_size=max_file_size)
+    client = ChattyClient(store.username, identity, LiveContacts(store), listener, inbox=inbox)
+    try:
+        await client.connect(host, port, ssl=tls, pin=pin)
+    except LoginError as exc:
+        advice = login_advice(exc, tls=tls is not None or pin is not None)
+        raise ClientError(f"{exc}\n{advice}" if advice else str(exc)) from exc
+    screen.show(notice(f"connected to {host}:{port} as {store.username}"))
+    shell = ChatShell(client, store, screen.show, max_file_size=max_file_size)
+    shell.greet()
     receiver = asyncio.create_task(client.run())
     try:
         while True:
-            next_line = asyncio.create_task(lines.get())
+            next_line = asyncio.create_task(screen.read_line(shell.prompt()))
             done, _ = await asyncio.wait({next_line, receiver}, return_when=asyncio.FIRST_COMPLETED)
             if receiver in done:
                 next_line.cancel()
+                await asyncio.gather(next_line, return_exceptions=True)  # the terminal is restored
                 break
             line = next_line.result()
             if line is None or not await shell.handle_line(line):
                 break
     finally:
+        await shell.close()
         await client.close()
         await asyncio.gather(receiver, return_exceptions=True)
+
+
+def downloads_folder(home: Path) -> Path:
+    """Where received files are saved: a folder of Chatty's own in your Downloads, if you have one."""
+    downloads = Path.home() / "Downloads"
+    return downloads / "chatty" if downloads.is_dir() else home / "received"
+
+
+def open_screen() -> Screen:
+    """The rich screen for a person at a terminal; plain lines for pipes and scripts."""
+    if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb":
+        return RichScreen()
+    return PlainScreen(_stdin_lines)
 
 
 def _stdin_lines() -> asyncio.Queue:
@@ -208,14 +545,77 @@ def _stdin_lines() -> asyncio.Queue:
 
     def pump() -> None:
         try:
-            for line in sys.stdin:
-                loop.call_soon_threadsafe(queue.put_nowait, line)
+            try:
+                for line in sys.stdin:
+                    loop.call_soon_threadsafe(queue.put_nowait, line)
+            except (OSError, ValueError):  # unreadable (say, not UTF-8): end as at EOF, not hang
+                pass
             loop.call_soon_threadsafe(queue.put_nowait, None)
         except RuntimeError:  # event loop already closed
             pass
 
     threading.Thread(target=pump, daemon=True).start()
     return queue
+
+
+def typed_path(text: str) -> Path:
+    """A path as typed, or as a terminal pastes a file dropped into it: maybe quoted, or with
+    its spaces escaped, maybe starting with ~."""
+    text = text.strip()
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1]
+    else:
+        text = text.replace("\\ ", " ")
+    return Path(text).expanduser()
+
+
+def _read_or_empty(read: Callable[[], dict]) -> dict:
+    """Fail closed: a store that became unreadable mid-chat (e.g. tampered with) is empty."""
+    try:
+        return read()
+    except KeyStoreError:
+        return {}
+
+
+class LiveContacts(Mapping[str, PublicIdentity]):
+    """The store's contacts, re-read on every access.
+
+    A chat can run for hours: removing or re-keying a compromised contact in
+    another terminal must take effect in it at once, not after a restart.
+    """
+
+    def __init__(self, store: KeyStore):
+        self._store = store
+
+    def _current(self) -> dict[str, PublicIdentity]:
+        return _read_or_empty(self._store.contacts)
+
+    def __getitem__(self, name: str) -> PublicIdentity:
+        return self._current()[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._current())
+
+    def __len__(self) -> int:
+        return len(self._current())
+
+
+class LiveMembers(LiveContacts):
+    """A relay's allowlist: its operator and the operator's verified contacts,
+    re-read at every login, so adding or removing a friend takes effect at once.
+
+    Fails closed: while the store cannot be trusted (tampered with, rolled
+    back, unreadable), nobody is admitted, the operator included, and the
+    reason is logged. The relay keeps running so that a fixed store (or
+    'chatty reanchor') brings it back without a restart.
+    """
+
+    def _current(self) -> dict[str, PublicIdentity]:
+        try:
+            return {**self._store.contacts(), self._store.username: self._store.public_key}
+        except KeyStoreError as exc:
+            log.error("admitting nobody: your contact list cannot be trusted: %s", exc)
+            return {}
 
 
 # --- interactive chat -----------------------------------------------------------
@@ -229,15 +629,23 @@ class TerminalListener(ClientListener):
         self._groups = groups
 
     def on_message(self, sender: str, text: str, group: str | None) -> None:
-        where = ""
-        if group:
-            # The sender picks the label, so confirm it against *your* groups.
-            confirmed = sender in self._groups().get(group, [])
-            where = f"[{group}] " if confirmed else f"[{group} (unconfirmed)] "
-        self._out(f"[{self._clock()}] {where}{sender}: {text}")
+        self._out(Line(("time", f"[{self._clock()}] "), *self._where(sender, group),
+                       ("sender", sender), ("", f": {text}")))
+
+    def _where(self, sender: str, group: str | None) -> list[tuple[str, str]]:
+        if not group:
+            return []
+        # The sender picks the label, so confirm it against *your* groups.
+        if sender in self._groups().get(group, []):
+            return [("group", f"[{group}] ")]
+        return [("warning", f"[{group} (unconfirmed)] ")]
+
+    def on_file(self, sender: str, name: str, size: int, path: Path, group: str | None) -> None:
+        self._out(Line(("time", f"[{self._clock()}] "), *self._where(sender, group),
+                       ("sender", sender), ("", f" {file_saved(name, size, path)}")))
 
     def on_notice(self, text: str) -> None:
-        self._out(f"* {text}")
+        self._out(notice(text))
 
 
 class ChatShell:
@@ -247,26 +655,54 @@ class ChatShell:
         "  /to <contact|group>        talk to someone; then just type your messages",
         "  /msg <contact> <text>      send one direct message",
         "  /group <group> <text>      send one message to a group",
+        "  /send [<name>] <file>      send a file, to the current chat or to <name>",
         "  /verify <contact>          show safety numbers to compare in person",
         "  /contacts                  list contacts and groups",
         "  /help                      show this help",
         "  /quit                      leave",
     ])
 
-    def __init__(self, client, store: KeyStore, out: Callable[[str], None] = print):
+    def __init__(self, client, store: KeyStore, out: Callable[[str], None] = print,
+                 max_file_size: int = MAX_FILE_SIZE):
         self.client = client
         self.store = store
         self.out = out
+        self.max_file_size = max_file_size
         self.current: Conversation | None = None
+        self.transfers: set[asyncio.Task] = set()  # files being sent, in the background
         self._commands = {
             "/to": self._to,
             "/msg": self._msg,
             "/group": self._group,
+            "/send": self._send_file,
             "/verify": self._verify,
             "/contacts": self._contacts,
             "/help": self._help,
             "/quit": self._quit,
         }
+
+    def prompt(self) -> str:
+        """Who what you type goes to."""
+        if self.current is None:
+            return "> "
+        return f"to [{self.current}]> " if self.current.group else f"to {self.current}> "
+
+    def greet(self) -> None:
+        """Say who you can talk to; with a single contact, talk to them right away."""
+        try:
+            contacts, groups = list(self.store.contacts()), list(self.store.groups())
+        except KeyStoreError as exc:
+            self.out(notice(f"cannot use your contact list: {exc}"))
+            return
+        if not contacts:
+            self.out(notice("no contacts yet: add a friend with 'chatty add <code>' in another terminal. /help for commands"))
+            return
+        self.out(notice(f"contacts: {', '.join(contacts)}" + "".join(f", [{g}]" for g in groups)))
+        if len(contacts) == 1:
+            self.current = DirectChat(contacts[0])
+            self.out(notice(f"talking to {contacts[0]}: just type. /to <name> to switch, /help for commands"))
+        else:
+            self.out(notice("pick who to talk to with /to <name>, then just type. /help for commands"))
 
     async def handle_line(self, line: str) -> bool:
         """Process one line. Returns False when the user wants to quit."""
@@ -277,11 +713,17 @@ class ChatShell:
             name, _, rest = line.partition(" ")
             command = self._commands.get(name)
             if command is None:
-                self.out("* unknown command; type /help")
+                self.out(notice("unknown command; type /help"))
                 return True
-            return await command(rest.strip()) is not False
+            try:
+                return await command(rest.strip()) is not False
+            except KeyStoreError as exc:
+                # Fail closed: commands read the store before acting, so
+                # nothing was sent or changed. The chat itself goes on.
+                self.out(notice(f"cannot use your contact list: {exc}"))
+                return True
         if self.current is None:
-            self.out("* choose who to talk to first: /to <contact|group>  (or use /msg)")
+            self.out(notice("choose who to talk to first: /to <contact|group>  (or use /msg)"))
             return True
         await self._send(self.current, line)
         return True
@@ -290,7 +732,7 @@ class ChatShell:
         try:
             await self.client.send(conversation, text)
         except ClientError as exc:
-            self.out(f"* not sent: {exc}")
+            self.out(notice(f"not sent: {exc}"))
 
     def _resolve(self, name: str) -> Conversation | None:
         members = self.store.group(name)
@@ -302,21 +744,21 @@ class ChatShell:
 
     async def _to(self, rest: str) -> None:
         if not rest:
-            self.out("* usage: /to <contact|group>")
+            self.out(notice("usage: /to <contact|group>"))
             return
         conversation = self._resolve(rest)
         if conversation is None:
-            self.out(f"* unknown contact or group {rest!r}")
+            self.out(notice(f"unknown contact or group {rest!r}"))
             return
         self.current = conversation
-        self.out(f"* now talking to {conversation}")
+        self.out(notice(f"now talking to {conversation}"))
 
     async def _msg(self, rest: str) -> None:
         name, _, text = rest.partition(" ")
         if not name or not text.strip():
-            self.out("* usage: /msg <contact> <text>")
+            self.out(notice("usage: /msg <contact> <text>"))
         elif self.store.contact(name) is None:
-            self.out(f"* unknown contact {name!r}")
+            self.out(notice(f"unknown contact {name!r}"))
         else:
             await self._send(DirectChat(name), text.strip())
 
@@ -324,28 +766,80 @@ class ChatShell:
         name, _, text = rest.partition(" ")
         members = self.store.group(name) if name else None
         if not name or not text.strip():
-            self.out("* usage: /group <group> <text>")
+            self.out(notice("usage: /group <group> <text>"))
         elif not members:
-            self.out(f"* unknown group {name!r}")
+            self.out(notice(f"unknown group {name!r}"))
         else:
             await self._send(GroupChat(name, members), text.strip())
 
+    async def _send_file(self, rest: str) -> None:
+        if not rest:
+            self.out(notice("usage: /send <file>, or /send <contact|group> <file>"))
+            return
+        name, _, path = rest.partition(" ")
+        conversation = self._resolve(name) if path.strip() else None
+        if conversation is None:  # the whole line is the file
+            conversation, path = self.current, rest
+        if conversation is None:
+            self.out(notice("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>"))
+            return
+        try:
+            outgoing = OutgoingFile.open(typed_path(path), self.max_file_size)
+        except FileError as exc:
+            self.out(notice(f"not sent: {exc}"))
+            return
+        self.out(notice(f"sending {outgoing.name} ({human_size(outgoing.size)}) to {conversation}; "
+                        f"you can go on chatting"))
+        transfer = asyncio.create_task(self._transfer(conversation, outgoing))
+        self.transfers.add(transfer)
+        transfer.add_done_callback(self.transfers.discard)
+
+    async def _transfer(self, conversation: Conversation, outgoing: OutgoingFile) -> None:
+        shown = 0  # percent
+
+        def progress(part) -> None:
+            nonlocal shown
+            percent = 100 * (part.index + 1) // part.count // 25 * 25
+            if shown < percent < 100:
+                shown = percent
+                self.out(notice(f"sending {outgoing.name} to {conversation}: {percent}%"))
+
+        parts = outgoing.parts()
+        try:
+            await self.client.send_file(conversation, parts, progress)
+        except (ClientError, FileError, ProtocolError, OSError) as exc:
+            self.out(notice(f"stopped sending {outgoing.name}: {exc}"))
+        except asyncio.CancelledError:
+            self.out(notice(f"stopped sending {outgoing.name}: the chat ended"))
+            raise
+        else:
+            self.out(notice(f"sent {outgoing.name} to {conversation}"))
+        finally:
+            parts.close()
+
+    async def close(self) -> None:
+        """Stop sending files."""
+        for transfer in self.transfers:
+            transfer.cancel()
+        await asyncio.gather(*self.transfers, return_exceptions=True)
+
     async def _verify(self, rest: str) -> None:
         if not rest:
-            self.out("* usage: /verify <contact>")
+            self.out(notice("usage: /verify <contact>"))
             return
-        key = self.store.contact(rest)
+        key, own = self.store.contact(rest), self.store.public_key
         if key is None:
-            self.out(f"* unknown contact {rest!r}")
+            self.out(notice(f"unknown contact {rest!r}"))
             return
         self.out(f"  {rest}'s safety number:  {key.fingerprint}")
-        self.out(f"  your safety number:     {self.store.public_key.fingerprint}")
+        self.out(f"  your safety number:     {own.fingerprint}")
         self.out("  Compare both with them in person or on a call. If they differ, stop using this contact.")
 
     async def _contacts(self, rest: str) -> None:
-        for name, key in self.store.contacts().items():
+        contacts, groups = self.store.contacts(), self.store.groups()
+        for name, key in contacts.items():
             self.out(f"  {name:<16} {key.fingerprint}")
-        for name, members in self.store.groups().items():
+        for name, members in groups.items():
             self.out(f"  [{name}] {', '.join(members)}")
 
     async def _help(self, rest: str) -> None:
@@ -361,13 +855,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="chatty", description="End-to-end encrypted chat for friends.")
     parser.add_argument("--home", type=Path, default=default_home(),
                         help="where your keys are kept (default: $CHATTY_HOME or ~/.chatty)")
-    sub = parser.add_subparsers(metavar="<command>")
+    sub = parser.add_subparsers(metavar="<command>", dest="command",
+                                description="Without a command: 'setup' the first time, then 'chat'.")
 
-    p = sub.add_parser("init", help="create your identity")
+    sub.add_parser("setup", help="get started: create your identity, optionally add a friend's invite"
+                   ).set_defaults(func=cmd_setup)
+
+    p = sub.add_parser("init", help="create your identity (without the guided setup)")
     p.add_argument("username")
     p.set_defaults(func=cmd_init)
 
-    sub.add_parser("whoami", help="show your public key and safety number").set_defaults(func=cmd_whoami)
+    sub.add_parser("whoami", help="show your public key and safety number (asks for your passphrase)").set_defaults(func=cmd_whoami)
 
     p = sub.add_parser("add-contact", help="add a friend's public key after verifying it")
     p.add_argument("--yes", action="store_true", help="skip the verification question")
@@ -375,11 +873,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("key", help="their public key (64 hex characters)")
     p.set_defaults(func=cmd_add_contact)
 
+    sub.add_parser("invite", help="show your invite code, for friends to add you (asks for your passphrase)"
+                   ).set_defaults(func=cmd_invite)
+
+    p = sub.add_parser("add", help="add a friend from their invite code, after verifying it")
+    p.add_argument("--yes", action="store_true",
+                   help="skip the verification question (for scripts; never switches relays)")
+    p.add_argument("code", help="their invite code (chatty1....)")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("relay", help="show or set the relay you chat on")
+    p.add_argument("host", nargs="?", type=relay_name, help="the relay's name, e.g. relay.example.org")
+    p.add_argument("--port", type=port_number, default=DEFAULT_PORT)
+    p.add_argument("--fingerprint", type=fingerprint_arg,
+                   help="SHA-256 of the relay's own certificate, as 'chatty serve' prints it "
+                        "(without: the certificate must be signed by a certificate authority)")
+    p.set_defaults(func=cmd_relay)
+
     p = sub.add_parser("remove-contact", help="forget a contact")
     p.add_argument("name")
     p.set_defaults(func=cmd_remove_contact)
 
     sub.add_parser("contacts", help="list contacts").set_defaults(func=cmd_contacts)
+    sub.add_parser("reanchor", help="trust store.json after restoring it from a backup on purpose"
+                   ).set_defaults(func=cmd_reanchor)
     sub.add_parser("groups", help="list groups").set_defaults(func=cmd_groups)
 
     group = sub.add_parser("group", help="manage groups").add_subparsers(metavar="<action>")
@@ -393,26 +910,45 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_group_add)
 
     p = sub.add_parser("serve", help="run a relay server")
+    p.add_argument("--name", required=True, type=relay_name,
+                   help="the address friends use to connect, e.g. relay.example.org")
     p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=DEFAULT_PORT)
-    p.add_argument("--members", type=Path, help="JSON allowlist {username: public key}")
-    p.add_argument("--tls-cert", help="TLS certificate (PEM)")
-    p.add_argument("--tls-key", help="TLS private key (PEM)")
+    p.add_argument("--port", type=listen_port, default=DEFAULT_PORT)
+    access = p.add_mutually_exclusive_group()
+    access.add_argument("--members", type=Path,
+                        help="JSON allowlist {username: public key} (default: you and your contacts)")
+    access.add_argument("--open", action="store_true", help="let anyone log in")
+    p.add_argument("--dir", type=Path,
+                   help="where the relay's own certificate is kept (default: relay/ in your Chatty home)")
+    p.add_argument("--tls-cert", help="use this TLS certificate (PEM) instead of the relay's own")
+    p.add_argument("--tls-key", help="TLS private key (PEM) of --tls-cert")
+    p.add_argument("--no-tls", action="store_true", help="serve without TLS")
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(func=cmd_serve)
 
-    p = sub.add_parser("chat", help="connect to a relay and chat")
-    p.add_argument("host")
-    p.add_argument("--port", type=int, default=DEFAULT_PORT)
-    p.add_argument("--tls", action="store_true", help="use TLS (system certificate authorities)")
-    p.add_argument("--tls-ca", help="use TLS and trust only this certificate (PEM)")
+    p = sub.add_parser("chat", help="connect to a relay and chat (default: your saved relay)")
+    p.add_argument("host", nargs="?", type=relay_name, help="a relay other than your saved one")
+    p.add_argument("--port", type=port_number)
+    security = p.add_mutually_exclusive_group()  # TLS in any case, unless --no-tls
+    security.add_argument("--fingerprint", type=fingerprint_arg,
+                          help="the relay's certificate fingerprint, as 'chatty serve' prints it "
+                               "(without: a certificate authority must vouch for its certificate)")
+    security.add_argument("--tls-ca", help="trust only this certificate (PEM)")
+    security.add_argument("--no-tls", action="store_true", help="connect without TLS")
+    security.add_argument("--tls", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old scripts
+    p.add_argument("--max-file-size", type=megabytes, default=MAX_FILE_SIZE // 2**20, metavar="MB",
+                   help=f"the largest file you send or accept (default: {MAX_FILE_SIZE // 2**20} MB)")
     p.set_defaults(func=cmd_chat)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.command is None:  # plain `chatty`: set up the first time, then chat
+        default = "chat" if KeyStore(args.home).exists() else "setup"
+        args = parser.parse_args([*argv, default])
     if not hasattr(args, "func"):
         parser.print_help()
         return 2
@@ -421,6 +957,9 @@ def main(argv: list[str] | None = None) -> int:
     except (CliError, KeyStoreError, ClientError, CryptoError, OSError, ssl.SSLError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:  # Ctrl-C at a prompt
+        print("\nstopped", file=sys.stderr)
+        return 130
     return 0
 
 

@@ -21,6 +21,7 @@ from chatty.protocol import (
     Routed,
     Undeliverable,
     Welcome,
+    auth_payload,
 )
 
 KEY = b"\x01" * 32
@@ -28,7 +29,7 @@ SIG = b"\x02" * 64
 
 SAMPLES = [
     Hello(username="alice", identity=KEY),
-    Challenge(nonce=KEY),
+    Challenge(nonce=KEY, server="relay.example.org"),
     Auth(signature=SIG),
     Welcome(),
     Ping(),
@@ -114,9 +115,33 @@ def test_bool_field_rejects_non_bools(reply):
 
 
 def test_blob_with_wrong_exact_size_is_rejected():
-    raw = json.dumps({"type": "challenge", "nonce": b64(b"x" * 31)}).encode()
+    raw = json.dumps({"type": "challenge", "nonce": b64(b"x" * 31), "server": "relay"}).encode()
     with pytest.raises(ProtocolError):
         Message.decode(raw)
+
+
+@pytest.mark.parametrize("server", ["", "Relay.org", "relay org", "relay/x", "a" * 254])
+def test_challenge_rejects_invalid_server_names(server):
+    with pytest.raises(ProtocolError):
+        Challenge(nonce=KEY, server=server)
+
+
+def test_challenge_accepts_hostnames_and_ip_addresses():
+    for server in ("relay.example.org", "10.0.0.1", "::1", "fe80::1"):
+        assert Challenge(nonce=KEY, server=server).server == server
+
+
+def test_auth_payload_binds_nonce_username_and_server_unambiguously():
+    payloads = {
+        auth_payload(KEY, "alice", "relay"),
+        auth_payload(KEY, "bob", "relay"),
+        auth_payload(KEY, "alice", "other"),
+        auth_payload(b"\x03" * 32, "alice", "relay"),
+        # Moving characters between server and username must change the bytes.
+        auth_payload(KEY, "ab", "c"),
+        auth_payload(KEY, "b", "ca"),
+    }
+    assert len(payloads) == 6
 
 
 def test_invalid_messages_cannot_be_constructed():
