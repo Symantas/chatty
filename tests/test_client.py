@@ -244,9 +244,12 @@ def test_impostor_cannot_complete_handshake():
 
             offer = await fake_bob.receive()
             assert isinstance(offer, Offer) and offer.peer == "alice"
-            forged = Handshake(mallory, net.identities["alice"].public, reply=True).offer()
-            await fake_bob.send(Offer(peer="alice", ephemeral=forged.ephemeral,
-                                      signature=forged.signature, reply=True))
+            # A reply to exactly this offer, only signed with the wrong key.
+            ephemeral = Handshake(mallory, net.identities["alice"].public).offer().ephemeral
+            signature = mallory.sign(Handshake.signed_payload(
+                ephemeral, mallory.public, net.identities["alice"].public, reply=True, answered=offer.ephemeral
+            ))
+            await fake_bob.send(Offer(peer="alice", ephemeral=ephemeral, signature=signature, reply=True))
 
             await alice_inbox.wait_for_notice("WARNING", "bob")
             with pytest.raises(ConnectionClosed):  # Alice sent nothing more
@@ -1144,5 +1147,42 @@ def test_a_peer_that_quits_confirms_what_it_received():
             assert alice_inbox.notices == []
             assert not alice._links["bob"].unconfirmed
             assert [m.reply for s, m in net.server.routed if s == "bob" and isinstance(m, Offer)] == [True]
+
+    run(scenario())
+
+
+class LateReplyRelay(SpyServer):
+    """Holds back bob's handshake replies until the test releases them."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.held = []
+
+    def _route(self, sender, message):
+        if sender.username == "bob" and isinstance(message, Offer) and message.reply:
+            self.held.append((sender, message))
+            return
+        super()._route(sender, message)
+
+    def release(self):
+        for sender, message in self.held:
+            super()._route(sender, message)
+
+
+def test_a_late_reply_cannot_complete_a_newer_handshake():
+    # Bob's reply to Alice's first request arrives only after she gave up on
+    # it and asked again. Taking it for the answer to the new request would
+    # give her a session Bob does not have, and lose her messages.
+    async def scenario():
+        async with network("alice", "bob", server_cls=LateReplyRelay) as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one")
+            await alice_inbox.wait_for_notice("1 message(s) to bob", "not sent yet")
+            await alice.send(DirectChat("bob"), "two")  # asks again
+            await until(lambda: len(net.server.held) == 2)
+            net.server.release()  # the late reply first, then the new one
+            assert [(await bob_inbox.next_message())[1] for _ in range(2)] == ["one", "two"]
+            assert bob_inbox.notices == []
 
     run(scenario())

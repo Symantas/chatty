@@ -129,7 +129,9 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
 2. **Handshake.** For each conversation, both sides make a fresh *ephemeral*
    X25519 key and **sign** it with their identity key. You check the
    signature against the key you verified in step 2 of the quick start. A
-   man-in-the-middle cannot produce that signature.
+   man-in-the-middle cannot produce that signature. The answer also signs
+   the ephemeral key it answers, so a late or replayed answer to an earlier
+   request cannot complete a newer one.
 3. **Session keys.** X25519 gives both sides the same shared secret, and
    HKDF-SHA256 turns it into one key per direction. The ephemeral keys are
    thrown away afterwards (**forward secrecy**): stealing your identity key
