@@ -109,13 +109,18 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
 4. **Messages.** Each message gets its own key from a one-way **hash
    ratchet** and is encrypted with ChaCha20-Poly1305. The authentication tag
    covers the sender, recipient and a counter, so tampering, redirection and
-   **replays** are all rejected.
+   **replays** are all rejected. A jump in the counter means the relay
+   withheld messages, and you are warned.
 5. **Groups** send a separately encrypted copy to each member over the
    pairwise sessions. The group name travels *inside* the encryption, and
    there is no shared group key that could leak.
 6. **Relay.** You log in by signing a random challenge. The relay stamps the
    authenticated sender on every message, so it cannot be spoofed by other
    users.
+7. **Your contact list** (`store.json`) is signed with your identity key.
+   Anyone who edits it without your passphrase, for example to swap a
+   friend's key for their own, is detected. That is why adding or removing
+   contacts asks for your passphrase.
 
 All cryptography comes from the audited
 [`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.
@@ -134,14 +139,21 @@ All cryptography comes from the audited
 - flooding and resource exhaustion. There are per-connection rate limits, a
   per-IP and global connection cap, login and idle timeouts, and a slow client
   cannot stall the relay;
+- a relay that silently deletes a message in the middle of a conversation
+  (you get a warning);
+- someone who can write your files but does not know your passphrase and
+  tries to swap a friend's key (the signed contact list refuses to load);
 - a stolen laptop, as long as your passphrase is strong.
 
 **Chatty does not protect against:**
 
 - **Metadata.** The relay knows who talks to whom and when. TLS hides this
   from the network, but not from the relay itself.
-- **A compromised device.** Malware on your or your friend's computer can
-  read the screen, and nothing can stop a friend from taking a screenshot.
+- **A compromised device.** Malware running as you can log your keystrokes
+  (including your passphrase), read keys from memory, read the screen, or
+  replace Chatty's own code. No application can defend against that. Keep
+  your OS updated, use full-disk encryption, and only install Chatty from a
+  source you trust. Nothing can stop a friend from taking a screenshot.
 - **Skipped verification.** If you add a contact without comparing the safety
   number, you are trusting whoever handed you the key.
 - **An open relay.** Without `--members`, anyone can claim a free username on
@@ -150,7 +162,16 @@ All cryptography comes from the audited
 - **Message history.** There is none on purpose. Messages exist only in your
   terminal while Chatty runs.
 - **Denial of service by the relay.** A malicious relay can always drop
-  messages.
+  messages. Dropping the *last* messages before a pause is only noticed once
+  a later message arrives.
+- **Rolling back your contact list.** Someone who saved an old copy of your
+  signed `store.json` could put it back, for example to restore a contact you
+  removed. Keep `~/.chatty` out of shared or synced folders.
+- **Changes during a chat.** A running `chatty chat` keeps the contact list it
+  started with. Restart it after removing a contact.
+- **Relay-to-relay login forwarding.** A malicious relay could forward your
+  login to another relay and appear there as you. It still cannot read or
+  send messages as you, because it cannot sign handshakes.
 - **Secrets in memory.** Python cannot reliably wipe keys from memory.
 
 ## Development

@@ -260,6 +260,15 @@ class TestSession:
             s_a.encrypt(b"lost", b"")
         assert s_b.decrypt(*s_a.encrypt(b"arrives", b""), b"") == b"arrives"
 
+    def test_next_receive_counter_reveals_gaps(self, alice, bob):
+        s_a, s_b = establish(alice, bob)
+        assert s_b.next_receive_counter == 0
+        s_a.encrypt(b"withheld by the relay", b"")
+        counter, ct = s_a.encrypt(b"later", b"")
+        assert counter - s_b.next_receive_counter == 1  # one message is missing
+        s_b.decrypt(counter, ct, b"")
+        assert s_b.next_receive_counter == 2
+
     def test_gap_too_large_is_rejected(self, alice, bob):
         s_a, s_b = establish(alice, bob)
         counter, ct = s_a.encrypt(b"x", b"")

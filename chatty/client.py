@@ -241,6 +241,7 @@ class ChattyClient:
             try:
                 if session is None:
                     raise CryptoError("no session")
+                expected = session.next_receive_counter
                 plaintext = session.decrypt(
                     message.counter, message.ciphertext, self._associated_data(peer, self.username)
                 )
@@ -256,6 +257,14 @@ class ChattyClient:
         except ProtocolError:
             self._listener.on_notice(f"{peer} sent a malformed message")
             return
+        # Only authentic messages get here, so a jump in the counter really
+        # means messages in between were lost or withheld by the relay.
+        missing = message.counter - expected
+        if missing:
+            self._listener.on_notice(
+                f"WARNING: {missing} message(s) from {peer} are missing; "
+                f"they were lost or withheld by the relay"
+            )
         self._listener.on_message(peer, body.text, body.group)
 
     async def _on_undeliverable(self, message: Undeliverable) -> None:

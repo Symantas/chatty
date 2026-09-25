@@ -58,14 +58,6 @@ class TestIdentityStorage:
         assert json.loads(blob)["kdf"] == "scrypt"
         assert identity.public.raw not in blob and identity.public.hex().encode() not in blob
 
-    def test_profile_key_mismatch_is_detected(self, store):
-        # A tampered profile must never make us show friends the wrong fingerprint.
-        profile = json.loads((store.home / "profile.json").read_text())
-        profile["public_key"] = Identity.generate().public.hex()
-        (store.home / "profile.json").write_text(json.dumps(profile))
-        with pytest.raises(KeyStoreError):
-            store.unlock(PW)
-
     def test_str_passphrase_rejected_cleanly(self, tmp_path):
         with pytest.raises(KeyStoreError):
             KeyStore(tmp_path / "home").create("alice", "not-bytes")
@@ -130,15 +122,70 @@ class TestContacts:
         store.remove_contact("bob")
         assert store.group("friends") == ["carol"]
 
-    def test_tampered_contacts_file_is_rejected(self, store):
-        (store.home / "contacts.json").write_text(json.dumps({"bob": "zz"}))
+    def test_changes_require_unlock(self, store):
+        reopened = KeyStore(store.home)
+        with pytest.raises(KeyStoreError, match="passphrase"):
+            reopened.add_contact("bob", Identity.generate().public)
+        reopened.unlock(PW)
+        reopened.add_contact("bob", Identity.generate().public)
+
+    def test_corrupt_json_is_rejected(self, store):
+        (store.home / "store.json").write_text("{not json")
         with pytest.raises(KeyStoreError):
             store.contacts()
 
-    def test_corrupt_json_is_rejected(self, store):
-        (store.home / "contacts.json").write_text("{not json")
+
+class TestTamperResistance:
+    """An attacker who can write your files but does not know your passphrase."""
+
+    @pytest.fixture
+    def bob(self, store):
+        key = Identity.generate().public
+        store.add_contact("bob", key)
+        return key
+
+    def edit(self, store, change):
+        path = store.home / "store.json"
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+
+    def test_swapped_contact_key_is_detected(self, store, bob):
+        self.edit(store, lambda d: d["contacts"].update(bob=Identity.generate().public.hex()))
+        with pytest.raises(KeyStoreError, match="modified"):
+            KeyStore(store.home).contacts()
+        with pytest.raises(KeyStoreError, match="modified"):
+            KeyStore(store.home).unlock(PW)
+
+    @pytest.mark.parametrize("field, value", [
+        ("username", "mallory"),
+        ("groups", {"friends": ["bob"]}),
+        ("signature", "00" * 64),
+        ("signature", "not hex"),
+    ])
+    def test_any_edit_is_detected(self, store, bob, field, value):
+        self.edit(store, lambda d: d.update({field: value}))
         with pytest.raises(KeyStoreError):
-            store.contacts()
+            KeyStore(store.home).contacts()
+
+    def test_missing_signature_is_detected(self, store, bob):
+        self.edit(store, lambda d: d.pop("signature"))
+        with pytest.raises(KeyStoreError):
+            KeyStore(store.home).contacts()
+
+    def test_store_re_signed_by_attacker_is_rejected_at_unlock(self, store, bob):
+        # The attacker replaces the whole file with one signed by their own key.
+        mallory = KeyStore(store.home.parent / "mallory")
+        mallory.create("alice", b"mallory's passphrase")
+        mallory.add_contact("bob", Identity.generate().public)
+        (store.home / "store.json").write_bytes((mallory.home / "store.json").read_bytes())
+        with pytest.raises(KeyStoreError, match="not signed by your identity"):
+            KeyStore(store.home).unlock(PW)
+
+    def test_untampered_store_still_works(self, store, bob):
+        reopened = KeyStore(store.home)
+        reopened.unlock(PW)
+        assert reopened.contact("bob") == bob
 
 
 class TestGroups:

@@ -2,19 +2,23 @@
 
 Layout of the Chatty home directory (``~/.chatty`` by default, mode 0700)::
 
-    identity.key    your Ed25519 private key, sealed with your passphrase (0600)
-    profile.json    {"username": "..."}
-    contacts.json   {"bob": "<hex public key>", ...}   - pinned, verified keys
-    groups.json     {"friends": ["bob", "carol"], ...}
+    identity.key   your Ed25519 private key, sealed with your passphrase (0600)
+    store.json     username, public key, contacts and groups (0600),
+                   SIGNED with your identity key
 
 Contacts are *pinned*: once a friend's key is stored, a different key for the
-same name is refused until the old one is removed on purpose. A silently
-changing key is exactly what a man-in-the-middle attack looks like.
-Every file is re-validated when read, and written atomically.
+same name is refused until the old one is removed on purpose.
+
+The signature makes the store tamper-evident. Someone who can write your files
+but does not know your passphrase (malware, a synced or backup folder, brief
+access to your laptop) cannot swap a friend's key for their own: the edit is
+detected and the store refuses to load. Changing the store therefore needs
+your passphrase (``unlock``).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -23,26 +27,75 @@ from typing import Any
 from .crypto import CryptoError, Identity, PublicIdentity
 from .protocol import USERNAME, ProtocolError
 
+_STORE_DOMAIN = b"chatty/store/v1"
+_STORE_FIELDS = {"username", "public_key", "contacts", "groups", "signature"}
+
 
 class KeyStoreError(Exception):
-    """A key store operation failed (missing, corrupt, or refused)."""
+    """A key store operation failed (missing, corrupt, tampered or refused)."""
 
 
-def _check_name(name: str, what: str = "name") -> None:
+def _check_name(name: Any, what: str) -> None:
     try:
         USERNAME.validate(what, name)
     except ProtocolError as exc:
         raise KeyStoreError(f"invalid {what} {name!r}: use 1-32 of a-z, 0-9, _") from exc
 
 
+@dataclasses.dataclass
+class _State:
+    """The contents of ``store.json``, validated."""
+
+    username: str
+    public_key: PublicIdentity
+    contacts: dict[str, PublicIdentity]
+    groups: dict[str, list[str]]
+
+    def payload(self) -> dict[str, Any]:
+        """The signed part of the file, in canonical order."""
+        return {
+            "username": self.username,
+            "public_key": self.public_key.hex(),
+            "contacts": {name: key.hex() for name, key in sorted(self.contacts.items())},
+            "groups": dict(sorted(self.groups.items())),
+        }
+
+    @classmethod
+    def parse(cls, data: dict[str, Any]) -> _State:
+        _check_name(data["username"], "username")
+        if not isinstance(data["contacts"], dict) or not isinstance(data["groups"], dict):
+            raise KeyStoreError("store.json is corrupt")
+        contacts = {}
+        for name, key in data["contacts"].items():
+            _check_name(name, "contact name")
+            contacts[name] = _parse_key(key)
+        for name, members in data["groups"].items():
+            _check_name(name, "group name")
+            if not isinstance(members, list) or not members:
+                raise KeyStoreError(f"group {name!r} is corrupt")
+            for member in members:
+                _check_name(member, "member name")
+        return cls(data["username"], _parse_key(data["public_key"]), contacts, data["groups"])
+
+
+def _parse_key(text: Any) -> PublicIdentity:
+    try:
+        return PublicIdentity.from_hex(text)
+    except CryptoError as exc:
+        raise KeyStoreError("store.json contains an invalid key") from exc
+
+
+def _signed_bytes(payload: dict[str, Any]) -> bytes:
+    return _STORE_DOMAIN + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+
 class KeyStore:
     _IDENTITY = "identity.key"
-    _PROFILE = "profile.json"
-    _CONTACTS = "contacts.json"
-    _GROUPS = "groups.json"
+    _STORE = "store.json"
 
     def __init__(self, home: Path):
         self.home = Path(home)
+        self._identity: Identity | None = None  # set by create() / unlock()
 
     # --- identity -------------------------------------------------------------
 
@@ -60,151 +113,139 @@ class KeyStore:
             raise KeyStoreError(str(exc)) from exc
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.home, 0o700)
-        profile = {"username": username, "public_key": identity.public.hex()}
-        self._write(self._PROFILE, json.dumps(profile).encode())
-        self._write(self._CONTACTS, b"{}")
-        self._write(self._GROUPS, b"{}")
+        self._identity = identity
+        self._save(_State(username, identity.public, {}, {}))
         self._write(self._IDENTITY, blob)  # last: its presence marks a complete store
         return identity
 
     def unlock(self, passphrase: bytes) -> Identity:
-        blob = self._read(self._IDENTITY)
+        """Decrypt your identity; also required before changing the store."""
         try:
-            identity = Identity.import_encrypted(blob, passphrase)
+            identity = Identity.import_encrypted(self._read(self._IDENTITY), passphrase)
         except CryptoError as exc:
             raise KeyStoreError(str(exc)) from exc
-        if identity.public != self.public_key:
-            raise KeyStoreError("profile.json does not match your identity key; it may be tampered with")
+        if self._load().public_key != identity.public:
+            raise KeyStoreError("store.json is not signed by your identity; it has been replaced")
+        self._identity = identity
         return identity
 
     @property
     def username(self) -> str:
-        return self._profile()[0]
+        return self._load().username
 
     @property
     def public_key(self) -> PublicIdentity:
         """Your own public key, readable without the passphrase."""
-        return self._profile()[1]
-
-    def _profile(self) -> tuple[str, PublicIdentity]:
-        profile = self._load_json(self._PROFILE)
-        if not isinstance(profile, dict):
-            raise KeyStoreError("profile file is corrupt")
-        name = profile.get("username")
-        _check_name(name, "username")
-        try:
-            return name, PublicIdentity.from_hex(profile.get("public_key"))
-        except CryptoError as exc:
-            raise KeyStoreError("profile file is corrupt") from exc
+        return self._load().public_key
 
     # --- contacts -------------------------------------------------------------
 
     def contacts(self) -> dict[str, PublicIdentity]:
-        raw = self._load_json(self._CONTACTS)
-        if not isinstance(raw, dict):
-            raise KeyStoreError("contacts file is corrupt")
-        contacts = {}
-        for name, key in raw.items():
-            _check_name(name, "contact name")
-            try:
-                contacts[name] = PublicIdentity.from_hex(key)
-            except CryptoError as exc:
-                raise KeyStoreError(f"contacts file has a bad key for {name!r}") from exc
-        return contacts
+        return self._load().contacts
 
     def contact(self, name: str) -> PublicIdentity | None:
         return self.contacts().get(name)
 
     def add_contact(self, name: str, key: PublicIdentity) -> None:
         _check_name(name, "contact name")
-        own_name, own_key = self._profile()
-        if name == own_name or key == own_key:
+        state = self._load()
+        if name == state.username or key == state.public_key:
             raise KeyStoreError("you cannot add yourself as a contact")
-        contacts = self.contacts()
-        if name in contacts:
-            if contacts[name] == key:
-                return
+        existing = state.contacts.get(name)
+        if existing == key:
+            return
+        if existing is not None:
             raise KeyStoreError(
                 f"{name!r} is already stored with a DIFFERENT key. If you have verified "
                 f"the new key in person, remove the old contact first."
             )
-        for other, other_key in contacts.items():
-            if other_key == key:
-                raise KeyStoreError(f"this key already belongs to contact {other!r}")
-        contacts[name] = key
-        self._save_contacts(contacts)
+        owner = next((other for other, k in state.contacts.items() if k == key), None)
+        if owner:
+            raise KeyStoreError(f"this key already belongs to contact {owner!r}")
+        state.contacts[name] = key
+        self._save(state)
 
     def remove_contact(self, name: str) -> None:
-        contacts = self.contacts()
-        if name not in contacts:
+        state = self._load()
+        if name not in state.contacts:
             raise KeyStoreError(f"no contact named {name!r}")
-        del contacts[name]
-        self._save_contacts(contacts)
-        groups = {g: [m for m in members if m != name] for g, members in self.groups().items()}
-        self._save_groups({g: members for g, members in groups.items() if members})
+        del state.contacts[name]
+        remaining = {g: [m for m in members if m != name] for g, members in state.groups.items()}
+        state.groups = {g: members for g, members in remaining.items() if members}
+        self._save(state)
 
     # --- groups ---------------------------------------------------------------
 
     def groups(self) -> dict[str, list[str]]:
-        raw = self._load_json(self._GROUPS)
-        if not isinstance(raw, dict):
-            raise KeyStoreError("groups file is corrupt")
-        for name, members in raw.items():
-            _check_name(name, "group name")
-            if not isinstance(members, list) or not members:
-                raise KeyStoreError(f"group {name!r} is corrupt")
-            for member in members:
-                _check_name(member, "member name")
-        return raw
+        return self._load().groups
 
     def group(self, name: str) -> list[str] | None:
         return self.groups().get(name)
 
     def create_group(self, name: str, members: list[str]) -> None:
         _check_name(name, "group name")
-        groups = self.groups()
-        if name in groups:
+        state = self._load()
+        if name in state.groups:
             raise KeyStoreError(f"group {name!r} already exists")
-        groups[name] = self._verified_members(members)
-        self._save_groups(groups)
+        state.groups[name] = self._verified_members(state, members)
+        self._save(state)
 
     def add_group_member(self, name: str, member: str) -> None:
-        groups = self.groups()
-        if name not in groups:
+        state = self._load()
+        if name not in state.groups:
             raise KeyStoreError(f"no group named {name!r}")
-        groups[name] = self._verified_members(groups[name] + [member])
-        self._save_groups(groups)
+        state.groups[name] = self._verified_members(state, state.groups[name] + [member])
+        self._save(state)
 
-    def _verified_members(self, members: list[str]) -> list[str]:
+    @staticmethod
+    def _verified_members(state: _State, members: list[str]) -> list[str]:
         unique = list(dict.fromkeys(members))  # de-duplicate, keep order
         if not unique:
             raise KeyStoreError("a group needs at least one member")
-        contacts = self.contacts()
-        unknown = [m for m in unique if m not in contacts]
+        unknown = [m for m in unique if m not in state.contacts]
         if unknown:
             raise KeyStoreError(f"not verified contacts: {', '.join(unknown)}")
         return unique
 
+    # --- signed store ---------------------------------------------------------
+
+    def _load(self) -> _State:
+        try:
+            data = json.loads(self._read(self._STORE))
+        except ValueError as exc:
+            raise KeyStoreError("store.json is corrupt") from exc
+        if not isinstance(data, dict) or data.keys() != _STORE_FIELDS:
+            raise KeyStoreError("store.json is corrupt or was modified outside Chatty")
+        signature = data.pop("signature")
+        # Before unlock this checks against the key stored in the file itself,
+        # which catches partial edits; unlock() then confirms that key is yours.
+        try:
+            _parse_key(data["public_key"]).verify(bytes.fromhex(signature), _signed_bytes(data))
+        except (CryptoError, KeyStoreError, ValueError, TypeError) as exc:
+            raise KeyStoreError(
+                "store.json was modified outside Chatty (bad signature). Do not trust its "
+                "contacts; restore it from a backup or re-add your contacts."
+            ) from exc
+        state = _State.parse(data)
+        if self._identity and state.public_key != self._identity.public:
+            raise KeyStoreError("store.json is not signed by your identity; it has been replaced")
+        return state
+
+    def _save(self, state: _State) -> None:
+        if self._identity is None:
+            raise KeyStoreError("changing your contacts or groups needs your passphrase (unlock first)")
+        payload = state.payload()
+        signature = self._identity.sign(_signed_bytes(payload))
+        self._write(self._STORE, json.dumps({**payload, "signature": signature.hex()}, indent=2).encode())
+
     # --- file helpers ---------------------------------------------------------
-
-    def _save_contacts(self, contacts: dict[str, PublicIdentity]) -> None:
-        data = {name: key.hex() for name, key in sorted(contacts.items())}
-        self._write(self._CONTACTS, json.dumps(data, indent=2).encode())
-
-    def _save_groups(self, groups: dict[str, list[str]]) -> None:
-        self._write(self._GROUPS, json.dumps(groups, indent=2, sort_keys=True).encode())
 
     def _read(self, name: str) -> bytes:
         try:
             return (self.home / name).read_bytes()
         except FileNotFoundError as exc:
-            raise KeyStoreError(f"no Chatty identity in {self.home}; run 'chatty init'") from exc
-
-    def _load_json(self, name: str) -> Any:
-        try:
-            return json.loads(self._read(name))
-        except ValueError as exc:
-            raise KeyStoreError(f"{name} is corrupt") from exc
+            hint = "run 'chatty init' first" if not self.exists() else "restore it from a backup"
+            raise KeyStoreError(f"{name} is missing from {self.home}; {hint}") from exc
 
     def _write(self, name: str, data: bytes) -> None:
         """Write atomically with owner-only permissions."""

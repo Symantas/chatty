@@ -310,6 +310,11 @@ class Session:
         self._recv_chain = recv_chain
         self._recv_counter = 0  # next counter we expect
 
+    @property
+    def next_receive_counter(self) -> int:
+        """The counter the next message should carry; a larger one means a gap."""
+        return self._recv_counter
+
     @staticmethod
     def _step(chain: bytes) -> tuple[bytes, bytes]:
         """Return (message_key, next_chain_key)."""

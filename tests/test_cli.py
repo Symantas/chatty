@@ -80,6 +80,13 @@ def test_add_contact_with_yes_flag(alice_home):
     assert KeyStore(alice_home).contact("bob") == bob
 
 
+def test_changing_contacts_needs_the_passphrase(alice_home, monkeypatch, capsys):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "wrong passphrase")
+    assert chatty(alice_home, "add-contact", "--yes", "bob", Identity.generate().public.hex()) == 1
+    assert KeyStore(alice_home).contact("bob") is None
+    assert "passphrase" in capsys.readouterr().err
+
+
 def test_add_contact_bad_key(alice_home, capsys):
     assert chatty(alice_home, "add-contact", "--yes", "bob", "nothex") == 1
     assert "error" in capsys.readouterr().err
@@ -143,6 +150,7 @@ class FakeClient:
 @pytest.fixture
 def shell(alice_home):
     store = KeyStore(alice_home)
+    store.unlock(PW.encode())
     for name in ("bob", "carol"):
         store.add_contact(name, Identity.generate().public)
     store.create_group("friends", ["bob", "carol"])

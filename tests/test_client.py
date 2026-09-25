@@ -268,6 +268,45 @@ def test_replayed_messages_are_shown_only_once():
     run(scenario())
 
 
+class DroppingRelay(SpyServer):
+    """A malicious relay that silently deletes the second encrypted message."""
+
+    def _route(self, sender, message):
+        if not (isinstance(message, Cipher) and message.counter == 1):
+            super()._route(sender, message)
+
+
+def test_withheld_messages_are_detected():
+    async def scenario():
+        async with network("alice", "bob", server_cls=DroppingRelay) as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            for text in ("meet at 8", "don't go, it's a trap", "see you"):
+                await alice.send(DirectChat("bob"), text)
+            assert (await bob_inbox.next_message())[1] == "meet at 8"
+            assert (await bob_inbox.next_message())[1] == "see you"
+            assert any("1 message" in n and "missing" in n for n in bob_inbox.notices)
+
+    run(scenario())
+
+
+def test_normal_traffic_raises_no_missing_warning():
+    async def scenario():
+        async with network("alice", "bob", "carol") as net:
+            alice, alice_inbox = await net.join("alice")
+            bob, bob_inbox = await net.join("bob")
+            _, carol_inbox = await net.join("carol")
+            for i in range(3):
+                await alice.send(GroupChat("friends", ["bob", "carol"]), f"hi {i}")
+                await bob.send(DirectChat("alice"), f"yo {i}")
+            for inbox in (bob_inbox, carol_inbox, alice_inbox):
+                for _ in range(3):
+                    await inbox.next_message()
+            assert not any("missing" in n for i in (alice_inbox, bob_inbox, carol_inbox) for n in i.notices)
+
+    run(scenario())
+
+
 def test_closing_on_purpose_is_not_reported_as_disconnect():
     async def scenario():
         async with network("alice") as net:

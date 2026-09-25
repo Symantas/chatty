@@ -46,6 +46,11 @@ def ask_passphrase(*, confirm: bool = False) -> bytes:
     return passphrase.encode()
 
 
+def unlock(store: KeyStore):
+    """Ask for the passphrase; needed to chat and to change contacts or groups."""
+    return store.unlock(ask_passphrase())
+
+
 def print_identity(username: str, key: PublicIdentity) -> None:
     print(f"username:       {username}")
     print(f"public key:     {key.hex()}")
@@ -112,11 +117,13 @@ def cmd_add_contact(args, store: KeyStore) -> None:
         answer = input(f"Have you compared this safety number with {args.name} in person or on a call? [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             raise CliError("contact not added")
+    unlock(store)
     store.add_contact(args.name, key)
     print(f"Added {args.name}.")
 
 
 def cmd_remove_contact(args, store: KeyStore) -> None:
+    unlock(store)
     store.remove_contact(args.name)
     print(f"Removed {args.name}.")
 
@@ -130,11 +137,13 @@ def cmd_contacts(args, store: KeyStore) -> None:
 
 
 def cmd_group_create(args, store: KeyStore) -> None:
+    unlock(store)
     store.create_group(args.name, args.members)
     print(f"Created group {args.name}.")
 
 
 def cmd_group_add(args, store: KeyStore) -> None:
+    unlock(store)
     store.add_group_member(args.name, args.member)
     print(f"Added {args.member} to {args.name}.")
 
@@ -171,7 +180,7 @@ async def _serve(host: str, port: int, members, tls) -> None:
 
 
 def cmd_chat(args, store: KeyStore) -> None:
-    identity = store.unlock(ask_passphrase())
+    identity = unlock(store)
     tls = client_tls(args.tls, args.tls_ca)
     try:
         asyncio.run(_chat(args.host, args.port, tls, store, identity))
