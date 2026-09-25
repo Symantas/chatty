@@ -1079,3 +1079,15 @@ def test_acks_of_a_restarted_peer_do_not_confirm_old_messages_when_its_first_mes
             await alice_inbox.wait_for_notice("1 message(s) to bob", "not confirmed")
 
     run(scenario())
+
+
+def test_old_messages_are_not_confirmed_through_a_later_session():
+    # As above, but Bob soon re-keys again (his "back" is unconfirmed). He
+    # continues from the session after his restart, which never held Alice's
+    # "two", so his acks in the next session must not confirm it either.
+    async def scenario():
+        async with network("alice", "bob", server_cls=DropNextRelay) as net:
+            alice_inbox = await restart_with_first_message_withheld(net, FAST)
+            await alice_inbox.wait_for_notice("1 message(s) to bob", "not confirmed")
+
+    run(scenario())

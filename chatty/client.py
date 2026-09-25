@@ -100,13 +100,21 @@ class _Link:
         self.peer_continued = False  # the peer's first message here announced its prev_sent
         self.previous: Session | None = None  # the replaced session, receive-only
         self.previous_until = 0.0
+        self.stranded = 0  # unconfirmed texts of the replaced session nothing can confirm now
         if replaced:
             self.previous, self.previous_until = replaced.session, self.started + grace
             self.prev_sent = replaced.session.next_send_counter
             # Our first message here announces prev_sent. Once the peer acks it,
             # the peer has either received these or been told they are missing,
             # provided the peer still had the replaced session to compare with.
-            self.unconfirmed.extend((self.CARRIED, sent) for _, sent in replaced.unconfirmed)
+            # That covers texts carried into the replaced session only if the
+            # peer showed it had the session before too; the others are stranded.
+            carried = [
+                sent for counter, sent in replaced.unconfirmed
+                if counter != self.CARRIED or replaced.peer_continued
+            ]
+            self.unconfirmed.extend((self.CARRIED, sent) for sent in carried)
+            self.stranded = len(replaced.unconfirmed) - len(carried)
 
     @property
     def acked(self) -> int | None:
@@ -324,6 +332,8 @@ class ChattyClient:
             replaced.stop()
         grace = 0.0 if peer_answered else self._old_session_grace
         link = self._links[peer] = _Link(session, replaced, grace)
+        if link.stranded:
+            self._report_unconfirmed(peer, link.stranded, f"the session was renewed before {peer} could confirm them")
         if link.unconfirmed:  # announce prev_sent soon, even with nothing to say
             self._owe_ack(peer, link)
             self._watch_confirmations(peer, link)
