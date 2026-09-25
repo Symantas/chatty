@@ -1299,3 +1299,54 @@ def test_timers_of_a_replaced_session_have_no_effect():
             assert alice_inbox.notices == [] and bob_inbox.notices == []
 
     run(scenario())
+
+
+def test_nothing_is_reported_after_closing():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", ack_delay=2.0)  # no ack before alice's deadline
+            await alice.send(DirectChat("bob"), "hi")
+            await bob_inbox.next_message()
+            await alice.close()
+            await asyncio.sleep(2 * FAST["confirm_timeout"])
+            assert alice_inbox.notices == []
+
+    run(scenario())
+
+
+class HoldBobRelay(SpyServer):
+    """Holds back bob's next encrypted message until the test releases it."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.hold = False
+        self.held = None
+
+    def _route(self, sender, message):
+        if self.hold and sender.username == "bob" and isinstance(message, Cipher):
+            self.hold, self.held = False, (sender, message)
+            return
+        super()._route(sender, message)
+
+
+def test_a_late_message_in_the_old_session_does_not_count_for_the_new_one():
+    # Bob's last message in the old session arrives after Alice switched. Its
+    # accounting is about the old session: taken for the new one's first
+    # message, it would say Bob started over.
+    async def scenario():
+        async with network("alice", "bob", server_cls=HoldBobRelay) as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            bob, bob_inbox = await net.join("bob", rekey_after_messages=1, ack_delay=2.0, confirm_timeout=5.0)
+            await alice.send(DirectChat("bob"), "a0")
+            await bob_inbox.next_message()
+            old = session_of(alice, "bob")
+            net.server.hold = True
+            await bob.send(DirectChat("alice"), "b0")  # held; bob re-keys right after it
+            await rekeyed(alice, "bob", old)  # "a0" is carried over, still unconfirmed
+            net.server._route(*net.server.held)
+            assert await alice_inbox.next_message() == ("bob", "b0", None)
+            await asyncio.sleep(0.1)
+            assert alice_inbox.notices == []
+
+    run(scenario())

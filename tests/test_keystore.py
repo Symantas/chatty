@@ -385,6 +385,17 @@ class TestRollbackProtection:
         assert version_of(store.home) == 1
         assert opened(store.home).contact("bob") is not None
 
+    @pytest.mark.parametrize("version", [-1, True, "3", 1.5])
+    def test_a_signed_store_with_an_invalid_version_is_corrupt(self, store, version):
+        identity = store.unlock(PW)
+        data = json.loads((store.home / "store.json").read_text())
+        del data["signature"]
+        data["version"] = version
+        signature = identity.sign(keystore._signed_bytes(data))
+        (store.home / "store.json").write_text(json.dumps({**data, "signature": signature.hex()}))
+        with pytest.raises(KeyStoreError, match="corrupt"):
+            KeyStore(store.home, anchor=keystore.NullAnchor()).unlock(PW)
+
     def test_without_an_anchor_there_is_no_protection_and_it_says_so(self, store, history):
         unprotected = KeyStore(store.home, anchor=keystore.NullAnchor())
         assert not unprotected.rollback_protected
@@ -428,6 +439,15 @@ class TestKeyringAnchor:
         anchor = keystore.KeyringAnchor(tmp_path, backend)
         anchor.store(1, "ab" * 32)
         backend.passwords = {key: value for key in backend.passwords}
+        with pytest.raises(KeyStoreError, match="reanchor"):
+            anchor.load()
+
+    def test_a_version_with_leading_zeros_is_corrupt(self, tmp_path):
+        # One spelling per value, like everything else Chatty parses.
+        backend = FakeKeyring()
+        anchor = keystore.KeyringAnchor(tmp_path, backend)
+        anchor.store(7, "ab" * 32)
+        backend.passwords = {key: "07:" + "ab" * 32 for key in backend.passwords}
         with pytest.raises(KeyStoreError, match="reanchor"):
             anchor.load()
 
