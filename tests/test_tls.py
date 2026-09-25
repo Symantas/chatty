@@ -61,6 +61,26 @@ def test_private_key_and_directory_are_private(tmp_path):
     assert b"PRIVATE KEY" in key.read_bytes() and b"ENCRYPTED" not in key.read_bytes()
 
 
+def test_a_directory_with_other_files_is_refused_and_left_alone(tmp_path):
+    # e.g. `chatty serve --dir ~`: never make someone's home private, or fill it.
+    directory = tmp_path / "home"
+    directory.mkdir(mode=0o755)
+    directory.chmod(0o755)
+    (directory / "notes.txt").write_text("mine")
+    with pytest.raises(FileExistsError, match="of its own"):
+        tls.ensure_certificate(directory, "relay.example.org")
+    assert mode(directory) == 0o755
+    assert sorted(p.name for p in directory.iterdir()) == ["notes.txt"]
+
+
+def test_an_interrupted_first_run_is_not_a_foreign_directory(tmp_path):
+    directory = tmp_path / "relay"
+    directory.mkdir()
+    (directory / (tls.KEY_FILE + ".tmp")).write_bytes(b"half a key")
+    cert, key = tls.ensure_certificate(directory, "relay.example.org")
+    server_context(cert, key)
+
+
 def test_a_missing_key_makes_a_new_certificate(tmp_path):
     cert, key = tls.ensure_certificate(tmp_path, "relay.example.org")
     old = tls.certificate_fingerprint(cert)

@@ -58,11 +58,17 @@ def ensure_certificate(directory: Path, name: str) -> tuple[Path, Path]:
     """Return ``(certificate, private key)`` in ``directory``, made on first use.
 
     The key file is 0600 and the directory 0700. The certificate is written
-    after the key, so its presence means both are complete.
+    after the key, so its presence means both are complete. The directory
+    must hold nothing else: it is made private, and a mistyped ``--dir ~``
+    must not do that to your home directory.
     """
     directory = Path(directory)
     cert_path, key_path = directory / CERT_FILE, directory / KEY_FILE
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ours = {CERT_FILE, KEY_FILE, CERT_FILE + ".tmp", KEY_FILE + ".tmp"}
+    if any(entry.name not in ours for entry in directory.iterdir()):
+        raise FileExistsError(f"{directory} holds other files; give the relay's certificate a directory "
+                              "of its own (Chatty makes it if it does not exist)")
     os.chmod(directory, 0o700)
     if cert_path.exists() and key_path.exists():
         return cert_path, key_path

@@ -901,6 +901,13 @@ def test_serve_certificate_directory_can_be_chosen(home, tmp_path):
     assert not home.exists()
 
 
+def test_serve_refuses_a_certificate_directory_with_other_files(home, tmp_path, capsys):
+    (tmp_path / "notes.txt").write_text("mine")
+    assert chatty(home, "serve", "--name", "127.0.0.1", "--open", "--dir", str(tmp_path)) == 1
+    assert "of its own" in capsys.readouterr().err
+    assert not (tmp_path / "relay.key").exists()
+
+
 def test_serve_with_own_certificate_or_without_tls_pins_nothing(home, monkeypatch):
     monkeypatch.setattr(cli.ssl.SSLContext, "load_cert_chain", lambda self, cert, key: None)
     context, fingerprint = cli.relay_tls(serve_args(home, "--open", "--tls-cert", "c", "--tls-key", "k"), KeyStore(home))
