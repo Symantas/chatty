@@ -75,6 +75,7 @@ class ChattyClient:
         self._ping_interval = ping_interval
 
         self._conn: Connection | None = None
+        self._closing = False
         self._lock = asyncio.Lock()
         self._sessions: dict[str, Session] = {}
         self._pending: dict[str, Handshake] = {}
@@ -127,15 +128,16 @@ class ChattyClient:
                 handler = self._handlers.get(type(message))
                 if handler:
                     await handler(message)
-        except ConnectionClosed:
-            self._listener.on_notice("disconnected from the server")
         except (ProtocolError, OSError) as exc:
-            self._listener.on_notice(f"connection error ({exc}); disconnected")
+            if not self._closing:  # not an error if we hung up ourselves
+                reason = "" if isinstance(exc, ConnectionClosed) else f" ({exc})"
+                self._listener.on_notice(f"disconnected from the server{reason}")
         finally:
             pinger.cancel()
             await self.close()
 
     async def close(self) -> None:
+        self._closing = True
         if self._conn:
             await self._conn.close()
 

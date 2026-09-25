@@ -8,7 +8,7 @@ import pytest
 from chatty.chats import DirectChat, GroupChat
 from chatty.client import ChattyClient, ClientError, ClientListener, LoginError
 from chatty.crypto import Handshake, Identity
-from chatty.protocol import Auth, Connection, ConnectionClosed, Hello, Offer, Welcome, auth_payload
+from chatty.protocol import Auth, Cipher, Connection, ConnectionClosed, Hello, Offer, Welcome, auth_payload
 from chatty.server import RelayServer
 
 TIMEOUT = 3
@@ -241,6 +241,50 @@ def test_session_recovers_after_peer_restarts():
             await asyncio.sleep(0.1)
             await alice.send(DirectChat("bob"), "after recovery")
             assert (await bob_inbox.next_message())[1] == "after recovery"
+
+    run(scenario())
+
+
+class ReplayingServer(SpyServer):
+    """A malicious relay that delivers every encrypted message twice."""
+
+    def _route(self, sender, message):
+        super()._route(sender, message)
+        if isinstance(message, Cipher):
+            super()._route(sender, message)
+
+
+def test_replayed_messages_are_shown_only_once():
+    async def scenario():
+        async with network("alice", "bob", server_cls=ReplayingServer) as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            await alice.send(DirectChat("bob"), "transfer 5 euro")
+            assert (await bob_inbox.next_message())[1] == "transfer 5 euro"
+            await bob_inbox.wait_for_notice("could not decrypt")
+            await asyncio.sleep(0.1)
+            assert bob_inbox.messages.empty()
+
+    run(scenario())
+
+
+def test_closing_on_purpose_is_not_reported_as_disconnect():
+    async def scenario():
+        async with network("alice") as net:
+            alice, alice_inbox = await net.join("alice")
+            await alice.close()
+            await asyncio.sleep(0.05)
+            assert not any("disconnected" in n for n in alice_inbox.notices)
+
+    run(scenario())
+
+
+def test_server_going_away_is_reported():
+    async def scenario():
+        async with network("alice") as net:
+            alice, alice_inbox = await net.join("alice")
+            await net.server.stop()
+            await alice_inbox.wait_for_notice("disconnected")
 
     run(scenario())
 

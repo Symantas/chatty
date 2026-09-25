@@ -1,0 +1,218 @@
+import asyncio
+import json
+
+import pytest
+
+from chatty import cli
+from chatty.chats import DirectChat, GroupChat
+from chatty.client import ClientError
+from chatty.crypto import Identity
+from chatty.keystore import KeyStore
+
+PW = "correct horse battery"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": PW)
+    return tmp_path / "home"
+
+
+def chatty(home, *args):
+    return cli.main(["--home", str(home), *args])
+
+
+@pytest.fixture
+def alice_home(home):
+    assert chatty(home, "init", "alice") == 0
+    return home
+
+
+# --- identity & contacts commands ------------------------------------------
+
+def test_init_prints_fingerprint(home, capsys):
+    assert chatty(home, "init", "alice") == 0
+    out = capsys.readouterr().out
+    fingerprint = KeyStore(home).public_key.fingerprint
+    assert fingerprint in out
+
+
+def test_init_passphrase_mismatch(home, monkeypatch, capsys):
+    answers = iter([PW, "different"])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": next(answers))
+    assert chatty(home, "init", "alice") == 1
+    assert "do not match" in capsys.readouterr().err
+    assert not KeyStore(home).exists()
+
+
+def test_init_twice_fails(alice_home, capsys):
+    assert chatty(alice_home, "init", "alice") == 1
+    assert "already exists" in capsys.readouterr().err
+
+
+def test_whoami(alice_home, capsys):
+    capsys.readouterr()
+    assert chatty(alice_home, "whoami") == 0
+    out = capsys.readouterr().out
+    store = KeyStore(alice_home)
+    assert "alice" in out and store.public_key.hex() in out and store.public_key.fingerprint in out
+
+
+def test_whoami_without_identity(home, capsys):
+    assert chatty(home, "whoami") == 1
+    assert "chatty init" in capsys.readouterr().err
+
+
+def test_add_contact_requires_confirmation(alice_home, monkeypatch, capsys):
+    bob = Identity.generate().public
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    assert chatty(alice_home, "add-contact", "bob", bob.hex()) == 1
+    assert KeyStore(alice_home).contact("bob") is None
+    monkeypatch.setattr("builtins.input", lambda prompt="": "yes")
+    assert chatty(alice_home, "add-contact", "bob", bob.hex()) == 0
+    assert KeyStore(alice_home).contact("bob") == bob
+    assert bob.fingerprint in capsys.readouterr().out
+
+
+def test_add_contact_with_yes_flag(alice_home):
+    bob = Identity.generate().public
+    assert chatty(alice_home, "add-contact", "--yes", "bob", bob.hex()) == 0
+    assert KeyStore(alice_home).contact("bob") == bob
+
+
+def test_add_contact_bad_key(alice_home, capsys):
+    assert chatty(alice_home, "add-contact", "--yes", "bob", "nothex") == 1
+    assert "error" in capsys.readouterr().err
+
+
+def test_contacts_and_remove(alice_home, capsys):
+    bob = Identity.generate().public
+    chatty(alice_home, "add-contact", "--yes", "bob", bob.hex())
+    capsys.readouterr()
+    assert chatty(alice_home, "contacts") == 0
+    assert "bob" in capsys.readouterr().out
+    assert chatty(alice_home, "remove-contact", "bob") == 0
+    assert KeyStore(alice_home).contact("bob") is None
+
+
+def test_groups(alice_home, capsys):
+    for name in ("bob", "carol"):
+        chatty(alice_home, "add-contact", "--yes", name, Identity.generate().public.hex())
+    assert chatty(alice_home, "group", "create", "friends", "bob") == 0
+    assert chatty(alice_home, "group", "add", "friends", "carol") == 0
+    capsys.readouterr()
+    assert chatty(alice_home, "groups") == 0
+    assert "friends: bob, carol" in capsys.readouterr().out
+    assert chatty(alice_home, "group", "create", "bad", "mallory") == 1
+
+
+def test_no_command_shows_help(home, capsys):
+    assert chatty(home) == 2
+
+
+# --- server helpers ---------------------------------------------------------
+
+def test_load_members(tmp_path):
+    bob = Identity.generate().public
+    path = tmp_path / "members.json"
+    path.write_text(json.dumps({"bob": bob.hex()}))
+    assert cli.load_members(path) == {"bob": bob}
+
+
+@pytest.mark.parametrize("content", ["[]", '{"Bob": "00"}', '{"bob": "zz"}', "not json"])
+def test_load_members_rejects_bad_files(tmp_path, content):
+    path = tmp_path / "members.json"
+    path.write_text(content)
+    with pytest.raises(cli.CliError):
+        cli.load_members(path)
+
+
+# --- interactive shell ------------------------------------------------------
+
+class FakeClient:
+    def __init__(self, fail=None):
+        self.sent = []
+        self.fail = fail
+
+    async def send(self, conversation, text):
+        if self.fail:
+            raise ClientError(self.fail)
+        self.sent.append((type(conversation), conversation.recipients(), conversation.group, text))
+
+
+@pytest.fixture
+def shell(alice_home):
+    store = KeyStore(alice_home)
+    for name in ("bob", "carol"):
+        store.add_contact(name, Identity.generate().public)
+    store.create_group("friends", ["bob", "carol"])
+    lines = []
+    return cli.ChatShell(FakeClient(), store, lines.append), lines
+
+
+def feed(shell, *lines):
+    return [asyncio.run(shell.handle_line(line)) for line in lines]
+
+
+def test_shell_direct_message(shell):
+    sh, _ = shell
+    feed(sh, "/msg bob hello there")
+    assert sh.client.sent == [(DirectChat, ["bob"], None, "hello there")]
+
+
+def test_shell_group_message(shell):
+    sh, _ = shell
+    feed(sh, "/group friends hi all")
+    assert sh.client.sent == [(GroupChat, ["bob", "carol"], "friends", "hi all")]
+
+
+def test_shell_to_sets_current_conversation(shell):
+    sh, out = shell
+    feed(sh, "just text")
+    assert sh.client.sent == [] and any("/to" in line for line in out)
+    feed(sh, "/to friends", "first", "/to bob", "second")
+    assert [(s[1], s[3]) for s in sh.client.sent] == [(["bob", "carol"], "first"), (["bob"], "second")]
+
+
+def test_shell_unknown_target(shell):
+    sh, out = shell
+    feed(sh, "/to nobody", "/group nogroup hi")
+    assert sh.client.sent == []
+    assert sum("unknown" in line for line in out) == 2
+
+
+def test_shell_verify_shows_both_fingerprints(shell):
+    sh, out = shell
+    feed(sh, "/verify bob")
+    text = "\n".join(out)
+    assert sh.store.contact("bob").fingerprint in text
+    assert sh.store.public_key.fingerprint in text
+
+
+def test_shell_client_errors_are_shown_not_raised(shell):
+    sh, out = shell
+    sh.client = FakeClient(fail="bob is weird")
+    feed(sh, "/msg bob hi")
+    assert any("bob is weird" in line for line in out)
+
+
+def test_shell_quit_and_help(shell):
+    sh, out = shell
+    assert feed(sh, "/help", "/bogus", "", "/quit") == [True, True, True, False]
+    assert any("/msg" in line for line in out)
+
+
+def test_shell_usage_errors(shell):
+    sh, out = shell
+    feed(sh, "/msg", "/msg bob", "/to", "/verify")
+    assert sh.client.sent == []
+    assert sum("usage" in line for line in out) == 4
+
+
+def test_terminal_listener_formats_messages():
+    lines = []
+    listener = cli.TerminalListener(lines.append, clock=lambda: "12:00")
+    listener.on_message("bob", "hi", None)
+    listener.on_message("bob", "hi all", "friends")
+    listener.on_notice("bob is not online")
+    assert lines == ["[12:00] bob: hi", "[12:00] [friends] bob: hi all", "* bob is not online"]
