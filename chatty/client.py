@@ -210,6 +210,7 @@ class ChattyClient:
         self._outbox: dict[str, list[ChatBody]] = {}
         self._keys: dict[str, PublicIdentity] = {}  # the key each peer's state above belongs to
         self._tasks: set[asyncio.Task] = set()  # idle acks being sent
+        self._next_file_part = 0.0  # event loop time: files sent at once share one pace
         self._handlers = {
             Offer: self._on_offer,
             Cipher: self._on_cipher,
@@ -332,13 +333,15 @@ class ChattyClient:
                         progress: Callable[[FilePart], None] | None = None) -> None:
         """Send the parts of a file (see ``files.OutgoingFile``), in order.
 
-        Paced so that, with chat messages and acks, the relay's rate limit is
-        never reached. Stops with ClientError when a recipient cannot be
-        reached any more (offline, not answering, no longer a contact).
+        Paced so that, with chat messages, acks and other files being sent,
+        the relay's rate limit is never reached. Stops with ClientError when
+        a recipient cannot be reached any more (offline, not answering, no
+        longer a contact).
         """
         recipients = conversation.recipients()
         for part in parts:
             body = ChatBody(kind="file", file=part, group=conversation.group)
+            await self._file_part_turn(len(recipients))
             async with self._lock:
                 gone = [r for r in recipients if part.index and r not in self._links and r not in self._pending]
                 if gone:  # the relay said they went offline, or they never answered
@@ -346,7 +349,13 @@ class ChattyClient:
                 await self._send_to(recipients, body)
             if progress:
                 progress(part)
-            await asyncio.sleep(len(recipients) / self.FILE_RATE)
+
+    async def _file_part_turn(self, messages: int) -> None:
+        """Wait for the turn to send ``messages`` file parts, taking it: all files share the pace."""
+        now = asyncio.get_running_loop().time()
+        turn = max(now, self._next_file_part)
+        self._next_file_part = turn + messages / self.FILE_RATE
+        await asyncio.sleep(turn - now)
 
     async def _send_to(self, recipients: list[str], body: ChatBody) -> None:
         """Send ``body`` to each recipient, if all are verified contacts. Callers hold the lock."""

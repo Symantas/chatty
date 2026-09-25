@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 
 import pytest
 
@@ -631,6 +632,27 @@ def test_a_large_file_is_paced_under_the_relay_s_rate_limit_while_chat_goes_on(t
             await asyncio.wait_for(sending, 30)
             await saved(bob_inbox, wait=10)
             assert (tmp_path / "bob" / "photo.jpg").read_bytes() == data
+            assert not any("rate limit" in n or "disconnected" in n for n in alice_inbox.notices + bob_inbox.notices)
+
+    run(scenario())
+
+
+def test_files_sent_at_once_share_the_pace(tmp_path):
+    # Each file alone keeps to the pace; two at once must not send twice as
+    # fast, or a few large files together would break the relay's rate limit.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await join(net, "alice")
+            _, bob_inbox = await join(net, "bob", tmp_path / "bob")
+            times = []
+            files = [parts_of(os.urandom(7 * CHUNK_SIZE), name=f"{n}.bin", transfer=bytes([n]) * 16) for n in (1, 2)]
+            await asyncio.gather(*(
+                alice.send_file(DirectChat("bob"), parts, progress=lambda _: times.append(time.monotonic()))
+                for parts in files
+            ))
+            assert len(times) == 14
+            assert times[-1] - times[0] >= 13 / ChattyClient.FILE_RATE - 0.05
+            await saved(bob_inbox, count=2)
             assert not any("rate limit" in n or "disconnected" in n for n in alice_inbox.notices + bob_inbox.notices)
 
     run(scenario())
