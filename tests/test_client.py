@@ -1025,6 +1025,57 @@ def test_unconfirmed_messages_are_reported_when_the_peer_starts_over():
             bob, bob_inbox = await net.join("bob", **FAST)
             await bob.send(DirectChat("alice"), "back")
             assert (await alice_inbox.next_message())[1] == "back"
+            try:
+                await alice_inbox.wait_for_notice("1 message(s) to bob", "not confirmed")
+            finally:
+                print("DBG2", alice_inbox.notices, alice._links["bob"].unconfirmed, alice._links["bob"].confirm_timer)
+
+    run(scenario())
+
+
+class DropNextRelay(SpyServer):
+    """Drops the next encrypted message from ``victim`` once armed."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.victim = None
+
+    def _route(self, sender, message):
+        if isinstance(message, Cipher) and sender.username == self.victim:
+            self.victim = None
+            return
+        super()._route(sender, message)
+
+
+async def restart_with_first_message_withheld(net, bob_options):
+    """Alice's "two" and, after Bob restarts, his first message are withheld."""
+    alice, alice_inbox = await net.join("alice", ack_delay=0.05, confirm_timeout=2.0)
+    bob, bob_inbox = await net.join("bob", **FAST)
+    await alice.send(DirectChat("bob"), "one")
+    await bob_inbox.next_message()
+    await until(lambda: net.server.ciphers("bob"))  # bob's ack of "one"
+    net.server.victim = "alice"
+    await alice.send(DirectChat("bob"), "two")
+    await until(lambda: net.server.victim is None)
+
+    await bob.close()
+    await until(lambda: "bob" not in net.server._online)
+    net.server.victim = "bob"
+    bob, bob_inbox = await net.join("bob", **bob_options)
+    await bob.send(DirectChat("alice"), "back")
+    # Alice announces the old session; Bob's idle ack of it shows the gap.
+    await alice_inbox.wait_for_notice("1 message(s) from bob are missing")
+    return alice_inbox
+
+
+def test_acks_of_a_restarted_peer_do_not_confirm_old_messages_when_its_first_message_is_withheld():
+    # As above, but the relay also withholds Bob's first message in the new
+    # session: the one that shows he started over. His later acks still must
+    # not confirm what Alice sent in the old session, which he never had.
+    async def scenario():
+        async with network("alice", "bob", server_cls=DropNextRelay) as net:
+            # No re-key by Bob until Alice's "two" has timed out.
+            alice_inbox = await restart_with_first_message_withheld(net, {"ack_delay": 0.05, "confirm_timeout": 5.0})
             await alice_inbox.wait_for_notice("1 message(s) to bob", "not confirmed")
 
     run(scenario())
