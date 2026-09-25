@@ -343,8 +343,8 @@ All cryptography comes from the audited
 ```
 
 `tests/test_end_to_end.py` runs the quick start with the real `chatty`
-command in separate processes. The test suite only checks `install.sh`'s
-refusals; try a real install into a throwaway home with
+command in separate processes. The test suite runs `install.sh` offline,
+without installing packages; try a real install into a throwaway home with
 `HOME=$(mktemp -d) sh install.sh`.
 
 | Module               | Responsibility                                                       |

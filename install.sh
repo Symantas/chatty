@@ -57,9 +57,14 @@ case ":$PATH:" in
         echo "Done. Start with: chatty"
         ;;
     *)
+        case "${SHELL:-}" in  # the file a new terminal of your shell reads
+            */zsh) rc="~/.zshrc" ;;
+            */bash) rc="~/.bashrc" ;;
+            *) rc="~/.profile" ;;
+        esac
         echo
         echo "$bin is not on your PATH yet. Add it, then open a new terminal:"
-        echo "    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.profile"
+        echo "    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> $rc"
         echo "Or start Chatty right away with: $bin/chatty"
         ;;
 esac
