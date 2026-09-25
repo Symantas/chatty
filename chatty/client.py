@@ -8,6 +8,7 @@ overtake each other.
 
 A session in use is replaced by a fresh handshake every so many messages or
 minutes, so keys stolen from memory stop working (post-compromise security).
+A handshake left unanswered is reported, and the next message retries it.
 
 ``contacts`` may change while the client runs (the CLI passes a live view of
 the key store). Everything kept for a peer is tied to the key it was made
@@ -17,8 +18,9 @@ Delivery accounting: a counter gap proves that messages in the middle were
 withheld, but nothing reveals a withheld *last* message. So every message
 acknowledges what arrived from the peer, a peer that got a chat message and
 has nothing to say answers with an "ack" after a short delay, and the user
-is told when a sent message stays unconfirmed. When a session is replaced,
-its first message says how many were sent in the previous one, so messages
+is told when a sent message stays unconfirmed (and the session is re-keyed,
+so confirmations work again after a gap). When a session is replaced, its
+first message says how many were sent in the previous one, so messages
 withheld just before a (forced) re-key are noticed too.
 """
 
@@ -83,6 +85,8 @@ class _Link:
     messages in order, so none can follow) or after a grace period.
     """
 
+    CARRIED = -1  # the counter of an unconfirmed text carried over from the replaced session
+
     def __init__(self, session: Session, replaced: _Link | None = None, grace: float = 0.0):
         self.session = session
         self.started = time.monotonic()
@@ -93,14 +97,16 @@ class _Link:
         self.confirm_timer: asyncio.TimerHandle | None = None
         self.prev_sent: int | None = None  # announced in our first message
         self.prev_received: int | None = None  # compared with the peer's announcement
+        self.peer_continued = False  # the peer's first message here announced its prev_sent
         self.previous: Session | None = None  # the replaced session, receive-only
         self.previous_until = 0.0
         if replaced:
             self.previous, self.previous_until = replaced.session, self.started + grace
             self.prev_sent = replaced.session.next_send_counter
             # Our first message here announces prev_sent. Once the peer acks it,
-            # the peer has either received these or been told they are missing.
-            self.unconfirmed.extend((0, sent) for _, sent in replaced.unconfirmed)
+            # the peer has either received these or been told they are missing,
+            # provided the peer still had the replaced session to compare with.
+            self.unconfirmed.extend((self.CARRIED, sent) for _, sent in replaced.unconfirmed)
 
     @property
     def acked(self) -> int | None:
@@ -306,12 +312,18 @@ class ChattyClient:
         ):
             await self._start_handshake(peer)  # keep sending on this session until it completes
 
-    async def _install(self, peer: str, session: Session) -> None:
-        """Start using a new session, and send what waited for it. Callers hold the lock."""
+    async def _install(self, peer: str, session: Session, *, peer_answered: bool) -> None:
+        """Start using a new session, and send what waited for it. Callers hold the lock.
+
+        A peer that answered our offer switched before answering, so nothing it
+        sends can follow in the replaced session: accepting that session any
+        longer would only help someone holding its (stolen) keys.
+        """
         replaced = self._links.get(peer)
         if replaced:
             replaced.stop()
-        link = self._links[peer] = _Link(session, replaced, self._old_session_grace)
+        grace = 0.0 if peer_answered else self._old_session_grace
+        link = self._links[peer] = _Link(session, replaced, grace)
         if link.unconfirmed:  # announce prev_sent soon, even with nothing to say
             self._owe_ack(peer, link)
             self._watch_confirmations(peer, link)
@@ -321,6 +333,9 @@ class ChattyClient:
     async def _start_handshake(self, peer: str) -> None:
         handshake = Handshake(self._identity, self._keys[peer])
         self._pending[peer] = handshake
+        asyncio.get_running_loop().call_later(
+            self._confirm_timeout, self._handshake_overdue, peer, handshake
+        )
         await self._write(self._offer_message(peer, handshake.offer()))
 
     def _current_key(self, peer: str) -> PublicIdentity | None:
@@ -389,7 +404,7 @@ class ChattyClient:
             self._pending.pop(peer, None)
             if answering:  # answer only offers that verified
                 await self._write(self._offer_message(peer, handshake.offer()))
-            await self._install(peer, session)
+            await self._install(peer, session, peer_answered=message.reply)
 
     async def _on_cipher(self, message: Cipher) -> None:
         peer = message.peer
@@ -428,12 +443,21 @@ class ChattyClient:
                     f"they were lost or withheld by the relay"
                 )
             if current:  # the accounting of a replaced session was taken over at the switch
-                self._account(peer, link, body)
+                self._account(peer, link, body, first=message.counter == 0)
         if body.kind == "text":
             self._listener.on_message(peer, body.text, body.group)
 
-    def _account(self, peer: str, link: _Link, body: ChatBody) -> None:
+    def _account(self, peer: str, link: _Link, body: ChatBody, *, first: bool) -> None:
         """Check the delivery accounting of an authentic message. Callers hold the lock."""
+        if first:  # it tells whether the peer still has the replaced session
+            link.peer_continued = body.prev_sent is not None
+            carried = sum(1 for counter, _ in link.unconfirmed if counter == _Link.CARRIED)
+            if carried and not link.peer_continued:
+                # E.g. the peer restarted: it cannot tell whether these arrived.
+                for _ in range(carried):
+                    link.unconfirmed.popleft()
+                self._watch_confirmations(peer, link)
+                self._report_unconfirmed(peer, carried, f"{peer} started over without the previous session")
         if body.prev_sent is not None and link.prev_received is not None:
             lost = body.prev_sent - link.prev_received
             if lost > 0:
@@ -443,7 +467,10 @@ class ChattyClient:
                 )
         link.prev_received = None  # only the first message of a session announces
         if body.acked is not None:
-            while link.unconfirmed and link.unconfirmed[0][0] <= body.acked:
+            # Carried texts wait for a peer that could check them (see _Link).
+            while link.unconfirmed and link.unconfirmed[0][0] <= body.acked and (
+                link.unconfirmed[0][0] != _Link.CARRIED or link.peer_continued
+            ):
                 link.unconfirmed.popleft()
             self._watch_confirmations(peer, link)
         # Acks are not acked (no ping-pong), except an announcement that the
@@ -484,18 +511,50 @@ class ChattyClient:
         if link.unconfirmed:
             delay = link.unconfirmed[0][1] + self._confirm_timeout - time.monotonic()
             link.confirm_timer = asyncio.get_running_loop().call_later(
-                max(delay, 0), self._report_unconfirmed, peer, link
+                max(delay, 0), self._confirmation_overdue, peer, link
             )
 
-    def _report_unconfirmed(self, peer: str, link: _Link) -> None:
+    def _confirmation_overdue(self, peer: str, link: _Link) -> None:
         # Acks are cumulative: if the oldest is not confirmed, none of the later ones are.
         link.confirm_timer = None
         count = len(link.unconfirmed)
         link.unconfirmed.clear()  # tell the user once
+        self._report_unconfirmed(peer, count, f"no acknowledgement for {self._confirm_timeout:g} s")
+        # An ack only confirms messages with nothing missing before them, so after
+        # a gap this session would never confirm anything again: re-key to start afresh.
+        self._spawn(self._renew, peer, link)
+
+    def _report_unconfirmed(self, peer: str, count: int, reason: str) -> None:
         self._listener.on_notice(
-            f"{count} message(s) to {peer} not confirmed delivered: no acknowledgement for "
-            f"{self._confirm_timeout:g} s. The relay may be withholding them."
+            f"{count} message(s) to {peer} not confirmed delivered: {reason}. "
+            f"The relay may be withholding them."
         )
+
+    async def _renew(self, peer: str, link: _Link) -> None:
+        async with self._lock:
+            current = self._current_key(peer) is not None and self._links.get(peer) is link
+            if current and peer not in self._pending:
+                with contextlib.suppress(ProtocolError, OSError, ClientError):  # connection lost
+                    await self._start_handshake(peer)
+
+    def _handshake_overdue(self, peer: str, handshake: Handshake) -> None:
+        """The peer has not answered our offer in time: say so, and let the next message retry."""
+        if self._closing or self._pending.get(peer) is not handshake:
+            return  # completed or abandoned
+        del self._pending[peer]
+        if peer in self._links:
+            self._listener.on_notice(
+                f"WARNING: could not renew the session keys with {peer}: no answer for "
+                f"{self._confirm_timeout:g} s, so messages still use the old keys. {peer} may be "
+                f"offline, or the relay may be blocking the renewal."
+            )
+        else:
+            queued = len(self._outbox.get(peer, []))
+            self._listener.on_notice(
+                f"{queued} message(s) to {peer} not sent yet: no answer to the request for a secure "
+                f"session for {self._confirm_timeout:g} s. {peer} may not have added you as a "
+                f"contact, or the relay may be blocking it. Sending again retries."
+            )
 
     async def _on_undeliverable(self, message: Undeliverable) -> None:
         peer = message.peer

@@ -897,3 +897,134 @@ def test_old_session_accepts_late_messages_only_briefly(release):
                 assert bob_inbox.messages.empty()
 
     run(scenario())
+
+
+def test_old_session_is_not_accepted_after_a_rekey_we_started():
+    # Alice answers Bob's re-key and switches before answering, so nothing
+    # authentic can follow in the old session. Someone holding its keys (a
+    # memory snapshot) who injects a message through the relay is refused
+    # at once, not only after the grace period.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            slow = {"ack_delay": 2.0, "confirm_timeout": 5.0}  # no message follows in the new session
+            alice, _ = await net.join("alice", **slow)
+            bob, bob_inbox = await net.join("bob", rekey_after_messages=1, old_session_grace=30.0, **slow)
+            await alice.send(DirectChat("bob"), "hello")
+            await bob_inbox.next_message()
+            stolen = copy.deepcopy(session_of(alice, "bob"))
+            old = session_of(bob, "alice")
+            await bob.send(DirectChat("alice"), "hi")  # bob's first message: he re-keys
+            await rekeyed(bob, "alice", old)
+
+            ad = ChattyClient._associated_data("alice", "bob")
+            counter, ciphertext = stolen.encrypt(pad(ChatBody(text="forged", group=None).encode()), ad)
+            net.server._route(net.server._online["alice"], Cipher(peer="bob", counter=counter, ciphertext=ciphertext))
+            await bob_inbox.wait_for_notice("could not decrypt", "alice")
+            assert bob_inbox.messages.empty()
+
+    run(scenario())
+
+
+class OfferBlockingRelay(SpyServer):
+    """Withholds alice's handshake offers while ``block`` is set."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.block = False
+
+    def _route(self, sender, message):
+        if self.block and sender.username == "alice" and isinstance(message, Offer):
+            return
+        super()._route(sender, message)
+
+
+def test_a_rekey_that_does_not_complete_is_reported_and_retried():
+    # A relay that withholds re-key offers would otherwise keep the old
+    # (possibly stolen) keys in use forever without anyone noticing.
+    async def scenario():
+        async with network("alice", "bob", server_cls=OfferBlockingRelay) as net:
+            alice, alice_inbox = await net.join("alice", rekey_after_messages=2, **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "m0")
+            await bob_inbox.next_message()
+            old = session_of(alice, "bob")
+            net.server.block = True
+            await alice.send(DirectChat("bob"), "m1")  # alice's re-key offer is withheld
+            assert (await bob_inbox.next_message())[1] == "m1"  # still sent, with the old keys
+            await alice_inbox.wait_for_notice("WARNING", "renew", "bob")
+            assert session_of(alice, "bob") is old
+
+            net.server.block = False
+            await alice.send(DirectChat("bob"), "m2")  # the next message tries again
+            await rekeyed(alice, "bob", old)
+            assert (await bob_inbox.next_message())[1] == "m2"
+            assert len([n for n in alice_inbox.notices if "renew" in n]) == 1
+            assert bob_inbox.notices == []
+
+    run(scenario())
+
+
+def test_messages_waiting_for_an_unanswered_handshake_are_reported():
+    # Bob has not added alice, so he ignores her handshake: her messages wait.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", contacts={}, **FAST)
+            await alice.send(DirectChat("bob"), "hi")
+            await alice.send(DirectChat("bob"), "are you there?")
+            await alice_inbox.wait_for_notice("2 message(s) to bob", "not sent")
+            assert bob_inbox.messages.empty()
+
+    run(scenario())
+
+
+def test_after_a_gap_later_messages_are_confirmed_again():
+    # Acks only confirm messages with nothing missing before them, so after a
+    # gap the session could never confirm anything again. Report once, then
+    # re-key so that delivery accounting starts afresh.
+    async def scenario():
+        async with network("alice", "bob", server_cls=MeddlingRelay) as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one")
+            await bob_inbox.next_message()
+            net.server.mode = "drop"
+            await alice.send(DirectChat("bob"), "two")
+            await until(lambda: net.server.dropped == 1)
+            net.server.mode = None
+            await alice.send(DirectChat("bob"), "three")
+            assert (await bob_inbox.next_message())[1] == "three"
+            await alice_inbox.wait_for_notice("not confirmed", "bob")
+            await alice.send(DirectChat("bob"), "four")
+            assert (await bob_inbox.next_message())[1] == "four"
+            await asyncio.sleep(3 * FAST["confirm_timeout"])
+            assert len(accounting_notices(alice_inbox)) == 1
+            assert len(bob_inbox.notices) == 1 and "1 message(s) from alice are missing" in bob_inbox.notices[0]
+
+    run(scenario())
+
+
+def test_unconfirmed_messages_are_reported_when_the_peer_starts_over():
+    # Bob restarts. His new session cannot vouch for messages Alice sent in the
+    # old one, so they must not count as confirmed by his acks.
+    async def scenario():
+        async with network("alice", "bob", server_cls=MeddlingRelay) as net:
+            # A long confirm timeout: only the report at Bob's first message counts.
+            alice, alice_inbox = await net.join("alice", ack_delay=0.05, confirm_timeout=5.0)
+            bob, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one")
+            await bob_inbox.next_message()
+            await until(lambda: net.server.ciphers("bob"))  # bob's ack of "one"
+            net.server.mode = "drop"
+            await alice.send(DirectChat("bob"), "two")
+            await until(lambda: net.server.dropped == 1)
+            net.server.mode = None
+
+            await bob.close()
+            await until(lambda: "bob" not in net.server._online)
+            bob, bob_inbox = await net.join("bob", **FAST)
+            await bob.send(DirectChat("alice"), "back")
+            assert (await alice_inbox.next_message())[1] == "back"
+            await alice_inbox.wait_for_notice("1 message(s) to bob", "not confirmed")
+
+    run(scenario())

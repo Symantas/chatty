@@ -136,10 +136,14 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    later does not unlock old conversations. A session in use is **re-keyed**
    with a fresh handshake after 100 messages or 10 minutes, so someone who
    copied the session keys (say, from a memory dump) can read along only
-   until then (**post-compromise security**). Messages already on their way
-   are not lost: the old session still *receives* until the first message in
-   the new one arrives, or for 30 seconds (so stolen old keys could still
-   forge a message in that window), but is never used to send again.
+   until then (**post-compromise security**). If your friend does not answer
+   a re-key within a minute, you are warned and the next message tries
+   again. Messages already on their way are not lost: when your friend
+   started the re-key, the old session still *receives* until the first
+   message in the new one arrives, or for 30 seconds (so stolen old keys
+   could still forge a message in that window), but is never used to send
+   again. When you started it, your friend switched before answering, so the
+   old session is dropped at once.
 4. **Messages.** Each message gets its own key from a one-way **hash
    ratchet** and is encrypted with ChaCha20-Poly1305. Before encryption it is
    **padded** to one of a few fixed sizes (256 bytes for anything short, up to
@@ -157,8 +161,12 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    friend has nothing to say, their Chatty sends an acknowledgement of its
    own after 2 seconds, padded like any message. If a message you sent is
    not acknowledged within a minute, you see "N message(s) to bob not
-   confirmed delivered". That is a suspicion, not a proof: a friend whose
-   computer went to sleep looks the same.
+   confirmed delivered", and Chatty re-keys the session so that the
+   accounting starts afresh. That is a suspicion, not a proof: a friend
+   whose computer went to sleep looks the same. Messages still waiting for
+   a first handshake are reported the same way ("not sent yet"), and so are
+   unconfirmed messages when your friend's Chatty restarts and cannot vouch
+   for the old session.
 6. **Groups** send a separately encrypted copy to each member over the
    pairwise sessions. The group name travels *inside* the encryption, and
    there is no shared group key that could leak.
@@ -224,8 +232,8 @@ All cryptography comes from the audited
   pinned on purpose. Nothing can stop a friend from taking a screenshot.
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
-  the old session stays in use (messages keep flowing, so you are not
-  warned). Someone who has your unlocked identity key can simply run new
+  the old session stays in use (messages keep flowing; you are warned after
+  a minute). Someone who has your unlocked identity key can simply run new
   handshakes as you.
 - **Skipped verification.** If you add a contact without comparing the safety
   number, you are trusting whoever handed you the key.
@@ -238,9 +246,10 @@ All cryptography comes from the audited
   messages. A gap in the middle is proven, but when it holds back
   everything from some point on, you only get "not confirmed delivered"
   after a timeout: it cannot be told apart from a friend going offline
-  without saying so. After a proven gap, later messages in that session
-  cannot be confirmed any more (acknowledgements only cover messages with
-  nothing missing before them) until the next re-key.
+  without saying so. Acknowledgements only cover messages with nothing
+  missing before them, so after a gap your messages from that point on are
+  reported "not confirmed delivered" once, even those that did arrive;
+  then the re-key restores confirmations.
 - **Timing.** Acknowledgements are padded like messages, but their timing
   tells the relay that a message was received about two seconds earlier.
 - **Rolling back your contact list, without a keyring or against malware.**
