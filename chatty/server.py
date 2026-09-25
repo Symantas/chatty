@@ -253,7 +253,7 @@ class RelayServer:
     def _check_membership(self, username: str, identity: PublicIdentity) -> None:
         if self._members is not None:
             if self._members.get(username) != identity:
-                raise LoginRefused("not a member of this relay")
+                raise LoginRefused("not a member of this relay: ask the relay's host to add you")
             return
         known = self._known.get(username)
         if known is None:

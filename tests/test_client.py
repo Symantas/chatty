@@ -449,6 +449,35 @@ def test_login_refused_by_allowlist():
     run(scenario())
 
 
+def test_a_refused_login_says_who_can_let_you_in():
+    async def scenario():
+        async with network(members={}) as net:
+            with pytest.raises(LoginError, match="ask the relay's host to add you"):
+                await net.join("alice")
+
+    run(scenario())
+
+
+def test_a_relay_that_never_answers_gives_a_readable_error():
+    # A firewall that drops packets, or a port where something else listens.
+    async def scenario():
+        silent = []
+        server = await asyncio.start_server(lambda reader, writer: silent.append(writer), HOST, 0)
+        port = server.sockets[0].getsockname()[1]
+        client = ChattyClient("alice", Identity.generate(), {}, Recorder())
+        try:
+            with pytest.raises(LoginError) as failed:
+                await client.connect(HOST, port, pin=bytes(32), timeout=0.2)
+            assert str(failed.value) == f"cannot reach {HOST}:{port}: no answer within 0.2 seconds"
+        finally:
+            for writer in silent:
+                writer.close()
+            server.close()
+            await server.wait_closed()
+
+    run(scenario())
+
+
 def test_removing_a_contact_mid_chat_stops_sending_and_receiving():
     async def scenario():
         async with network("alice", "bob") as net:

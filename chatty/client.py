@@ -210,7 +210,9 @@ class ChattyClient:
             ssl = tls.pinned_context()
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=ssl), timeout)
-        except (OSError, asyncio.TimeoutError) as exc:
+        except asyncio.TimeoutError as exc:  # before OSError: it is one (and has no message)
+            raise LoginError(f"cannot reach {host}:{port}: no answer within {timeout:g} seconds") from exc
+        except OSError as exc:
             raise LoginError(f"cannot reach {host}:{port}: {exc}") from exc
         conn = Connection(reader, writer, read_timeout=timeout)
         try:
