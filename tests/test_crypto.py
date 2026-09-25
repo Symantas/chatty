@@ -1,5 +1,9 @@
+import base64
+import json
+
 import pytest
 
+from chatty import crypto
 from chatty.crypto import (
     CryptoError,
     Handshake,
@@ -80,17 +84,34 @@ class TestIdentity:
         with pytest.raises(CryptoError):
             Identity.import_encrypted(b"garbage", b"pw")
 
-    def test_import_rejects_non_ed25519_key(self):
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    def test_export_uses_memory_hard_kdf(self, alice, monkeypatch):
+        monkeypatch.setattr(crypto, "SCRYPT_N", crypto.PRODUCTION_SCRYPT_N)
+        header = json.loads(alice.export_encrypted(b"pw"))
+        assert header["kdf"] == "scrypt" and header["n"] >= 2**17
 
-        blob = X25519PrivateKey.generate().private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.BestAvailableEncryption(b"pw"),
-        )
+    @pytest.mark.parametrize("n", [2**10, 2**19, 3 * 2**14, "16384"])
+    def test_import_rejects_unsafe_kdf_cost(self, alice, n):
+        # Too cheap would be weak; too expensive could exhaust memory.
+        data = json.loads(alice.export_encrypted(b"pw"))
+        data["n"] = n
         with pytest.raises(CryptoError):
-            Identity.import_encrypted(blob, b"pw")
+            Identity.import_encrypted(json.dumps(data).encode(), b"pw")
+
+    @pytest.mark.parametrize("field", ["salt", "nonce", "ciphertext"])
+    def test_import_detects_tampering(self, alice, field):
+        data = json.loads(alice.export_encrypted(b"pw"))
+        raw = bytearray(base64.b64decode(data[field]))
+        raw[0] ^= 1
+        data[field] = base64.b64encode(bytes(raw)).decode()
+        with pytest.raises(CryptoError):
+            Identity.import_encrypted(json.dumps(data).encode(), b"pw")
+
+    @pytest.mark.parametrize("change", [{"format": "other"}, {"kdf": "pbkdf2"}, {"extra": 1}])
+    def test_import_rejects_unknown_format(self, alice, change):
+        data = json.loads(alice.export_encrypted(b"pw"))
+        data.update(change)
+        with pytest.raises(CryptoError):
+            Identity.import_encrypted(json.dumps(data).encode(), b"pw")
 
 
 # --- handshake ------------------------------------------------------------

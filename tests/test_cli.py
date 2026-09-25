@@ -211,8 +211,20 @@ def test_shell_usage_errors(shell):
 
 def test_terminal_listener_formats_messages():
     lines = []
-    listener = cli.TerminalListener(lines.append, clock=lambda: "12:00")
+    listener = cli.TerminalListener(lines.append, clock=lambda: "12:00", groups=lambda: {"friends": ["bob"]})
     listener.on_message("bob", "hi", None)
     listener.on_message("bob", "hi all", "friends")
     listener.on_notice("bob is not online")
     assert lines == ["[12:00] bob: hi", "[12:00] [friends] bob: hi all", "* bob is not online"]
+
+
+def test_terminal_listener_flags_unconfirmed_group_labels():
+    # The sender chooses the group label; only trust it if they are in *your* group.
+    lines = []
+    listener = cli.TerminalListener(lines.append, clock=lambda: "12:00", groups=lambda: {"family": ["bob"]})
+    listener.on_message("carol", "send money", "family")
+    listener.on_message("carol", "hi", "unknowngroup")
+    assert lines == [
+        "[12:00] [family (unconfirmed)] carol: send money",
+        "[12:00] [unknowngroup (unconfirmed)] carol: hi",
+    ]

@@ -180,7 +180,7 @@ def cmd_chat(args, store: KeyStore) -> None:
 
 
 async def _chat(host, port, tls, store: KeyStore, identity) -> None:
-    client = ChattyClient(store.username, identity, store.contacts(), TerminalListener())
+    client = ChattyClient(store.username, identity, store.contacts(), TerminalListener(groups=store.groups))
     await client.connect(host, port, ssl=tls)
     print(f"* connected to {host}:{port} as {store.username}. Type /help for commands.")
     shell = ChatShell(client, store)
@@ -222,12 +222,18 @@ def _stdin_lines() -> asyncio.Queue:
 
 class TerminalListener(ClientListener):
     def __init__(self, out: Callable[[str], None] = print,
-                 clock: Callable[[], str] = lambda: time.strftime("%H:%M")):
+                 clock: Callable[[], str] = lambda: time.strftime("%H:%M"),
+                 groups: Callable[[], dict[str, list[str]]] = dict):
         self._out = out
         self._clock = clock
+        self._groups = groups
 
     def on_message(self, sender: str, text: str, group: str | None) -> None:
-        where = f"[{group}] " if group else ""
+        where = ""
+        if group:
+            # The sender picks the label, so confirm it against *your* groups.
+            confirmed = sender in self._groups().get(group, [])
+            where = f"[{group}] " if confirmed else f"[{group} (unconfirmed)] "
         self._out(f"[{self._clock()}] {where}{sender}: {text}")
 
     def on_notice(self, text: str) -> None:

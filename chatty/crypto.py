@@ -6,17 +6,21 @@ library; no cryptographic algorithm is implemented by hand.
 * Identity keys:   Ed25519 (long-term, used only for signing).
 * Key agreement:   X25519 with fresh *ephemeral* keys per session, signed by the
                    identity key so a man-in-the-middle cannot substitute his own.
-* Key derivation:  HKDF-SHA256 for session keys, HMAC-SHA256 for the ratchet.
+* Key derivation:  HKDF-SHA256 for session keys, HMAC-SHA256 for the ratchet,
+                   scrypt (memory-hard) for the passphrase-protected key file.
 * Encryption:      ChaCha20-Poly1305 (authenticated: tampering is detected).
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import json
+import os
 from dataclasses import dataclass
 
-from cryptography.exceptions import InvalidSignature, InvalidTag, UnsupportedAlgorithm
+from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -28,12 +32,20 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 )
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 KEY_SIZE = 32
 SIGNATURE_SIZE = 64
 _FINGERPRINT_DOMAIN = b"chatty/fingerprint/v1"
 _HANDSHAKE_DOMAIN = b"chatty/handshake/v1"
 _SESSION_DOMAIN = b"chatty/session/v1"
+
+
+PRODUCTION_SCRYPT_N = 2**17  # scrypt cost for the identity file: ~128 MiB of memory
+SCRYPT_N = PRODUCTION_SCRYPT_N
+SCRYPT_N_MIN, SCRYPT_N_MAX = 2**14, 2**18
+_KEYFILE_FORMAT = "chatty-identity-v1"
+_KEYFILE_FIELDS = {"format", "kdf", "n", "salt", "nonce", "ciphertext"}
 
 
 class CryptoError(Exception):
@@ -47,6 +59,25 @@ class CryptoError(Exception):
 def _require_bytes(value: object, size: int, what: str) -> None:
     if not isinstance(value, bytes) or len(value) != size:
         raise CryptoError(f"{what} must be {size} bytes")
+
+
+def _passphrase_key(passphrase: bytes, salt: bytes, n: int) -> bytes:
+    if not isinstance(passphrase, bytes) or not passphrase:
+        raise ValueError("a passphrase is required")
+    return Scrypt(salt=salt, length=KEY_SIZE, n=n, r=8, p=1).derive(passphrase)
+
+
+def _keyfile_header(n: int) -> bytes:
+    # Authenticated along with the key, so the parameters cannot be swapped.
+    return f"{_KEYFILE_FORMAT}/scrypt/{n}".encode()
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.b64decode(text, validate=True)
 
 
 class PublicIdentity:
@@ -126,23 +157,45 @@ class Identity:
         return self._key.sign(data)
 
     def export_encrypted(self, passphrase: bytes) -> bytes:
+        """Seal the private key under a passphrase.
+
+        scrypt is *memory-hard*: every guess costs an attacker ~128 MiB of RAM
+        and a noticeable fraction of a second, which makes brute-forcing a
+        stolen key file far more expensive than with plain PBKDF2.
+        """
         if not isinstance(passphrase, bytes) or not passphrase:
             raise CryptoError("a passphrase is required")
-        return self._key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.BestAvailableEncryption(passphrase),
+        n, salt, nonce = SCRYPT_N, os.urandom(16), os.urandom(12)
+        raw = self._key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
         )
+        sealed = ChaCha20Poly1305(_passphrase_key(passphrase, salt, n)).encrypt(
+            nonce, raw, _keyfile_header(n)
+        )
+        return json.dumps({
+            "format": _KEYFILE_FORMAT, "kdf": "scrypt", "n": n,
+            "salt": _b64(salt), "nonce": _b64(nonce), "ciphertext": _b64(sealed),
+        }, indent=2).encode()
 
     @classmethod
     def import_encrypted(cls, blob: bytes, passphrase: bytes) -> Identity:
         try:
-            key = serialization.load_pem_private_key(blob, password=passphrase)
-        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+            data = json.loads(blob)
+            if not isinstance(data, dict) or data.keys() != _KEYFILE_FIELDS:
+                raise ValueError("unexpected fields")
+            if data["format"] != _KEYFILE_FORMAT or data["kdf"] != "scrypt":
+                raise ValueError("unsupported key file format")
+            n = data["n"]
+            # Bounded, so a crafted file can neither weaken nor exhaust memory.
+            if type(n) is not int or not SCRYPT_N_MIN <= n <= SCRYPT_N_MAX or n & (n - 1):
+                raise ValueError("unsafe scrypt cost")
+            salt, nonce, sealed = (_unb64(data[k]) for k in ("salt", "nonce", "ciphertext"))
+            raw = ChaCha20Poly1305(_passphrase_key(passphrase, salt, n)).decrypt(
+                nonce, sealed, _keyfile_header(n)
+            )
+            return cls(Ed25519PrivateKey.from_private_bytes(raw))
+        except (ValueError, TypeError, InvalidTag) as exc:
             raise CryptoError("wrong passphrase or corrupted key file") from exc
-        if not isinstance(key, Ed25519PrivateKey):
-            raise CryptoError("key file does not contain an Ed25519 identity")
-        return cls(key)
 
     def __repr__(self) -> str:
         return f"Identity({self._public.fingerprint!r})"

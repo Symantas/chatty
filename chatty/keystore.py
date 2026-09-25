@@ -2,7 +2,7 @@
 
 Layout of the Chatty home directory (``~/.chatty`` by default, mode 0700)::
 
-    identity.pem    your Ed25519 private key, passphrase-encrypted (0600)
+    identity.key    your Ed25519 private key, sealed with your passphrase (0600)
     profile.json    {"username": "..."}
     contacts.json   {"bob": "<hex public key>", ...}   - pinned, verified keys
     groups.json     {"friends": ["bob", "carol"], ...}
@@ -36,7 +36,7 @@ def _check_name(name: str, what: str = "name") -> None:
 
 
 class KeyStore:
-    _IDENTITY = "identity.pem"
+    _IDENTITY = "identity.key"
     _PROFILE = "profile.json"
     _CONTACTS = "contacts.json"
     _GROUPS = "groups.json"

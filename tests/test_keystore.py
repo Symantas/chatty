@@ -54,9 +54,9 @@ class TestIdentityStorage:
 
     def test_private_key_not_stored_in_plaintext(self, store):
         identity = store.unlock(PW)
-        blob = (store.home / "identity.pem").read_bytes()
-        assert b"ENCRYPTED" in blob
-        assert identity.public.raw not in blob
+        blob = (store.home / "identity.key").read_bytes()
+        assert json.loads(blob)["kdf"] == "scrypt"
+        assert identity.public.raw not in blob and identity.public.hex().encode() not in blob
 
     def test_profile_key_mismatch_is_detected(self, store):
         # A tampered profile must never make us show friends the wrong fingerprint.
