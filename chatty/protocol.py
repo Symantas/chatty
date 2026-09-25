@@ -1,0 +1,286 @@
+"""Wire protocol: strict message types and length-prefixed framing.
+
+Every frame is ``[4-byte big-endian length][UTF-8 JSON object]``. The length is
+checked against ``MAX_FRAME`` *before* the body is read, so a peer can never
+make us allocate or wait for an oversized buffer.
+
+Messages are frozen dataclasses. Each field declares a ``Field`` validator, and
+the ``Message`` base class uses those validators polymorphically to encode,
+decode and check every message the same way. Anything unexpected - unknown
+type, missing or extra field, wrong type, out-of-range value - is rejected.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import dataclasses
+import json
+import re
+from abc import ABC, abstractmethod
+from typing import Any, ClassVar
+
+MAX_FRAME = 64 * 1024
+MAX_CIPHERTEXT = 32 * 1024  # base64 grows data by 4/3, so this fits in a frame
+_HEADER = 4
+
+
+class ProtocolError(Exception):
+    """The peer sent something that violates the protocol."""
+
+
+class ConnectionClosed(ProtocolError):
+    """The connection ended (closed by the peer or timed out)."""
+
+
+# --- field validators -------------------------------------------------------
+
+class Field(ABC):
+    """Describes one message field: how to validate it and map it to/from JSON."""
+
+    @abstractmethod
+    def validate(self, name: str, value: Any) -> None:
+        """Raise ProtocolError if ``value`` is not acceptable."""
+
+    def to_json(self, value: Any) -> Any:
+        return value
+
+    def from_json(self, name: str, raw: Any) -> Any:
+        self.validate(name, raw)
+        return raw
+
+
+class Text(Field):
+    def __init__(self, max_len: int, pattern: str | None = None):
+        self.max_len = max_len
+        self.pattern = re.compile(pattern) if pattern else None
+
+    def validate(self, name: str, value: Any) -> None:
+        if not isinstance(value, str) or not 0 < len(value) <= self.max_len:
+            raise ProtocolError(f"{name}: expected text of 1..{self.max_len} characters")
+        if not value.isprintable():
+            # Control / format characters could inject terminal escape sequences.
+            raise ProtocolError(f"{name}: contains control characters")
+        if self.pattern and not self.pattern.fullmatch(value):
+            raise ProtocolError(f"{name}: invalid format")
+
+
+class Int(Field):
+    def __init__(self, low: int, high: int):
+        self.low, self.high = low, high
+
+    def validate(self, name: str, value: Any) -> None:
+        # ``type(...) is int`` also rejects bool, which is a subclass of int.
+        if type(value) is not int or not self.low <= value <= self.high:
+            raise ProtocolError(f"{name}: expected integer in {self.low}..{self.high}")
+
+
+class Blob(Field):
+    """Binary data, sent as canonical base64. Either an exact or a maximum size."""
+
+    def __init__(self, *, size: int | None = None, max_size: int | None = None):
+        if (size is None) == (max_size is None):
+            raise ValueError("give exactly one of size / max_size")
+        self.size, self.max_size = size, max_size
+
+    def validate(self, name: str, value: Any) -> None:
+        if not isinstance(value, bytes):
+            raise ProtocolError(f"{name}: expected bytes")
+        if self.size is not None and len(value) != self.size:
+            raise ProtocolError(f"{name}: expected exactly {self.size} bytes")
+        if self.max_size is not None and not 0 < len(value) <= self.max_size:
+            raise ProtocolError(f"{name}: expected 1..{self.max_size} bytes")
+
+    def to_json(self, value: bytes) -> str:
+        return base64.b64encode(value).decode("ascii")
+
+    def from_json(self, name: str, raw: Any) -> bytes:
+        if not isinstance(raw, str):
+            raise ProtocolError(f"{name}: expected base64 text")
+        try:
+            value = base64.b64decode(raw, validate=True)
+        except ValueError as exc:
+            raise ProtocolError(f"{name}: invalid base64") from exc
+        if self.to_json(value) != raw:  # one canonical encoding per value
+            raise ProtocolError(f"{name}: non-canonical base64")
+        self.validate(name, value)
+        return value
+
+
+USERNAME = Text(max_len=32, pattern=r"[a-z0-9_]+")
+
+
+def spec(field: Field) -> Any:
+    """Attach a validator to a dataclass field."""
+    return dataclasses.field(metadata={"spec": field})
+
+
+# --- messages ---------------------------------------------------------------
+
+_REGISTRY: dict[str, type[Message]] = {}
+
+
+@dataclasses.dataclass(frozen=True)
+class Message:
+    """Base class of all messages. Subclasses only declare ``TYPE`` and fields."""
+
+    TYPE: ClassVar[str] = ""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if cls.TYPE:
+            if cls.TYPE in _REGISTRY:
+                raise TypeError(f"duplicate message type {cls.TYPE!r}")
+            _REGISTRY[cls.TYPE] = cls
+
+    def __post_init__(self) -> None:
+        for f in dataclasses.fields(self):
+            f.metadata["spec"].validate(f.name, getattr(self, f.name))
+
+    def encode(self) -> bytes:
+        data = {"type": self.TYPE}
+        for f in dataclasses.fields(self):
+            data[f.name] = f.metadata["spec"].to_json(getattr(self, f.name))
+        return json.dumps(data, separators=(",", ":")).encode("utf-8")
+
+    @staticmethod
+    def decode(raw: bytes) -> Message:
+        try:
+            text = raw.decode("utf-8")  # json.loads(bytes) would also guess UTF-16/32
+            data = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constants)
+        except (ValueError, RecursionError) as exc:
+            raise ProtocolError("malformed JSON") from exc
+        if not isinstance(data, dict):
+            raise ProtocolError("message must be a JSON object")
+
+        kind = data.pop("type", None)
+        cls = _REGISTRY.get(kind) if isinstance(kind, str) else None
+        if cls is None:
+            raise ProtocolError("unknown message type")
+        fields = {f.name: f for f in dataclasses.fields(cls)}
+        if data.keys() != fields.keys():
+            raise ProtocolError("unexpected or missing fields")
+        return cls(**{
+            name: f.metadata["spec"].from_json(name, data[name]) for name, f in fields.items()
+        })
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _no_constants(name: str) -> Any:
+    raise ValueError(f"{name} is not allowed")
+
+
+# Client -> server login: Hello, (server) Challenge, Auth, (server) Welcome.
+
+@dataclasses.dataclass(frozen=True)
+class Hello(Message):
+    TYPE: ClassVar[str] = "hello"
+    username: str = spec(USERNAME)
+    identity: bytes = spec(Blob(size=32))
+
+
+@dataclasses.dataclass(frozen=True)
+class Challenge(Message):
+    TYPE: ClassVar[str] = "challenge"
+    nonce: bytes = spec(Blob(size=32))
+
+
+@dataclasses.dataclass(frozen=True)
+class Auth(Message):
+    TYPE: ClassVar[str] = "auth"
+    signature: bytes = spec(Blob(size=64))
+
+
+@dataclasses.dataclass(frozen=True)
+class Welcome(Message):
+    TYPE: ClassVar[str] = "welcome"
+
+
+@dataclasses.dataclass(frozen=True)
+class Error(Message):
+    TYPE: ClassVar[str] = "error"
+    reason: str = spec(Text(max_len=200))
+
+
+@dataclasses.dataclass(frozen=True)
+class Routed(Message):
+    """A message between two users that the server forwards without reading.
+
+    ``peer`` is the *recipient* when a client sends it and is rewritten to the
+    authenticated *sender* by the server on delivery. The server treats every
+    subclass the same way, so new peer-to-peer message types need no server change.
+    """
+
+    peer: str = spec(USERNAME)
+
+
+@dataclasses.dataclass(frozen=True)
+class Offer(Routed):
+    """Signed ephemeral key, starting or answering a handshake."""
+
+    TYPE: ClassVar[str] = "offer"
+    ephemeral: bytes = spec(Blob(size=32))
+    signature: bytes = spec(Blob(size=64))
+
+
+@dataclasses.dataclass(frozen=True)
+class Cipher(Routed):
+    """An end-to-end encrypted chat message."""
+
+    TYPE: ClassVar[str] = "cipher"
+    counter: int = spec(Int(0, 2**64 - 1))
+    ciphertext: bytes = spec(Blob(max_size=MAX_CIPHERTEXT))
+
+
+# --- framing ----------------------------------------------------------------
+
+class Connection:
+    """Sends and receives whole, validated messages over an asyncio stream."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        read_timeout: float | None = None,
+    ):
+        self._reader = reader
+        self._writer = writer
+        self._read_timeout = read_timeout
+
+    async def send(self, message: Message) -> None:
+        body = message.encode()
+        if len(body) > MAX_FRAME:
+            raise ProtocolError("message too large")
+        self._writer.write(len(body).to_bytes(_HEADER, "big") + body)
+        await self._writer.drain()
+
+    async def receive(self) -> Message:
+        try:
+            return await asyncio.wait_for(self._receive(), self._read_timeout)
+        except asyncio.TimeoutError as exc:
+            raise ConnectionClosed("read timed out") from exc
+
+    async def _receive(self) -> Message:
+        try:
+            header = await self._reader.readexactly(_HEADER)
+            length = int.from_bytes(header, "big")
+            if not 0 < length <= MAX_FRAME:
+                raise ProtocolError("invalid frame length")
+            body = await self._reader.readexactly(length)
+        except (asyncio.IncompleteReadError, ConnectionError) as exc:
+            raise ConnectionClosed("connection closed") from exc
+        return Message.decode(body)
+
+    async def close(self) -> None:
+        self._writer.close()
+        try:
+            await self._writer.wait_closed()
+        except ConnectionError:
+            pass
