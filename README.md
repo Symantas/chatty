@@ -138,14 +138,14 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    copied the session keys (say, from a memory dump) can read along only
    until then (**post-compromise security**). Messages already on their way
    are not lost: the old session still *receives* until the first message in
-   the new one arrives, or for 30 seconds, but is never used to send again.
+   the new one arrives, or for 30 seconds (so stolen old keys could still
+   forge a message in that window), but is never used to send again.
 4. **Messages.** Each message gets its own key from a one-way **hash
    ratchet** and is encrypted with ChaCha20-Poly1305. Before encryption it is
    **padded** to one of a few fixed sizes (256 bytes for anything short, up to
    32 KiB), so the relay cannot tell a quick "ok" from a long story by its
-   length. The authentication tag
-   covers the sender, recipient and a counter, so tampering, redirection and
-   **replays** are all rejected. A jump in the counter means the relay
+   length. The authentication tag covers the sender, recipient and a
+   counter, so tampering, redirection and **replays** are all rejected. A jump in the counter means the relay
    withheld messages, and you are warned. If the relay instead forces a
    re-key (which restarts the counter), you get a "could not decrypt ...
    may have been lost" warning, and the first message of the new session
@@ -225,7 +225,7 @@ All cryptography comes from the audited
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
   the old session stays in use (messages keep flowing, so you are not
-  warned). Someone with your identity key and passphrase can simply run new
+  warned). Someone who has your unlocked identity key can simply run new
   handshakes as you.
 - **Skipped verification.** If you add a contact without comparing the safety
   number, you are trusting whoever handed you the key.
