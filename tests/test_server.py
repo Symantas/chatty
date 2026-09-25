@@ -258,6 +258,21 @@ def test_offline_recipient_is_reported_undeliverable():
     run(scenario())
 
 
+def test_a_refused_member_is_told_what_to_do_and_the_log_says_who(caplog):
+    # The advice is for the person refused; the operator's log names them instead.
+    async def scenario():
+        async with running(members={"alice": ALICE.public}) as server:
+            conn, reply = await login(server, "bob", BOB)
+            assert isinstance(reply, Error)
+            assert reply.reason == "not a member of this relay: ask the relay's host to add you"
+            await assert_closed(conn)
+
+    with caplog.at_level("INFO", logger="chatty.server"):
+        run(scenario())
+    [refusal] = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+    assert refusal == "login refused: bob is not a member of this relay"
+
+
 def test_sending_to_yourself_is_refused():
     async def scenario():
         async with running() as server:

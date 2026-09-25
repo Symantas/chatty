@@ -48,7 +48,15 @@ log = logging.getLogger("chatty.server")
 
 
 class LoginRefused(Exception):
-    """Login failed; the message is safe to show to the client."""
+    """Login failed; the message is safe to show to the client.
+
+    ``log_as`` is what the operator's log says instead, when that differs
+    (advice for the person refused would read oddly there).
+    """
+
+    def __init__(self, reason: str, *, log_as: str | None = None):
+        super().__init__(reason)
+        self.log_as = log_as or reason
 
 
 class TokenBucket:
@@ -214,7 +222,7 @@ class RelayServer:
             handle = self._register(username, conn)
             await self._relay(handle, conn)
         except LoginRefused as exc:
-            log.info("login refused: %s", exc)
+            log.info("login refused: %s", exc.log_as)
             await self._try_send(conn, Error(reason=str(exc)))
         except (ProtocolError, ConnectionError, OSError) as exc:
             log.debug("connection ended: %s", exc)
@@ -253,7 +261,8 @@ class RelayServer:
     def _check_membership(self, username: str, identity: PublicIdentity) -> None:
         if self._members is not None:
             if self._members.get(username) != identity:
-                raise LoginRefused("not a member of this relay: ask the relay's host to add you")
+                raise LoginRefused("not a member of this relay: ask the relay's host to add you",
+                                   log_as=f"{username} is not a member of this relay")
             return
         known = self._known.get(username)
         if known is None:
