@@ -194,6 +194,13 @@ def test_a_whole_file_is_saved_privately(received):
     assert everything_in(received) == ["photo.jpg"]  # no temporary file left behind
 
 
+def test_an_existing_folder_is_made_private(received):
+    received.mkdir(parents=True, mode=0o755)
+    inbox, _ = inbox_for(received)
+    receive_all(inbox, parts_of(b"data"))
+    assert stat.S_IMODE(received.stat().st_mode) == 0o700
+
+
 def test_nothing_is_created_until_a_file_arrives(received):
     inbox_for(received)
     assert not received.exists()
