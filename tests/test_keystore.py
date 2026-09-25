@@ -1,5 +1,8 @@
 import json
+import shutil
 import stat
+import threading
+import time
 
 import pytest
 
@@ -76,6 +79,13 @@ class TestIdentityStorage:
             ks.unlock(PW)
         with pytest.raises(KeyStoreError):
             ks.username
+
+    def test_a_home_deleted_while_unlocked_is_a_keystore_error(self, store):
+        # A running chat only expects KeyStoreError (it then counts the list as empty).
+        store.unlock(PW)
+        shutil.rmtree(store.home)
+        with pytest.raises(KeyStoreError, match="missing"):
+            store.contacts()
 
     def test_unreadable_store_is_a_keystore_error(self, store):
         # One error type for "cannot trust the store", whatever the cause.
@@ -455,3 +465,86 @@ class TestKeyringAnchor:
     def test_not_used_without_the_keyring_package(self, tmp_path, monkeypatch):
         monkeypatch.setattr(keystore, "keyring", None)
         assert isinstance(default_anchor(tmp_path), keystore.NullAnchor)
+
+
+class TestConcurrentProcesses:
+    """Two Chatty processes on one home, e.g. a running chat and
+    ``chatty add-contact`` in another terminal."""
+
+    FIRST = {  # what the first process does, and how to tell it was not lost
+        "read": (lambda ks: ks.contacts(), lambda ks: True),
+        "add contact": (lambda ks: ks.add_contact("erin", Identity.generate().public),
+                        lambda ks: "erin" in ks.contacts()),
+        "remove contact": (lambda ks: ks.remove_contact("dave"), lambda ks: "dave" not in ks.contacts()),
+        "create group": (lambda ks: ks.create_group("club", ["bob"]), lambda ks: "club" in ks.groups()),
+        "add group member": (lambda ks: ks.add_group_member("friends", "dave"),
+                             lambda ks: ks.group("friends") == ["bob", "dave"]),
+    }
+
+    @pytest.mark.parametrize("first", FIRST)
+    def test_a_change_waits_for_a_store_being_read_or_changed(self, store, anchors, first):
+        store.add_contact("bob", Identity.generate().public)
+        store.add_contact("dave", Identity.generate().public)
+        store.create_group("friends", ["bob"])
+        anchor = anchors[store.home.resolve()]
+        load = anchor.load
+        paused, go = threading.Event(), threading.Event()
+
+        def pausing_load():  # the first one stops between reading store.json and the anchor
+            if threading.current_thread().name == "first":
+                paused.set()
+                go.wait(5)
+            return load()
+
+        anchor.load = pausing_load
+        errors = []
+
+        def run(work):
+            try:
+                work()
+            except Exception as exc:  # reported below
+                errors.append(exc)
+
+        one, two = opened(store.home), opened(store.home)
+        work, done = self.FIRST[first]
+        threads = [
+            threading.Thread(target=run, args=(lambda: work(one),), name="first"),
+            threading.Thread(target=run, args=(lambda: two.add_contact("carol", Identity.generate().public),)),
+        ]
+        threads[0].start()
+        assert paused.wait(5)
+        threads[1].start()
+        time.sleep(0.2)  # time for the second one to (wrongly) go ahead
+        go.set()
+        for thread in threads:
+            thread.join(5)
+        assert errors == []
+        final = opened(store.home)
+        assert "carol" in final.contacts() and done(final)  # no change was lost
+
+    def test_reads_do_not_wait_for_each_other(self, store, anchors):
+        # A running chat reads the store for every message; a second chat or
+        # command reading it must not stall behind it.
+        anchor = anchors[store.home.resolve()]
+        load = anchor.load
+        paused, go = threading.Event(), threading.Event()
+
+        def pausing_load():
+            if threading.current_thread().name == "first":
+                paused.set()
+                go.wait(5)
+            return load()
+
+        anchor.load = pausing_load
+        one, two = opened(store.home), opened(store.home)
+        first = threading.Thread(target=one.contacts, name="first")
+        first.start()
+        try:
+            assert paused.wait(5)
+            second = threading.Thread(target=two.contacts)
+            second.start()
+            second.join(2)
+            assert not second.is_alive()
+        finally:
+            go.set()
+            first.join(5)

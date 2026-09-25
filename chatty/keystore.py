@@ -5,6 +5,7 @@ Layout of the Chatty home directory (``~/.chatty`` by default, mode 0700)::
     identity.key   your Ed25519 private key, sealed with your passphrase (0600)
     store.json     username, public key, contacts and groups (0600),
                    SIGNED with your identity key
+    store.lock     lets one Chatty process at a time change store.json
 
 Contacts are *pinned*: once a friend's key is stored, a different key for the
 same name is refused until the old one is removed on purpose.
@@ -22,18 +23,26 @@ you once signed is still valid. So every save increments a ``version``
 inside the signed data, and a ``RollbackAnchor`` outside ``~/.chatty`` (the
 OS keyring) remembers the newest version and hash seen. An older file, or a
 different file with the same version, is refused until ``chatty reanchor``.
+
+A lock file (``store.lock``) keeps Chatty processes sharing a home from
+interleaving: a change is a read-modify-write of store.json and the anchor,
+and a read compares the two. Without it, two changes could both write the
+next version (one lost, e.g. a removed contact coming back), and a read
+could see a new anchor next to the old file and report a rollback.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
 import hashlib
 import json
 import os
 import re
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, ClassVar
+from typing import Any, Callable, ClassVar, Iterator
 
 from .crypto import CryptoError, Identity, PublicIdentity
 from .protocol import USERNAME, ProtocolError
@@ -42,6 +51,11 @@ try:  # optional: without it there is no rollback anchor, and the CLI says so
     import keyring
 except ImportError:
     keyring = None
+
+try:
+    import fcntl
+except ImportError:  # Windows: no lock, so do not run two Chatty commands at once there
+    fcntl = None
 
 
 _STORE_DOMAIN = b"chatty/store/v1"
@@ -187,14 +201,25 @@ def default_anchor(home: Path) -> RollbackAnchor:
 
 # --- the store --------------------------------------------------------------------
 
+def _exclusive(method: Callable) -> Callable:
+    """Run a KeyStore method that changes the store under the exclusive lock."""
+    @functools.wraps(method)
+    def locked(self: KeyStore, *args: Any, **kwargs: Any) -> Any:
+        with self._locked(exclusive=True):
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class KeyStore:
     _IDENTITY = "identity.key"
     _STORE = "store.json"
+    _LOCK = "store.lock"
 
     def __init__(self, home: Path, anchor: RollbackAnchor | None = None):
         self.home = Path(home)
         self._anchor = anchor if anchor is not None else default_anchor(self.home)
         self._identity: Identity | None = None  # set by create() / unlock()
+        self._holding_lock = False
 
     @property
     def rollback_protected(self) -> bool:
@@ -267,6 +292,7 @@ class KeyStore:
     def contact(self, name: str) -> PublicIdentity | None:
         return self.contacts().get(name)
 
+    @_exclusive
     def add_contact(self, name: str, key: PublicIdentity) -> None:
         _check_name(name, "contact name")
         state = self._load()
@@ -286,6 +312,7 @@ class KeyStore:
         state.contacts[name] = key
         self._save(state)
 
+    @_exclusive
     def remove_contact(self, name: str) -> None:
         state = self._load()
         if name not in state.contacts:
@@ -303,6 +330,7 @@ class KeyStore:
     def group(self, name: str) -> list[str] | None:
         return self.groups().get(name)
 
+    @_exclusive
     def create_group(self, name: str, members: list[str]) -> None:
         _check_name(name, "group name")
         state = self._load()
@@ -311,6 +339,7 @@ class KeyStore:
         state.groups[name] = self._verified_members(state, members)
         self._save(state)
 
+    @_exclusive
     def add_group_member(self, name: str, member: str) -> None:
         state = self._load()
         if name not in state.groups:
@@ -330,7 +359,30 @@ class KeyStore:
 
     # --- signed store ---------------------------------------------------------
 
+    @contextlib.contextmanager
+    def _locked(self, *, exclusive: bool) -> Iterator[None]:
+        """Hold ``store.lock`` (shared for reading), unless this store already holds it."""
+        if self._holding_lock or fcntl is None:
+            yield
+            return
+        try:
+            fd = os.open(self.home / self._LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        except FileNotFoundError:  # no home yet: reading fails with a clear message anyway
+            yield
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            self._holding_lock = True
+            yield
+        finally:
+            self._holding_lock = False
+            os.close(fd)  # also releases the lock
+
     def _load(self) -> _State:
+        with self._locked(exclusive=False):
+            return self._load_locked()
+
+    def _load_locked(self) -> _State:
         state, digest = self._verified()
         anchored = self._anchor.load()
         if anchored is not None:
