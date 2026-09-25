@@ -150,7 +150,8 @@ All cryptography comes from the audited
   (terminal escape injection) are refused;
 - flooding and resource exhaustion. There are per-connection rate limits, a
   per-IP and global connection cap, login and idle timeouts, and a slow client
-  cannot stall the relay;
+  cannot stall the relay or fill its memory (at most 1 MiB is queued for
+  each client);
 - a relay that deletes messages in the middle of a conversation (you get a
   warning, even if it also forces a re-key);
 - someone who can write your files but does not know your passphrase and

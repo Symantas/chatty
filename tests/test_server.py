@@ -378,27 +378,73 @@ def test_token_bucket():
     assert sum(bucket.allow() for _ in range(10)) == 3
 
 
+class StuckConnection:
+    """A client connection whose peer stopped reading: sends never complete."""
+
+    closed = False
+
+    async def send(self, message):
+        await asyncio.Event().wait()
+
+    async def close(self):
+        self.closed = True
+
+
+class RecordingConnection:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, message):
+        self.sent.append(message)
+
+    async def close(self):
+        pass
+
+
 def test_slow_reader_is_dropped_instead_of_blocking_others():
-    class StuckConnection:
-        closed = False
-
-        async def send(self, message):
-            await asyncio.Event().wait()  # never completes: peer stopped reading
-
-        async def close(self):
-            self.closed = True
-
     async def scenario():
+        size = len(cipher("bob").encode())
         conn = StuckConnection()
-        handle = ClientHandle("bob", conn, queue_size=2)
+        handle = ClientHandle("bob", conn, max_queue_bytes=3 * size)
         handle.start()
         assert handle.deliver(cipher("bob"))
-        await asyncio.sleep(0.01)  # writer takes it and gets stuck sending
-        assert handle.deliver(cipher("bob")) and handle.deliver(cipher("bob"))  # queue now full
-        assert not handle.deliver(cipher("bob"))  # overflow: bob is dropped
+        await asyncio.sleep(0.01)  # writer takes it (freeing its bytes) and gets stuck sending
+        assert all(handle.deliver(cipher("bob")) for _ in range(3))  # budget now used up
+        assert not handle.deliver(cipher("bob"))  # over budget: bob is dropped
         await asyncio.sleep(0.01)
         assert conn.closed
         assert not handle.deliver(cipher("bob"))  # stays dropped
         await handle.stop()
+
+    run(scenario())
+
+
+def test_queue_budget_counts_bytes_not_messages():
+    async def scenario():
+        small = Undeliverable(peer="bob")
+        big = Cipher(peer="bob", counter=0, ciphertext=b"\x99" * 30_000)
+        budget = len(big.encode()) + len(small.encode())
+        handle = ClientHandle("bob", StuckConnection(), max_queue_bytes=budget)  # writer never started
+        assert handle.deliver(big) and handle.deliver(small)
+        assert not handle.deliver(small)  # one more byte than the budget allows
+        await handle.stop()
+
+        many = ClientHandle("carol", StuckConnection(), max_queue_bytes=budget)
+        assert all(many.deliver(small) for _ in range(budget // len(small.encode())))
+        await many.stop()
+
+    run(scenario())
+
+
+def test_sent_messages_free_their_share_of_the_budget():
+    async def scenario():
+        conn = RecordingConnection()
+        handle = ClientHandle("bob", conn, max_queue_bytes=2 * len(cipher("bob").encode()))
+        handle.start()
+        for _ in range(10):  # far more than fits at once, but the writer keeps up
+            assert handle.deliver(cipher("bob"))
+            await asyncio.sleep(0)
+        await handle.stop()
+        assert len(conn.sent) == 10
 
     run(scenario())

@@ -12,8 +12,9 @@ Defences built in:
   the relay to known friends' keys.
 * Every connection has login and idle timeouts, a message rate limit, and
   the server caps the number of simultaneous connections.
-* Each client has a bounded outbound queue with its own writer task. A client
-  that stops reading is disconnected instead of blocking everyone else.
+* Each client has an outbound queue with its own writer task, bounded in
+  bytes. A client that stops reading is disconnected instead of blocking
+  everyone else or filling the relay's memory.
 """
 
 from __future__ import annotations
@@ -69,19 +70,25 @@ class TokenBucket:
 
 
 _CLOSE = object()  # queue sentinel: flush what is queued, then close
+MAX_QUEUE_BYTES = 1024 * 1024  # per client; with 100 connections at most ~100 MiB
 
 
 class ClientHandle:
-    """An authenticated client: a bounded outbound queue drained by one writer task.
+    """An authenticated client: an outbound queue drained by one writer task.
 
     All messages to the client go through ``deliver`` so writes never interleave,
     and a client that cannot keep up is dropped rather than slowing the server.
+    The queue is bounded by the encoded size of what it holds, not by a message
+    count: frames vary from a few bytes to 64 KiB, so only a byte budget really
+    caps the memory each client (and so the whole relay) can pin.
     """
 
-    def __init__(self, username: str, conn: Connection, queue_size: int = 100):
+    def __init__(self, username: str, conn: Connection, max_queue_bytes: int = MAX_QUEUE_BYTES):
         self.username = username
         self._conn = conn
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=queue_size)
+        self._queue: asyncio.Queue = asyncio.Queue()  # of (message, size), then _CLOSE
+        self._queued_bytes = 0
+        self._max_queue_bytes = max_queue_bytes
         self._writer: asyncio.Task | None = None
         self._closer: asyncio.Task | None = None
         self._dropped = False
@@ -93,22 +100,23 @@ class ClientHandle:
         """Queue a message. Returns False if the client is gone or too slow."""
         if self._dropped:
             return False
-        try:
-            self._queue.put_nowait(message)
-            return True
-        except asyncio.QueueFull:
+        size = len(message.encode())
+        if self._queued_bytes + size > self._max_queue_bytes:
             log.warning("dropping %s: not reading its messages", self.username)
             self.close_now()
             return False
+        self._queued_bytes += size
+        self._queue.put_nowait((message, size))
+        return True
 
     async def stop(self, flush_timeout: float = 1.0) -> None:
         """Send whatever is queued (bounded by a timeout), then close."""
         if self._writer and not self._writer.done() and not self._dropped:
             self._dropped = True
+            self._queue.put_nowait(_CLOSE)
             try:
-                self._queue.put_nowait(_CLOSE)
                 await asyncio.wait_for(asyncio.shield(self._writer), flush_timeout)
-            except (asyncio.QueueFull, asyncio.TimeoutError):
+            except asyncio.TimeoutError:
                 pass
         self.close_now()
         if self._closer:
@@ -124,7 +132,9 @@ class ClientHandle:
 
     async def _write_loop(self) -> None:
         try:
-            while (message := await self._queue.get()) is not _CLOSE:
+            while (item := await self._queue.get()) is not _CLOSE:
+                message, size = item
+                self._queued_bytes -= size
                 await self._conn.send(message)
         except (ProtocolError, ConnectionError, OSError):
             pass
@@ -143,7 +153,7 @@ class RelayServer:
         idle_timeout: float = 600.0,
         rate: float = 10.0,
         burst: int = 30,
-        queue_size: int = 100,
+        max_queue_bytes: int = MAX_QUEUE_BYTES,
     ):
         try:
             SERVER_NAME.validate("name", name)
@@ -157,7 +167,7 @@ class RelayServer:
         self._login_timeout = login_timeout
         self._idle_timeout = idle_timeout
         self._rate, self._burst = rate, burst
-        self._queue_size = queue_size
+        self._max_queue_bytes = max_queue_bytes
 
         self._known: dict[str, PublicIdentity] = {}  # username -> key (no allowlist)
         self._online: dict[str, ClientHandle] = {}
@@ -256,7 +266,7 @@ class RelayServer:
         if old:  # same user reconnecting: the newest connection wins
             log.info("%s reconnected; closing the old connection", username)
             old.close_now()
-        handle = ClientHandle(username, conn, self._queue_size)
+        handle = ClientHandle(username, conn, self._max_queue_bytes)
         handle.start()
         self._online[username] = handle
         handle.deliver(Welcome())
