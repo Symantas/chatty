@@ -1225,3 +1225,21 @@ def test_ports_out_of_range_are_refused_before_anything_runs(home, argv, capsys)
 
 def test_serve_port_zero_picks_a_free_port():
     assert cli.build_parser().parse_args(["serve", "--name", "x", "--port", "0"]).port == 0
+
+
+# --- reading what you type ------------------------------------------------------
+
+@pytest.mark.parametrize("error", [UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), OSError("gone")])
+def test_unreadable_input_ends_the_chat_instead_of_hanging_it(monkeypatch, error):
+    class Broken:
+        def __iter__(self):
+            yield "hi\n"
+            raise error
+
+    monkeypatch.setattr(cli.sys, "stdin", Broken())
+
+    async def read_all():
+        lines = cli._stdin_lines()
+        return [await asyncio.wait_for(lines.get(), 5) for _ in range(2)]
+
+    assert asyncio.run(read_all()) == ["hi\n", None]

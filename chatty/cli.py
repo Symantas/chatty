@@ -520,8 +520,11 @@ def _stdin_lines() -> asyncio.Queue:
 
     def pump() -> None:
         try:
-            for line in sys.stdin:
-                loop.call_soon_threadsafe(queue.put_nowait, line)
+            try:
+                for line in sys.stdin:
+                    loop.call_soon_threadsafe(queue.put_nowait, line)
+            except (OSError, ValueError):  # unreadable (say, not UTF-8): end as at EOF, not hang
+                pass
             loop.call_soon_threadsafe(queue.put_nowait, None)
         except RuntimeError:  # event loop already closed
             pass
