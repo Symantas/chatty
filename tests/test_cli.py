@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import os
 import stat
 import threading
 
@@ -10,6 +11,7 @@ from chatty import cli, keystore, tls
 from chatty.chats import DirectChat, GroupChat
 from chatty.client import ClientError, LoginError
 from chatty.crypto import Identity, PublicIdentity
+from chatty.files import CHUNK_SIZE
 from chatty.invite import Invite
 from chatty.keystore import KeyStore, KeyStoreError, Relay
 
@@ -1253,3 +1255,172 @@ def test_unreadable_input_ends_the_chat_instead_of_hanging_it(monkeypatch, error
         return [await asyncio.wait_for(lines.get(), 5) for _ in range(2)]
 
     assert asyncio.run(read_all()) == ["hi\n", None]
+
+
+# --- sending and receiving files in the chat ----------------------------------------
+
+class FileClient(FakeClient):
+    """Also takes files: records every part, and reports progress like the real client."""
+
+    def __init__(self, fail=None):
+        super().__init__()
+        self.files = []
+        self.file_failure = fail
+
+    async def send_file(self, conversation, parts, progress=None):
+        for part in parts:
+            if self.file_failure:
+                raise ClientError(self.file_failure)
+            self.files.append((conversation.recipients(), conversation.group, part))
+            if progress:
+                progress(part)
+            await asyncio.sleep(0)
+
+
+@pytest.fixture
+def file_shell(shell):
+    sh, out = shell
+    sh.client = FileClient()
+    return sh, out
+
+
+def sending(sh, *lines):
+    """Type ``lines``, then wait for the files they send (in the background) to be sent."""
+    async def scenario():
+        for line in lines:
+            await sh.handle_line(line)
+        await asyncio.wait_for(asyncio.gather(*sh.transfers), 5)
+
+    asyncio.run(scenario())
+
+
+def sent_files(sh):
+    """{(recipients, group, name): content} of what the client was given."""
+    files = {}
+    for recipients, group, part in sh.client.files:
+        key = (tuple(recipients), group, part.name)
+        files[key] = files.get(key, b"") + part.data
+    return files
+
+
+def test_send_sends_a_file_to_the_current_chat(file_shell, tmp_path):
+    sh, out = file_shell
+    data = os.urandom(3 * CHUNK_SIZE + 1)
+    (tmp_path / "photo.jpg").write_bytes(data)
+    sending(sh, "/to bob", f"/send {tmp_path / 'photo.jpg'}")
+    assert sent_files(sh) == {(("bob",), None, "photo.jpg"): data}
+    assert [str(line) for line in out[-5:]] == [
+        "* sending photo.jpg (60.0 KB) to bob; you can go on chatting",
+        "* sending photo.jpg to bob: 25%",
+        "* sending photo.jpg to bob: 50%",
+        "* sending photo.jpg to bob: 75%",
+        "* sent photo.jpg to bob",
+    ]
+
+
+@pytest.mark.parametrize("line, to", [
+    ("/send bob {path}", (("bob",), None)),
+    ("/send friends {path}", (("bob", "carol"), "friends")),
+])
+def test_send_to_a_named_contact_or_group(file_shell, tmp_path, line, to):
+    sh, _ = file_shell
+    (tmp_path / "notes.txt").write_bytes(b"notes")
+    sending(sh, "/to carol", line.format(path=tmp_path / "notes.txt"))
+    assert sent_files(sh) == {(*to, "notes.txt"): b"notes"}
+
+
+@pytest.mark.parametrize("typed", [
+    "{dir}/my notes.txt",  # spaces
+    "'{dir}/my notes.txt'",  # quoted, as some terminals paste a dropped file
+    '"{dir}/my notes.txt"',
+    "{dir}/my\\ notes.txt",  # escaped
+    "~/my notes.txt",
+])
+def test_send_takes_paths_as_typed_or_dropped_into_the_terminal(file_shell, tmp_path, monkeypatch, typed):
+    sh, _ = file_shell
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "my notes.txt").write_bytes(b"notes")
+    sending(sh, "/to bob", "/send " + typed.format(dir=tmp_path))
+    assert sent_files(sh) == {(("bob",), None, "my notes.txt"): b"notes"}
+
+
+@pytest.mark.parametrize("lines, message", [
+    (["/send"], "usage: /send"),
+    (["/send {path}"], "choose who to send it to"),
+    (["/to bob", "/send {dir}/missing.txt"], "not sent: cannot read"),
+    (["/to bob", "/send {dir}"], "is not a file"),
+    (["/to bob", "/send {dir}/big.bin"], "not sent: big.bin is 1.0 KB; you can send files up to 1023 bytes"),
+])
+def test_send_says_what_is_wrong(file_shell, tmp_path, lines, message):
+    sh, out = file_shell
+    sh.max_file_size = 1023
+    (tmp_path / "big.bin").write_bytes(b"x" * 1024)
+    sending(sh, *(line.format(dir=tmp_path, path=tmp_path / "big.bin") for line in lines))
+    assert sh.client.files == [] and message in out[-1]
+
+
+def test_a_failed_transfer_is_reported(file_shell, tmp_path):
+    sh, out = file_shell
+    sh.client = FileClient(fail="bob cannot be reached any more")
+    (tmp_path / "a.txt").write_bytes(b"a")
+    sending(sh, "/to bob", f"/send {tmp_path / 'a.txt'}")
+    assert out[-1] == "* stopped sending a.txt: bob cannot be reached any more"
+
+
+def test_leaving_the_chat_stops_sending(file_shell, tmp_path):
+    class Stuck(FileClient):
+        async def send_file(self, conversation, parts, progress=None):
+            self.files.append(next(iter(parts)))
+            await asyncio.Event().wait()  # until cancelled
+
+    sh, out = file_shell
+    sh.client = Stuck()
+    (tmp_path / "big.bin").write_bytes(b"x" * (3 * CHUNK_SIZE))
+
+    async def scenario():
+        await sh.handle_line("/to bob")
+        await sh.handle_line(f"/send {tmp_path / 'big.bin'}")
+        while not sh.client.files:
+            await asyncio.sleep(0)
+        await asyncio.wait_for(sh.close(), 5)
+        assert not sh.transfers
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert out[-1] == "* stopped sending big.bin: the chat ended"
+
+
+def test_help_mentions_sending_files(shell):
+    sh, out = shell
+    feed(sh, "/help")
+    assert "/send" in out[-1]
+
+
+def test_terminal_listener_shows_where_a_received_file_was_saved(tmp_path):
+    lines = []
+    listener = cli.TerminalListener(lines.append, clock=lambda: "12:00", groups=lambda: {"friends": ["bob"]})
+    listener.on_file("bob", "photo.jpg", 1258291, tmp_path / "photo.jpg", None)
+    listener.on_file("bob", "notes.txt", 5, tmp_path / "notes.txt", "friends")
+    assert lines == [
+        f"[12:00] bob sent photo.jpg (1.2 MB) → saved to {tmp_path / 'photo.jpg'}",
+        f"[12:00] [friends] bob sent notes.txt (5 bytes) → saved to {tmp_path / 'notes.txt'}",
+    ]
+    assert lines[0].parts[1] == ("sender", "bob")
+
+
+def test_received_files_go_to_a_folder_in_downloads_if_there_is_one(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cli.downloads_folder(tmp_path / ".chatty") == tmp_path / ".chatty" / "received"
+    (tmp_path / "Downloads").mkdir()
+    assert cli.downloads_folder(tmp_path / ".chatty") == tmp_path / "Downloads" / "chatty"
+
+
+@pytest.mark.parametrize("argv, size", [(["chat"], 25), (["chat", "--max-file-size", "100"], 100)])
+def test_the_largest_file_can_be_chosen(argv, size):
+    assert cli.build_parser().parse_args(argv).max_file_size == size
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "big"])
+def test_the_largest_file_must_be_a_positive_number_of_mb(value, capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["chat", "--max-file-size", value])
+    assert "--max-file-size" in capsys.readouterr().err

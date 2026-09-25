@@ -19,6 +19,7 @@ from typing import Callable
 from .chats import Conversation, DirectChat, GroupChat
 from .client import ChattyClient, ClientError, ClientListener, LoginError, PinMismatch
 from .crypto import CryptoError, PublicIdentity
+from .files import MAX_FILE_SIZE, FileError, FileInbox, OutgoingFile, file_saved, human_size
 from .hardening import harden_process
 from .invite import Invite, InviteError
 from .keystore import KeyStore, KeyStoreError, Relay
@@ -149,6 +150,13 @@ def port_number(text: str) -> int:
     if not 0 < port < 65536:
         raise argparse.ArgumentTypeError(f"{text!r} is not a port number (1-65535)")
     return port
+
+
+def megabytes(text: str) -> int:
+    """argparse type for a size in MB."""
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of MB (1 or more)")
+    return int(text)
 
 
 def listen_port(text: str) -> int:
@@ -436,7 +444,7 @@ def cmd_chat(args, store: KeyStore) -> None:
     identity = unlock(store)
     host, port, tls, pin = chat_destination(args, store)
     try:
-        asyncio.run(_chat(host, port, tls, pin, store, identity))
+        asyncio.run(_chat(host, port, tls, pin, store, identity, args.max_file_size * 2**20))
     except KeyboardInterrupt:
         print()
 
@@ -486,17 +494,18 @@ def login_advice(exc: LoginError, *, tls: bool) -> str:
     return ""
 
 
-async def _chat(host, port, tls, pin, store: KeyStore, identity) -> None:
+async def _chat(host, port, tls, pin, store: KeyStore, identity, max_file_size: int) -> None:
     screen = open_screen()
     listener = TerminalListener(screen.show, groups=lambda: _read_or_empty(store.groups))
-    client = ChattyClient(store.username, identity, LiveContacts(store), listener)
+    inbox = FileInbox(downloads_folder(store.home), listener, max_size=max_file_size)
+    client = ChattyClient(store.username, identity, LiveContacts(store), listener, inbox=inbox)
     try:
         await client.connect(host, port, ssl=tls, pin=pin)
     except LoginError as exc:
         advice = login_advice(exc, tls=tls is not None or pin is not None)
         raise ClientError(f"{exc}\n{advice}" if advice else str(exc)) from exc
     screen.show(notice(f"connected to {host}:{port} as {store.username}"))
-    shell = ChatShell(client, store, screen.show)
+    shell = ChatShell(client, store, screen.show, max_file_size=max_file_size)
     shell.greet()
     receiver = asyncio.create_task(client.run())
     try:
@@ -511,8 +520,15 @@ async def _chat(host, port, tls, pin, store: KeyStore, identity) -> None:
             if line is None or not await shell.handle_line(line):
                 break
     finally:
+        await shell.close()
         await client.close()
         await asyncio.gather(receiver, return_exceptions=True)
+
+
+def downloads_folder(home: Path) -> Path:
+    """Where received files are saved: a folder of Chatty's own in your Downloads, if you have one."""
+    downloads = Path.home() / "Downloads"
+    return downloads / "chatty" if downloads.is_dir() else home / "received"
 
 
 def open_screen() -> Screen:
@@ -540,6 +556,17 @@ def _stdin_lines() -> asyncio.Queue:
 
     threading.Thread(target=pump, daemon=True).start()
     return queue
+
+
+def typed_path(text: str) -> Path:
+    """A path as typed, or as a terminal pastes a file dropped into it: maybe quoted, or with
+    its spaces escaped, maybe starting with ~."""
+    text = text.strip()
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1]
+    else:
+        text = text.replace("\\ ", " ")
+    return Path(text).expanduser()
 
 
 def _read_or_empty(read: Callable[[], dict]) -> dict:
@@ -613,6 +640,10 @@ class TerminalListener(ClientListener):
             return [("group", f"[{group}] ")]
         return [("warning", f"[{group} (unconfirmed)] ")]
 
+    def on_file(self, sender: str, name: str, size: int, path: Path, group: str | None) -> None:
+        self._out(Line(("time", f"[{self._clock()}] "), *self._where(sender, group),
+                       ("sender", sender), ("", f" {file_saved(name, size, path)}")))
+
     def on_notice(self, text: str) -> None:
         self._out(notice(text))
 
@@ -624,21 +655,26 @@ class ChatShell:
         "  /to <contact|group>        talk to someone; then just type your messages",
         "  /msg <contact> <text>      send one direct message",
         "  /group <group> <text>      send one message to a group",
+        "  /send [<name>] <file>      send a file, to the current chat or to <name>",
         "  /verify <contact>          show safety numbers to compare in person",
         "  /contacts                  list contacts and groups",
         "  /help                      show this help",
         "  /quit                      leave",
     ])
 
-    def __init__(self, client, store: KeyStore, out: Callable[[str], None] = print):
+    def __init__(self, client, store: KeyStore, out: Callable[[str], None] = print,
+                 max_file_size: int = MAX_FILE_SIZE):
         self.client = client
         self.store = store
         self.out = out
+        self.max_file_size = max_file_size
         self.current: Conversation | None = None
+        self.transfers: set[asyncio.Task] = set()  # files being sent, in the background
         self._commands = {
             "/to": self._to,
             "/msg": self._msg,
             "/group": self._group,
+            "/send": self._send_file,
             "/verify": self._verify,
             "/contacts": self._contacts,
             "/help": self._help,
@@ -735,6 +771,57 @@ class ChatShell:
             self.out(notice(f"unknown group {name!r}"))
         else:
             await self._send(GroupChat(name, members), text.strip())
+
+    async def _send_file(self, rest: str) -> None:
+        if not rest:
+            self.out(notice("usage: /send <file>, or /send <contact|group> <file>"))
+            return
+        name, _, path = rest.partition(" ")
+        conversation = self._resolve(name) if path.strip() else None
+        if conversation is None:  # the whole line is the file
+            conversation, path = self.current, rest
+        if conversation is None:
+            self.out(notice("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>"))
+            return
+        try:
+            outgoing = OutgoingFile.open(typed_path(path), self.max_file_size)
+        except FileError as exc:
+            self.out(notice(f"not sent: {exc}"))
+            return
+        self.out(notice(f"sending {outgoing.name} ({human_size(outgoing.size)}) to {conversation}; "
+                        f"you can go on chatting"))
+        transfer = asyncio.create_task(self._transfer(conversation, outgoing))
+        self.transfers.add(transfer)
+        transfer.add_done_callback(self.transfers.discard)
+
+    async def _transfer(self, conversation: Conversation, outgoing: OutgoingFile) -> None:
+        shown = 0  # percent
+
+        def progress(part) -> None:
+            nonlocal shown
+            percent = 100 * (part.index + 1) // part.count // 25 * 25
+            if shown < percent < 100:
+                shown = percent
+                self.out(notice(f"sending {outgoing.name} to {conversation}: {percent}%"))
+
+        parts = outgoing.parts()
+        try:
+            await self.client.send_file(conversation, parts, progress)
+        except (ClientError, FileError, ProtocolError, OSError) as exc:
+            self.out(notice(f"stopped sending {outgoing.name}: {exc}"))
+        except asyncio.CancelledError:
+            self.out(notice(f"stopped sending {outgoing.name}: the chat ended"))
+            raise
+        else:
+            self.out(notice(f"sent {outgoing.name} to {conversation}"))
+        finally:
+            parts.close()
+
+    async def close(self) -> None:
+        """Stop sending files."""
+        for transfer in self.transfers:
+            transfer.cancel()
+        await asyncio.gather(*self.transfers, return_exceptions=True)
 
     async def _verify(self, rest: str) -> None:
         if not rest:
@@ -849,6 +936,8 @@ def build_parser() -> argparse.ArgumentParser:
     security.add_argument("--tls-ca", help="trust only this certificate (PEM)")
     security.add_argument("--no-tls", action="store_true", help="connect without TLS")
     security.add_argument("--tls", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old scripts
+    p.add_argument("--max-file-size", type=megabytes, default=MAX_FILE_SIZE // 2**20, metavar="MB",
+                   help=f"the largest file you send or accept (default: {MAX_FILE_SIZE // 2**20} MB)")
     p.set_defaults(func=cmd_chat)
     return parser
 

@@ -112,6 +112,10 @@ def human_size(size: int) -> str:
             return f"{size:.1f} {unit}"
 
 
+def file_saved(name: str, size: int, path: Path) -> str:
+    return f"sent {name} ({human_size(size)}) → saved to {path}"
+
+
 # --- sending ------------------------------------------------------------------------
 
 @dataclasses.dataclass(frozen=True)

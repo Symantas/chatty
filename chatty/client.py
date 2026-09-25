@@ -43,7 +43,7 @@ from typing import Awaitable, Callable, Iterable, Mapping
 from . import tls
 from .chats import ChatBody, Conversation, pad, unpad
 from .crypto import CryptoError, Handshake, HandshakeOffer, Identity, PublicIdentity, Session
-from .files import FileInbox, FilePart, human_size
+from .files import FileInbox, FilePart, file_saved
 from .protocol import (
     Auth,
     Challenge,
@@ -89,7 +89,7 @@ class ClientListener(ABC):
 
     def on_file(self, sender: str, name: str, size: int, path: Path, group: str | None) -> None:
         """A contact's file was received whole, checked and saved at ``path``."""
-        self.on_notice(f"{sender} sent {name} ({human_size(size)}) → saved to {path}")
+        self.on_notice(f"{sender} {file_saved(name, size, path)}")
 
 
 class _Link:

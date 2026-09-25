@@ -71,6 +71,8 @@ pick someone with `/to bob`.
 | `/to bob` or `/to friends`    | pick a contact or group, then just type  |
 | `/msg bob hi`                 | one direct message                       |
 | `/group friends hi`           | one group message                        |
+| `/send photo.jpg`             | send a file to whoever you talk to       |
+| `/send bob photo.jpg`         | send a file to a contact or group        |
 | `/verify bob`                 | show both safety numbers again           |
 | `/contacts`, `/help`, `/quit` |                                          |
 
@@ -79,6 +81,22 @@ line you are typing, never in the middle of it, with names, notices and
 warnings in colour. Up and down recall what you typed; Ctrl-D, Ctrl-C or
 `/quit` leave. (When Chatty's input or output is not a terminal, say in a
 script, it reads and prints plain lines instead.)
+
+**Files** of up to 25 MB are sent in the background while you keep
+chatting (you can also drop a file onto the terminal after `/send `). A
+file takes a while, to stay within what the relay allows: about 9 seconds
+per MB (times the number of members for a group). Files your friends send you are saved into `Downloads/chatty` in
+your home folder (or `~/.chatty/received` if you have no `Downloads`),
+readable only by you:
+
+```
+[20:16] bob sent photo.jpg (1.2 MB) → saved to /home/alice/Downloads/chatty/photo.jpg
+```
+
+Chatty never opens or runs what it saves, and never replaces a file (a
+second `photo.jpg` becomes `photo (1).jpg`). Open a file only if you
+expected it, as with e-mail. To send or accept larger files, start the
+chat with `chatty chat --max-file-size 100` (in MB; both of you need it).
 
 To chat with each other, friends must also add each other's invite codes,
 and the host must have added all of them.
@@ -229,14 +247,29 @@ and `remove-contact`.
    admits nobody and logs why; it keeps running, so fixing the list brings
    it back. Once started, the relay forgets the operator's private key: it
    only needs the public key to check the list.
-8. **Invite codes** are `chatty1.` plus, in base64, your username, public
+8. **Files** travel inside ordinary messages, in parts of 20 KiB, so they
+   are encrypted, padded, acknowledged and re-keyed like everything else.
+   The last part carries the SHA-256 of the whole file. Only files from
+   verified contacts are accepted, at most 3 at once from each, none larger
+   than 25 MB (or `--max-file-size`). The parts must add up to the size the
+   first one announced and arrive in order; they are written to a private
+   temporary file, not kept in memory, and the file only gets its name
+   once the checksum matches. The name your friend's Chatty sent is reduced
+   to a plain file name: no folders (`../`), no leading dot (hidden
+   files), no control or invisible characters (which could hide the real
+   extension), not too long. An unfinished file is deleted after a minute
+   without a new part, when its sender goes offline or is removed from
+   your contacts, and when you leave the chat. At most 6 parts a second
+   are sent (to all recipients together), so a big file never runs into the
+   relay's rate limit and your messages keep flowing.
+9. **Invite codes** are `chatty1.` plus, in base64, your username, public
    key and relay (name, port, certificate fingerprint), with a 4-byte
    checksum so a mistyped or truncated code is refused. They are public,
    like a public key, and grant nothing: what makes the key trustworthy is
    the safety number you compare. The relay part is not covered by the
    safety number, so Chatty shows it, saves it only if you have no relay
    yet, and asks before replacing the one you have (`--yes` never does).
-9. **Your contact list** (`store.json`) is signed with your identity key.
+10. **Your contact list** (`store.json`) is signed with your identity key.
    Anyone who edits it without your passphrase, for example to swap a
    friend's key for their own, is detected. The signature is only checked
    against your *decrypted* identity, so every command that reads or changes
@@ -275,7 +308,10 @@ All cryptography comes from the audited
   certificate your Chatty refuses to talk to it at all;
 - oversized or malformed data. Frames are capped at 64 KiB before any memory
   is allocated, every field is strictly validated, and control characters
-  (terminal escape injection) are refused;
+  (terminal escape injection) are refused; colours on your screen come only
+  from Chatty, never from what a friend writes;
+- files that try to escape their folder, hide, replace your files, fill
+  your memory, or arrive damaged or changed (see "Files" above);
 - flooding and resource exhaustion. There are per-connection rate limits, a
   per-IP and global connection cap, login and idle timeouts, and a slow client
   cannot stall the relay or fill its memory (at most 1 MiB is queued for
@@ -294,7 +330,13 @@ All cryptography comes from the audited
 - **Metadata.** The relay knows who talks to whom, when, and how many
   messages. Padding hides a message's exact length, but not its size bucket.
   TLS (on by default) hides this from the network, but not from the relay
-  itself.
+  itself. A file shows as a run of full-size messages, so the relay sees
+  that a large transfer happens and roughly how large it is (to within
+  20 KiB), though not the file's name, type or content.
+- **What a friend sends you.** Chatty checks that a file comes from your
+  friend and arrived exactly as sent, not that it is harmless: a friend
+  whose computer is infected can send you malware. Chatty never opens it;
+  think before you do.
 - **A compromised device.** Malware running as you can log your keystrokes
   (including your passphrase), read keys from memory, read the screen, or
   replace Chatty's own code. No application can defend against that. Keep
@@ -326,7 +368,8 @@ All cryptography comes from the audited
   where you would run Chatty anyway, or use `--members` on a separate
   machine or account.
 - **Message history.** There is none on purpose. Messages exist only in your
-  terminal while Chatty runs.
+  terminal while Chatty runs. Files you receive are saved, of course: they
+  stay in your Downloads folder until you delete them.
 - **Denial of service by the relay.** A malicious relay can always drop
   messages. A gap in the middle is proven, but when it holds back
   everything from some point on, you only get "not confirmed delivered"
@@ -370,6 +413,7 @@ without installing packages; try a real install into a throwaway home with
 | `chatty/keystore.py` | identity, pinned contacts, groups and relay on disk (signed)          |
 | `chatty/server.py`   | the relay: login, routing, rate and resource limits                   |
 | `chatty/chats.py`    | `Conversation` → `DirectChat` / `GroupChat`, and the encrypted body    |
+| `chatty/files.py`    | file sharing: file parts, safe file names, the inbox that saves files |
 | `chatty/client.py`   | login (with certificate pinning), sessions on demand, outbox, re-keying, delivery accounting |
 | `chatty/invite.py`   | invite codes: encoding, strict parsing                                |
 | `chatty/tls.py`      | the relay's self-signed certificate and its fingerprint               |

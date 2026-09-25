@@ -5,6 +5,7 @@ import fcntl
 import os
 import pty
 import queue
+import stat
 import re
 import struct
 import subprocess
@@ -310,3 +311,24 @@ def test_a_chat_in_a_terminal_ends_cleanly_when_the_relay_goes_away(tmp_path, fr
     code, drawn = bob.finish()
     assert code == 0 and "disconnected from the server" in drawn and "Traceback" not in drawn
     assert drawn.rindex("\x1b[?2004l") > drawn.rindex("\x1b[?2004h")  # the terminal was given back
+
+
+def test_friends_send_a_file_in_the_chat(tmp_path, friends, processes):
+    _, chat = friends
+    data = os.urandom(50_000)
+    (tmp_path / "holiday photo.jpg").write_bytes(data)
+    alice = processes(tmp_path / "alice", *chat, stdin=f"{PW}\n")
+    alice.expect(r"talking to bob")
+    bob = processes(tmp_path / "bob", *chat, stdin=f"{PW}\n")
+    bob.expect(r"talking to alice")
+
+    bob.write(f"/send {tmp_path / 'holiday photo.jpg'}\n")
+    bob.expect(r"^\* sent holiday photo\.jpg to alice$")
+    saved = Path(alice.expect(r"\] bob sent holiday photo\.jpg \(48\.8 KB\) → saved to (.+)$")[1])
+    assert saved == tmp_path / "alice" / "received" / "holiday photo.jpg"  # no ~/Downloads here
+    assert saved.read_bytes() == data and stat.S_IMODE(saved.stat().st_mode) == 0o600
+
+    for process in (alice, bob):
+        process.write("/quit\n")
+        code, out = process.finish()
+        assert code == 0, out
