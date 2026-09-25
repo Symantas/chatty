@@ -680,7 +680,8 @@ def logs_in(port, name, identity):
         client = cli.ChattyClient(name, identity, {}, Silent())
         try:
             await client.connect("127.0.0.1", port, timeout=3)
-        except LoginError:
+        except LoginError as exc:
+            assert "not a member" in str(exc)  # refused, not a relay that broke
             return False
         await client.close()
         return True
