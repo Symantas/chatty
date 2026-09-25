@@ -29,11 +29,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import hmac
 import time
 from abc import ABC, abstractmethod
 from collections import deque
 from typing import Awaitable, Callable, Mapping
 
+from . import tls
 from .chats import ChatBody, Conversation, pad, unpad
 from .crypto import CryptoError, Handshake, HandshakeOffer, Identity, PublicIdentity, Session
 from .protocol import (
@@ -200,13 +202,25 @@ class ChattyClient:
 
     # --- connection -------------------------------------------------------------
 
-    async def connect(self, host: str, port: int, *, ssl=None, timeout: float = 10.0) -> None:
+    async def connect(self, host: str, port: int, *, ssl=None, pin: bytes | None = None,
+                      timeout: float = 10.0) -> None:
+        """Log in. With ``pin`` (a certificate fingerprint) the relay must speak
+        TLS with exactly that certificate, checked before anything is sent."""
+        if pin is not None and ssl is None:
+            ssl = tls.pinned_context()
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=ssl), timeout)
         except (OSError, asyncio.TimeoutError) as exc:
             raise LoginError(f"cannot reach {host}:{port}: {exc}") from exc
         conn = Connection(reader, writer, read_timeout=timeout)
         try:
+            if pin is not None:
+                presented = tls.peer_fingerprint(writer.get_extra_info("ssl_object"))
+                if not hmac.compare_digest(presented, pin):
+                    raise LoginError(
+                        f"the relay at {host}:{port} did not show the certificate you pinned "
+                        f"(it may be an impostor, or its certificate was replaced); refusing to connect"
+                    )
             await conn.send(Hello(username=self.username, identity=self._identity.public.raw))
             challenge = self._expect(await conn.receive(), Challenge)
             # Sign only for the relay we dialed: otherwise that relay could pass
