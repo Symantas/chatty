@@ -15,12 +15,26 @@ detected.
 
 ## Install
 
-Chatty needs Python 3.10+.
+Chatty needs Python 3.10+. Install its dependencies from the hash-pinned
+lock file, so pip refuses any package whose contents differ from the pinned
+release (a tampered mirror, a hijacked download):
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install .
+.venv/bin/pip install --require-hashes -r requirements.lock
+.venv/bin/pip install --no-deps --no-build-isolation .
 .venv/bin/chatty --help
+```
+
+`requirements.lock` pins `cryptography`, everything it depends on, and the
+`setuptools` that builds Chatty; `--no-build-isolation` makes pip use that
+one instead of downloading an unpinned copy. To update the pins, review the
+new versions, then regenerate the file with
+[pip-tools](https://pip-tools.readthedocs.io):
+
+```sh
+pip-compile --generate-hashes --allow-unsafe --build-deps-for wheel \
+    --strip-extras --no-emit-index-url -o requirements.lock pyproject.toml
 ```
 
 ## Quick start
@@ -171,7 +185,9 @@ All cryptography comes from the audited
   (including your passphrase), read keys from memory, read the screen, or
   replace Chatty's own code. No application can defend against that. Keep
   your OS updated, use full-disk encryption, and only install Chatty from a
-  source you trust. Nothing can stop a friend from taking a screenshot.
+  source you trust. The hash-pinned `requirements.lock` stops a package from
+  being swapped on the way to you, but not a malicious release that was
+  pinned on purpose. Nothing can stop a friend from taking a screenshot.
 - **Skipped verification.** If you add a contact without comparing the safety
   number, you are trusting whoever handed you the key.
 - **An open relay.** Without `--members`, anyone can claim a free username on
