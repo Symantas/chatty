@@ -52,7 +52,19 @@ def ask_passphrase(*, confirm: bool = False) -> bytes:
 
 def unlock(store: KeyStore):
     """Ask for the passphrase; needed before anything in the store is trusted."""
-    return store.unlock(ask_passphrase())
+    identity = store.unlock(ask_passphrase())
+    warn_if_unanchored(store)
+    return identity
+
+
+def warn_if_unanchored(store: KeyStore) -> None:
+    if not store.rollback_protected:
+        print(
+            "warning: rollback protection is off (no OS keyring found). An old copy of "
+            f"store.json put back into {store.home} would not be noticed. Install the "
+            "'keyring' package with a working keyring to turn it on.",
+            file=sys.stderr,
+        )
 
 
 def print_identity(username: str, key: PublicIdentity) -> None:
@@ -150,6 +162,19 @@ def cmd_contacts(args, store: KeyStore) -> None:
         print("No contacts yet. Add one with: chatty add-contact <name> <public key>")
     for name, key in contacts.items():
         print(f"{name:<16} {key.fingerprint}")
+
+
+def cmd_reanchor(args, store: KeyStore) -> None:
+    print(f"This makes Chatty trust the store.json now in {store.home} as your newest")
+    print("contact list, for example after you restored it from a backup yourself.")
+    print("If you did not restore it, someone may have put back an old copy: say no.")
+    answer = input("Trust the contacts and groups in this file? [y/N] ")
+    if answer.strip().lower() not in ("y", "yes"):
+        raise CliError("nothing changed")
+    store.reanchor(ask_passphrase())
+    warn_if_unanchored(store)
+    contacts = ", ".join(store.contacts()) or "none"
+    print(f"store.json is trusted again. Contacts: {contacts}. Check them with: chatty contacts")
 
 
 def cmd_group_create(args, store: KeyStore) -> None:
@@ -445,6 +470,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_remove_contact)
 
     sub.add_parser("contacts", help="list contacts").set_defaults(func=cmd_contacts)
+    sub.add_parser("reanchor", help="trust store.json after restoring it from a backup on purpose"
+                   ).set_defaults(func=cmd_reanchor)
     sub.add_parser("groups", help="list groups").set_defaults(func=cmd_groups)
 
     group = sub.add_parser("group", help="manage groups").add_subparsers(metavar="<action>")

@@ -16,21 +16,41 @@ detected and the store refuses to load. The signature is only ever checked
 against your *decrypted* identity, so nothing in the store is readable or
 changeable before ``unlock`` (a file re-signed with someone else's key would
 otherwise pass a check against the key written inside it).
+
+A signature proves the store is yours, not that it is current: an old copy
+you once signed is still valid. So every save increments a ``version``
+inside the signed data, and a ``RollbackAnchor`` outside ``~/.chatty`` (the
+OS keyring) remembers the newest version and hash seen. An older file, or a
+different file with the same version, is refused until ``chatty reanchor``.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
+import re
+from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, ClassVar
 
 from .crypto import CryptoError, Identity, PublicIdentity
 from .protocol import USERNAME, ProtocolError
 
+try:  # optional: without it there is no rollback anchor, and the CLI says so
+    import keyring
+    from keyring.errors import KeyringError
+except ImportError:
+    keyring = None
+
+    class KeyringError(Exception):
+        """Stand-in: nothing raises it without the keyring package."""
+
+
 _STORE_DOMAIN = b"chatty/store/v1"
-_STORE_FIELDS = {"username", "public_key", "contacts", "groups", "signature"}
+_STORE_FIELDS = {"username", "public_key", "contacts", "groups", "version", "signature"}
+_LEGACY_FIELDS = _STORE_FIELDS - {"version"}  # written before versions existed: version 0
 
 
 class KeyStoreError(Exception):
@@ -52,6 +72,7 @@ class _State:
     public_key: PublicIdentity
     contacts: dict[str, PublicIdentity]
     groups: dict[str, list[str]]
+    version: int = 0  # incremented by every save
 
     def payload(self) -> dict[str, Any]:
         """The signed part of the file, in canonical order."""
@@ -60,12 +81,15 @@ class _State:
             "public_key": self.public_key.hex(),
             "contacts": {name: key.hex() for name, key in sorted(self.contacts.items())},
             "groups": dict(sorted(self.groups.items())),
+            "version": self.version,
         }
 
     @classmethod
     def parse(cls, data: dict[str, Any]) -> _State:
         _check_name(data["username"], "username")
-        if not isinstance(data["contacts"], dict) or not isinstance(data["groups"], dict):
+        version = data.get("version", 0)
+        if not isinstance(data["contacts"], dict) or not isinstance(data["groups"], dict) \
+                or type(version) is not int or version < 0:
             raise KeyStoreError("store.json is corrupt")
         contacts = {}
         for name, key in data["contacts"].items():
@@ -77,7 +101,7 @@ class _State:
                 raise KeyStoreError(f"group {name!r} is corrupt")
             for member in members:
                 _check_name(member, "member name")
-        return cls(data["username"], _parse_key(data["public_key"]), contacts, data["groups"])
+        return cls(data["username"], _parse_key(data["public_key"]), contacts, data["groups"], version)
 
 
 def _parse_key(text: Any) -> PublicIdentity:
@@ -91,13 +115,95 @@ def _signed_bytes(payload: dict[str, Any]) -> bytes:
     return _STORE_DOMAIN + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
 
 
+# --- rollback anchors -----------------------------------------------------------
+
+class RollbackAnchor(ABC):
+    """Remembers the newest ``(version, sha256 of store.json)`` seen, somewhere
+    that someone who can only write files in the Chatty home cannot roll back."""
+
+    available: ClassVar[bool] = True  # False: no protection, and the user is told
+
+    @abstractmethod
+    def load(self) -> tuple[int, str] | None:
+        """The anchored ``(version, hex digest)``, or None if nothing is anchored yet."""
+
+    @abstractmethod
+    def store(self, version: int, digest: str) -> None:
+        """Replace the anchored value."""
+
+
+class NullAnchor(RollbackAnchor):
+    """No anchor available: every validly signed store.json is accepted."""
+
+    available = False
+
+    def load(self) -> None:
+        return None
+
+    def store(self, version: int, digest: str) -> None:
+        pass
+
+
+class KeyringAnchor(RollbackAnchor):
+    """The anchor kept in the OS keyring (Keychain, Secret Service, ...), one per home.
+
+    Protects against restored backups, sync conflicts or a disk image written
+    back. Malware running as you can usually read and write the keyring too.
+    """
+
+    _SERVICE = "chatty-store-anchor"
+    _VALUE = re.compile(r"(0|[1-9][0-9]*):([0-9a-f]{64})")
+
+    def __init__(self, home: Path, backend: Any):
+        self._name = str(Path(home).resolve())
+        self._backend = backend
+
+    def load(self) -> tuple[int, str] | None:
+        try:
+            value = self._backend.get_password(self._SERVICE, self._name)
+        except KeyringError as exc:
+            raise KeyStoreError(f"cannot read the rollback anchor from your OS keyring: {exc}") from exc
+        if value is None:
+            return None
+        match = self._VALUE.fullmatch(value)
+        if not match:
+            raise KeyStoreError("the rollback anchor in your OS keyring is corrupt; run 'chatty reanchor'")
+        return int(match[1]), match[2]
+
+    def store(self, version: int, digest: str) -> None:
+        try:
+            self._backend.set_password(self._SERVICE, self._name, f"{version}:{digest}")
+        except KeyringError as exc:
+            raise KeyStoreError(f"cannot save the rollback anchor in your OS keyring: {exc}") from exc
+
+
+def default_anchor(home: Path) -> RollbackAnchor:
+    """The OS keyring if the optional ``keyring`` package has a real backend, else none."""
+    if keyring is None:
+        return NullAnchor()
+    backend = keyring.get_keyring()
+    # fail.Keyring (0) and null.Keyring (-1) mean "no keyring"; keyrings.alt's
+    # file-based backends (< 1) live in files that can be rolled back as well.
+    if backend.priority < 1:
+        return NullAnchor()
+    return KeyringAnchor(home, backend)
+
+
+# --- the store --------------------------------------------------------------------
+
 class KeyStore:
     _IDENTITY = "identity.key"
     _STORE = "store.json"
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, anchor: RollbackAnchor | None = None):
         self.home = Path(home)
+        self._anchor = anchor if anchor is not None else default_anchor(self.home)
         self._identity: Identity | None = None  # set by create() / unlock()
+
+    @property
+    def rollback_protected(self) -> bool:
+        """False when nothing outside ``home`` remembers the newest store.json."""
+        return self._anchor.available
 
     # --- identity -------------------------------------------------------------
 
@@ -122,13 +228,27 @@ class KeyStore:
 
     def unlock(self, passphrase: bytes) -> Identity:
         """Decrypt your identity. Required before reading or changing the store."""
+        return self._open(passphrase, self._load)  # checks signature and anchor
+
+    def reanchor(self, passphrase: bytes) -> Identity:
+        """Trust the store.json on disk as the newest, e.g. a backup restored on purpose.
+
+        It must still be signed by your identity; only the rollback check is reset.
+        """
+        def anchor() -> None:
+            state, digest = self._verified()
+            self._anchor.store(state.version, digest)
+
+        return self._open(passphrase, anchor)
+
+    def _open(self, passphrase: bytes, check: Callable[[], object]) -> Identity:
         try:
             identity = Identity.import_encrypted(self._read(self._IDENTITY), passphrase)
         except CryptoError as exc:
             raise KeyStoreError(str(exc)) from exc
         self._identity = identity
         try:
-            self._load()  # verifies the store's signature against this identity
+            check()
         except KeyStoreError:
             self._identity = None  # a failed unlock must leave nothing trusted
             raise
@@ -215,13 +335,35 @@ class KeyStore:
     # --- signed store ---------------------------------------------------------
 
     def _load(self) -> _State:
+        state, digest = self._verified()
+        anchored = self._anchor.load()
+        if anchored is not None:
+            version, known = anchored
+            if state.version < version:
+                raise KeyStoreError(
+                    f"store.json has been rolled back to an older copy (version {state.version}, "
+                    f"but version {version} was seen before). It may bring back contacts you removed. "
+                    f"If you restored it from a backup on purpose, run 'chatty reanchor'."
+                )
+            if state.version == version and digest != known:
+                raise KeyStoreError(
+                    f"store.json was replaced by a different copy of version {version}. "
+                    f"If you restored it from a backup on purpose, run 'chatty reanchor'."
+                )
+        if anchored is None or state.version > anchored[0]:
+            self._anchor.store(state.version, digest)  # e.g. saved just before a crash
+        return state
+
+    def _verified(self) -> tuple[_State, str]:
+        """The store, checked against your identity's signature, and the file's sha256."""
         if self._identity is None:
             raise KeyStoreError("unlock your identity with your passphrase first")
+        raw = self._read(self._STORE)
         try:
-            data = json.loads(self._read(self._STORE))
+            data = json.loads(raw)
         except ValueError as exc:
             raise KeyStoreError("store.json is corrupt") from exc
-        if not isinstance(data, dict) or data.keys() != _STORE_FIELDS:
+        if not isinstance(data, dict) or data.keys() not in (_STORE_FIELDS, _LEGACY_FIELDS):
             raise KeyStoreError("store.json is corrupt or was modified outside Chatty")
         signature = data.pop("signature")
         # Only your own identity's signature counts. The public key written in the
@@ -236,14 +378,18 @@ class KeyStore:
                 "store.json was modified outside Chatty (bad signature). Do not trust its "
                 "contacts; restore it from a backup or re-add your contacts."
             ) from exc
-        return _State.parse(data)
+        return _State.parse(data), hashlib.sha256(raw).hexdigest()
 
     def _save(self, state: _State) -> None:
         if self._identity is None:
             raise KeyStoreError("unlock your identity with your passphrase first")
+        state.version += 1
         payload = state.payload()
         signature = self._identity.sign(_signed_bytes(payload))
-        self._write(self._STORE, json.dumps({**payload, "signature": signature.hex()}, indent=2).encode())
+        blob = json.dumps({**payload, "signature": signature.hex()}, indent=2).encode()
+        self._write(self._STORE, blob)
+        # After the file: a crash in between leaves a newer file, which is accepted.
+        self._anchor.store(state.version, hashlib.sha256(blob).hexdigest())
 
     # --- file helpers ---------------------------------------------------------
 

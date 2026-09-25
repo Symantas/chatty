@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from chatty import cli
+from chatty import cli, keystore
 from chatty.chats import DirectChat, GroupChat
 from chatty.client import ClientError
 from chatty.crypto import Identity, PublicIdentity
@@ -93,6 +93,7 @@ def test_whoami_refuses_a_store_re_signed_by_an_attacker(alice_home, tmp_path, c
     ["contacts"],
     ["add-contact", "--yes", "bob", Identity.generate().public.hex()],
     ["chat", "127.0.0.1", "--port", "1"],  # unlocks, then fails to connect
+    ["reanchor"],
 ])
 def test_process_is_hardened_before_the_passphrase_is_read(alice_home, hardening, monkeypatch, argv):
     def getpass(prompt=""):
@@ -100,6 +101,7 @@ def test_process_is_hardened_before_the_passphrase_is_read(alice_home, hardening
         return PW
 
     monkeypatch.setattr(cli.getpass, "getpass", getpass)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "yes")
     hardening.clear()
     chatty(alice_home, *argv)
     assert hardening[:2] == ["harden", "passphrase"]
@@ -168,6 +170,60 @@ def test_groups(alice_home, capsys):
 
 def test_no_command_shows_help(home, capsys):
     assert chatty(home) == 2
+
+
+# --- rollback protection ------------------------------------------------------
+
+def test_rolled_back_store_is_refused_until_reanchored(alice_home, monkeypatch, capsys):
+    chatty(alice_home, "add-contact", "--yes", "bob", Identity.generate().public.hex())
+    with_bob = (alice_home / "store.json").read_bytes()
+    chatty(alice_home, "remove-contact", "bob")  # e.g. bob's key was compromised
+    (alice_home / "store.json").write_bytes(with_bob)  # an attacker puts the old file back
+    capsys.readouterr()
+
+    assert chatty(alice_home, "contacts") == 1
+    assert "rolled back" in capsys.readouterr().err
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    assert chatty(alice_home, "reanchor") == 1  # not confirmed: nothing changes
+    assert chatty(alice_home, "contacts") == 1
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "yes")
+    capsys.readouterr()
+    assert chatty(alice_home, "reanchor") == 0
+    assert "bob" in capsys.readouterr().out  # shows what is now trusted
+    assert chatty(alice_home, "contacts") == 0
+    assert "bob" in capsys.readouterr().out
+
+
+def test_reanchor_needs_the_passphrase(alice_home, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda prompt="": "yes")
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "wrong passphrase")
+    assert chatty(alice_home, "reanchor") == 1
+    assert "passphrase" in capsys.readouterr().err
+
+
+def test_warns_once_when_rollback_protection_is_off(alice_home, monkeypatch, capsys):
+    monkeypatch.setattr(keystore, "default_anchor", lambda home: keystore.NullAnchor())
+    capsys.readouterr()
+    assert chatty(alice_home, "contacts") == 0
+    assert capsys.readouterr().err.count("rollback protection is off") == 1
+
+
+def test_no_rollback_warning_when_protected(alice_home, capsys):
+    capsys.readouterr()
+    assert chatty(alice_home, "contacts") == 0
+    assert "rollback" not in capsys.readouterr().err
+
+
+def test_live_contacts_fail_closed_on_a_rolled_back_store(alice_home):
+    store = opened(alice_home)
+    store.add_contact("bob", Identity.generate().public)
+    with_bob = (alice_home / "store.json").read_bytes()
+    live = cli.LiveContacts(store)
+    store.remove_contact("bob")
+    (alice_home / "store.json").write_bytes(with_bob)
+    assert "bob" not in live and dict(live) == {}
 
 
 # --- server helpers ---------------------------------------------------------

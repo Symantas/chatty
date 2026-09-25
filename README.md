@@ -37,6 +37,17 @@ pip-compile --generate-hashes --allow-unsafe --build-deps-for wheel \
     --strip-extras --no-emit-index-url -o requirements.lock pyproject.toml
 ```
 
+**Rollback protection (recommended).** With the optional
+[`keyring`](https://pypi.org/project/keyring/) package and a working OS
+keyring (macOS Keychain, Windows Credential Locker, GNOME Keyring or
+KWallet), Chatty notices when an old copy of your contact list is put back
+(see [How it works](#how-it-works)). On Linux with Python 3.11, use
+`requirements-keyring.lock` instead of `requirements.lock` above; it pins
+`keyring` and its dependencies by hash too. Elsewhere, regenerate it with the
+command above plus `--extra keyring -o requirements-keyring.lock`. Without a
+keyring, every command that asks for your passphrase warns that rollback
+protection is off.
+
 ## Quick start
 
 **1. Each person creates an identity** (a key pair, locked with a passphrase):
@@ -149,6 +160,12 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    A running chat re-reads the list for every message and command: after
    `chatty remove-contact` in another terminal, nothing more is sent to or
    accepted from that key, and a list tampered with mid-chat counts as empty.
+   Every save also increments a **version** inside the signed file, and the
+   newest version and file hash are remembered in your **OS keyring**
+   (optional, see Install). A signed but older copy of `store.json`, or a
+   different copy with the same version, is refused: it could bring back a
+   contact you removed. If you restored a backup on purpose, run
+   `chatty reanchor` (it asks you to confirm, and for your passphrase).
 
 All cryptography comes from the audited
 [`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.
@@ -173,7 +190,8 @@ All cryptography comes from the audited
   warning, even if it also forces a re-key);
 - someone who can write your files but does not know your passphrase and
   tries to swap a friend's key or replace your whole contact list (the store
-  refuses to unlock, and `whoami` never shows a key that is not yours);
+  refuses to unlock, and `whoami` never shows a key that is not yours), or,
+  with an OS keyring, puts back an older copy of it;
 - a stolen laptop, as long as your passphrase is strong.
 
 **Chatty does not protect against:**
@@ -198,9 +216,13 @@ All cryptography comes from the audited
 - **Denial of service by the relay.** A malicious relay can always drop
   messages. Dropping the *last* messages before a pause is only noticed once
   a later message arrives.
-- **Rolling back your contact list.** Someone who saved an old copy of your
-  signed `store.json` could put it back, for example to restore a contact you
-  removed. Keep `~/.chatty` out of shared or synced folders.
+- **Rolling back your contact list, without a keyring or against malware.**
+  Without an OS keyring (you are warned), someone who saved an old copy of
+  your signed `store.json` could put it back, for example to restore a
+  contact you removed. The keyring stops restored backups, sync conflicts
+  and old disk images, but malware running as you can usually rewrite the
+  keyring as well, and moving `~/.chatty` to another path starts over. Keep
+  `~/.chatty` out of shared or synced folders.
 - **Secrets in memory.** Python cannot reliably wipe keys from memory.
   Before asking for your passphrase, Chatty turns off core dumps and, on
   Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not

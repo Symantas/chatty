@@ -3,8 +3,9 @@ import stat
 
 import pytest
 
+from chatty import keystore
 from chatty.crypto import Identity, PublicIdentity
-from chatty.keystore import KeyStore, KeyStoreError
+from chatty.keystore import KeyStore, KeyStoreError, default_anchor  # the real one, not conftest's
 
 PW = b"correct horse battery"
 
@@ -263,3 +264,186 @@ class TestPublicKeyText:
 
         with pytest.raises(CryptoError):
             PublicIdentity.from_hex(text)
+
+
+def version_of(home):
+    return json.loads((home / "store.json").read_text())["version"]
+
+
+class TestRollbackProtection:
+    """An attacker who can write your files puts back an older, validly signed
+    store.json, e.g. to bring back a contact you removed. The anchor
+    (normally the OS keyring) remembers the newest version and its hash."""
+
+    @pytest.fixture
+    def history(self, store):
+        """Snapshots of store.json: [with bob, bob removed]."""
+        store.add_contact("bob", Identity.generate().public)
+        with_bob = (store.home / "store.json").read_bytes()
+        store.remove_contact("bob")
+        return [with_bob, (store.home / "store.json").read_bytes()]
+
+    def test_every_save_increments_the_version(self, store):
+        first = version_of(store.home)
+        store.add_contact("bob", Identity.generate().public)
+        store.create_group("friends", ["bob"])
+        assert version_of(store.home) == first + 2
+
+    def test_restoring_an_older_signed_store_is_refused(self, store, history):
+        (store.home / "store.json").write_bytes(history[0])
+        with pytest.raises(KeyStoreError, match="rolled back"):
+            KeyStore(store.home).unlock(PW)
+        with pytest.raises(KeyStoreError, match="rolled back"):  # also in a running chat
+            store.contacts()
+
+    def test_same_version_with_different_content_is_refused(self, store, tmp_path):
+        # A second copy of the home (a sync conflict, a backup) diverges from
+        # the same version: both files are validly signed by you.
+        fork = tmp_path / "fork"
+        fork.mkdir(mode=0o700)
+        for name in ("identity.key", "store.json"):
+            (fork / name).write_bytes((store.home / name).read_bytes())
+        forked = KeyStore(fork)
+        forked.unlock(PW)
+        forked.add_contact("mallory", Identity.generate().public)
+        store.add_contact("bob", Identity.generate().public)
+        assert version_of(fork) == version_of(store.home)
+
+        (store.home / "store.json").write_bytes((fork / "store.json").read_bytes())
+        with pytest.raises(KeyStoreError, match="different copy"):
+            KeyStore(store.home).unlock(PW)
+
+    def test_normal_saves_keep_working_across_reopen(self, store):
+        for name in ("bob", "carol", "dave"):
+            opened(store.home).add_contact(name, Identity.generate().public)
+        reopened = opened(store.home)
+        reopened.create_group("friends", ["bob", "carol"])
+        reopened.remove_contact("dave")
+        assert set(opened(store.home).contacts()) == {"bob", "carol"}
+
+    def test_a_newer_store_than_anchored_is_accepted_and_anchored(self, store, anchors):
+        # E.g. Chatty was interrupted after writing store.json, before the anchor.
+        unanchored = KeyStore(store.home, anchor=keystore.NullAnchor())
+        unanchored.unlock(PW)
+        unanchored.add_contact("bob", Identity.generate().public)
+        older = (store.home / "store.json").read_bytes()
+        unanchored.add_contact("carol", Identity.generate().public)
+
+        assert set(opened(store.home).contacts()) == {"bob", "carol"}
+        assert anchors[store.home.resolve()].load()[0] == version_of(store.home)
+        (store.home / "store.json").write_bytes(older)
+        with pytest.raises(KeyStoreError, match="rolled back"):
+            KeyStore(store.home).unlock(PW)
+
+    def test_reanchor_accepts_a_deliberately_restored_backup(self, store, history):
+        (store.home / "store.json").write_bytes(history[0])
+        with pytest.raises(KeyStoreError, match="rolled back"):
+            KeyStore(store.home).unlock(PW)
+        KeyStore(store.home).reanchor(PW)
+        restored = opened(store.home)
+        assert set(restored.contacts()) == {"bob"}
+        restored.add_contact("carol", Identity.generate().public)  # and saving works again
+        assert set(opened(store.home).contacts()) == {"bob", "carol"}
+
+    def test_reanchor_needs_the_passphrase(self, store, history):
+        (store.home / "store.json").write_bytes(history[0])
+        with pytest.raises(KeyStoreError):
+            KeyStore(store.home).reanchor(b"wrong passphrase")
+        with pytest.raises(KeyStoreError, match="rolled back"):
+            KeyStore(store.home).unlock(PW)
+
+    def test_reanchor_still_refuses_a_tampered_store(self, store, history):
+        data = json.loads(history[0])
+        data["contacts"]["bob"] = Identity.generate().public.hex()
+        (store.home / "store.json").write_text(json.dumps(data))
+        reanchoring = KeyStore(store.home)
+        with pytest.raises(KeyStoreError, match="modified"):
+            reanchoring.reanchor(PW)
+        with pytest.raises(KeyStoreError, match="unlock"):  # nothing is trusted afterwards
+            reanchoring.contacts()
+
+    def test_store_from_before_versions_is_accepted_as_version_0(self, store, anchors):
+        # store.json written by an older Chatty: no "version" field, nothing anchored.
+        identity = store.unlock(PW)
+        data = json.loads((store.home / "store.json").read_text())
+        del data["version"], data["signature"]
+        signature = identity.sign(keystore._signed_bytes(data))
+        (store.home / "store.json").write_text(json.dumps({**data, "signature": signature.hex()}))
+        anchors.clear()
+        upgraded = opened(store.home)
+        upgraded.add_contact("bob", Identity.generate().public)
+        assert version_of(store.home) == 1
+        assert opened(store.home).contact("bob") is not None
+
+    def test_without_an_anchor_there_is_no_protection_and_it_says_so(self, store, history):
+        unprotected = KeyStore(store.home, anchor=keystore.NullAnchor())
+        assert not unprotected.rollback_protected
+        assert opened(store.home).rollback_protected
+        (store.home / "store.json").write_bytes(history[0])
+        unprotected.unlock(PW)  # accepted: nothing remembers the newer version
+        assert set(unprotected.contacts()) == {"bob"}
+
+
+class FakeKeyring:
+    """Mimics a keyring backend: ``get_password`` / ``set_password``."""
+
+    def __init__(self, priority=5):
+        self.priority = priority
+        self.passwords = {}
+        self.error = None
+
+    def get_password(self, service, name):
+        if self.error:
+            raise self.error
+        return self.passwords.get((service, name))
+
+    def set_password(self, service, name, value):
+        if self.error:
+            raise self.error
+        self.passwords[(service, name)] = value
+
+
+class TestKeyringAnchor:
+    def test_roundtrip_is_per_home_directory(self, tmp_path):
+        backend = FakeKeyring()
+        a, b = keystore.KeyringAnchor(tmp_path / "a", backend), keystore.KeyringAnchor(tmp_path / "b", backend)
+        assert a.load() is None
+        a.store(7, "ab" * 32)
+        assert a.load() == (7, "ab" * 32) and b.load() is None
+        assert keystore.KeyringAnchor(tmp_path / "x" / ".." / "a", backend).load() == (7, "ab" * 32)
+
+    @pytest.mark.parametrize("value", ["", "7", "x:" + "ab" * 32, "-1:" + "ab" * 32, "7:" + "zz" * 32, "7:abc"])
+    def test_corrupt_entry_fails_closed(self, tmp_path, value):
+        backend = FakeKeyring()
+        anchor = keystore.KeyringAnchor(tmp_path, backend)
+        anchor.store(1, "ab" * 32)
+        backend.passwords = {key: value for key in backend.passwords}
+        with pytest.raises(KeyStoreError, match="reanchor"):
+            anchor.load()
+
+    def test_keyring_errors_become_keystore_errors(self, tmp_path):
+        backend = FakeKeyring()
+        backend.error = keystore.KeyringError("locked")
+        anchor = keystore.KeyringAnchor(tmp_path, backend)
+        with pytest.raises(KeyStoreError, match="keyring"):
+            anchor.load()
+        with pytest.raises(KeyStoreError, match="keyring"):
+            anchor.store(1, "ab" * 32)
+
+    def test_used_with_a_real_backend(self, tmp_path, monkeypatch):
+        backend = FakeKeyring(priority=5)
+        monkeypatch.setattr(keystore, "keyring", type("keyring", (), {"get_keyring": staticmethod(lambda: backend)}))
+        anchor = default_anchor(tmp_path)
+        assert isinstance(anchor, keystore.KeyringAnchor) and anchor.available
+
+    # fail.Keyring has priority 0, null.Keyring -1, keyrings.alt's file-based ones < 1.
+    @pytest.mark.parametrize("priority", [-1, 0, 0.5])
+    def test_not_used_without_a_real_backend(self, tmp_path, monkeypatch, priority):
+        backend = FakeKeyring(priority=priority)
+        monkeypatch.setattr(keystore, "keyring", type("keyring", (), {"get_keyring": staticmethod(lambda: backend)}))
+        anchor = default_anchor(tmp_path)
+        assert isinstance(anchor, keystore.NullAnchor) and not anchor.available
+
+    def test_not_used_without_the_keyring_package(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(keystore, "keyring", None)
+        assert isinstance(default_anchor(tmp_path), keystore.NullAnchor)
