@@ -266,6 +266,67 @@ def test_parts_that_do_not_belong_together_are_refused_and_cleaned_up(received, 
     assert shown.files == [] and everything_in(received) == []
 
 
+def crafted(*shapes):
+    """Parts a malicious sender makes, each of its own (size, index[, name]),
+    all of one transfer and with a digest over everything sent, so they
+    would check out at the end."""
+    parts, digest = [], hashlib.sha256()
+    for size, index, *name in shapes:
+        count = -(-size // CHUNK_SIZE)
+        data = os.urandom(min(CHUNK_SIZE, size - index * CHUNK_SIZE))
+        digest.update(data)
+        parts.append(FilePart(transfer=TRANSFER, name=name[0] if name else "photo.jpg", size=size, index=index,
+                              count=count, data=data, digest=digest.digest() if index == count - 1 else None))
+    return parts
+
+
+def receive_watching_the_disk(inbox, shown, folder, parts):
+    """Receive ``parts`` one by one. Returns the most bytes ever on disk and
+    how many parts had arrived when the file was refused (None: never)."""
+    most, refused_after = 0, None
+
+    async def scenario():
+        nonlocal most, refused_after
+        for n, part in enumerate(parts, 1):
+            inbox.receive("bob", part, None)
+            most = max(most, sum(p.stat().st_size for p in folder.iterdir()) if folder.exists() else 0)
+            if shown.notices and refused_after is None:
+                refused_after = n
+                assert everything_in(folder) == []  # cleaned up at once, not when the file ends
+
+    asyncio.run(scenario())
+    return most, refused_after
+
+
+@pytest.mark.parametrize("shapes, refused_at, reason", [
+    # Announces 2 parts, then claims 10: unchecked, 10 parts would be written and saved.
+    ([(2 * CHUNK_SIZE, 0)] + [(10 * CHUNK_SIZE, i) for i in range(1, 10)], 2, "do not belong together"),
+    # The second part again and again: unchecked, as much as the sender likes would be written.
+    ([(3 * CHUNK_SIZE, 0)] + [(3 * CHUNK_SIZE, 1)] * 8 + [(3 * CHUNK_SIZE, 2)], 3, "missing"),
+])
+def test_a_sender_cannot_make_you_write_more_than_the_file_they_announced(received, shapes, refused_at, reason):
+    parts = crafted(*shapes)
+    inbox, shown = inbox_for(received, max_size=parts[0].size)
+    most, refused_after = receive_watching_the_disk(inbox, shown, received, parts)
+    assert refused_after == refused_at and refused(shown, "photo.jpg", "bob", reason) and len(shown.notices) == 1
+    assert most <= parts[0].size  # never more than announced (and accepted)
+    assert shown.files == [] and everything_in(received) == []
+
+
+@pytest.mark.parametrize("shapes, reason", [
+    ([(4 * CHUNK_SIZE, 0), (4 * CHUNK_SIZE, 1, "other.jpg")], "do not belong together"),
+    ([(4 * CHUNK_SIZE, 0), (2 * CHUNK_SIZE, 1)], "do not belong together"),  # smaller than announced, done early
+    ([(4 * CHUNK_SIZE, 0), (4 * CHUNK_SIZE, 2)], "missing"),  # a part skipped
+    ([(4 * CHUNK_SIZE, 0), (4 * CHUNK_SIZE, 3)], "missing"),  # the last part, early
+])
+def test_a_part_that_does_not_fit_is_refused_as_it_arrives(received, shapes, reason):
+    parts = crafted(*shapes, (4 * CHUNK_SIZE, 2), (4 * CHUNK_SIZE, 3))  # the rest, as sent, is ignored
+    inbox, shown = inbox_for(received)
+    _, refused_after = receive_watching_the_disk(inbox, shown, received, parts)
+    assert refused_after == 2 and refused(shown, "photo.jpg", "bob", reason) and len(shown.notices) == 1
+    assert shown.files == [] and everything_in(received) == []
+
+
 def test_a_file_that_does_not_match_its_checksum_is_refused_and_cleaned_up(received):
     *parts, last = parts_of(os.urandom(CHUNK_SIZE + 10))
     last = dataclasses.replace(last, data=bytes(10))  # damaged on the way
