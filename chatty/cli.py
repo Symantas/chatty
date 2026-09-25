@@ -209,11 +209,14 @@ def cmd_setup(args, store: KeyStore) -> None:
 
 
 def ask_invite() -> Invite | None:
-    while code := ask("If a friend sent you an invite code, paste it here (or just press Enter): "):
-        try:
-            return Invite.decode(code)
-        except InviteError as exc:
-            print(f"{exc}. Try again.")
+    try:
+        while code := ask("If a friend sent you an invite code, paste it here (or just press Enter): "):
+            try:
+                return Invite.decode(code)
+            except InviteError as exc:
+                print(f"{exc}. Try again.")
+    except CliError:  # input ended: your identity exists, so finish as if no code was given
+        print()
     return None
 
 
@@ -800,6 +803,9 @@ def main(argv: list[str] | None = None) -> int:
     except (CliError, KeyStoreError, ClientError, CryptoError, OSError, ssl.SSLError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:  # Ctrl-C at a prompt
+        print("\nstopped", file=sys.stderr)
+        return 130
     return 0
 
 

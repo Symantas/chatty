@@ -1040,3 +1040,24 @@ def test_setup_warns_when_rollback_protection_is_off(home, monkeypatch, capsys):
     answers(monkeypatch, "alice", "")
     assert chatty(home, "setup") == 0
     assert capsys.readouterr().err.count("rollback protection is off") == 1
+
+
+# --- interrupted and ended prompts --------------------------------------------
+
+@pytest.mark.parametrize("argv", [["setup"], ["contacts"], ["add", Invite("bob", Identity.generate().public).encode()]])
+def test_ctrl_c_at_a_prompt_stops_without_a_traceback(home, monkeypatch, argv, capsys):
+    def interrupt(prompt=""):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.getpass, "getpass", interrupt)
+    monkeypatch.setattr("builtins.input", interrupt)
+    assert chatty(home, *argv) == 130  # the shell's code for "interrupted"
+    assert "stopped" in capsys.readouterr().err
+
+
+def test_setup_ended_at_the_invite_question_still_finishes(home, monkeypatch, capsys):
+    # The identity exists by then: end as if no invite was given, and show yours.
+    replies = iter(["alice"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(replies, None) or (_ for _ in ()).throw(EOFError))
+    assert chatty(home, "setup") == 0
+    assert code_in(capsys.readouterr().out) == Invite("alice", opened(home).public_key, None)
