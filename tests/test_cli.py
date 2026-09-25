@@ -5,9 +5,10 @@ import pytest
 
 from chatty import cli, keystore
 from chatty.chats import DirectChat, GroupChat
-from chatty.client import ClientError
+from chatty.client import ClientError, LoginError
 from chatty.crypto import Identity, PublicIdentity
-from chatty.keystore import KeyStore
+from chatty.invite import Invite
+from chatty.keystore import KeyStore, Relay
 
 PW = "correct horse battery"
 
@@ -399,3 +400,258 @@ def test_serve_hardens_the_process_before_loading_the_tls_key(hardening, monkeyp
     monkeypatch.setattr(cli.ssl.SSLContext, "load_cert_chain", lambda self, cert, key: hardening.append("key"))
     cli.server_tls("relay.crt", "relay.key")
     assert hardening == ["harden", "key"]
+
+
+# --- invites ------------------------------------------------------------------
+
+RELAY = Relay("relay.example.org", 7878, bytes(range(32)))
+
+
+def answers(monkeypatch, *replies):
+    """Answer input() prompts in order; returns the prompts that were asked."""
+    replies, asked = iter(replies), []
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or next(replies))
+    return asked
+
+
+def friend_invite(name="bob", relay=None):
+    key = Identity.generate().public
+    return key, Invite(name, key, relay).encode()
+
+
+def code_in(out):
+    [code] = [line for line in out.splitlines() if line.startswith("chatty1.")]
+    return Invite.decode(code)
+
+
+def test_invite_is_one_line_with_your_verified_key(alice_home, capsys):
+    capsys.readouterr()
+    assert chatty(alice_home, "invite") == 0
+    out = capsys.readouterr().out
+    store = opened(alice_home)
+    assert code_in(out) == Invite("alice", store.public_key, None)
+    assert "chatty add" in out and store.public_key.fingerprint in out
+
+
+def test_invite_includes_your_saved_relay(alice_home, capsys):
+    opened(alice_home).set_relay(RELAY)
+    capsys.readouterr()
+    assert chatty(alice_home, "invite") == 0
+    assert code_in(capsys.readouterr().out).relay == RELAY
+
+
+def test_invite_needs_the_passphrase(alice_home, monkeypatch, capsys):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "wrong passphrase")
+    capsys.readouterr()
+    assert chatty(alice_home, "invite") == 1
+    assert "chatty1." not in capsys.readouterr().out
+
+
+def test_add_shows_the_safety_number_and_requires_confirmation(alice_home, monkeypatch, capsys):
+    bob, code = friend_invite()
+    asked = answers(monkeypatch, "n")
+    assert chatty(alice_home, "add", code) == 1
+    assert opened(alice_home).contact("bob") is None
+    assert "in person or on a call" in asked[0]
+    assert bob.fingerprint in capsys.readouterr().out
+    answers(monkeypatch, "yes")
+    assert chatty(alice_home, "add", code) == 0
+    assert opened(alice_home).contact("bob") == bob
+
+
+def test_add_with_yes_flag(alice_home, monkeypatch):
+    bob, code = friend_invite()
+    assert answers(monkeypatch) == []  # nothing may be asked
+    assert chatty(alice_home, "add", "--yes", code) == 0
+    assert opened(alice_home).contact("bob") == bob
+
+
+def test_add_refuses_a_mistyped_code_before_asking_anything(alice_home, monkeypatch, hardening, capsys):
+    _, code = friend_invite(relay=RELAY)
+    typo = code[:20] + ("A" if code[20] != "A" else "B") + code[21:]
+    asked = answers(monkeypatch)
+    hardening.clear()
+    assert chatty(alice_home, "add", typo) == 1
+    assert "invite code" in capsys.readouterr().err
+    assert asked == [] and hardening == []  # no question, no passphrase
+    assert opened(alice_home).contacts() == {}
+
+
+def test_add_needs_the_passphrase(alice_home, monkeypatch, capsys):
+    _, code = friend_invite(relay=RELAY)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "wrong passphrase")
+    assert chatty(alice_home, "add", "--yes", code) == 1
+    assert opened(alice_home).contacts() == {} and opened(alice_home).relay() is None
+
+
+def test_add_saves_the_relay_when_you_have_none(alice_home, monkeypatch, capsys):
+    _, code = friend_invite(relay=RELAY)
+    answers(monkeypatch, "y")
+    assert chatty(alice_home, "add", code) == 0
+    assert opened(alice_home).relay() == RELAY
+    assert "relay.example.org" in capsys.readouterr().out
+
+
+def test_add_keeps_your_relay_when_the_code_names_none(alice_home):
+    opened(alice_home).set_relay(RELAY)
+    _, code = friend_invite()
+    assert chatty(alice_home, "add", "--yes", code) == 0
+    assert opened(alice_home).relay() == RELAY
+
+
+def test_add_asks_before_switching_to_a_different_relay(alice_home, monkeypatch, capsys):
+    opened(alice_home).set_relay(RELAY)
+    other = Relay("other.example.org", 7878, bytes(32))
+    bob, code = friend_invite(relay=other)
+    asked = answers(monkeypatch, "yes", "n")
+    assert chatty(alice_home, "add", code) == 0
+    assert opened(alice_home).contact("bob") == bob  # added either way
+    assert opened(alice_home).relay() == RELAY  # not switched
+    assert "other.example.org" in asked[1]
+    assert "chatty relay other.example.org" in capsys.readouterr().out  # how to switch later
+
+    opened(alice_home).remove_contact("bob")
+    answers(monkeypatch, "yes", "yes")
+    assert chatty(alice_home, "add", code) == 0
+    assert opened(alice_home).relay() == other
+
+
+def test_add_treats_a_new_certificate_as_a_different_relay(alice_home, monkeypatch):
+    opened(alice_home).set_relay(RELAY)
+    _, code = friend_invite(relay=Relay(RELAY.host, RELAY.port, bytes(32)))
+    asked = answers(monkeypatch, "yes", "n")
+    assert chatty(alice_home, "add", code) == 0
+    assert len(asked) == 2 and opened(alice_home).relay() == RELAY
+
+
+def test_add_with_yes_never_switches_relays(alice_home, capsys):
+    opened(alice_home).set_relay(RELAY)
+    _, code = friend_invite(relay=Relay("other.example.org", 7878, None))
+    assert chatty(alice_home, "add", "--yes", code) == 0
+    assert opened(alice_home).relay() == RELAY
+    assert "chatty relay other.example.org" in capsys.readouterr().out
+
+
+def test_add_refuses_your_own_invite(alice_home, capsys):
+    assert chatty(alice_home, "invite") == 0
+    code = code_in(capsys.readouterr().out).encode()
+    assert chatty(alice_home, "add", "--yes", code) == 1
+    assert "yourself" in capsys.readouterr().err
+
+
+# --- relay settings -----------------------------------------------------------
+
+def test_relay_sets_and_shows_the_saved_relay(alice_home, capsys):
+    fingerprint = ":".join(f"{b:02X}" for b in RELAY.fingerprint)
+    assert chatty(alice_home, "relay", "Relay.Example.org", "--port", "7878", "--fingerprint", fingerprint) == 0
+    assert opened(alice_home).relay() == RELAY
+    capsys.readouterr()
+    assert chatty(alice_home, "relay") == 0
+    out = capsys.readouterr().out
+    assert "relay.example.org:7878" in out and RELAY.fingerprint.hex() in out
+
+
+def test_relay_without_fingerprint_uses_the_default_port(alice_home):
+    assert chatty(alice_home, "relay", "relay.example.org") == 0
+    assert opened(alice_home).relay() == Relay("relay.example.org", cli.DEFAULT_PORT, None)
+
+
+def test_relay_not_set(alice_home, capsys):
+    capsys.readouterr()
+    assert chatty(alice_home, "relay") == 0
+    assert "chatty add" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("argv", [
+    ["relay", "not a host"],
+    ["relay", "relay.example.org", "--fingerprint", "abcd"],
+    ["relay", "relay.example.org", "--port", "0"],
+    ["relay", "relay.example.org", "--port", "70000"],
+])
+def test_relay_rejects_bad_settings(alice_home, argv, capsys):
+    with pytest.raises(SystemExit):
+        chatty(alice_home, *argv)
+    assert opened(alice_home).relay() is None
+
+
+def test_relay_needs_the_passphrase(alice_home, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "wrong passphrase")
+    assert chatty(alice_home, "relay", "relay.example.org") == 1
+    assert opened(alice_home).relay() is None
+
+
+@pytest.mark.parametrize("argv", [
+    ["invite"],
+    ["add", Invite("bob", Identity.generate().public, RELAY).encode()],
+    ["relay", "relay.example.org"],
+    ["chat"],
+])
+def test_new_commands_harden_the_process_before_the_passphrase_is_read(alice_home, hardening, monkeypatch, argv):
+    def getpass(prompt=""):
+        hardening.append("passphrase")
+        return PW
+
+    monkeypatch.setattr(cli.getpass, "getpass", getpass)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "yes")
+    hardening.clear()
+    chatty(alice_home, *argv)
+    assert hardening[:2] == ["harden", "passphrase"]
+
+
+# --- where chat connects --------------------------------------------------------
+
+@pytest.fixture
+def dialed(monkeypatch):
+    """Record where `chatty chat` connects, and stop it there."""
+    calls = []
+
+    async def connect(self, host, port, *, ssl=None, pin=None, timeout=10.0):
+        calls.append((host, port, ssl, pin))
+        raise LoginError("stopped by the test")
+
+    monkeypatch.setattr(cli.ChattyClient, "connect", connect)
+    return calls
+
+
+def test_chat_uses_the_saved_relay_and_its_pin(alice_home, dialed):
+    opened(alice_home).set_relay(RELAY)
+    assert chatty(alice_home, "chat") == 1
+    assert dialed == [("relay.example.org", 7878, None, RELAY.fingerprint)]
+
+
+def test_chat_checks_an_unpinned_saved_relay_with_certificate_authorities(alice_home, dialed):
+    opened(alice_home).set_relay(Relay("relay.example.org", 443))
+    assert chatty(alice_home, "chat") == 1
+    [(host, port, context, pin)] = dialed
+    assert (host, port, pin) == ("relay.example.org", 443, None)
+    assert context.verify_mode == cli.ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_chat_with_a_host_ignores_the_saved_relay(alice_home, dialed):
+    opened(alice_home).set_relay(RELAY)
+    assert chatty(alice_home, "chat", "10.0.0.1") == 1
+    assert chatty(alice_home, "chat", "10.0.0.1", "--port", "9000", "--tls") == 1
+    assert [(h, p, pin) for h, p, _, pin in dialed] == [("10.0.0.1", cli.DEFAULT_PORT, None), ("10.0.0.1", 9000, None)]
+    assert dialed[0][2] is None and dialed[1][2].verify_mode == cli.ssl.CERT_REQUIRED
+
+
+def test_chat_without_a_saved_relay_says_how_to_get_one(alice_home, dialed, capsys):
+    assert chatty(alice_home, "chat") == 1
+    assert "chatty add" in capsys.readouterr().err and dialed == []
+
+
+@pytest.mark.parametrize("option", [["--port", "9000"], ["--tls"], ["--tls-ca", "relay.crt"]])
+def test_chat_options_without_a_host_are_refused(alice_home, dialed, option, capsys):
+    opened(alice_home).set_relay(RELAY)
+    assert chatty(alice_home, "chat", *option) == 1
+    assert "HOST" in capsys.readouterr().err and dialed == []
+
+
+def test_chat_never_dials_a_relay_from_a_tampered_store(alice_home, dialed, capsys):
+    opened(alice_home).set_relay(RELAY)
+    path = alice_home / "store.json"
+    data = json.loads(path.read_text())
+    data["relay"] = {"host": "evil.example", "port": 7878, "fingerprint": "00" * 32}
+    path.write_text(json.dumps(data))
+    assert chatty(alice_home, "chat") == 1
+    assert dialed == [] and "modified outside Chatty" in capsys.readouterr().err

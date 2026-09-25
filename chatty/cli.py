@@ -20,9 +20,11 @@ from .chats import Conversation, DirectChat, GroupChat
 from .client import ChattyClient, ClientError, ClientListener
 from .crypto import CryptoError, PublicIdentity
 from .hardening import harden_process
-from .keystore import KeyStore, KeyStoreError
+from .invite import Invite, InviteError
+from .keystore import KeyStore, KeyStoreError, Relay
 from .protocol import SERVER_NAME, USERNAME, ProtocolError
 from .server import RelayServer
+from .tls import format_fingerprint, parse_fingerprint
 
 DEFAULT_PORT = 7878
 MIN_PASSPHRASE = 8
@@ -67,6 +69,28 @@ def warn_if_unanchored(store: KeyStore) -> None:
         )
 
 
+def confirm(question: str) -> bool:
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def confirm_safety_number(name: str, key: PublicIdentity, yes: bool) -> None:
+    print(f"safety number of {name}: {key.fingerprint}")
+    if not yes and not confirm(f"Have you compared this safety number with {name} in person or on a call?"):
+        raise CliError("contact not added")
+
+
+def describe_relay(relay: Relay) -> str:
+    if relay.fingerprint is None:
+        return f"{relay} (certificate checked by your system's certificate authorities)"
+    return f"{relay} (certificate {format_fingerprint(relay.fingerprint)})"
+
+
+def relay_command(relay: Relay) -> str:
+    """The command that saves ``relay``, for people to copy."""
+    pin = f" --fingerprint {format_fingerprint(relay.fingerprint)}" if relay.fingerprint else ""
+    return f"chatty relay {relay.host} --port {relay.port}{pin}"
+
+
 def print_identity(username: str, key: PublicIdentity) -> None:
     print(f"username:       {username}")
     print(f"public key:     {key.hex()}")
@@ -92,13 +116,31 @@ def load_members(path: Path) -> dict[str, PublicIdentity]:
 
 
 def relay_name(text: str) -> str:
-    """argparse type for ``serve --name``: a hostname or IP address, lowercased."""
+    """argparse type for a relay's name: a hostname or IP address, lowercased."""
     name = text.lower()
     try:
         SERVER_NAME.validate("name", name)
     except ProtocolError as exc:
         raise argparse.ArgumentTypeError(f"{text!r} is not a hostname or IP address") from exc
     return name
+
+
+def port_number(text: str) -> int:
+    """argparse type for a TCP port a relay listens on."""
+    try:
+        port = int(text)
+    except ValueError:
+        port = -1
+    if not 0 < port < 65536:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a port number (1-65535)")
+    return port
+
+
+def fingerprint_arg(text: str) -> bytes:
+    try:
+        return parse_fingerprint(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
@@ -140,14 +182,60 @@ def cmd_whoami(args, store: KeyStore) -> None:
 
 def cmd_add_contact(args, store: KeyStore) -> None:
     key = PublicIdentity.from_hex(args.key)
-    print(f"safety number of {args.name}: {key.fingerprint}")
-    if not args.yes:
-        answer = input(f"Have you compared this safety number with {args.name} in person or on a call? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            raise CliError("contact not added")
+    confirm_safety_number(args.name, key, args.yes)
     unlock(store)
     store.add_contact(args.name, key)
     print(f"Added {args.name}.")
+
+
+def cmd_invite(args, store: KeyStore) -> None:
+    identity = unlock(store)  # the key you really hold, not what a file claims
+    print(Invite(store.username, identity.public, store.relay()).encode())
+    print(f"Send this line to your friends: they add you with 'chatty add <code>'. It is not secret. "
+          f"Then compare your safety number, {identity.public.fingerprint}, on a call or in person.")
+
+
+def cmd_add(args, store: KeyStore) -> None:
+    try:
+        invite = Invite.decode(args.code)
+    except InviteError as exc:
+        raise CliError(str(exc)) from exc
+    if invite.relay:
+        print(f"{invite.username} chats on relay {describe_relay(invite.relay)}")
+    confirm_safety_number(invite.username, invite.key, args.yes)
+    unlock(store)
+    add_invited(store, invite, ask=not args.yes)
+
+
+def add_invited(store: KeyStore, invite: Invite, *, ask: bool) -> None:
+    """Add a verified invite's contact, and learn its relay if you have none."""
+    store.add_contact(invite.username, invite.key)
+    print(f"Added {invite.username}.")
+    relay, current = invite.relay, store.relay()
+    if relay is None or relay == current:
+        return
+    if current is not None:
+        print(f"Your relay is {describe_relay(current)}.")
+        if not (ask and confirm(f"Switch to {invite.username}'s relay, {describe_relay(relay)}?")):
+            print(f"Kept your relay. To switch later: {relay_command(relay)}")
+            return
+    store.set_relay(relay)
+    print(f"Your relay is now {describe_relay(relay)}.")
+
+
+def cmd_relay(args, store: KeyStore) -> None:
+    unlock(store)
+    if args.host is None:
+        relay = store.relay()
+        if relay is None:
+            print("No relay saved yet. Add a friend's invite with 'chatty add <code>', "
+                  "or set one with 'chatty relay HOST'.")
+        else:
+            print(f"relay: {describe_relay(relay)}")
+        return
+    relay = Relay(args.host, args.port, args.fingerprint)
+    store.set_relay(relay)
+    print(f"Your relay is now {describe_relay(relay)}.")
 
 
 def cmd_remove_contact(args, store: KeyStore) -> None:
@@ -160,7 +248,7 @@ def cmd_contacts(args, store: KeyStore) -> None:
     unlock(store)
     contacts = store.contacts()
     if not contacts:
-        print("No contacts yet. Add one with: chatty add-contact <name> <public key>")
+        print("No contacts yet. Add a friend from their invite code: chatty add <code>")
     for name, key in contacts.items():
         print(f"{name:<16} {key.fingerprint}")
 
@@ -169,8 +257,7 @@ def cmd_reanchor(args, store: KeyStore) -> None:
     print(f"This makes Chatty trust the store.json now in {store.home} as your newest")
     print("contact list, for example after you restored it from a backup yourself.")
     print("If you did not restore it, someone may have put back an old copy: say no.")
-    answer = input("Trust the contacts and groups in this file? [y/N] ")
-    if answer.strip().lower() not in ("y", "yes"):
+    if not confirm("Trust the contacts and groups in this file?"):
         raise CliError("nothing changed")
     store.reanchor(ask_passphrase())
     warn_if_unanchored(store)
@@ -224,17 +311,32 @@ async def _serve(name: str, host: str, port: int, members, tls) -> None:
 
 def cmd_chat(args, store: KeyStore) -> None:
     identity = unlock(store)
-    tls = client_tls(args.tls, args.tls_ca)
+    host, port, tls, pin = chat_destination(args, store)
     try:
-        asyncio.run(_chat(args.host, args.port, tls, store, identity))
+        asyncio.run(_chat(host, port, tls, pin, store, identity))
     except KeyboardInterrupt:
         print()
 
 
-async def _chat(host, port, tls, store: KeyStore, identity) -> None:
+def chat_destination(args, store: KeyStore):
+    """``(host, port, TLS context, certificate pin)``: as given, else your saved relay."""
+    if args.host is not None:
+        return args.host, args.port or DEFAULT_PORT, client_tls(args.tls, args.tls_ca), None
+    if args.port or args.tls or args.tls_ca:
+        raise CliError("--port, --tls and --tls-ca need a HOST; without one, your saved relay is used")
+    relay = store.relay()  # trusted: from your signed store
+    if relay is None:
+        raise CliError("no relay saved yet. Add a friend's invite with 'chatty add <code>', "
+                       "or give one: 'chatty relay HOST' or 'chatty chat HOST'")
+    if relay.fingerprint is None:
+        return relay.host, relay.port, client_tls(True, None), None
+    return relay.host, relay.port, None, relay.fingerprint
+
+
+async def _chat(host, port, tls, pin, store: KeyStore, identity) -> None:
     listener = TerminalListener(groups=lambda: _read_or_empty(store.groups))
     client = ChattyClient(store.username, identity, LiveContacts(store), listener)
-    await client.connect(host, port, ssl=tls)
+    await client.connect(host, port, ssl=tls, pin=pin)
     print(f"* connected to {host}:{port} as {store.username}. Type /help for commands.")
     shell = ChatShell(client, store)
     lines = _stdin_lines()
@@ -466,6 +568,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("key", help="their public key (64 hex characters)")
     p.set_defaults(func=cmd_add_contact)
 
+    sub.add_parser("invite", help="show your invite code, for friends to add you (asks for your passphrase)"
+                   ).set_defaults(func=cmd_invite)
+
+    p = sub.add_parser("add", help="add a friend from their invite code, after verifying it")
+    p.add_argument("--yes", action="store_true",
+                   help="skip the verification question (for scripts; never switches relays)")
+    p.add_argument("code", help="their invite code (chatty1....)")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("relay", help="show or set the relay you chat on")
+    p.add_argument("host", nargs="?", type=relay_name, help="the relay's name, e.g. relay.example.org")
+    p.add_argument("--port", type=port_number, default=DEFAULT_PORT)
+    p.add_argument("--fingerprint", type=fingerprint_arg,
+                   help="SHA-256 of the relay's own certificate, as 'chatty serve' prints it "
+                        "(without: the certificate must be signed by a certificate authority)")
+    p.set_defaults(func=cmd_relay)
+
     p = sub.add_parser("remove-contact", help="forget a contact")
     p.add_argument("name")
     p.set_defaults(func=cmd_remove_contact)
@@ -496,9 +615,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(func=cmd_serve)
 
-    p = sub.add_parser("chat", help="connect to a relay and chat")
-    p.add_argument("host")
-    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p = sub.add_parser("chat", help="connect to a relay and chat (default: your saved relay)")
+    p.add_argument("host", nargs="?", help="a relay other than your saved one")
+    p.add_argument("--port", type=int)
     p.add_argument("--tls", action="store_true", help="use TLS (system certificate authorities)")
     p.add_argument("--tls-ca", help="use TLS and trust only this certificate (PEM)")
     p.set_defaults(func=cmd_chat)
