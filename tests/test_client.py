@@ -448,7 +448,7 @@ def test_removing_a_contact_mid_chat_stops_sending_and_receiving():
             assert await alice_inbox.next_message() == ("bob", "hello", None)
 
             del contacts["bob"]  # e.g. removed in another terminal: key compromised
-            with pytest.raises(ClientError):
+            with pytest.raises(ClientError, match="not verified contacts: bob"):
                 await alice.send(DirectChat("bob"), "still there?")
             await bob.send(DirectChat("alice"), "let me in")
             await alice_inbox.wait_for_notice("unknown user", "bob")
@@ -477,6 +477,32 @@ def test_changed_contact_key_discards_the_old_session():
             await asyncio.sleep(0.1)
             assert alice_inbox.messages.empty() and bob_inbox.messages.empty()
             assert all(b"for the new key only" not in w for w in net.server.seen)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("change", ["remove", "rekey"])
+def test_unsent_messages_dropped_by_a_contact_change_are_reported(change):
+    # Messages waiting for a handshake are thrown away when the contact is
+    # removed or re-keyed. The user believes they were sent, so say so.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            contacts = {"bob": net.identities["bob"].public}
+            alice, alice_inbox = await net.join("alice", contacts=contacts)
+            silent_bob = await raw_login(net.server, "bob", net.identities["bob"])  # never answers
+            await alice.send(DirectChat("bob"), "one")
+            await alice.send(DirectChat("bob"), "two")
+            assert alice_inbox.notices == []
+
+            if change == "remove":
+                del contacts["bob"]
+                with pytest.raises(ClientError, match="not verified contacts: bob"):
+                    await alice.send(DirectChat("bob"), "three")
+            else:
+                contacts["bob"] = Identity.generate().public
+                await alice.send(DirectChat("bob"), "three")  # queued for the new key
+            assert any("2" in n and "bob" in n and "not sent" in n for n in alice_inbox.notices)
+            await silent_bob.close()
 
     run(scenario())
 

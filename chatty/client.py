@@ -208,7 +208,12 @@ class ChattyClient:
         """
         key = self._contacts.get(peer)
         if self._keys.get(peer) != key:
-            self._forget(peer)
+            lost = self._forget(peer)
+            if lost:  # the user thinks these went out
+                self._listener.on_notice(
+                    f"{lost} queued message(s) to {peer} were not sent: "
+                    f"their key was removed or changed in your contacts"
+                )
             if key is not None:
                 self._keys[peer] = key
         return key
