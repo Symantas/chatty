@@ -33,7 +33,8 @@ class Process:
         )
         self.lines: queue.Queue = queue.Queue()
         self.seen: list[str] = []
-        threading.Thread(target=self._pump, daemon=True).start()
+        self._pumping = threading.Thread(target=self._pump, daemon=True)
+        self._pumping.start()
         self.write(stdin)
 
     def _pump(self):
@@ -74,6 +75,9 @@ class Process:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(WAIT)
+        self._pumping.join(WAIT)  # the output reaches its end once the process is gone
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            pipe.close()
 
 
 @pytest.fixture

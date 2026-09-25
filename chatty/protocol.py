@@ -365,5 +365,5 @@ class Connection:
         self._writer.close()
         try:
             await self._writer.wait_closed()
-        except ConnectionError:
+        except OSError:  # ConnectionError, or TLS failing to shut down cleanly: closed all the same
             pass

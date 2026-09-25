@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from chatty import tls
 from chatty.client import ChattyClient, ClientListener, LoginError
 from chatty.crypto import Identity
+from chatty.protocol import Connection
 from chatty.server import RelayServer
 
 HOST = "127.0.0.1"
@@ -186,3 +187,37 @@ def test_no_certificate_has_no_fingerprint():
 def test_pinned_context_refuses_old_tls():
     # Python's default for PROTOCOL_TLS_CLIENT; checked so it stays that way.
     assert tls.pinned_context().minimum_version == ssl.TLSVersion.TLSv1_2
+
+
+def test_closing_while_the_relay_still_sends_is_not_an_error(tmp_path):
+    # Over TLS, data that arrives after our close_notify (say, a friend's
+    # message relayed just as we quit) makes the close itself fail in ssl.
+    cert, key = tls.ensure_certificate(tmp_path, HOST)
+
+    async def scenario():
+        sending = asyncio.Event()
+
+        async def chatter(reader, writer):
+            try:
+                while True:
+                    writer.write(b"x" * 1024)
+                    await writer.drain()
+                    sending.set()
+                    await asyncio.sleep(0)
+            except (ConnectionError, ssl.SSLError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(chatter, HOST, 0, ssl=server_context(cert, key))
+        try:
+            port = server.sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection(HOST, port, ssl=tls.pinned_context())
+            await asyncio.wait_for(sending.wait(), TIMEOUT)
+            await asyncio.wait_for(Connection(reader, writer).close(), TIMEOUT)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    for _ in range(20):
+        asyncio.run(scenario())
