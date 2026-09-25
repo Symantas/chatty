@@ -19,6 +19,7 @@ from chatty.protocol import (
     Hello,
     Message,
     Offer,
+    Undeliverable,
     Welcome,
     auth_payload,
 )
@@ -716,7 +717,9 @@ def test_messages_to_an_offline_peer_are_not_also_reported_unconfirmed():
             await alice.send(DirectChat("bob"), "still there?")
             await alice_inbox.wait_for_notice("bob", "not online")
             await asyncio.sleep(2 * FAST["confirm_timeout"])
-            assert not any("not confirmed" in n for n in alice_inbox.notices)
+            # One notice: unconfirmed messages are named in it, never reported separately.
+            (notice,) = alice_inbox.notices
+            assert "not online" in notice
 
     run(scenario())
 
@@ -1089,5 +1092,38 @@ def test_old_messages_are_not_confirmed_through_a_later_session():
         async with network("alice", "bob", server_cls=DropNextRelay) as net:
             alice_inbox = await restart_with_first_message_withheld(net, FAST)
             await alice_inbox.wait_for_notice("1 message(s) to bob", "not confirmed")
+
+    run(scenario())
+
+
+class ForgingRelay(MeddlingRelay):
+    """In "forge" mode, answers alice's next encrypted message with a false
+    "not online" instead of delivering it."""
+
+    def _route(self, sender, message):
+        if self.mode == "forge" and sender.username == "alice" and isinstance(message, Cipher):
+            self.mode = None
+            sender.deliver(Undeliverable(peer=message.peer))
+            return
+        super()._route(sender, message)
+
+
+def test_a_false_not_online_does_not_hide_unconfirmed_messages():
+    # The relay withholds "two", then claims Bob went offline, which throws
+    # away the session and with it the pending confirmation of "two".
+    async def scenario():
+        async with network("alice", "bob", server_cls=ForgingRelay) as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one")
+            await bob_inbox.next_message()
+            await until(lambda: not alice._links["bob"].unconfirmed)  # "one" was confirmed
+            net.server.mode = "drop"
+            await alice.send(DirectChat("bob"), "two")
+            net.server.mode = "forge"
+            await alice.send(DirectChat("bob"), "three")
+            await alice_inbox.wait_for_notice("bob", "not online")
+            (notice,) = alice_inbox.notices
+            assert "2 message(s) to bob not confirmed delivered" in notice
 
     run(scenario())

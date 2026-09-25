@@ -535,7 +535,11 @@ class ChattyClient:
         self._spawn(self._renew, peer, link)
 
     def _report_unconfirmed(self, peer: str, count: int, reason: str) -> None:
-        self._listener.on_notice(
+        self._listener.on_notice(self._unconfirmed(peer, count, reason))
+
+    @staticmethod
+    def _unconfirmed(peer: str, count: int, reason: str) -> str:
+        return (
             f"{count} message(s) to {peer} not confirmed delivered: {reason}. "
             f"The relay may be withholding them."
         )
@@ -570,9 +574,15 @@ class ChattyClient:
         peer = message.peer
         async with self._lock:
             # They will come back with fresh keys, so start over next time.
+            link = self._links.get(peer)
+            unconfirmed = len(link.unconfirmed) if link else 0
             lost = self._forget(peer)
-        detail = f" ({lost} queued message(s) dropped)" if lost > 1 else ""
-        self._listener.on_notice(f"{peer} is not online; message not delivered{detail}")
+        notice = f"{peer} is not online; message not delivered"
+        if lost > 1:
+            notice += f" ({lost} queued message(s) dropped)"
+        if unconfirmed:  # the relay's word only: it may be hiding what it withheld
+            notice += ". " + self._unconfirmed(peer, unconfirmed, "the relay says they went offline")
+        self._listener.on_notice(notice)
 
     async def _on_error(self, message: Error) -> None:
         self._listener.on_notice(f"server: {message.reason}")
