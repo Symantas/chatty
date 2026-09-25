@@ -6,7 +6,20 @@ import dataclasses
 from abc import ABC, abstractmethod
 
 from .crypto import TAG_SIZE
-from .protocol import MAX_CIPHERTEXT, MAX_COUNTER, USERNAME, Int, Optional, ProtocolError, Record, Text, spec
+from .files import FilePart
+from .protocol import (
+    MAX_CIPHERTEXT,
+    MAX_COUNTER,
+    USERNAME,
+    Int,
+    Nested,
+    Omittable,
+    Optional,
+    ProtocolError,
+    Record,
+    Text,
+    spec,
+)
 
 MAX_TEXT = 2000
 
@@ -48,7 +61,8 @@ class ChatBody(Record):
     The delivery accounting is encrypted too, and padded like everything else,
     so the relay cannot tell an acknowledgement from a chat message:
 
-    * ``kind``: "text" (shown to the user) or "ack" (only accounting).
+    * ``kind``: "text" (shown to the user), "file" (one part of a file, in
+      ``file``) or "ack" (only accounting).
     * ``acked``: the highest counter received from the peer in this session
       with nothing missing before it; None until something arrived.
     * ``prev_sent``: only in the first message of a session that replaced an
@@ -57,14 +71,17 @@ class ChatBody(Record):
 
     text: str | None = spec(Optional(Text(max_len=MAX_TEXT)), None)
     group: str | None = spec(Optional(USERNAME), None)
-    kind: str = spec(Text(max_len=4, pattern="text|ack"), "text")
+    kind: str = spec(Text(max_len=4, pattern="text|ack|file"), "text")
     acked: int | None = spec(Optional(Int(0, MAX_COUNTER)), None)
     prev_sent: int | None = spec(Optional(Int(0, MAX_COUNTER + 1)), None)
+    file: FilePart | None = spec(Omittable(Nested(FilePart)), None)
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if (self.kind == "text") != (self.text is not None):
             raise ProtocolError("text messages, and only they, carry text")
+        if (self.kind == "file") != (self.file is not None):
+            raise ProtocolError("file messages, and only they, carry a file")
         if self.kind == "ack" and self.group is not None:
             raise ProtocolError("an ack belongs to no conversation")
 

@@ -22,6 +22,10 @@ is told when a sent message stays unconfirmed (and the session is re-keyed,
 so confirmations work again after a gap). When a session is replaced, its
 first message says how many were sent in the previous one, so messages
 withheld just before a (forced) re-key are noticed too.
+
+Files travel as parts in ordinary encrypted messages, accounted for like
+chat messages. They are sent at a steady pace, well under the relay's rate
+limit, taking the lock for one part at a time so the chat goes on meanwhile.
 """
 
 from __future__ import annotations
@@ -33,11 +37,13 @@ import hmac
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from typing import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import Awaitable, Callable, Iterable, Mapping
 
 from . import tls
 from .chats import ChatBody, Conversation, pad, unpad
 from .crypto import CryptoError, Handshake, HandshakeOffer, Identity, PublicIdentity, Session
+from .files import FileInbox, FilePart, human_size
 from .protocol import (
     Auth,
     Challenge,
@@ -80,6 +86,10 @@ class ClientListener(ABC):
     @abstractmethod
     def on_notice(self, text: str) -> None:
         """Status information or a security warning."""
+
+    def on_file(self, sender: str, name: str, size: int, path: Path, group: str | None) -> None:
+        """A contact's file was received whole, checked and saved at ``path``."""
+        self.on_notice(f"{sender} sent {name} ({human_size(size)}) → saved to {path}")
 
 
 class _Link:
@@ -162,6 +172,7 @@ class _Link:
 class ChattyClient:
     MAX_OUTBOX = 100  # messages waiting for a handshake, per peer
     CLOSE_TIMEOUT = 1.0  # for sending owed acks when closing
+    FILE_RATE = 6.0  # file parts sent per second (one per recipient); relays allow 10, in bursts of 30
 
     def __init__(
         self,
@@ -176,6 +187,7 @@ class ChattyClient:
         rekey_after_messages: int = 100,
         rekey_after_seconds: float = 600.0,
         old_session_grace: float = 30.0,
+        inbox: FileInbox | None = None,
     ):
         self.username = username
         self._identity = identity
@@ -188,6 +200,7 @@ class ChattyClient:
         self._rekey_after_messages = rekey_after_messages
         self._rekey_after_seconds = rekey_after_seconds
         self._old_session_grace = old_session_grace
+        self._inbox = inbox  # saves the files contacts send; None: files are ignored
 
         self._conn: Connection | None = None
         self._closing = False
@@ -280,6 +293,8 @@ class ChattyClient:
                 await asyncio.wait_for(self._send_owed_acks(), self.CLOSE_TIMEOUT)
         for link in self._links.values():
             link.stop()
+        if self._inbox:
+            self._inbox.discard("the chat ended")
         for task in self._tasks:
             task.cancel()
         if self._conn:
@@ -310,15 +325,38 @@ class ChattyClient:
             body = ChatBody(text=text, group=conversation.group)
         except ProtocolError as exc:
             raise ClientError(f"cannot send this text: {exc}") from exc
-        recipients = conversation.recipients()
         async with self._lock:
-            unknown = [r for r in recipients if self._current_key(r) is None]
-            if unknown:
-                raise ClientError(f"not verified contacts: {', '.join(unknown)}")
-            if self._conn is None:
-                raise ClientError("not connected")
-            for peer in recipients:
-                await self._send_body(peer, body)
+            await self._send_to(conversation.recipients(), body)
+
+    async def send_file(self, conversation: Conversation, parts: Iterable[FilePart],
+                        progress: Callable[[FilePart], None] | None = None) -> None:
+        """Send the parts of a file (see ``files.OutgoingFile``), in order.
+
+        Paced so that, with chat messages and acks, the relay's rate limit is
+        never reached. Stops with ClientError when a recipient cannot be
+        reached any more (offline, not answering, no longer a contact).
+        """
+        recipients = conversation.recipients()
+        for part in parts:
+            body = ChatBody(kind="file", file=part, group=conversation.group)
+            async with self._lock:
+                gone = [r for r in recipients if part.index and r not in self._links and r not in self._pending]
+                if gone:  # the relay said they went offline, or they never answered
+                    raise ClientError(f"{', '.join(gone)} cannot be reached any more")
+                await self._send_to(recipients, body)
+            if progress:
+                progress(part)
+            await asyncio.sleep(len(recipients) / self.FILE_RATE)
+
+    async def _send_to(self, recipients: list[str], body: ChatBody) -> None:
+        """Send ``body`` to each recipient, if all are verified contacts. Callers hold the lock."""
+        unknown = [r for r in recipients if self._current_key(r) is None]
+        if unknown:
+            raise ClientError(f"not verified contacts: {', '.join(unknown)}")
+        if self._conn is None:
+            raise ClientError("not connected")
+        for peer in recipients:
+            await self._send_body(peer, body)
 
     async def _send_body(self, peer: str, body: ChatBody) -> None:
         link = self._links.get(peer)
@@ -340,7 +378,7 @@ class ChattyClient:
             pad(body.encode()), self._associated_data(self.username, peer)
         )
         link.ack_due = False  # this message carries the ack
-        if body.kind == "text":
+        if body.kind != "ack":
             link.unconfirmed.append((counter, time.monotonic()))
             self._watch_confirmations(peer, link)
         await self._write(Cipher(peer=peer, counter=counter, ciphertext=ciphertext))
@@ -387,7 +425,7 @@ class ChattyClient:
         """
         key = self._contacts.get(peer)
         if self._keys.get(peer) != key:
-            lost = self._forget(peer)
+            lost = self._forget(peer, "their key was removed or changed in your contacts")
             if lost:  # the user thinks these went out
                 self._listener.on_notice(
                     f"{lost} queued message(s) to {peer} were not sent: "
@@ -397,11 +435,13 @@ class ChattyClient:
                 self._keys[peer] = key
         return key
 
-    def _forget(self, peer: str) -> int:
+    def _forget(self, peer: str, reason: str) -> int:
         """Drop all state for ``peer``; returns how many queued messages were lost."""
         link = self._links.pop(peer, None)
         if link:
             link.stop()
+        if self._inbox:
+            self._inbox.discard(reason, sender=peer)
         self._pending.pop(peer, None)
         self._keys.pop(peer, None)
         return len(self._outbox.pop(peer, []))
@@ -486,6 +526,8 @@ class ChattyClient:
                 self._account(peer, link, body, first=message.counter == 0)
         if body.kind == "text":
             self._listener.on_message(peer, body.text, body.group)
+        elif body.kind == "file" and self._inbox:
+            self._inbox.receive(peer, body.file, body.group)
 
     def _account(self, peer: str, link: _Link, body: ChatBody, *, first: bool) -> None:
         """Check the delivery accounting of an authentic message. Callers hold the lock."""
@@ -514,7 +556,7 @@ class ChattyClient:
             self._watch_confirmations(peer, link)
         # Acks are not acked (no ping-pong), except an announcement that the
         # peer may be waiting on to confirm messages of the previous session.
-        if body.kind == "text" or body.prev_sent:
+        if body.kind != "ack" or body.prev_sent:
             self._owe_ack(peer, link)
 
     # --- timers -----------------------------------------------------------------
@@ -609,7 +651,7 @@ class ChattyClient:
             # They will come back with fresh keys, so start over next time.
             link = self._links.get(peer)
             unconfirmed = len(link.unconfirmed) if link else 0
-            lost = self._forget(peer)
+            lost = self._forget(peer, f"{peer} went offline")
         notice = f"{peer} is not online"
         # The relay does not say which message bounced. A text of ours is always
         # queued or unconfirmed, so if neither holds one, only an automatic ack

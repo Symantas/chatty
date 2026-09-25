@@ -52,6 +52,12 @@ class ConnectionClosed(ProtocolError):
 class Field(ABC):
     """Describes one message field: how to validate it and map it to/from JSON."""
 
+    required = True  # False: the field may be left out of the JSON object
+
+    def omitted(self, value: Any) -> bool:
+        """Whether ``value`` is sent by leaving the field out."""
+        return False
+
     @abstractmethod
     def validate(self, name: str, value: Any) -> None:
         """Raise ProtocolError if ``value`` is not acceptable."""
@@ -144,6 +150,40 @@ class Optional(Field):
         return None if raw is None else self.inner.from_json(name, raw)
 
 
+class Omittable(Optional):
+    """Like ``Optional``, but ``None`` is sent by leaving the field out (never
+    as ``null``), so records without it encode exactly as before it existed."""
+
+    required = False
+
+    def omitted(self, value: Any) -> bool:
+        return value is None
+
+    def from_json(self, name: str, raw: Any) -> Any:
+        if raw is None:
+            raise ProtocolError(f"{name}: leave the field out instead")
+        return self.inner.from_json(name, raw)
+
+
+class Nested(Field):
+    """Another ``Record``, as a JSON object within this one."""
+
+    def __init__(self, record: type[Record]):
+        self.record = record
+
+    def validate(self, name: str, value: Any) -> None:
+        if not isinstance(value, self.record):
+            raise ProtocolError(f"{name}: expected {self.record.__name__}")
+
+    def to_json(self, value: Record) -> dict[str, Any]:
+        return value.to_json()
+
+    def from_json(self, name: str, raw: Any) -> Record:
+        if not isinstance(raw, dict):
+            raise ProtocolError(f"{name}: expected an object")
+        return self.record.from_json(raw)
+
+
 USERNAME = Text(max_len=32, pattern=r"[a-z0-9_]+")
 SERVER_NAME = Text(max_len=253, pattern=r"[a-z0-9.:-]+")  # lowercase hostname or IP address
 
@@ -159,7 +199,8 @@ def spec(field: Field, default: Any = dataclasses.MISSING) -> Any:
 class Record:
     """A frozen dataclass whose fields are checked by their ``Field`` specs.
 
-    Encodes to a strict JSON object; decoding demands exactly the declared fields.
+    Encodes to a strict JSON object; decoding demands exactly the declared
+    fields (an ``Omittable`` one may be left out).
     """
 
     def __post_init__(self) -> None:
@@ -167,14 +208,18 @@ class Record:
             f.metadata["spec"].validate(f.name, getattr(self, f.name))
 
     def to_json(self) -> dict[str, Any]:
-        return {f.name: f.metadata["spec"].to_json(getattr(self, f.name)) for f in dataclasses.fields(self)}
+        specs = {f.name: f.metadata["spec"] for f in dataclasses.fields(self)}
+        values = {name: getattr(self, name) for name in specs}
+        return {name: specs[name].to_json(value) for name, value in values.items() if not specs[name].omitted(value)}
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Record:
-        fields = {f.name: f for f in dataclasses.fields(cls)}
-        if data.keys() != fields.keys():
+        specs = {f.name: f.metadata["spec"] for f in dataclasses.fields(cls)}
+        required = {name for name, field in specs.items() if field.required}
+        if not required <= data.keys() <= specs.keys():
             raise ProtocolError("unexpected or missing fields")
-        return cls(**{name: f.metadata["spec"].from_json(name, data[name]) for name, f in fields.items()})
+        # A field left out takes its default.
+        return cls(**{name: specs[name].from_json(name, raw) for name, raw in data.items()})
 
     def encode(self) -> bytes:
         return json.dumps(self.to_json(), separators=(",", ":")).encode("utf-8")
