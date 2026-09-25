@@ -712,3 +712,33 @@ class TestRelay:
 
     def test_str(self):
         assert str(Relay("relay.example.org", 7878)) == "relay.example.org:7878"
+
+
+class TestReadOnly:
+    """A long-running relay only needs to check its operator's store, not change it."""
+
+    def test_reading_and_checking_go_on_without_the_private_key(self, store):
+        bob = Identity.generate().public
+        store.add_contact("bob", bob)
+        store.drop_private_key()
+        assert store.contacts() == {"bob": bob} and store.username == "alice"
+        path = store.home / "store.json"
+        data = json.loads(path.read_text())
+        data["contacts"]["bob"] = Identity.generate().public.hex()
+        path.write_text(json.dumps(data))
+        with pytest.raises(KeyStoreError, match="modified"):
+            store.contacts()
+
+    def test_changes_need_the_private_key(self, store):
+        store.drop_private_key()
+        with pytest.raises(KeyStoreError, match="unlock"):
+            store.add_contact("bob", Identity.generate().public)
+        with pytest.raises(KeyStoreError, match="unlock"):
+            store.set_relay(Relay("relay.example.org", 7878))
+        assert opened(store.home).contacts() == {}
+
+    def test_changes_made_elsewhere_are_seen(self, store):
+        store.drop_private_key()
+        bob = Identity.generate().public
+        opened(store.home).add_contact("bob", bob)
+        assert store.contact("bob") == bob

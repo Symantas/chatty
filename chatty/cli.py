@@ -24,9 +24,10 @@ from .invite import Invite, InviteError
 from .keystore import KeyStore, KeyStoreError, Relay
 from .protocol import SERVER_NAME, USERNAME, ProtocolError
 from .server import RelayServer
-from .tls import format_fingerprint, parse_fingerprint
+from .tls import certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint
 
 DEFAULT_PORT = 7878
+log = logging.getLogger("chatty.cli")
 MIN_PASSPHRASE = 8
 
 
@@ -289,24 +290,83 @@ def cmd_groups(args, store: KeyStore) -> None:
 def cmd_serve(args, store: KeyStore) -> None:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(message)s")
-    members = load_members(args.members) if args.members else None
-    tls = server_tls(args.tls_cert, args.tls_key)
+    if args.no_tls and (args.tls_cert or args.tls_key):
+        raise CliError("--no-tls does not go with --tls-cert/--tls-key")
+    members, operator = relay_members(args, store)
+    tls, fingerprint = relay_tls(args, store)
     try:
-        asyncio.run(_serve(args.name, args.host, args.port, members, tls))
+        asyncio.run(_serve(args, members, tls, fingerprint, operator))
     except KeyboardInterrupt:
         print("\nRelay stopped.")
 
 
-async def _serve(name: str, host: str, port: int, members, tls) -> None:
-    server = RelayServer(name=name, members=members)
-    await server.start(host, port, ssl=tls)
-    access = f"{len(members)} allowed members" if members is not None else \
-        "open to anyone (use --members to allow only your friends)"
-    print(f"Chatty relay {name} on {host}:{server.port}, {'TLS' if tls else 'no TLS'}, {access}")
+def relay_members(args, store: KeyStore) -> tuple[Mapping[str, PublicIdentity] | None, KeyStore | None]:
+    """Who may log in (None: anyone), and the operator's unlocked store if that decides it."""
+    if args.members:
+        return load_members(args.members), None
+    if args.open:
+        return None, None
+    if not store.exists():
+        raise CliError(
+            f"no Chatty identity in {store.home}, so there is no contact list to admit. Run "
+            "'chatty setup' first (then you and your contacts may use the relay), or pass "
+            "--members FILE, or --open to let anyone in"
+        )
+    unlock(store)
+    return LiveMembers(store), store
+
+
+def relay_tls(args, store: KeyStore) -> tuple[ssl.SSLContext | None, bytes | None]:
+    """The relay's TLS context, and the fingerprint friends pin (None: nothing to pin)."""
+    if args.tls_cert or args.tls_key:
+        return server_tls(args.tls_cert, args.tls_key), None  # checked by certificate authorities
+    if args.no_tls:
+        return None, None
+    harden_process()  # before the relay's private key is made or read
+    if args.dir is None:
+        store.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(store.home, 0o700)
+    cert, key = ensure_certificate(args.dir or store.home / "relay", args.name)
+    return server_tls(str(cert), str(key)), certificate_fingerprint(cert)
+
+
+async def _serve(args, members, tls, fingerprint: bytes | None, operator: KeyStore | None) -> None:
+    server = RelayServer(name=args.name, members=members)
+    await server.start(args.host, args.port, ssl=tls)
+    if isinstance(members, LiveMembers):
+        access = "for you and your contacts (checked at every login, so 'chatty add' takes effect at once)"
+    elif members is not None:
+        access = f"for {len(members)} members from {args.members}"
+    else:
+        access = "OPEN to anyone who connects"
+    print(f"Chatty relay {args.name} on {args.host}:{server.port}, {'TLS' if tls else 'no TLS'}, {access}")
+    if tls is None:
+        print(f"Friends connect with: chatty chat {args.name} --port {server.port}")
+    else:
+        announce(Relay(args.name, server.port, fingerprint), operator)
+    if operator is not None:
+        operator.drop_private_key()  # from now on the relay only checks the contact list
     try:
         await server.serve_forever()
     finally:
         await server.stop()
+
+
+def announce(relay: Relay, operator: KeyStore | None) -> None:
+    """Tell the operator how friends use this relay; make it theirs if they have none."""
+    if relay.fingerprint is not None:
+        print(f"Certificate fingerprint: {format_fingerprint(relay.fingerprint)}")
+    print(f"Friends can set this relay with: {relay_command(relay)}")
+    if operator is None:
+        return
+    current = operator.relay()
+    if current is None:
+        operator.set_relay(relay)
+        print("Saved as your relay: 'chatty' chats on it and 'chatty invite' includes it.")
+    elif current != relay:
+        print(f"Your own relay stays {describe_relay(current)}; to change it: {relay_command(relay)}")
+    print("Your invite, with this relay (send it to friends, then compare safety numbers):")
+    print(Invite(operator.username, operator.public_key, relay).encode())
 
 
 def cmd_chat(args, store: KeyStore) -> None:
@@ -402,6 +462,24 @@ class LiveContacts(Mapping[str, PublicIdentity]):
 
     def __len__(self) -> int:
         return len(self._current())
+
+
+class LiveMembers(LiveContacts):
+    """A relay's allowlist: its operator and the operator's verified contacts,
+    re-read at every login, so adding or removing a friend takes effect at once.
+
+    Fails closed: while the store cannot be trusted (tampered with, rolled
+    back, unreadable), nobody is admitted, the operator included, and the
+    reason is logged. The relay keeps running so that a fixed store (or
+    'chatty reanchor') brings it back without a restart.
+    """
+
+    def _current(self) -> dict[str, PublicIdentity]:
+        try:
+            return {**self._store.contacts(), self._store.username: self._store.public_key}
+        except KeyStoreError as exc:
+            log.error("admitting nobody: your contact list cannot be trusted: %s", exc)
+            return {}
 
 
 # --- interactive chat -----------------------------------------------------------
@@ -609,9 +687,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the address friends use to connect, e.g. relay.example.org")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
-    p.add_argument("--members", type=Path, help="JSON allowlist {username: public key}")
-    p.add_argument("--tls-cert", help="TLS certificate (PEM)")
-    p.add_argument("--tls-key", help="TLS private key (PEM)")
+    access = p.add_mutually_exclusive_group()
+    access.add_argument("--members", type=Path,
+                        help="JSON allowlist {username: public key} (default: you and your contacts)")
+    access.add_argument("--open", action="store_true", help="let anyone log in")
+    p.add_argument("--dir", type=Path,
+                   help="where the relay's own certificate is kept (default: relay/ in your Chatty home)")
+    p.add_argument("--tls-cert", help="use this TLS certificate (PEM) instead of the relay's own")
+    p.add_argument("--tls-key", help="TLS private key (PEM) of --tls-cert")
+    p.add_argument("--no-tls", action="store_true", help="serve without TLS")
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(func=cmd_serve)
 

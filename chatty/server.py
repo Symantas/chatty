@@ -25,7 +25,7 @@ import logging
 import os
 import time
 from collections import Counter
-from typing import Callable
+from typing import Callable, Mapping
 
 from .crypto import CryptoError, PublicIdentity
 from .protocol import (
@@ -147,7 +147,7 @@ class RelayServer:
         self,
         *,
         name: str,
-        members: dict[str, PublicIdentity] | None = None,
+        members: Mapping[str, PublicIdentity] | None = None,  # None: anyone; may change live
         max_connections: int = 100,
         max_per_ip: int = 10,
         max_users: int = 1000,

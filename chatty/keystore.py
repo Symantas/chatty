@@ -271,7 +271,8 @@ class KeyStore:
     def __init__(self, home: Path, anchor: RollbackAnchor | None = None):
         self.home = Path(home)
         self._anchor = anchor if anchor is not None else default_anchor(self.home)
-        self._identity: Identity | None = None  # set by create() / unlock()
+        self._identity: Identity | None = None  # set by create() / unlock(); signs changes
+        self._own_key: PublicIdentity | None = None  # its public key; checks the store
         self._holding_lock = False
 
     @property
@@ -295,7 +296,7 @@ class KeyStore:
             raise KeyStoreError(str(exc)) from exc
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.home, 0o700)
-        self._identity = identity
+        self._identity, self._own_key = identity, identity.public
         self._save(_State(username, identity.public, {}, {}))
         self._write(self._IDENTITY, blob)  # last: its presence marks a complete store
         return identity
@@ -320,13 +321,22 @@ class KeyStore:
             identity = Identity.import_encrypted(self._read(self._IDENTITY), passphrase)
         except CryptoError as exc:
             raise KeyStoreError(str(exc)) from exc
-        self._identity = identity
+        self._identity, self._own_key = identity, identity.public
         try:
             check()
         except KeyStoreError:
-            self._identity = None  # a failed unlock must leave nothing trusted
+            self._identity = self._own_key = None  # a failed unlock must leave nothing trusted
             raise
         return identity
+
+    def drop_private_key(self) -> None:
+        """Keep reading and checking the store, but forget the private key.
+
+        For a long-running process that never changes the store (a relay):
+        changes then need a new ``unlock``. Best effort, like all memory
+        hygiene in Python: this drops the reference, it cannot wipe memory.
+        """
+        self._identity = None
 
     @property
     def username(self) -> str:
@@ -469,7 +479,7 @@ class KeyStore:
 
     def _verified(self) -> tuple[_State, str]:
         """The store, checked against your identity's signature, and the file's sha256."""
-        if self._identity is None:
+        if self._own_key is None:
             raise KeyStoreError("unlock your identity with your passphrase first")
         raw = self._read(self._STORE)
         try:
@@ -481,7 +491,7 @@ class KeyStore:
         signature = data.pop("signature")
         # Only your own identity's signature counts. The public key written in the
         # file proves nothing: whoever replaces the file also chooses that key.
-        own_key = self._identity.public
+        own_key = self._own_key
         try:
             own_key.verify(bytes.fromhex(signature), _signed_bytes(data))
         except (CryptoError, ValueError, TypeError) as exc:

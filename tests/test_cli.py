@@ -1,14 +1,16 @@
 import asyncio
 import json
+import stat
+import threading
 
 import pytest
 
-from chatty import cli, keystore
+from chatty import cli, keystore, tls
 from chatty.chats import DirectChat, GroupChat
 from chatty.client import ClientError, LoginError
 from chatty.crypto import Identity, PublicIdentity
 from chatty.invite import Invite
-from chatty.keystore import KeyStore, Relay
+from chatty.keystore import KeyStore, KeyStoreError, Relay
 
 PW = "correct horse battery"
 
@@ -655,3 +657,226 @@ def test_chat_never_dials_a_relay_from_a_tampered_store(alice_home, dialed, caps
     path.write_text(json.dumps(data))
     assert chatty(alice_home, "chat") == 1
     assert dialed == [] and "modified outside Chatty" in capsys.readouterr().err
+
+
+# --- serve: allowlist and automatic TLS -------------------------------------------
+
+def serve_args(home, *argv):
+    return cli.build_parser().parse_args(["--home", str(home), "serve", "--name", "127.0.0.1", *argv])
+
+
+class Silent(cli.ClientListener):
+    def on_message(self, sender, text, group):
+        pass
+
+    def on_notice(self, text):
+        pass
+
+
+def logs_in(port, name, identity):
+    """Try to log in to the relay on ``port``; True if admitted."""
+    async def attempt():
+        client = cli.ChattyClient(name, identity, {}, Silent())
+        try:
+            await client.connect("127.0.0.1", port, timeout=3)
+        except LoginError:
+            return False
+        await client.close()
+        return True
+
+    return asyncio.run(attempt())
+
+
+@pytest.fixture
+def live_relay(alice_home):
+    """A relay whose allowlist is alice's live contact list, in its own thread."""
+    store = opened(alice_home)
+    loop = asyncio.new_event_loop()
+    server = cli.RelayServer(name="127.0.0.1", members=cli.LiveMembers(store))
+    loop.run_until_complete(server.start("127.0.0.1", 0))
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    yield server
+    asyncio.run_coroutine_threadsafe(server.stop(), loop).result(5)
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.close()
+
+
+def test_relay_admits_the_operator_and_contacts_as_they_change(alice_home, live_relay):
+    alice_identity = KeyStore(alice_home).unlock(PW.encode())
+    bob, carol = Identity.generate(), Identity.generate()
+    opened(alice_home).add_contact("bob", bob.public)
+    port = live_relay.port
+
+    assert logs_in(port, "alice", alice_identity)
+    assert logs_in(port, "bob", bob)
+    assert not logs_in(port, "carol", carol)  # not a contact
+    assert not logs_in(port, "bob", carol)  # a contact's name, but not their key
+
+    opened(alice_home).add_contact("carol", carol.public)  # no restart needed
+    assert logs_in(port, "carol", carol)
+    opened(alice_home).remove_contact("bob")
+    assert not logs_in(port, "bob", bob)
+
+
+def test_relay_admits_nobody_while_the_operator_store_is_tampered_with(alice_home, live_relay, caplog):
+    alice_identity = KeyStore(alice_home).unlock(PW.encode())
+    bob = Identity.generate()
+    opened(alice_home).add_contact("bob", bob.public)
+    path = alice_home / "store.json"
+    good = path.read_bytes()
+    data = json.loads(good)
+    data["contacts"]["mallory"] = Identity.generate().public.hex()
+    path.write_text(json.dumps(data))
+
+    assert not logs_in(live_relay.port, "bob", bob)
+    assert not logs_in(live_relay.port, "alice", alice_identity)
+    assert "modified outside Chatty" in caplog.text
+
+    path.write_bytes(good)
+    assert logs_in(live_relay.port, "bob", bob)
+
+
+def test_relay_admits_nobody_from_a_rolled_back_operator_store(alice_home, live_relay):
+    bob = Identity.generate()
+    opened(alice_home).add_contact("bob", bob.public)
+    with_bob = (alice_home / "store.json").read_bytes()
+    opened(alice_home).remove_contact("bob")
+    (alice_home / "store.json").write_bytes(with_bob)
+    assert not logs_in(live_relay.port, "bob", bob)
+
+
+def test_serve_refuses_to_run_an_open_relay_by_default(home, capsys):
+    assert chatty(home, "serve", "--name", "relay.example.org") == 1
+    err = capsys.readouterr().err
+    assert "chatty setup" in err and "--members" in err and "--open" in err
+    assert not home.exists()  # nothing made, nothing served
+
+
+def test_serve_members_and_open_do_not_mix(home, tmp_path):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["serve", "--name", "x", "--open", "--members", str(tmp_path / "m.json")])
+
+
+def test_serve_no_tls_does_not_mix_with_a_certificate(alice_home, capsys):
+    assert chatty(alice_home, "serve", "--name", "x", "--open", "--no-tls", "--tls-cert", "c", "--tls-key", "k") == 1
+    assert "--no-tls" in capsys.readouterr().err
+
+
+def test_serve_allowlist_is_the_live_contact_list_when_you_have_an_identity(alice_home, hardening, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
+    hardening.clear()
+    members, operator = cli.relay_members(serve_args(alice_home), KeyStore(alice_home))
+    assert hardening[:2] == ["harden", "passphrase"]
+    assert isinstance(members, cli.LiveMembers) and list(members) == ["alice"]
+    assert operator.username == "alice"
+
+
+def test_serve_with_members_file_or_open_asks_no_passphrase(alice_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": pytest.fail("asked for a passphrase"))
+    bob = Identity.generate().public
+    path = tmp_path / "members.json"
+    path.write_text(json.dumps({"bob": bob.hex()}))
+    assert cli.relay_members(serve_args(alice_home, "--members", str(path)), KeyStore(alice_home)) == \
+        ({"bob": bob}, None)
+    assert cli.relay_members(serve_args(alice_home, "--open"), KeyStore(alice_home)) == (None, None)
+
+
+def test_serve_makes_a_certificate_in_the_chatty_home_and_reuses_it(home, hardening):
+    context, fingerprint = cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
+    assert isinstance(context, cli.ssl.SSLContext) and context.minimum_version == cli.ssl.TLSVersion.TLSv1_2
+    assert stat.S_IMODE(home.stat().st_mode) == 0o700
+    assert stat.S_IMODE((home / "relay").stat().st_mode) == 0o700
+    assert stat.S_IMODE((home / "relay" / "relay.key").stat().st_mode) == 0o600
+    assert fingerprint == tls.certificate_fingerprint(home / "relay" / "relay.crt")
+    assert cli.relay_tls(serve_args(home, "--open"), KeyStore(home))[1] == fingerprint
+    assert hardening[0] == "harden"
+
+
+def test_serve_hardens_the_process_before_making_the_tls_key(home, hardening, monkeypatch):
+    make = cli.ensure_certificate
+    monkeypatch.setattr(cli, "ensure_certificate", lambda *a: hardening.append("key") or make(*a))
+    cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
+    assert hardening[:2] == ["harden", "key"]
+
+
+def test_serve_certificate_directory_can_be_chosen(home, tmp_path):
+    _, fingerprint = cli.relay_tls(serve_args(home, "--open", "--dir", str(tmp_path / "certs")), KeyStore(home))
+    assert fingerprint == tls.certificate_fingerprint(tmp_path / "certs" / "relay.crt")
+    assert not home.exists()
+
+
+def test_serve_with_own_certificate_or_without_tls_pins_nothing(home, monkeypatch):
+    monkeypatch.setattr(cli.ssl.SSLContext, "load_cert_chain", lambda self, cert, key: None)
+    context, fingerprint = cli.relay_tls(serve_args(home, "--open", "--tls-cert", "c", "--tls-key", "k"), KeyStore(home))
+    assert context is not None and fingerprint is None
+    assert cli.relay_tls(serve_args(home, "--open", "--no-tls"), KeyStore(home)) == (None, None)
+    assert not home.exists()
+
+
+def test_serve_saves_its_relay_for_an_operator_without_one(alice_home, capsys):
+    store = opened(alice_home)
+    relay = Relay("127.0.0.1", 7878, bytes(range(32)))
+    cli.announce(relay, store)
+    assert opened(alice_home).relay() == relay
+    out = capsys.readouterr().out
+    assert relay.fingerprint.hex() in out
+    assert cli.relay_command(relay) in out
+    assert code_in(out) == Invite("alice", store.public_key, relay)  # ready to share
+
+
+def test_serve_keeps_an_operator_relay_that_is_already_saved(alice_home, capsys):
+    opened(alice_home).set_relay(RELAY)
+    relay = Relay("127.0.0.1", 7878, bytes(32))
+    cli.announce(relay, opened(alice_home))
+    assert opened(alice_home).relay() == RELAY
+    assert cli.relay_command(relay) in capsys.readouterr().out
+
+
+def test_serve_without_identity_just_prints_how_to_use_it(capsys):
+    relay = Relay("127.0.0.1", 7878, bytes(32))
+    cli.announce(relay, None)
+    out = capsys.readouterr().out
+    assert cli.relay_command(relay) in out and "chatty1." not in out
+
+
+def test_serve_saves_its_relay_then_forgets_the_operator_private_key(alice_home, capsys):
+    args = serve_args(alice_home, "--port", "0")
+    store, reader = opened(alice_home), opened(alice_home)
+    context, fingerprint = cli.relay_tls(args, store)
+
+    async def scenario():
+        serving = asyncio.create_task(cli._serve(args, cli.LiveMembers(store), context, fingerprint, store))
+        try:
+            while reader.relay() is None:
+                await asyncio.sleep(0.01)
+            with pytest.raises(KeyStoreError, match="unlock"):
+                store.add_contact("mallory", Identity.generate().public)  # nothing left to sign with
+            assert list(cli.LiveMembers(store)) == ["alice"]  # the allowlist is still checked
+            return reader.relay()
+        finally:
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+
+    relay = asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert relay.host == "127.0.0.1" and relay.port > 0 and relay.fingerprint == fingerprint
+    assert code_in(capsys.readouterr().out).relay == relay
+
+
+def test_serve_hardens_the_process_before_the_passphrase_is_read(alice_home, hardening, monkeypatch):
+    async def refuse(self, host, port, ssl=None):
+        raise OSError("port taken")
+
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
+    monkeypatch.setattr(cli.RelayServer, "start", refuse)
+    hardening.clear()
+    assert chatty(alice_home, "serve", "--name", "127.0.0.1") == 1
+    assert hardening[:2] == ["harden", "passphrase"]
+
+
+def test_serve_makes_an_existing_chatty_home_private(home):
+    home.mkdir(mode=0o755)
+    home.chmod(0o755)
+    cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
+    assert stat.S_IMODE(home.stat().st_mode) == 0o700
