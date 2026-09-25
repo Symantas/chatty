@@ -108,6 +108,7 @@ def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
         raise CliError("--tls-cert and --tls-key must be given together")
     context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    harden_process()  # the relay's private key is a secret too
     context.load_cert_chain(cert, key)
     return context
 

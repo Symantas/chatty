@@ -392,3 +392,10 @@ def test_terminal_listener_flags_unconfirmed_group_labels():
         "[12:00] [family (unconfirmed)] carol: send money",
         "[12:00] [unknowngroup (unconfirmed)] carol: hi",
     ]
+
+
+def test_serve_hardens_the_process_before_loading_the_tls_key(hardening, monkeypatch):
+    # The relay's TLS private key is a secret in its memory too.
+    monkeypatch.setattr(cli.ssl.SSLContext, "load_cert_chain", lambda self, cert, key: hardening.append("key"))
+    cli.server_tls("relay.crt", "relay.key")
+    assert hardening == ["harden", "key"]

@@ -263,8 +263,8 @@ All cryptography comes from the audited
   keyring as well, and moving `~/.chatty` to another path starts over. Keep
   `~/.chatty` out of shared or synced folders.
 - **Secrets in memory.** Python cannot reliably wipe keys from memory.
-  Before asking for your passphrase, Chatty turns off core dumps and, on
-  Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not
+  Before asking for your passphrase (and a relay, before loading its TLS
+  key), Chatty turns off core dumps and, on Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not
   write keys to disk and other programs running as you cannot attach a
   debugger or read its memory. This is best effort and does nothing against
   root, or malware that replaces Chatty or logs your keystrokes.
