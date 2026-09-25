@@ -1,0 +1,27 @@
+Copyright (c) 2026 Symantas (https://github.com/Symantas). All rights reserved.
+
+Chatty is not open source. Its code can be read here, and that is all this file
+allows.
+
+Without written permission from the copyright holder you may not use, run, copy,
+change, publish, share or sell Chatty, or any part of it, as code or as a
+program. To ask for permission, write to https://github.com/Symantas.
+
+If you have permission, it is for you alone and for what it says. It can't be
+passed on.
+
+What others made keeps its own license, and this file does not change that:
+
+- the packages that Chatty is built with, listed in Cargo.lock, whose notices
+  come with each release
+- the font Atkinson Hyperlegible Next, under the license in
+  assets/AtkinsonHyperlegibleNext-LICENSE.txt
+
+Linux loads a kernel guard only under the GPL. So bpf/chatty_guard.bpf.c, the
+program built from it (src/guard/chatty_guard.bpf.o) and its test bpf/check.c
+are under the GNU General Public License, version 2 only. Their copyright is
+Symantas', too, and nothing else of Chatty is under that license.
+
+CHATTY IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. AS FAR AS THE LAW
+ALLOWS, THE COPYRIGHT HOLDER IS NOT LIABLE FOR ANY DAMAGE THAT COMES FROM IT OR
+FROM ITS USE.
