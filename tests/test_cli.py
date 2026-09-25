@@ -155,6 +155,14 @@ def test_load_members_rejects_bad_files(tmp_path, content):
         cli.load_members(path)
 
 
+def test_serve_requires_a_valid_relay_name():
+    parser = cli.build_parser()
+    for argv in (["serve"], ["serve", "--name", "not a hostname"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(argv)
+    assert parser.parse_args(["serve", "--name", "Relay.Example.org"]).name == "relay.example.org"
+
+
 # --- interactive shell ------------------------------------------------------
 
 class FakeClient:

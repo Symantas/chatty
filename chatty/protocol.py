@@ -23,12 +23,19 @@ from typing import Any, ClassVar
 MAX_FRAME = 64 * 1024
 MAX_CIPHERTEXT = 32 * 1024  # base64 grows data by 4/3, so this fits in a frame
 _HEADER = 4
-_AUTH_DOMAIN = b"chatty/auth/v1"
+_AUTH_DOMAIN = b"chatty/auth/v2"
 
 
-def auth_payload(nonce: bytes, username: str) -> bytes:
-    """The bytes a client signs to prove it owns its identity key at login."""
-    return _AUTH_DOMAIN + nonce + username.encode("ascii")
+def auth_payload(nonce: bytes, username: str, server: str) -> bytes:
+    """The bytes a client signs to prove it owns its identity key at login.
+
+    Naming the relay stops a malicious relay from passing another relay's
+    challenge to its users and replaying their signatures there. The nonce is
+    fixed-size and the server name length-prefixed, so no two different
+    (nonce, username, server) triples give the same bytes.
+    """
+    name = server.encode("ascii")
+    return _AUTH_DOMAIN + nonce + len(name).to_bytes(1, "big") + name + username.encode("ascii")
 
 
 class ProtocolError(Exception):
@@ -137,6 +144,7 @@ class Optional(Field):
 
 
 USERNAME = Text(max_len=32, pattern=r"[a-z0-9_]+")
+SERVER_NAME = Text(max_len=253, pattern=r"[a-z0-9.:-]+")  # lowercase hostname or IP address
 
 
 def spec(field: Field) -> Any:
@@ -243,6 +251,7 @@ class Hello(Message):
 class Challenge(Message):
     TYPE: ClassVar[str] = "challenge"
     nonce: bytes = spec(Blob(size=32))
+    server: str = spec(SERVER_NAME)
 
 
 @dataclasses.dataclass(frozen=True)

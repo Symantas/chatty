@@ -98,7 +98,12 @@ class ChattyClient:
         try:
             await conn.send(Hello(username=self.username, identity=self._identity.public.raw))
             challenge = self._expect(await conn.receive(), Challenge)
-            await conn.send(Auth(signature=self._identity.sign(auth_payload(challenge.nonce, self.username))))
+            # Sign only for the relay we dialed: otherwise that relay could pass
+            # us another relay's challenge and log in there as us.
+            if challenge.server != host.lower():
+                raise LoginError(f"the relay at {host} calls itself {challenge.server!r}; refusing to log in")
+            signature = self._identity.sign(auth_payload(challenge.nonce, self.username, challenge.server))
+            await conn.send(Auth(signature=signature))
             self._expect(await conn.receive(), Welcome)
         except LoginError:
             await conn.close()

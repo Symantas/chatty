@@ -23,12 +23,13 @@ from chatty.protocol import (
 from chatty.server import ClientHandle, RelayServer, TokenBucket
 
 ALICE, BOB, MALLORY = Identity.generate(), Identity.generate(), Identity.generate()
+HOST = "127.0.0.1"
 
 
 @contextlib.asynccontextmanager
 async def running(**options):
-    server = RelayServer(**options)
-    await server.start("127.0.0.1", 0)
+    server = RelayServer(**{"name": HOST, **options})
+    await server.start(HOST, 0)
     try:
         yield server
     finally:
@@ -36,7 +37,7 @@ async def running(**options):
 
 
 async def connect(server) -> Connection:
-    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    reader, writer = await asyncio.open_connection(HOST, server.port)
     return Connection(reader, writer, read_timeout=2)
 
 
@@ -44,9 +45,9 @@ async def login(server, username, identity, *, sign_with=None) -> tuple[Connecti
     conn = await connect(server)
     await conn.send(Hello(username=username, identity=identity.public.raw))
     challenge = await conn.receive()
-    assert isinstance(challenge, Challenge)
+    assert isinstance(challenge, Challenge) and challenge.server == HOST  # as an honest client checks
     signer = sign_with or identity
-    await conn.send(Auth(signature=signer.sign(auth_payload(challenge.nonce, username))))
+    await conn.send(Auth(signature=signer.sign(auth_payload(challenge.nonce, username, HOST))))
     return conn, await conn.receive()
 
 
@@ -96,11 +97,32 @@ def test_signature_for_other_username_is_rejected():
             conn = await connect(server)
             await conn.send(Hello(username="alice", identity=ALICE.public.raw))
             challenge = await conn.receive()
-            await conn.send(Auth(signature=ALICE.sign(auth_payload(challenge.nonce, "bob"))))
+            await conn.send(Auth(signature=ALICE.sign(auth_payload(challenge.nonce, "bob", HOST))))
             assert isinstance(await conn.receive(), Error)
             await assert_closed(conn)
 
     run(scenario())
+
+
+def test_signature_for_another_relay_is_rejected():
+    # A malicious relay "a" that forwards relay "b"'s challenge to its users
+    # only gets signatures for "a", which "b" refuses.
+    async def scenario():
+        async with running(name="b") as server:
+            conn = await connect(server)
+            await conn.send(Hello(username="alice", identity=ALICE.public.raw))
+            challenge = await conn.receive()
+            assert challenge.server == "b"
+            await conn.send(Auth(signature=ALICE.sign(auth_payload(challenge.nonce, "alice", "a"))))
+            assert isinstance(await conn.receive(), Error)
+            await assert_closed(conn)
+
+    run(scenario())
+
+
+def test_relay_name_must_be_valid():
+    with pytest.raises(ValueError):
+        RelayServer(name="Not A Hostname")
 
 
 def test_must_start_with_hello():
@@ -300,7 +322,7 @@ def test_clients_cannot_send_undeliverable():
 def test_oversized_frame_disconnects():
     async def scenario():
         async with running() as server:
-            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            reader, writer = await asyncio.open_connection(HOST, server.port)
             writer.write((MAX_FRAME + 1).to_bytes(4, "big"))
             await writer.drain()
             assert await asyncio.wait_for(reader.read(), timeout=2) == b""  # closed by server
@@ -325,7 +347,7 @@ def test_flooding_is_rate_limited():
 def test_server_survives_misbehaving_clients():
     async def scenario():
         async with running() as server:
-            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            reader, writer = await asyncio.open_connection(HOST, server.port)
             writer.write(b"\x00\x00\x00\x05garbage")
             await writer.drain()
             writer.close()

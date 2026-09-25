@@ -9,10 +9,21 @@ import pytest
 from chatty.chats import DirectChat, GroupChat
 from chatty.client import ChattyClient, ClientError, ClientListener, LoginError
 from chatty.crypto import Handshake, Identity
-from chatty.protocol import Auth, Cipher, Connection, ConnectionClosed, Hello, Offer, Welcome, auth_payload
+from chatty.protocol import (
+    Auth,
+    Challenge,
+    Cipher,
+    Connection,
+    ConnectionClosed,
+    Hello,
+    Offer,
+    Welcome,
+    auth_payload,
+)
 from chatty.server import RelayServer
 
 TIMEOUT = 3
+HOST = "127.0.0.1"
 
 
 class Recorder(ClientListener):
@@ -64,7 +75,7 @@ class Network:
             contacts = {n: i.public for n, i in self.identities.items() if n != name}
         listener = Recorder()
         client = ChattyClient(login_as or name, identity, contacts, listener)
-        await client.connect("127.0.0.1", self.server.port)
+        await client.connect(HOST, self.server.port)
         self._tasks.append(asyncio.create_task(client.run()))
         self.clients[name], self.listeners[name] = client, listener
         return client, listener
@@ -79,8 +90,8 @@ class Network:
 
 @contextlib.asynccontextmanager
 async def network(*names, server_cls=SpyServer, **server_options):
-    server = server_cls(**server_options)
-    await server.start("127.0.0.1", 0)
+    server = server_cls(**{"name": HOST, **server_options})
+    await server.start(HOST, 0)
     net = Network(server)
     for name in names:  # everyone knows everyone
         net.identities[name] = Identity.generate()
@@ -165,13 +176,52 @@ def test_strangers_are_ignored():
 
 async def raw_login(server, username, identity) -> Connection:
     """Log in without ChattyClient, to act like a modified (malicious) client."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    reader, writer = await asyncio.open_connection(HOST, server.port)
     conn = Connection(reader, writer, read_timeout=TIMEOUT)
     await conn.send(Hello(username=username, identity=identity.public.raw))
     challenge = await conn.receive()
-    await conn.send(Auth(signature=identity.sign(auth_payload(challenge.nonce, username))))
+    await conn.send(Auth(signature=identity.sign(auth_payload(challenge.nonce, username, HOST))))
     assert isinstance(await conn.receive(), Welcome)
     return conn
+
+
+def test_client_refuses_a_challenge_for_another_relay():
+    # A malicious relay forwards another relay's challenge to log in there as
+    # you. The challenge names the other relay, so the client must not sign it.
+    received = []
+
+    async def forwarding_relay(reader, writer):
+        conn = Connection(reader, writer, read_timeout=TIMEOUT)
+        with contextlib.suppress(Exception):
+            received.append(await conn.receive())
+            await conn.send(Challenge(nonce=b"\x01" * 32, server="victim.example.org"))
+            while True:
+                received.append(await conn.receive())
+        await conn.close()
+
+    async def scenario():
+        relay = await asyncio.start_server(forwarding_relay, HOST, 0)
+        client = ChattyClient("alice", Identity.generate(), {}, Recorder())
+        try:
+            with pytest.raises(LoginError, match="victim.example.org"):
+                await client.connect(HOST, relay.sockets[0].getsockname()[1])
+            await asyncio.sleep(0.05)
+            assert [type(m) for m in received] == [Hello]  # no Auth was ever sent
+        finally:
+            relay.close()
+            await relay.wait_closed()
+
+    run(scenario())
+
+
+def test_relay_name_is_compared_case_insensitively():
+    async def scenario():
+        async with network("alice", name="localhost") as net:
+            client = ChattyClient("alice", net.identities["alice"], {}, Recorder())
+            await client.connect("LocalHost", net.server.port)
+            await client.close()
+
+    run(scenario())
 
 
 def test_impostor_cannot_complete_handshake():

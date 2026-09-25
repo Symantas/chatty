@@ -6,9 +6,10 @@ to *whom* and *when* (metadata).
 
 Defences built in:
 
-* Login is a challenge-response signature, so nobody can use your username
-  without your private key. An optional allowlist restricts the relay to
-  known friends' keys.
+* Login is a challenge-response signature over the relay's own name, so
+  nobody can use your username without your private key, and a signature
+  made for one relay is useless on another. An optional allowlist restricts
+  the relay to known friends' keys.
 * Every connection has login and idle timeouts, a message rate limit, and
   the server caps the number of simultaneous connections.
 * Each client has a bounded outbound queue with its own writer task. A client
@@ -36,6 +37,7 @@ from .protocol import (
     Ping,
     ProtocolError,
     Routed,
+    SERVER_NAME,
     Undeliverable,
     Welcome,
     auth_payload,
@@ -132,6 +134,7 @@ class RelayServer:
     def __init__(
         self,
         *,
+        name: str,
         members: dict[str, PublicIdentity] | None = None,
         max_connections: int = 100,
         max_per_ip: int = 10,
@@ -142,6 +145,11 @@ class RelayServer:
         burst: int = 30,
         queue_size: int = 100,
     ):
+        try:
+            SERVER_NAME.validate("name", name)
+        except ProtocolError as exc:
+            raise ValueError(f"invalid relay name {name!r}: use its lowercase hostname or IP") from exc
+        self.name = name  # the address clients dial; they sign logins for it
         self._members = members
         self._max_connections = max_connections
         self._max_per_ip = max_per_ip
@@ -218,12 +226,12 @@ class RelayServer:
             raise LoginRefused("invalid identity key") from exc
 
         nonce = os.urandom(32)
-        await conn.send(Challenge(nonce=nonce))
+        await conn.send(Challenge(nonce=nonce, server=self.name))
         auth = await conn.receive()
         if not isinstance(auth, Auth):
             raise LoginRefused("expected auth")
         try:
-            identity.verify(auth.signature, auth_payload(nonce, hello.username))
+            identity.verify(auth.signature, auth_payload(nonce, hello.username, self.name))
         except CryptoError as exc:
             raise LoginRefused("authentication failed") from exc
 

@@ -19,7 +19,7 @@ from .chats import Conversation, DirectChat, GroupChat
 from .client import ChattyClient, ClientError, ClientListener
 from .crypto import CryptoError, PublicIdentity
 from .keystore import KeyStore, KeyStoreError
-from .protocol import USERNAME, ProtocolError
+from .protocol import SERVER_NAME, USERNAME, ProtocolError
 from .server import RelayServer
 
 DEFAULT_PORT = 7878
@@ -73,6 +73,16 @@ def load_members(path: Path) -> dict[str, PublicIdentity]:
         except (ProtocolError, CryptoError) as exc:
             raise CliError(f"members file: bad entry {name!r}: {exc}") from exc
     return members
+
+
+def relay_name(text: str) -> str:
+    """argparse type for ``serve --name``: a hostname or IP address, lowercased."""
+    name = text.lower()
+    try:
+        SERVER_NAME.validate("name", name)
+    except ProtocolError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a hostname or IP address") from exc
+    return name
 
 
 def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
@@ -165,17 +175,17 @@ def cmd_serve(args, store: KeyStore) -> None:
     members = load_members(args.members) if args.members else None
     tls = server_tls(args.tls_cert, args.tls_key)
     try:
-        asyncio.run(_serve(args.host, args.port, members, tls))
+        asyncio.run(_serve(args.name, args.host, args.port, members, tls))
     except KeyboardInterrupt:
         print("\nRelay stopped.")
 
 
-async def _serve(host: str, port: int, members, tls) -> None:
-    server = RelayServer(members=members)
+async def _serve(name: str, host: str, port: int, members, tls) -> None:
+    server = RelayServer(name=name, members=members)
     await server.start(host, port, ssl=tls)
     access = f"{len(members)} allowed members" if members is not None else \
         "open to anyone (use --members to allow only your friends)"
-    print(f"Chatty relay on {host}:{server.port}, {'TLS' if tls else 'no TLS'}, {access}")
+    print(f"Chatty relay {name} on {host}:{server.port}, {'TLS' if tls else 'no TLS'}, {access}")
     try:
         await server.serve_forever()
     finally:
@@ -405,6 +415,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_group_add)
 
     p = sub.add_parser("serve", help="run a relay server")
+    p.add_argument("--name", required=True, type=relay_name,
+                   help="the address friends use to connect, e.g. relay.example.org")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--members", type=Path, help="JSON allowlist {username: public key}")

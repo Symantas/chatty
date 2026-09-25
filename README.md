@@ -52,8 +52,11 @@ chatty whoami                           # shows your own safety number
 or a home computer with port forwarding):
 
 ```sh
-chatty serve --port 7878 --members members.json
+chatty serve --name relay.example.org --port 7878 --members members.json
 ```
+
+`--name` is the address your friends type in `chatty chat`. Logins are signed
+for this name, so a signature made for one relay is useless on any other.
 
 `members.json` lists who may use the relay:
 
@@ -88,7 +91,7 @@ the **metadata** (who is talking to whom) from people watching the network:
 ```sh
 openssl req -x509 -newkey ed25519 -nodes -days 365 -subj "/CN=relay.example.org" \
     -addext "subjectAltName=DNS:relay.example.org" -keyout relay.key -out relay.crt
-chatty serve --tls-cert relay.crt --tls-key relay.key --members members.json
+chatty serve --name relay.example.org --tls-cert relay.crt --tls-key relay.key --members members.json
 chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certificate
 ```
 
@@ -116,7 +119,9 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
 5. **Groups** send a separately encrypted copy to each member over the
    pairwise sessions. The group name travels *inside* the encryption, and
    there is no shared group key that could leak.
-6. **Relay.** You log in by signing a random challenge. The relay stamps the
+6. **Relay.** You log in by signing a random challenge together with the
+   relay's name, and only if that name is the address you dialed, so one
+   relay cannot pass your login on to another. The relay stamps the
    authenticated sender on every message, so it cannot be spoofed by other
    users.
 7. **Your contact list** (`store.json`) is signed with your identity key.
@@ -135,7 +140,8 @@ All cryptography comes from the audited
 - anyone reading messages in transit, **including the relay operator**;
 - modified, forged, redirected or replayed messages;
 - man-in-the-middle key substitution, *if you verified safety numbers*;
-- strangers using your relay (with `--members`), or logging in as you;
+- strangers using your relay (with `--members`), or logging in as you, even
+  a malicious relay that forwards your login to another relay;
 - oversized or malformed data. Frames are capped at 64 KiB before any memory
   is allocated, every field is strictly validated, and control characters
   (terminal escape injection) are refused;
@@ -173,9 +179,6 @@ All cryptography comes from the audited
   removed. Keep `~/.chatty` out of shared or synced folders.
 - **Changes during a chat.** A running `chatty chat` keeps the contact list it
   started with. Restart it after removing a contact.
-- **Relay-to-relay login forwarding.** A malicious relay could forward your
-  login to another relay and appear there as you. It still cannot read or
-  send messages as you, because it cannot sign handshakes.
 - **Secrets in memory.** Python cannot reliably wipe keys from memory.
 
 ## Development
