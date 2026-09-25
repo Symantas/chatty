@@ -18,6 +18,13 @@ def home(tmp_path, monkeypatch):
     return tmp_path / "home"
 
 
+def opened(home):
+    """A fresh KeyStore for ``home``, unlocked with the right passphrase."""
+    store = KeyStore(home)
+    store.unlock(PW.encode())
+    return store
+
+
 def chatty(home, *args):
     return cli.main(["--home", str(home), *args])
 
@@ -33,7 +40,7 @@ def alice_home(home):
 def test_init_prints_fingerprint(home, capsys):
     assert chatty(home, "init", "alice") == 0
     out = capsys.readouterr().out
-    fingerprint = KeyStore(home).public_key.fingerprint
+    fingerprint = opened(home).public_key.fingerprint
     assert fingerprint in out
 
 
@@ -54,8 +61,22 @@ def test_whoami(alice_home, capsys):
     capsys.readouterr()
     assert chatty(alice_home, "whoami") == 0
     out = capsys.readouterr().out
-    store = KeyStore(alice_home)
+    store = opened(alice_home)
     assert "alice" in out and store.public_key.hex() in out and store.public_key.fingerprint in out
+
+
+def test_whoami_refuses_a_store_re_signed_by_an_attacker(alice_home, tmp_path, capsys):
+    # The attacker swaps in a store signed by their own key: whoami must not
+    # show their key as yours (you might hand it to friends as your own).
+    mallory = KeyStore(tmp_path / "mallory")
+    mallory.create("alice", b"mallory passphrase")
+    (alice_home / "store.json").write_bytes((mallory.home / "store.json").read_bytes())
+    capsys.readouterr()
+    assert chatty(alice_home, "whoami") == 1
+    out, err = capsys.readouterr()
+    assert mallory.public_key.fingerprint not in out + err
+    assert mallory.public_key.hex() not in out + err
+    assert "not signed by your identity" in err
 
 
 def test_whoami_without_identity(home, capsys):
@@ -67,23 +88,23 @@ def test_add_contact_requires_confirmation(alice_home, monkeypatch, capsys):
     bob = Identity.generate().public
     monkeypatch.setattr("builtins.input", lambda prompt="": "n")
     assert chatty(alice_home, "add-contact", "bob", bob.hex()) == 1
-    assert KeyStore(alice_home).contact("bob") is None
+    assert opened(alice_home).contact("bob") is None
     monkeypatch.setattr("builtins.input", lambda prompt="": "yes")
     assert chatty(alice_home, "add-contact", "bob", bob.hex()) == 0
-    assert KeyStore(alice_home).contact("bob") == bob
+    assert opened(alice_home).contact("bob") == bob
     assert bob.fingerprint in capsys.readouterr().out
 
 
 def test_add_contact_with_yes_flag(alice_home):
     bob = Identity.generate().public
     assert chatty(alice_home, "add-contact", "--yes", "bob", bob.hex()) == 0
-    assert KeyStore(alice_home).contact("bob") == bob
+    assert opened(alice_home).contact("bob") == bob
 
 
 def test_changing_contacts_needs_the_passphrase(alice_home, monkeypatch, capsys):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "wrong passphrase")
     assert chatty(alice_home, "add-contact", "--yes", "bob", Identity.generate().public.hex()) == 1
-    assert KeyStore(alice_home).contact("bob") is None
+    assert opened(alice_home).contact("bob") is None
     assert "passphrase" in capsys.readouterr().err
 
 
@@ -99,7 +120,7 @@ def test_contacts_and_remove(alice_home, capsys):
     assert chatty(alice_home, "contacts") == 0
     assert "bob" in capsys.readouterr().out
     assert chatty(alice_home, "remove-contact", "bob") == 0
-    assert KeyStore(alice_home).contact("bob") is None
+    assert opened(alice_home).contact("bob") is None
 
 
 def test_groups(alice_home, capsys):

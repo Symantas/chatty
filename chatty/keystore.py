@@ -12,8 +12,10 @@ same name is refused until the old one is removed on purpose.
 The signature makes the store tamper-evident. Someone who can write your files
 but does not know your passphrase (malware, a synced or backup folder, brief
 access to your laptop) cannot swap a friend's key for their own: the edit is
-detected and the store refuses to load. Changing the store therefore needs
-your passphrase (``unlock``).
+detected and the store refuses to load. The signature is only ever checked
+against your *decrypted* identity, so nothing in the store is readable or
+changeable before ``unlock`` (a file re-signed with someone else's key would
+otherwise pass a check against the key written inside it).
 """
 
 from __future__ import annotations
@@ -119,14 +121,17 @@ class KeyStore:
         return identity
 
     def unlock(self, passphrase: bytes) -> Identity:
-        """Decrypt your identity; also required before changing the store."""
+        """Decrypt your identity. Required before reading or changing the store."""
         try:
             identity = Identity.import_encrypted(self._read(self._IDENTITY), passphrase)
         except CryptoError as exc:
             raise KeyStoreError(str(exc)) from exc
-        if self._load().public_key != identity.public:
-            raise KeyStoreError("store.json is not signed by your identity; it has been replaced")
         self._identity = identity
+        try:
+            self._load()  # verifies the store's signature against this identity
+        except KeyStoreError:
+            self._identity = None  # a failed unlock must leave nothing trusted
+            raise
         return identity
 
     @property
@@ -135,7 +140,7 @@ class KeyStore:
 
     @property
     def public_key(self) -> PublicIdentity:
-        """Your own public key, readable without the passphrase."""
+        """Your own public key, as recorded in your (verified) store."""
         return self._load().public_key
 
     # --- contacts -------------------------------------------------------------
@@ -210,6 +215,8 @@ class KeyStore:
     # --- signed store ---------------------------------------------------------
 
     def _load(self) -> _State:
+        if self._identity is None:
+            raise KeyStoreError("unlock your identity with your passphrase first")
         try:
             data = json.loads(self._read(self._STORE))
         except ValueError as exc:
@@ -217,23 +224,23 @@ class KeyStore:
         if not isinstance(data, dict) or data.keys() != _STORE_FIELDS:
             raise KeyStoreError("store.json is corrupt or was modified outside Chatty")
         signature = data.pop("signature")
-        # Before unlock this checks against the key stored in the file itself,
-        # which catches partial edits; unlock() then confirms that key is yours.
+        # Only your own identity's signature counts. The public key written in the
+        # file proves nothing: whoever replaces the file also chooses that key.
+        own_key = self._identity.public
         try:
-            _parse_key(data["public_key"]).verify(bytes.fromhex(signature), _signed_bytes(data))
-        except (CryptoError, KeyStoreError, ValueError, TypeError) as exc:
+            own_key.verify(bytes.fromhex(signature), _signed_bytes(data))
+        except (CryptoError, ValueError, TypeError) as exc:
+            if data["public_key"] != own_key.hex():
+                raise KeyStoreError("store.json is not signed by your identity; it has been replaced") from exc
             raise KeyStoreError(
                 "store.json was modified outside Chatty (bad signature). Do not trust its "
                 "contacts; restore it from a backup or re-add your contacts."
             ) from exc
-        state = _State.parse(data)
-        if self._identity and state.public_key != self._identity.public:
-            raise KeyStoreError("store.json is not signed by your identity; it has been replaced")
-        return state
+        return _State.parse(data)
 
     def _save(self, state: _State) -> None:
         if self._identity is None:
-            raise KeyStoreError("changing your contacts or groups needs your passphrase (unlock first)")
+            raise KeyStoreError("unlock your identity with your passphrase first")
         payload = state.payload()
         signature = self._identity.sign(_signed_bytes(payload))
         self._write(self._STORE, json.dumps({**payload, "signature": signature.hex()}, indent=2).encode())

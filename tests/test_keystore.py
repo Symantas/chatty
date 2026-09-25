@@ -16,6 +16,13 @@ def store(tmp_path):
     return ks
 
 
+def opened(home):
+    """A fresh KeyStore for ``home``, unlocked with the right passphrase."""
+    ks = KeyStore(home)
+    ks.unlock(PW)
+    return ks
+
+
 def mode(path):
     return stat.S_IMODE(path.stat().st_mode)
 
@@ -27,8 +34,8 @@ class TestIdentityStorage:
         identity = ks.create("alice", PW)
         assert ks.exists()
         reopened = KeyStore(tmp_path / "home")
-        assert reopened.username == "alice"
         assert reopened.unlock(PW).public == identity.public
+        assert reopened.username == "alice"
 
     def test_wrong_passphrase(self, store):
         with pytest.raises(KeyStoreError):
@@ -74,7 +81,7 @@ class TestContacts:
     def test_add_and_get_contact(self, store):
         bob = Identity.generate().public
         store.add_contact("bob", bob)
-        assert KeyStore(store.home).contact("bob") == bob
+        assert opened(store.home).contact("bob") == bob
         assert store.contacts() == {"bob": bob}
 
     def test_unknown_contact_is_none(self, store):
@@ -152,9 +159,7 @@ class TestTamperResistance:
 
     def test_swapped_contact_key_is_detected(self, store, bob):
         self.edit(store, lambda d: d["contacts"].update(bob=Identity.generate().public.hex()))
-        with pytest.raises(KeyStoreError, match="modified"):
-            KeyStore(store.home).contacts()
-        with pytest.raises(KeyStoreError, match="modified"):
+        with pytest.raises(KeyStoreError, match="modified|not signed"):
             KeyStore(store.home).unlock(PW)
 
     @pytest.mark.parametrize("field, value", [
@@ -165,13 +170,13 @@ class TestTamperResistance:
     ])
     def test_any_edit_is_detected(self, store, bob, field, value):
         self.edit(store, lambda d: d.update({field: value}))
-        with pytest.raises(KeyStoreError):
-            KeyStore(store.home).contacts()
+        with pytest.raises(KeyStoreError, match="modified|not signed|corrupt"):
+            KeyStore(store.home).unlock(PW)
 
     def test_missing_signature_is_detected(self, store, bob):
         self.edit(store, lambda d: d.pop("signature"))
-        with pytest.raises(KeyStoreError):
-            KeyStore(store.home).contacts()
+        with pytest.raises(KeyStoreError, match="modified|corrupt"):
+            KeyStore(store.home).unlock(PW)
 
     def test_store_re_signed_by_attacker_is_rejected_at_unlock(self, store, bob):
         # The attacker replaces the whole file with one signed by their own key.
@@ -179,13 +184,22 @@ class TestTamperResistance:
         mallory.create("alice", b"mallory's passphrase")
         mallory.add_contact("bob", Identity.generate().public)
         (store.home / "store.json").write_bytes((mallory.home / "store.json").read_bytes())
+        victim = KeyStore(store.home)
         with pytest.raises(KeyStoreError, match="not signed by your identity"):
-            KeyStore(store.home).unlock(PW)
+            victim.unlock(PW)
+        with pytest.raises(KeyStoreError, match="unlock"):  # a failed unlock trusts nothing
+            victim.contacts()
 
     def test_untampered_store_still_works(self, store, bob):
-        reopened = KeyStore(store.home)
-        reopened.unlock(PW)
-        assert reopened.contact("bob") == bob
+        assert opened(store.home).contact("bob") == bob
+
+    @pytest.mark.parametrize("read", ["username", "public_key", "contacts", "groups"])
+    def test_nothing_is_readable_before_unlock(self, store, read):
+        # Before unlock the file can only be checked against the key inside it,
+        # which an attacker who re-signs the whole file controls.
+        with pytest.raises(KeyStoreError, match="unlock"):
+            attr = getattr(KeyStore(store.home), read)
+            attr() if callable(attr) else attr
 
 
 class TestGroups:
@@ -197,7 +211,7 @@ class TestGroups:
 
     def test_create_group(self, friends):
         friends.create_group("friends", ["bob", "carol"])
-        assert KeyStore(friends.home).group("friends") == ["bob", "carol"]
+        assert opened(friends.home).group("friends") == ["bob", "carol"]
         assert friends.groups() == {"friends": ["bob", "carol"]}
 
     def test_members_must_be_contacts(self, friends):

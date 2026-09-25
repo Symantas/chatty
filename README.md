@@ -110,7 +110,9 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    ratchet** and is encrypted with ChaCha20-Poly1305. The authentication tag
    covers the sender, recipient and a counter, so tampering, redirection and
    **replays** are all rejected. A jump in the counter means the relay
-   withheld messages, and you are warned.
+   withheld messages, and you are warned. If the relay instead forces a
+   re-key (which restarts the counter), you get a "could not decrypt ...
+   may have been lost" warning.
 5. **Groups** send a separately encrypted copy to each member over the
    pairwise sessions. The group name travels *inside* the encryption, and
    there is no shared group key that could leak.
@@ -119,8 +121,9 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    users.
 7. **Your contact list** (`store.json`) is signed with your identity key.
    Anyone who edits it without your passphrase, for example to swap a
-   friend's key for their own, is detected. That is why adding or removing
-   contacts asks for your passphrase.
+   friend's key for their own, is detected. The signature is only checked
+   against your *decrypted* identity, so every command that reads or changes
+   the store (`whoami` and `contacts` included) asks for your passphrase.
 
 All cryptography comes from the audited
 [`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.
@@ -139,10 +142,11 @@ All cryptography comes from the audited
 - flooding and resource exhaustion. There are per-connection rate limits, a
   per-IP and global connection cap, login and idle timeouts, and a slow client
   cannot stall the relay;
-- a relay that silently deletes a message in the middle of a conversation
-  (you get a warning);
+- a relay that deletes messages in the middle of a conversation (you get a
+  warning, even if it also forces a re-key);
 - someone who can write your files but does not know your passphrase and
-  tries to swap a friend's key (the signed contact list refuses to load);
+  tries to swap a friend's key or replace your whole contact list (the store
+  refuses to unlock, and `whoami` never shows a key that is not yours);
 - a stolen laptop, as long as your passphrase is strong.
 
 **Chatty does not protect against:**

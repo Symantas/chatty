@@ -246,8 +246,11 @@ class ChattyClient:
                     message.counter, message.ciphertext, self._associated_data(peer, self.username)
                 )
             except CryptoError:
+                # A forced re-key restarts the counters, which would hide a gap
+                # from the check below, so say here that messages may be gone.
                 self._listener.on_notice(
-                    f"could not decrypt a message from {peer}; re-establishing a secure session"
+                    f"WARNING: could not decrypt a message from {peer}; earlier messages "
+                    f"may have been lost or withheld. Re-establishing a secure session."
                 )
                 if peer not in self._pending:
                     await self._start_handshake(peer)

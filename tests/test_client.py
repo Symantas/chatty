@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 
 import pytest
 
@@ -286,6 +287,32 @@ def test_withheld_messages_are_detected():
             assert (await bob_inbox.next_message())[1] == "meet at 8"
             assert (await bob_inbox.next_message())[1] == "see you"
             assert any("1 message" in n and "missing" in n for n in bob_inbox.notices)
+
+    run(scenario())
+
+
+class SwappingRelay(SpyServer):
+    """Withholds Alice's second message and forwards garbage in its place,
+    forcing a re-key so the next message starts a fresh counter."""
+
+    def _route(self, sender, message):
+        if isinstance(message, Cipher) and message.counter == 1 and sender.username == "alice":
+            message = dataclasses.replace(message, ciphertext=b"\x00" * len(message.ciphertext))
+        super()._route(sender, message)
+
+
+def test_forced_rekey_still_warns_about_lost_messages():
+    async def scenario():
+        async with network("alice", "bob", server_cls=SwappingRelay) as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            await alice.send(DirectChat("bob"), "meet at 8")
+            await alice.send(DirectChat("bob"), "don't go, it's a trap")
+            assert (await bob_inbox.next_message())[1] == "meet at 8"
+            await bob_inbox.wait_for_notice("WARNING", "may have been lost")
+            await asyncio.sleep(0.1)  # re-key completes
+            await alice.send(DirectChat("bob"), "see you")
+            assert (await bob_inbox.next_message())[1] == "see you"
 
     run(scenario())
 

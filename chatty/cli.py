@@ -47,7 +47,7 @@ def ask_passphrase(*, confirm: bool = False) -> bytes:
 
 
 def unlock(store: KeyStore):
-    """Ask for the passphrase; needed to chat and to change contacts or groups."""
+    """Ask for the passphrase; needed before anything in the store is trusted."""
     return store.unlock(ask_passphrase())
 
 
@@ -107,7 +107,8 @@ def cmd_init(args, store: KeyStore) -> None:
 
 
 def cmd_whoami(args, store: KeyStore) -> None:
-    print_identity(store.username, store.public_key)
+    identity = unlock(store)  # shows the key you really hold, not what a file claims
+    print_identity(store.username, identity.public)
 
 
 def cmd_add_contact(args, store: KeyStore) -> None:
@@ -129,6 +130,7 @@ def cmd_remove_contact(args, store: KeyStore) -> None:
 
 
 def cmd_contacts(args, store: KeyStore) -> None:
+    unlock(store)
     contacts = store.contacts()
     if not contacts:
         print("No contacts yet. Add one with: chatty add-contact <name> <public key>")
@@ -149,6 +151,7 @@ def cmd_group_add(args, store: KeyStore) -> None:
 
 
 def cmd_groups(args, store: KeyStore) -> None:
+    unlock(store)
     groups = store.groups()
     if not groups:
         print("No groups yet. Create one with: chatty group create <name> <members...>")
@@ -376,7 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("username")
     p.set_defaults(func=cmd_init)
 
-    sub.add_parser("whoami", help="show your public key and safety number").set_defaults(func=cmd_whoami)
+    sub.add_parser("whoami", help="show your public key and safety number (asks for your passphrase)").set_defaults(func=cmd_whoami)
 
     p = sub.add_parser("add-contact", help="add a friend's public key after verifying it")
     p.add_argument("--yes", action="store_true", help="skip the verification question")
