@@ -12,6 +12,15 @@ from chatty.keystore import KeyStore
 PW = "correct horse battery"
 
 
+@pytest.fixture(autouse=True)
+def hardening(monkeypatch):
+    """Record process hardening instead of applying it to the test runner
+    (it cannot be undone; tests/test_hardening.py checks the real thing)."""
+    calls = []
+    monkeypatch.setattr(cli, "harden_process", lambda: calls.append("harden"))
+    return calls
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": PW)
@@ -77,6 +86,29 @@ def test_whoami_refuses_a_store_re_signed_by_an_attacker(alice_home, tmp_path, c
     assert mallory.public_key.fingerprint not in out + err
     assert mallory.public_key.hex() not in out + err
     assert "not signed by your identity" in err
+
+
+@pytest.mark.parametrize("argv", [
+    ["whoami"],
+    ["contacts"],
+    ["add-contact", "--yes", "bob", Identity.generate().public.hex()],
+    ["chat", "127.0.0.1", "--port", "1"],  # unlocks, then fails to connect
+])
+def test_process_is_hardened_before_the_passphrase_is_read(alice_home, hardening, monkeypatch, argv):
+    def getpass(prompt=""):
+        hardening.append("passphrase")
+        return PW
+
+    monkeypatch.setattr(cli.getpass, "getpass", getpass)
+    hardening.clear()
+    chatty(alice_home, *argv)
+    assert hardening[:2] == ["harden", "passphrase"]
+
+
+def test_init_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
+    assert chatty(home, "init", "alice") == 0
+    assert hardening[:2] == ["harden", "passphrase"]
 
 
 def test_whoami_without_identity(home, capsys):

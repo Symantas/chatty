@@ -186,6 +186,11 @@ All cryptography comes from the audited
   signed `store.json` could put it back, for example to restore a contact you
   removed. Keep `~/.chatty` out of shared or synced folders.
 - **Secrets in memory.** Python cannot reliably wipe keys from memory.
+  Before asking for your passphrase, Chatty turns off core dumps and, on
+  Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not
+  write keys to disk and other programs running as you cannot attach a
+  debugger or read its memory. This is best effort and does nothing against
+  root, or malware that replaces Chatty or logs your keystrokes.
 
 ## Development
 
@@ -203,3 +208,4 @@ All cryptography comes from the audited
 | `chatty/chats.py`    | `Conversation` → `DirectChat` / `GroupChat`, and the encrypted body    |
 | `chatty/client.py`   | sessions on demand, outbox, re-keying, listener interface             |
 | `chatty/cli.py`      | commands and the interactive `ChatShell`                              |
+| `chatty/hardening.py`| no core dumps, not ptrace-able (best effort)                          |

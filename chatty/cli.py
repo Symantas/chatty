@@ -19,6 +19,7 @@ from typing import Callable
 from .chats import Conversation, DirectChat, GroupChat
 from .client import ChattyClient, ClientError, ClientListener
 from .crypto import CryptoError, PublicIdentity
+from .hardening import harden_process
 from .keystore import KeyStore, KeyStoreError
 from .protocol import SERVER_NAME, USERNAME, ProtocolError
 from .server import RelayServer
@@ -38,6 +39,8 @@ def default_home() -> Path:
 
 
 def ask_passphrase(*, confirm: bool = False) -> bytes:
+    """Every command that handles secrets starts here, so harden the process first."""
+    harden_process()
     passphrase = getpass.getpass("Passphrase: ")
     if confirm:
         if len(passphrase) < MIN_PASSPHRASE:
