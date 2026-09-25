@@ -23,6 +23,7 @@ from .hardening import harden_process
 from .invite import Invite, InviteError
 from .keystore import KeyStore, KeyStoreError, Relay
 from .protocol import SERVER_NAME, USERNAME, ConnectionClosed, ProtocolError
+from .screen import Line, PlainScreen, RichScreen, Screen, notice
 from .server import RelayServer
 from .tls import certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint
 
@@ -486,24 +487,25 @@ def login_advice(exc: LoginError, *, tls: bool) -> str:
 
 
 async def _chat(host, port, tls, pin, store: KeyStore, identity) -> None:
-    listener = TerminalListener(groups=lambda: _read_or_empty(store.groups))
+    screen = open_screen()
+    listener = TerminalListener(screen.show, groups=lambda: _read_or_empty(store.groups))
     client = ChattyClient(store.username, identity, LiveContacts(store), listener)
     try:
         await client.connect(host, port, ssl=tls, pin=pin)
     except LoginError as exc:
         advice = login_advice(exc, tls=tls is not None or pin is not None)
         raise ClientError(f"{exc}\n{advice}" if advice else str(exc)) from exc
-    print(f"* connected to {host}:{port} as {store.username}")
-    shell = ChatShell(client, store)
+    screen.show(notice(f"connected to {host}:{port} as {store.username}"))
+    shell = ChatShell(client, store, screen.show)
     shell.greet()
-    lines = _stdin_lines()
     receiver = asyncio.create_task(client.run())
     try:
         while True:
-            next_line = asyncio.create_task(lines.get())
+            next_line = asyncio.create_task(screen.read_line(shell.prompt()))
             done, _ = await asyncio.wait({next_line, receiver}, return_when=asyncio.FIRST_COMPLETED)
             if receiver in done:
                 next_line.cancel()
+                await asyncio.gather(next_line, return_exceptions=True)  # the terminal is restored
                 break
             line = next_line.result()
             if line is None or not await shell.handle_line(line):
@@ -511,6 +513,13 @@ async def _chat(host, port, tls, pin, store: KeyStore, identity) -> None:
     finally:
         await client.close()
         await asyncio.gather(receiver, return_exceptions=True)
+
+
+def open_screen() -> Screen:
+    """The rich screen for a person at a terminal; plain lines for pipes and scripts."""
+    if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb":
+        return RichScreen()
+    return PlainScreen(_stdin_lines)
 
 
 def _stdin_lines() -> asyncio.Queue:
@@ -593,15 +602,19 @@ class TerminalListener(ClientListener):
         self._groups = groups
 
     def on_message(self, sender: str, text: str, group: str | None) -> None:
-        where = ""
-        if group:
-            # The sender picks the label, so confirm it against *your* groups.
-            confirmed = sender in self._groups().get(group, [])
-            where = f"[{group}] " if confirmed else f"[{group} (unconfirmed)] "
-        self._out(f"[{self._clock()}] {where}{sender}: {text}")
+        self._out(Line(("time", f"[{self._clock()}] "), *self._where(sender, group),
+                       ("sender", sender), ("", f": {text}")))
+
+    def _where(self, sender: str, group: str | None) -> list[tuple[str, str]]:
+        if not group:
+            return []
+        # The sender picks the label, so confirm it against *your* groups.
+        if sender in self._groups().get(group, []):
+            return [("group", f"[{group}] ")]
+        return [("warning", f"[{group} (unconfirmed)] ")]
 
     def on_notice(self, text: str) -> None:
-        self._out(f"* {text}")
+        self._out(notice(text))
 
 
 class ChatShell:
@@ -632,22 +645,28 @@ class ChatShell:
             "/quit": self._quit,
         }
 
+    def prompt(self) -> str:
+        """Who what you type goes to."""
+        if self.current is None:
+            return "> "
+        return f"to [{self.current}]> " if self.current.group else f"to {self.current}> "
+
     def greet(self) -> None:
         """Say who you can talk to; with a single contact, talk to them right away."""
         try:
             contacts, groups = list(self.store.contacts()), list(self.store.groups())
         except KeyStoreError as exc:
-            self.out(f"* cannot use your contact list: {exc}")
+            self.out(notice(f"cannot use your contact list: {exc}"))
             return
         if not contacts:
-            self.out("* no contacts yet: add a friend with 'chatty add <code>' in another terminal. /help for commands")
+            self.out(notice("no contacts yet: add a friend with 'chatty add <code>' in another terminal. /help for commands"))
             return
-        self.out(f"* contacts: {', '.join(contacts)}" + "".join(f", [{g}]" for g in groups))
+        self.out(notice(f"contacts: {', '.join(contacts)}" + "".join(f", [{g}]" for g in groups)))
         if len(contacts) == 1:
             self.current = DirectChat(contacts[0])
-            self.out(f"* talking to {contacts[0]}: just type. /to <name> to switch, /help for commands")
+            self.out(notice(f"talking to {contacts[0]}: just type. /to <name> to switch, /help for commands"))
         else:
-            self.out("* pick who to talk to with /to <name>, then just type. /help for commands")
+            self.out(notice("pick who to talk to with /to <name>, then just type. /help for commands"))
 
     async def handle_line(self, line: str) -> bool:
         """Process one line. Returns False when the user wants to quit."""
@@ -658,17 +677,17 @@ class ChatShell:
             name, _, rest = line.partition(" ")
             command = self._commands.get(name)
             if command is None:
-                self.out("* unknown command; type /help")
+                self.out(notice("unknown command; type /help"))
                 return True
             try:
                 return await command(rest.strip()) is not False
             except KeyStoreError as exc:
                 # Fail closed: commands read the store before acting, so
                 # nothing was sent or changed. The chat itself goes on.
-                self.out(f"* cannot use your contact list: {exc}")
+                self.out(notice(f"cannot use your contact list: {exc}"))
                 return True
         if self.current is None:
-            self.out("* choose who to talk to first: /to <contact|group>  (or use /msg)")
+            self.out(notice("choose who to talk to first: /to <contact|group>  (or use /msg)"))
             return True
         await self._send(self.current, line)
         return True
@@ -677,7 +696,7 @@ class ChatShell:
         try:
             await self.client.send(conversation, text)
         except ClientError as exc:
-            self.out(f"* not sent: {exc}")
+            self.out(notice(f"not sent: {exc}"))
 
     def _resolve(self, name: str) -> Conversation | None:
         members = self.store.group(name)
@@ -689,21 +708,21 @@ class ChatShell:
 
     async def _to(self, rest: str) -> None:
         if not rest:
-            self.out("* usage: /to <contact|group>")
+            self.out(notice("usage: /to <contact|group>"))
             return
         conversation = self._resolve(rest)
         if conversation is None:
-            self.out(f"* unknown contact or group {rest!r}")
+            self.out(notice(f"unknown contact or group {rest!r}"))
             return
         self.current = conversation
-        self.out(f"* now talking to {conversation}")
+        self.out(notice(f"now talking to {conversation}"))
 
     async def _msg(self, rest: str) -> None:
         name, _, text = rest.partition(" ")
         if not name or not text.strip():
-            self.out("* usage: /msg <contact> <text>")
+            self.out(notice("usage: /msg <contact> <text>"))
         elif self.store.contact(name) is None:
-            self.out(f"* unknown contact {name!r}")
+            self.out(notice(f"unknown contact {name!r}"))
         else:
             await self._send(DirectChat(name), text.strip())
 
@@ -711,19 +730,19 @@ class ChatShell:
         name, _, text = rest.partition(" ")
         members = self.store.group(name) if name else None
         if not name or not text.strip():
-            self.out("* usage: /group <group> <text>")
+            self.out(notice("usage: /group <group> <text>"))
         elif not members:
-            self.out(f"* unknown group {name!r}")
+            self.out(notice(f"unknown group {name!r}"))
         else:
             await self._send(GroupChat(name, members), text.strip())
 
     async def _verify(self, rest: str) -> None:
         if not rest:
-            self.out("* usage: /verify <contact>")
+            self.out(notice("usage: /verify <contact>"))
             return
         key, own = self.store.contact(rest), self.store.public_key
         if key is None:
-            self.out(f"* unknown contact {rest!r}")
+            self.out(notice(f"unknown contact {rest!r}"))
             return
         self.out(f"  {rest}'s safety number:  {key.fingerprint}")
         self.out(f"  your safety number:     {own.fingerprint}")

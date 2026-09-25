@@ -10,7 +10,7 @@ detected.
 ```
 [20:14] bob: pizza at 8?
 [20:15] [friends] carol: I'm in
-> /msg bob see you there
+to bob> see you there
 ```
 
 ## Quick start
@@ -74,6 +74,12 @@ pick someone with `/to bob`.
 | `/verify bob`                 | show both safety numbers again           |
 | `/contacts`, `/help`, `/quit` |                                          |
 
+The prompt shows who you are talking to. New messages appear above the
+line you are typing, never in the middle of it, with names, notices and
+warnings in colour. Up and down recall what you typed; Ctrl-D, Ctrl-C or
+`/quit` leave. (When Chatty's input or output is not a terminal, say in a
+script, it reads and prints plain lines instead.)
+
 To chat with each other, friends must also add each other's invite codes,
 and the host must have added all of them.
 
@@ -122,7 +128,9 @@ installs the dependencies from the hash-pinned `requirements.lock` (pip
 refuses any package whose contents differ from the pinned release: a
 tampered mirror, a hijacked download), builds Chatty with the pinned
 `setuptools` and links `chatty` into `~/.local/bin`. Run it again to
-upgrade. By hand, that is:
+upgrade. Chatty needs two packages: [`cryptography`](https://cryptography.io)
+and, for the chat screen, [`prompt_toolkit`](https://python-prompt-toolkit.readthedocs.io)
+(with its one dependency, `wcwidth`). By hand, that is:
 
 ```sh
 python3 -m venv .venv
@@ -366,4 +374,5 @@ without installing packages; try a real install into a throwaway home with
 | `chatty/invite.py`   | invite codes: encoding, strict parsing                                |
 | `chatty/tls.py`      | the relay's self-signed certificate and its fingerprint               |
 | `chatty/cli.py`      | commands, guided setup, relay allowlist and the interactive `ChatShell` |
+| `chatty/screen.py`   | the chat screen: styled lines, prompt and colours (prompt_toolkit), or plain lines |
 | `chatty/hardening.py`| no core dumps, not ptrace-able (best effort)                          |
