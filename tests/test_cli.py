@@ -171,8 +171,9 @@ def test_groups(alice_home, capsys):
     assert chatty(alice_home, "group", "create", "bad", "mallory") == 1
 
 
-def test_no_command_shows_help(home, capsys):
-    assert chatty(home) == 2
+def test_incomplete_command_shows_help(home, capsys):
+    assert chatty(home, "group") == 2
+    assert "create" in capsys.readouterr().out
 
 
 # --- rollback protection ------------------------------------------------------
@@ -880,3 +881,153 @@ def test_serve_makes_an_existing_chatty_home_private(home):
     home.chmod(0o755)
     cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
     assert stat.S_IMODE(home.stat().st_mode) == 0o700
+
+
+# --- guided setup and the default command -------------------------------------
+
+def test_setup_creates_your_identity_and_shows_your_invite(home, monkeypatch, capsys):
+    answers(monkeypatch, "alice", "")
+    assert chatty(home, "setup") == 0
+    store = opened(home)
+    assert store.username == "alice" and store.contacts() == {}
+    assert code_in(capsys.readouterr().out) == Invite("alice", store.public_key, None)
+
+
+def test_setup_asks_again_for_an_invalid_username(home, monkeypatch, capsys):
+    asked = answers(monkeypatch, "Alice Smith", "alice", "")
+    assert chatty(home, "setup") == 0
+    assert opened(home).username == "alice"
+    assert sum("username" in prompt.lower() for prompt in asked) == 2
+
+
+def test_setup_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
+    answers(monkeypatch, "alice", "")
+    assert chatty(home, "setup") == 0
+    assert hardening[:2] == ["harden", "passphrase"]
+
+
+def test_setup_passphrase_mismatch_creates_nothing(home, monkeypatch, capsys):
+    replies = iter([PW, "different"])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": next(replies))
+    answers(monkeypatch, "alice")
+    assert chatty(home, "setup") == 1
+    assert "do not match" in capsys.readouterr().err
+    assert not KeyStore(home).exists()
+
+
+def test_setup_ended_early_creates_nothing(home, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda prompt="": (_ for _ in ()).throw(EOFError))
+    assert chatty(home, "setup") == 1
+    assert not KeyStore(home).exists()
+
+
+def test_setup_adds_a_friend_from_an_invite_after_verification(home, monkeypatch, hardening, capsys):
+    bob, code = friend_invite(relay=RELAY)
+    asked = answers(monkeypatch, "alice", code, "yes")
+    passphrases = []
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": passphrases.append(prompt) or PW)
+    assert chatty(home, "setup") == 0
+    store = opened(home)
+    assert store.contact("bob") == bob and store.relay() == RELAY
+    assert "in person or on a call" in asked[2]
+    assert len(passphrases) == 2  # chosen and repeated; not asked again to add bob
+    out = capsys.readouterr().out
+    assert bob.fingerprint in out
+    assert code_in(out) == Invite("alice", store.public_key, RELAY)  # yours, with the relay
+
+
+def test_setup_does_not_add_an_unverified_friend(home, monkeypatch, capsys):
+    _, code = friend_invite(relay=RELAY)
+    answers(monkeypatch, "alice", code, "n")
+    assert chatty(home, "setup") == 0
+    store = opened(home)
+    assert store.contacts() == {} and store.relay() is None
+    assert "chatty add" in capsys.readouterr().out  # how to do it later
+
+
+def test_setup_asks_again_for_a_mistyped_invite(home, monkeypatch, capsys):
+    bob, code = friend_invite()
+    typo = code[:20] + ("A" if code[20] != "A" else "B") + code[21:]
+    answers(monkeypatch, "alice", typo, code, "yes")
+    assert chatty(home, "setup") == 0
+    assert opened(home).contact("bob") == bob
+    assert "invite code" in capsys.readouterr().out
+
+
+def test_setup_twice_fails(alice_home, capsys):
+    assert chatty(alice_home, "setup") == 1
+    assert "already" in capsys.readouterr().err
+
+
+def test_chatty_without_a_command_sets_you_up_first(home, monkeypatch):
+    answers(monkeypatch, "alice", "")
+    assert chatty(home) == 0
+    assert opened(home).username == "alice"
+
+
+def test_chatty_without_a_command_chats_on_your_saved_relay(alice_home, dialed):
+    opened(alice_home).set_relay(RELAY)
+    assert chatty(alice_home) == 1  # the test stops it at connect
+    assert dialed == [("relay.example.org", 7878, None, RELAY.fingerprint)]
+
+
+def test_chatty_without_a_command_and_no_relay_says_how_to_get_one(alice_home, dialed, capsys):
+    assert chatty(alice_home) == 1
+    assert "chatty add" in capsys.readouterr().err and dialed == []
+
+
+def test_missing_identity_points_to_setup(home, capsys):
+    assert chatty(home, "contacts") == 1
+    assert "chatty setup" in capsys.readouterr().err
+
+
+# --- starting a chat --------------------------------------------------------------
+
+def greeted(alice_home, *contacts, groups=()):
+    store = opened(alice_home)
+    for name in contacts:
+        store.add_contact(name, Identity.generate().public)
+    for name in groups:
+        store.create_group(name, list(contacts))
+    lines = []
+    sh = cli.ChatShell(FakeClient(), store, lines.append)
+    sh.greet()
+    return sh, lines
+
+
+def test_greeting_with_one_contact_selects_them(alice_home):
+    sh, out = greeted(alice_home, "bob")
+    assert isinstance(sh.current, DirectChat) and sh.current.recipients() == ["bob"]
+    assert any("bob" in line and "/help" in line for line in out)
+    assert feed(sh, "hi") == [True] and sh.client.sent == [(DirectChat, ["bob"], None, "hi")]
+
+
+def test_greeting_lists_contacts_and_groups(alice_home):
+    sh, out = greeted(alice_home, "bob", "carol", groups=["friends"])
+    assert sh.current is None
+    text = "\n".join(out)
+    assert "bob" in text and "carol" in text and "friends" in text and "/to" in text
+
+
+def test_greeting_selects_the_only_contact_even_with_groups(alice_home):
+    sh, _ = greeted(alice_home, "bob", groups=["pals"])
+    assert isinstance(sh.current, DirectChat) and sh.current.recipients() == ["bob"]
+
+
+def test_greeting_without_contacts_says_how_to_add_them(alice_home):
+    sh, out = greeted(alice_home)
+    assert sh.current is None and any("chatty add" in line for line in out)
+
+
+def test_greeting_fails_closed_on_a_tampered_store(alice_home):
+    store = opened(alice_home)
+    store.add_contact("bob", Identity.generate().public)
+    path = alice_home / "store.json"
+    data = json.loads(path.read_text())
+    data["contacts"]["bob"] = Identity.generate().public.hex()
+    path.write_text(json.dumps(data))
+    lines = []
+    sh = cli.ChatShell(FakeClient(), store, lines.append)
+    sh.greet()
+    assert sh.current is None and any("contact list" in line for line in lines)

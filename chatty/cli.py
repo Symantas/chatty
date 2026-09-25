@@ -70,8 +70,15 @@ def warn_if_unanchored(store: KeyStore) -> None:
         )
 
 
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        raise CliError("stopped: no answer") from None
+
+
 def confirm(question: str) -> bool:
-    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    return ask(f"{question} [y/N] ").lower() in ("y", "yes")
 
 
 def confirm_safety_number(name: str, key: PublicIdentity, yes: bool) -> None:
@@ -176,6 +183,50 @@ def cmd_init(args, store: KeyStore) -> None:
     print("safety number with each of them in person or on a call.")
 
 
+def cmd_setup(args, store: KeyStore) -> None:
+    if store.exists():
+        raise CliError(f"you are already set up in {store.home}. Start chatting with: chatty")
+    print("Welcome to Chatty! Three questions and you are ready.")
+    username = ask_username()
+    print("Choose a passphrase of at least 8 characters. It locks your keys on this computer;")
+    print("nobody can recover it for you.")
+    identity = store.create(username, ask_passphrase(confirm=True))
+    warn_if_unanchored(store)
+    print(f"Created your identity in {store.home}.\n")
+    invite = ask_invite()
+    if invite is not None:
+        try:
+            verify_invite(invite, yes=False)
+            add_invited(store, invite, ask=True)  # the new store is unlocked already
+        except (CliError, KeyStoreError) as exc:
+            print(f"{exc}. You can add them later with: chatty add <code>")
+    print("\nAll set. This is your invite code; send it to your friends:")
+    print(Invite(username, identity.public, store.relay()).encode())
+    print(f"When they add you, compare your safety number with theirs: {identity.public.fingerprint}")
+    print("Then start chatting with: chatty" if store.relay() else
+          "To chat you need a relay: add the invite of a friend who runs one ('chatty add <code>'), "
+          "or run one yourself ('chatty serve --name <your address>').")
+
+
+def ask_invite() -> Invite | None:
+    while code := ask("If a friend sent you an invite code, paste it here (or just press Enter): "):
+        try:
+            return Invite.decode(code)
+        except InviteError as exc:
+            print(f"{exc}. Try again.")
+    return None
+
+
+def ask_username() -> str:
+    while True:
+        name = ask("Pick a username (1-32 of a-z, 0-9, _): ")
+        try:
+            USERNAME.validate("username", name)
+            return name
+        except ProtocolError:
+            print(f"{name!r} does not work as a username.")
+
+
 def cmd_whoami(args, store: KeyStore) -> None:
     identity = unlock(store)  # shows the key you really hold, not what a file claims
     print_identity(store.username, identity.public)
@@ -201,11 +252,15 @@ def cmd_add(args, store: KeyStore) -> None:
         invite = Invite.decode(args.code)
     except InviteError as exc:
         raise CliError(str(exc)) from exc
-    if invite.relay:
-        print(f"{invite.username} chats on relay {describe_relay(invite.relay)}")
-    confirm_safety_number(invite.username, invite.key, args.yes)
+    verify_invite(invite, args.yes)
     unlock(store)
     add_invited(store, invite, ask=not args.yes)
+
+
+def verify_invite(invite: Invite, yes: bool) -> None:
+    if invite.relay:
+        print(f"{invite.username} chats on relay {describe_relay(invite.relay)}")
+    confirm_safety_number(invite.username, invite.key, yes)
 
 
 def add_invited(store: KeyStore, invite: Invite, *, ask: bool) -> None:
@@ -397,8 +452,9 @@ async def _chat(host, port, tls, pin, store: KeyStore, identity) -> None:
     listener = TerminalListener(groups=lambda: _read_or_empty(store.groups))
     client = ChattyClient(store.username, identity, LiveContacts(store), listener)
     await client.connect(host, port, ssl=tls, pin=pin)
-    print(f"* connected to {host}:{port} as {store.username}. Type /help for commands.")
+    print(f"* connected to {host}:{port} as {store.username}")
     shell = ChatShell(client, store)
+    shell.greet()
     lines = _stdin_lines()
     receiver = asyncio.create_task(client.run())
     try:
@@ -532,6 +588,23 @@ class ChatShell:
             "/quit": self._quit,
         }
 
+    def greet(self) -> None:
+        """Say who you can talk to; with a single contact, talk to them right away."""
+        try:
+            contacts, groups = list(self.store.contacts()), list(self.store.groups())
+        except KeyStoreError as exc:
+            self.out(f"* cannot use your contact list: {exc}")
+            return
+        if not contacts:
+            self.out("* no contacts yet: add a friend with 'chatty add <code>' in another terminal. /help for commands")
+            return
+        self.out(f"* contacts: {', '.join(contacts)}" + "".join(f", [{g}]" for g in groups))
+        if len(contacts) == 1:
+            self.current = DirectChat(contacts[0])
+            self.out(f"* talking to {contacts[0]}: just type. /to <name> to switch, /help for commands")
+        else:
+            self.out("* pick who to talk to with /to <name>, then just type. /help for commands")
+
     async def handle_line(self, line: str) -> bool:
         """Process one line. Returns False when the user wants to quit."""
         line = line.strip()
@@ -632,9 +705,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="chatty", description="End-to-end encrypted chat for friends.")
     parser.add_argument("--home", type=Path, default=default_home(),
                         help="where your keys are kept (default: $CHATTY_HOME or ~/.chatty)")
-    sub = parser.add_subparsers(metavar="<command>")
+    sub = parser.add_subparsers(metavar="<command>", dest="command",
+                                description="Without a command: 'setup' the first time, then 'chat'.")
 
-    p = sub.add_parser("init", help="create your identity")
+    sub.add_parser("setup", help="get started: create your identity, optionally add a friend's invite"
+                   ).set_defaults(func=cmd_setup)
+
+    p = sub.add_parser("init", help="create your identity (without the guided setup)")
     p.add_argument("username")
     p.set_defaults(func=cmd_init)
 
@@ -710,7 +787,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.command is None:  # plain `chatty`: set up the first time, then chat
+        default = "chat" if KeyStore(args.home).exists() else "setup"
+        args = parser.parse_args([*argv, default])
     if not hasattr(args, "func"):
         parser.print_help()
         return 2
