@@ -192,6 +192,10 @@ def default_anchor(home: Path) -> RollbackAnchor:
     if keyring is None:
         return NullAnchor()
     backend = keyring.get_keyring()
+    # With several backends installed, keyring picks a ChainerBackend, which
+    # reads from each in turn (a file-based one too, whenever the first has
+    # nothing) and writes to the first. Use and judge only that first one.
+    backend = next(iter(getattr(backend, "backends", ())), backend)
     # fail.Keyring (0) and null.Keyring (-1) mean "no keyring"; keyrings.alt's
     # file-based backends (< 1) live in files that can be rolled back as well.
     if backend.priority < 1:

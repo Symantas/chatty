@@ -462,6 +462,37 @@ class TestKeyringAnchor:
         anchor = default_anchor(tmp_path)
         assert isinstance(anchor, keystore.NullAnchor) and not anchor.available
 
+    class Chainer:
+        """Like keyring's ChainerBackend, which keyring picks when several
+        backends are installed: priority 10, reads from each in turn."""
+
+        priority = 10
+
+        def __init__(self, *backends):
+            self.backends = list(backends)
+
+        def get_password(self, service, name):
+            return next((v for b in self.backends if (v := b.get_password(service, name)) is not None), None)
+
+        def set_password(self, service, name, value):
+            self.backends[0].set_password(service, name, value)
+
+    def test_a_chain_of_file_based_keyrings_is_not_used(self, tmp_path, monkeypatch):
+        chainer = self.Chainer(FakeKeyring(priority=0.6), FakeKeyring(priority=0.5))
+        monkeypatch.setattr(keystore, "keyring", type("keyring", (), {"get_keyring": staticmethod(lambda: chainer)}))
+        assert isinstance(default_anchor(tmp_path), keystore.NullAnchor)
+
+    def test_a_file_based_keyring_behind_a_real_one_is_never_read(self, tmp_path, monkeypatch):
+        # Someone who can write files could plant an anchor there.
+        real, plaintext = FakeKeyring(priority=5), FakeKeyring(priority=0.5)
+        chainer = self.Chainer(real, plaintext)
+        monkeypatch.setattr(keystore, "keyring", type("keyring", (), {"get_keyring": staticmethod(lambda: chainer)}))
+        keystore.KeyringAnchor(tmp_path, plaintext).store(9, "ab" * 32)
+        anchor = default_anchor(tmp_path)
+        assert anchor.load() is None
+        anchor.store(1, "cd" * 32)
+        assert keystore.KeyringAnchor(tmp_path, real).load() == (1, "cd" * 32)
+
     def test_not_used_without_the_keyring_package(self, tmp_path, monkeypatch):
         monkeypatch.setattr(keystore, "keyring", None)
         assert isinstance(default_anchor(tmp_path), keystore.NullAnchor)
