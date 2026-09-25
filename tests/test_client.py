@@ -1127,3 +1127,22 @@ def test_a_false_not_online_does_not_hide_unconfirmed_messages():
             assert "2 message(s) to bob not confirmed delivered" in notice
 
     run(scenario())
+
+
+def test_a_peer_that_quits_confirms_what_it_received():
+    # "bye", and Bob quits before his idle ack is due: Alice must not be told
+    # that her last message may have been withheld.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            # Also due for a re-key, which is pointless when quitting.
+            bob, bob_inbox = await net.join("bob", ack_delay=2.0, rekey_after_messages=1)
+            await alice.send(DirectChat("bob"), "bye")
+            await bob_inbox.next_message()
+            await bob.close()
+            await asyncio.sleep(2 * FAST["confirm_timeout"])
+            assert alice_inbox.notices == []
+            assert not alice._links["bob"].unconfirmed
+            assert [m.reply for s, m in net.server.routed if s == "bob" and isinstance(m, Offer)] == [True]
+
+    run(scenario())

@@ -155,6 +155,7 @@ class _Link:
 
 class ChattyClient:
     MAX_OUTBOX = 100  # messages waiting for a handshake, per peer
+    CLOSE_TIMEOUT = 1.0  # for sending owed acks when closing
 
     def __init__(
         self,
@@ -252,13 +253,22 @@ class ChattyClient:
             await self.close()
 
     async def close(self) -> None:
-        self._closing = True
+        if not self._closing:
+            self._closing = True
+            # Confirm what arrived, or the peers' last messages would look withheld.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._send_owed_acks(), self.CLOSE_TIMEOUT)
         for link in self._links.values():
             link.stop()
         for task in self._tasks:
             task.cancel()
         if self._conn:
             await self._conn.close()
+
+    async def _send_owed_acks(self) -> None:
+        async with self._lock:
+            for peer, link in list(self._links.items()):
+                await self._send_ack(peer, link)
 
     async def _ping_loop(self) -> None:
         with contextlib.suppress(ProtocolError, OSError):
@@ -314,7 +324,7 @@ class ChattyClient:
             link.unconfirmed.append((counter, time.monotonic()))
             self._watch_confirmations(peer, link)
         await self._write(Cipher(peer=peer, counter=counter, ciphertext=ciphertext))
-        if peer not in self._pending and (
+        if not self._closing and peer not in self._pending and (
             link.session.next_send_counter >= self._rekey_after_messages
             or time.monotonic() - link.started >= self._rekey_after_seconds
         ):
@@ -504,9 +514,13 @@ class ChattyClient:
 
     async def _send_idle_ack(self, peer: str, link: _Link) -> None:
         async with self._lock:
-            if link.ack_due and self._links.get(peer) is link:
-                with contextlib.suppress(ProtocolError, OSError, ClientError):  # connection lost
-                    await self._transmit(peer, link, ChatBody(kind="ack"))
+            await self._send_ack(peer, link)
+
+    async def _send_ack(self, peer: str, link: _Link) -> None:
+        """Send the ack ``link`` owes, if it still does. Callers hold the lock."""
+        if link.ack_due and self._links.get(peer) is link:
+            with contextlib.suppress(ProtocolError, OSError, ClientError):  # connection lost
+                await self._transmit(peer, link, ChatBody(kind="ack"))
 
     def _spawn(self, work: Callable[..., Awaitable[None]], *args: object) -> None:
         task = asyncio.create_task(work(*args))

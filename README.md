@@ -160,7 +160,7 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    withheld the *last* ones, so every message also acknowledges what has
    arrived so far (inside the encryption, invisible to the relay). If your
    friend has nothing to say, their Chatty sends an acknowledgement of its
-   own after 2 seconds, padded like any message. If a message you sent is
+   own after 2 seconds (or when it quits), padded like any message. If a message you sent is
    not acknowledged within a minute, you see "N message(s) to bob not
    confirmed delivered", and Chatty re-keys the session so that the
    accounting starts afresh. That is a suspicion, not a proof: a friend
