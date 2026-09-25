@@ -1061,3 +1061,19 @@ def test_setup_ended_at_the_invite_question_still_finishes(home, monkeypatch, ca
     monkeypatch.setattr("builtins.input", lambda prompt="": next(replies, None) or (_ for _ in ()).throw(EOFError))
     assert chatty(home, "setup") == 0
     assert code_in(capsys.readouterr().out) == Invite("alice", opened(home).public_key, None)
+
+
+@pytest.mark.parametrize("argv", [
+    ["chat", "relay.example.org", "--port", "70000"],
+    ["chat", "relay.example.org", "--port", "0"],
+    ["serve", "--name", "relay.example.org", "--port", "70000"],
+    ["serve", "--name", "relay.example.org", "--port", "-1"],
+])
+def test_ports_out_of_range_are_refused_before_anything_runs(home, argv, capsys):
+    with pytest.raises(SystemExit):
+        chatty(home, *argv)
+    assert "port number" in capsys.readouterr().err
+
+
+def test_serve_port_zero_picks_a_free_port():
+    assert cli.build_parser().parse_args(["serve", "--name", "x", "--port", "0"]).port == 0

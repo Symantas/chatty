@@ -144,6 +144,11 @@ def port_number(text: str) -> int:
     return port
 
 
+def listen_port(text: str) -> int:
+    """argparse type for the port a relay listens on; 0 picks a free one."""
+    return 0 if text == "0" else port_number(text)
+
+
 def fingerprint_arg(text: str) -> bytes:
     try:
         return parse_fingerprint(text)
@@ -766,7 +771,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", required=True, type=relay_name,
                    help="the address friends use to connect, e.g. relay.example.org")
     p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--port", type=listen_port, default=DEFAULT_PORT)
     access = p.add_mutually_exclusive_group()
     access.add_argument("--members", type=Path,
                         help="JSON allowlist {username: public key} (default: you and your contacts)")
@@ -781,7 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("chat", help="connect to a relay and chat (default: your saved relay)")
     p.add_argument("host", nargs="?", help="a relay other than your saved one")
-    p.add_argument("--port", type=int)
+    p.add_argument("--port", type=port_number)
     p.add_argument("--tls", action="store_true", help="use TLS (system certificate authorities)")
     p.add_argument("--tls-ca", help="use TLS and trust only this certificate (PEM)")
     p.set_defaults(func=cmd_chat)
