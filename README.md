@@ -1,1 +1,171 @@
-# chatty
+# Chatty
+
+End-to-end encrypted command-line chat for you and your friends.
+
+Messages are encrypted on your computer and can only be decrypted on your
+friends' computers. The relay server that passes them along sees only
+scrambled bytes. It cannot read, change or forge a message without being
+detected.
+
+```
+[20:14] bob: pizza at 8?
+[20:15] [friends] carol: I'm in
+> /msg bob see you there
+```
+
+## Install
+
+Chatty needs Python 3.10+.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install .
+.venv/bin/chatty --help
+```
+
+## Quick start
+
+**1. Each person creates an identity** (a key pair, locked with a passphrase):
+
+```sh
+chatty init alice
+```
+
+This prints your **public key** and **safety number**. The public key is safe
+to share with anyone. Your private key never leaves `~/.chatty` and is stored
+encrypted.
+
+**2. Exchange public keys and verify them.** Send your username and public key
+to each friend (chat, email, anything). Then compare **safety numbers** in
+person or on a call:
+
+```sh
+chatty add-contact bob 3f9a...c21e      # asks: "Have you compared this safety number...?"
+chatty whoami                           # shows your own safety number
+```
+
+> ⚠️ Comparing safety numbers is the step that protects you from a
+> man-in-the-middle. If someone swapped Bob's key for their own on the way to
+> you, the numbers would not match.
+
+**3. One person runs a relay** on a machine the others can reach (a small VPS,
+or a home computer with port forwarding):
+
+```sh
+chatty serve --port 7878 --members members.json
+```
+
+`members.json` lists who may use the relay:
+
+```json
+{"alice": "<alice's public key>", "bob": "<bob's public key>"}
+```
+
+**4. Chat:**
+
+```sh
+chatty chat relay.example.org
+```
+
+| In the chat              | Does                                              |
+|--------------------------|---------------------------------------------------|
+| `/to bob` or `/to friends` | pick a contact or group, then just type           |
+| `/msg bob hi`            | one direct message                                 |
+| `/group friends hi`      | one group message                                  |
+| `/verify bob`            | show both safety numbers again                     |
+| `/contacts`, `/help`, `/quit` |                                               |
+
+Groups are local lists of verified contacts:
+`chatty group create friends bob carol`. Each member should create the same
+group on their side. A group label from someone who is not in *your* group
+of that name is shown as `(unconfirmed)`.
+
+### Optional: TLS between you and the relay
+
+End-to-end encryption already protects message **content**. TLS also hides
+the **metadata** (who is talking to whom) from people watching the network:
+
+```sh
+openssl req -x509 -newkey ed25519 -nodes -days 365 -subj "/CN=relay.example.org" \
+    -addext "subjectAltName=DNS:relay.example.org" -keyout relay.key -out relay.crt
+chatty serve --tls-cert relay.crt --tls-key relay.key --members members.json
+chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certificate
+```
+
+## How it works
+
+1. **Identity.** Everyone has an Ed25519 signing key pair. The private key is
+   sealed with ChaCha20-Poly1305 under a key derived from your passphrase with
+   **scrypt**. scrypt is memory-hard, so each passphrase guess costs an
+   attacker about 128 MiB of RAM.
+2. **Handshake.** For each conversation, both sides make a fresh *ephemeral*
+   X25519 key and **sign** it with their identity key. You check the
+   signature against the key you verified in step 2 of the quick start. A
+   man-in-the-middle cannot produce that signature.
+3. **Session keys.** X25519 gives both sides the same shared secret, and
+   HKDF-SHA256 turns it into one key per direction. The ephemeral keys are
+   thrown away afterwards (**forward secrecy**): stealing your identity key
+   later does not unlock old conversations.
+4. **Messages.** Each message gets its own key from a one-way **hash
+   ratchet** and is encrypted with ChaCha20-Poly1305. The authentication tag
+   covers the sender, recipient and a counter, so tampering, redirection and
+   **replays** are all rejected.
+5. **Groups** send a separately encrypted copy to each member over the
+   pairwise sessions. The group name travels *inside* the encryption, and
+   there is no shared group key that could leak.
+6. **Relay.** You log in by signing a random challenge. The relay stamps the
+   authenticated sender on every message, so it cannot be spoofed by other
+   users.
+
+All cryptography comes from the audited
+[`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.
+
+## Threat model
+
+**Chatty protects against:**
+
+- anyone reading messages in transit, **including the relay operator**;
+- modified, forged, redirected or replayed messages;
+- man-in-the-middle key substitution, *if you verified safety numbers*;
+- strangers using your relay (with `--members`), or logging in as you;
+- oversized or malformed data. Frames are capped at 64 KiB before any memory
+  is allocated, every field is strictly validated, and control characters
+  (terminal escape injection) are refused;
+- flooding and resource exhaustion. There are per-connection rate limits, a
+  per-IP and global connection cap, login and idle timeouts, and a slow client
+  cannot stall the relay;
+- a stolen laptop, as long as your passphrase is strong.
+
+**Chatty does not protect against:**
+
+- **Metadata.** The relay knows who talks to whom and when. TLS hides this
+  from the network, but not from the relay itself.
+- **A compromised device.** Malware on your or your friend's computer can
+  read the screen, and nothing can stop a friend from taking a screenshot.
+- **Skipped verification.** If you add a contact without comparing the safety
+  number, you are trusting whoever handed you the key.
+- **An open relay.** Without `--members`, anyone can claim a free username on
+  the relay. They still cannot read your messages, because you pinned your
+  friends' keys, but they can cause "not online" errors.
+- **Message history.** There is none on purpose. Messages exist only in your
+  terminal while Chatty runs.
+- **Denial of service by the relay.** A malicious relay can always drop
+  messages.
+- **Secrets in memory.** Python cannot reliably wipe keys from memory.
+
+## Development
+
+```sh
+.venv/bin/pip install -e '.[test]'
+.venv/bin/pytest
+```
+
+| Module               | Responsibility                                                       |
+|----------------------|----------------------------------------------------------------------|
+| `chatty/crypto.py`   | identities, signed handshake, ratcheting encrypted sessions, key file |
+| `chatty/protocol.py` | strict message types (`Record` / `Message` / `Routed`) and framing    |
+| `chatty/keystore.py` | identity, pinned contacts and groups on disk                          |
+| `chatty/server.py`   | the relay: login, routing, rate and resource limits                   |
+| `chatty/chats.py`    | `Conversation` → `DirectChat` / `GroupChat`, and the encrypted body    |
+| `chatty/client.py`   | sessions on demand, outbox, re-keying, listener interface             |
+| `chatty/cli.py`      | commands and the interactive `ChatShell`                              |

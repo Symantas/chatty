@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chatty"
+version = "0.1.0"
+description = "End-to-end encrypted command-line messenger for a small circle of friends"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["cryptography>=41"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+chatty = "chatty.cli:main"
+
+[tool.setuptools]
+packages = ["chatty"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
