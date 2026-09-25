@@ -2,8 +2,9 @@ import json
 
 import pytest
 
-from chatty.chats import MAX_TEXT, ChatBody, Conversation, DirectChat, GroupChat
-from chatty.protocol import Message, ProtocolError
+from chatty.chats import MAX_TEXT, PADDED_SIZES, ChatBody, Conversation, DirectChat, GroupChat, pad, unpad
+from chatty.crypto import TAG_SIZE
+from chatty.protocol import MAX_CIPHERTEXT, Message, ProtocolError
 
 
 class TestChatBody:
@@ -58,3 +59,49 @@ class TestConversations:
         assert [c.recipients() for c in chats] == [["bob"], ["bob", "carol"]]
         with pytest.raises(TypeError):
             Conversation("abstract")
+
+
+class TestPadding:
+    """Every encrypted body is padded, so the relay only learns a size bucket."""
+
+    @pytest.mark.parametrize("size", [0, 1, 100, 255, 256, 1000, 5000, PADDED_SIZES[-1] - 1])
+    def test_roundtrip_lands_on_the_smallest_fitting_bucket(self, size):
+        data = bytes(range(256)) * (size // 256) + b"x" * (size % 256)
+        padded = pad(data)
+        assert len(padded) == min(b for b in PADDED_SIZES if b > size)
+        assert unpad(padded) == data
+
+    def test_bucket_boundaries(self):
+        # The 0x80 marker needs one byte, so a bucket holds at most bucket-1 bytes.
+        small, next_up = PADDED_SIZES[0], PADDED_SIZES[1]
+        assert len(pad(b"a" * (small - 1))) == small
+        assert len(pad(b"a" * small)) == next_up
+
+    def test_too_large_to_pad(self):
+        with pytest.raises(ValueError):
+            pad(b"a" * PADDED_SIZES[-1])
+
+    def test_largest_bucket_fits_the_wire_limit(self):
+        assert PADDED_SIZES[-1] + TAG_SIZE == MAX_CIPHERTEXT
+
+    @pytest.mark.parametrize("padded", [
+        b"",                                    # empty
+        b"hi\x80" + b"\x00" * 252,              # 255 bytes: not a bucket size
+        b"hi" + b"\x00" * 254,                  # no 0x80 marker
+        b"hi\x80" + b"\x00" * 252 + b"\x01",    # non-zero byte after the marker
+        b"hi\x80" + b"\x00" * 1021,             # a larger bucket than needed
+        b"\x00" * 256,                          # all zeros
+        b"hi\x80" + b"\x00" * 254,              # 257 bytes
+    ], ids=["empty", "not-a-bucket", "no-marker", "junk-after-marker", "oversized-bucket", "all-zero", "257-bytes"])
+    def test_malformed_padding_rejected(self, padded):
+        with pytest.raises(ProtocolError):
+            unpad(padded)
+
+    def test_short_texts_pad_to_the_same_size(self):
+        sizes = {len(pad(ChatBody(text=t, group=None).encode())) for t in ("k", "see you at eight, bring the cake")}
+        assert sizes == {PADDED_SIZES[0]}
+
+    def test_longest_possible_body_still_fits(self):
+        # JSON escapes every 4-byte UTF-8 character as a 12-byte surrogate pair.
+        body = ChatBody(text="\U0001f600" * MAX_TEXT, group="g" * 32)
+        assert len(pad(body.encode())) == PADDED_SIZES[-1]

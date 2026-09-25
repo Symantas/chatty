@@ -110,7 +110,10 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    thrown away afterwards (**forward secrecy**): stealing your identity key
    later does not unlock old conversations.
 4. **Messages.** Each message gets its own key from a one-way **hash
-   ratchet** and is encrypted with ChaCha20-Poly1305. The authentication tag
+   ratchet** and is encrypted with ChaCha20-Poly1305. Before encryption it is
+   **padded** to one of a few fixed sizes (256 bytes for anything short, up to
+   32 KiB), so the relay cannot tell a quick "ok" from a long story by its
+   length. The authentication tag
    covers the sender, recipient and a counter, so tampering, redirection and
    **replays** are all rejected. A jump in the counter means the relay
    withheld messages, and you are warned. If the relay instead forces a
@@ -161,8 +164,9 @@ All cryptography comes from the audited
 
 **Chatty does not protect against:**
 
-- **Metadata.** The relay knows who talks to whom and when. TLS hides this
-  from the network, but not from the relay itself.
+- **Metadata.** The relay knows who talks to whom, when, and how many
+  messages. Padding hides a message's exact length, but not its size bucket.
+  TLS hides this from the network, but not from the relay itself.
 - **A compromised device.** Malware running as you can log your keystrokes
   (including your passphrase), read keys from memory, read the screen, or
   replace Chatty's own code. No application can defend against that. Keep

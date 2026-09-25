@@ -18,7 +18,7 @@ import contextlib
 from abc import ABC, abstractmethod
 from typing import Mapping
 
-from .chats import ChatBody, Conversation
+from .chats import ChatBody, Conversation, pad, unpad
 from .crypto import CryptoError, Handshake, HandshakeOffer, Identity, PublicIdentity, Session
 from .protocol import (
     Auth,
@@ -184,7 +184,7 @@ class ChattyClient:
     async def _send_body(self, peer: str, body: bytes) -> None:
         session = self._sessions.get(peer)
         if session:
-            counter, ciphertext = session.encrypt(body, self._associated_data(self.username, peer))
+            counter, ciphertext = session.encrypt(pad(body), self._associated_data(self.username, peer))
             await self._write(Cipher(peer=peer, counter=counter, ciphertext=ciphertext))
             return
         outbox = self._outbox.setdefault(peer, [])
@@ -292,7 +292,7 @@ class ChattyClient:
                     await self._start_handshake(peer)
                 return
         try:
-            body = ChatBody.decode(plaintext)
+            body = ChatBody.decode(unpad(plaintext))
         except ProtocolError:
             self._listener.on_notice(f"{peer} sent a malformed message")
             return

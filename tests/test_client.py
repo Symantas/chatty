@@ -6,9 +6,9 @@ import dataclasses
 
 import pytest
 
-from chatty.chats import DirectChat, GroupChat
+from chatty.chats import PADDED_SIZES, ChatBody, DirectChat, GroupChat, pad
 from chatty.client import ChattyClient, ClientError, ClientListener, LoginError
-from chatty.crypto import Handshake, Identity
+from chatty.crypto import TAG_SIZE, Handshake, HandshakeOffer, Identity
 from chatty.protocol import (
     Auth,
     Challenge,
@@ -16,6 +16,7 @@ from chatty.protocol import (
     Connection,
     ConnectionClosed,
     Hello,
+    Message,
     Offer,
     Welcome,
     auth_payload,
@@ -512,5 +513,54 @@ def test_send_when_not_connected():
         client = ChattyClient("alice", Identity.generate(), {"bob": Identity.generate().public}, Recorder())
         with pytest.raises(ClientError):
             await client.send(DirectChat("bob"), "hi")
+
+    run(scenario())
+
+
+async def raw_session(net, name, peer):
+    """Log in as ``name`` without ChattyClient and complete a handshake with
+    ``peer``, to send hand-made encrypted messages (a modified client)."""
+    conn = await raw_login(net.server, name, net.identities[name])
+    handshake = Handshake(net.identities[name], net.identities[peer].public)
+    offer = handshake.offer()
+    await conn.send(Offer(peer=peer, ephemeral=offer.ephemeral, signature=offer.signature, reply=False))
+    reply = await conn.receive()
+    assert isinstance(reply, Offer) and reply.reply
+    session = handshake.complete(HandshakeOffer(reply.ephemeral, reply.signature, reply.reply))
+    return conn, session
+
+
+async def send_raw(conn, session, sender, recipient, plaintext):
+    ad = ChattyClient._associated_data(sender, recipient)
+    counter, ciphertext = session.encrypt(plaintext, ad)
+    await conn.send(Cipher(peer=recipient, counter=counter, ciphertext=ciphertext))
+
+
+def test_relay_sees_the_same_size_for_texts_of_different_lengths():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            for text in ("k", "see you at eight, and please bring the chocolate cake" * 3):
+                await alice.send(DirectChat("bob"), text)
+                await bob_inbox.next_message()
+            sizes = {len(Message.decode(w).ciphertext) for w in net.server.seen if b'"cipher"' in w}
+            assert sizes == {PADDED_SIZES[0] + TAG_SIZE}
+
+    run(scenario())
+
+
+def test_unpadded_body_is_rejected_as_a_malformed_message():
+    # A modified client sends a well-formed body without padding.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            _, alice_inbox = await net.join("alice")
+            conn, session = await raw_session(net, "bob", "alice")
+            await send_raw(conn, session, "bob", "alice", ChatBody(text="unpadded", group=None).encode())
+            await alice_inbox.wait_for_notice("bob", "malformed")
+            assert alice_inbox.messages.empty()
+            await send_raw(conn, session, "bob", "alice", pad(ChatBody(text="padded", group=None).encode()))
+            assert await alice_inbox.next_message() == ("bob", "padded", None)
+            await conn.close()
 
     run(scenario())

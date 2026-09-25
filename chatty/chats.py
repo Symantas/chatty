@@ -5,9 +5,36 @@ from __future__ import annotations
 import dataclasses
 from abc import ABC, abstractmethod
 
-from .protocol import USERNAME, Optional, Record, Text, spec
+from .crypto import TAG_SIZE
+from .protocol import MAX_CIPHERTEXT, USERNAME, Optional, ProtocolError, Record, Text, spec
 
 MAX_TEXT = 2000
+
+# Plaintext sizes after padding. The last one fills a whole ciphertext, which
+# is enough for MAX_TEXT characters even when every one is JSON-escaped.
+PADDED_SIZES = (256, 1024, 4096, 16384, MAX_CIPHERTEXT - TAG_SIZE)
+_MARKER = b"\x80"
+
+
+def pad(data: bytes) -> bytes:
+    """Pad to the smallest size in ``PADDED_SIZES`` (ISO/IEC 7816-4: 0x80, then zeros).
+
+    Without this the relay would learn the length of every message, and so
+    tell a quick "ok" from a long story.
+    """
+    size = next((s for s in PADDED_SIZES if s > len(data)), None)
+    if size is None:
+        raise ValueError("too large to pad")
+    return data + _MARKER + bytes(size - len(data) - 1)
+
+
+def unpad(padded: bytes) -> bytes:
+    """Strictly undo ``pad``: each message has exactly one valid padding."""
+    data = padded.rstrip(b"\x00")[:-1]
+    # Comparing with a fresh padding also rejects a missing marker or a needlessly large bucket.
+    if len(padded) not in PADDED_SIZES or pad(data) != padded:
+        raise ProtocolError("invalid padding")
+    return data
 
 
 @dataclasses.dataclass(frozen=True)

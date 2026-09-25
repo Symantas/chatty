@@ -35,6 +35,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 KEY_SIZE = 32
+TAG_SIZE = 16  # the ChaCha20-Poly1305 authentication tag on every ciphertext
 SIGNATURE_SIZE = 64
 _FINGERPRINT_DOMAIN = b"chatty/fingerprint/v1"
 _HANDSHAKE_DOMAIN = b"chatty/handshake/v1"
