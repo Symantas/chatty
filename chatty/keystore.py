@@ -3,7 +3,7 @@
 Layout of the Chatty home directory (``~/.chatty`` by default, mode 0700)::
 
     identity.key   your Ed25519 private key, sealed with your passphrase (0600)
-    store.json     username, public key, contacts and groups (0600),
+    store.json     username, public key, contacts, groups and relay (0600),
                    SIGNED with your identity key
     store.lock     lets one Chatty process at a time change store.json
 
@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, ClassVar, Iterator
 
 from .crypto import CryptoError, Identity, PublicIdentity
-from .protocol import USERNAME, ProtocolError
+from .protocol import SERVER_NAME, USERNAME, ProtocolError
 
 try:  # optional: without it there is no rollback anchor, and the CLI says so
     import keyring
@@ -59,8 +59,9 @@ except ImportError:  # Windows: no lock, so do not run two Chatty commands at on
 
 
 _STORE_DOMAIN = b"chatty/store/v1"
-_STORE_FIELDS = {"username", "public_key", "contacts", "groups", "version", "signature"}
-_LEGACY_FIELDS = _STORE_FIELDS - {"version"}  # written before versions existed: version 0
+_STORE_FIELDS = {"username", "public_key", "contacts", "groups", "signature"}
+# Missing from files written by older versions: no version means 0, no relay means none.
+_NEWER_FIELDS = {"version", "relay"}
 
 
 class KeyStoreError(Exception):
@@ -74,6 +75,48 @@ def _check_name(name: Any, what: str) -> None:
         raise KeyStoreError(f"invalid {what} {name!r}: use 1-32 of a-z, 0-9, _") from exc
 
 
+@dataclasses.dataclass(frozen=True)
+class Relay:
+    """Where to chat: a relay's address, and the SHA-256 of its TLS certificate.
+
+    With a ``fingerprint`` only that exact certificate is accepted (a relay's
+    own self-signed one); without, the relay needs a certificate the system's
+    certificate authorities vouch for.
+    """
+
+    host: str  # the relay's name: logins are signed for it
+    port: int
+    fingerprint: bytes | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            SERVER_NAME.validate("host", self.host)
+        except ProtocolError as exc:
+            raise ValueError(f"{self.host!r} is not a lowercase hostname or IP address") from exc
+        if type(self.port) is not int or not 0 < self.port < 65536:
+            raise ValueError(f"invalid port {self.port!r}")
+        if self.fingerprint is not None and (type(self.fingerprint) is not bytes or len(self.fingerprint) != 32):
+            raise ValueError("a certificate fingerprint is 32 bytes (SHA-256)")
+
+    def __str__(self) -> str:
+        return f"{self.host}:{self.port}"
+
+    def to_json(self) -> dict[str, Any]:
+        fingerprint = self.fingerprint.hex() if self.fingerprint is not None else None
+        return {"host": self.host, "port": self.port, "fingerprint": fingerprint}
+
+    @classmethod
+    def from_json(cls, data: Any) -> Relay:
+        if not isinstance(data, dict) or data.keys() != {"host", "port", "fingerprint"}:
+            raise ValueError("not a relay")
+        fingerprint = data["fingerprint"]
+        if fingerprint is not None:
+            if not isinstance(fingerprint, str) or not re.fullmatch("[0-9a-f]{64}", fingerprint):
+                raise ValueError("fingerprint must be 64 lowercase hex characters")
+            fingerprint = bytes.fromhex(fingerprint)
+        return cls(data["host"], data["port"], fingerprint)
+
+
 @dataclasses.dataclass
 class _State:
     """The contents of ``store.json``, validated."""
@@ -82,6 +125,7 @@ class _State:
     public_key: PublicIdentity
     contacts: dict[str, PublicIdentity]
     groups: dict[str, list[str]]
+    relay: Relay | None = None
     version: int = 0  # incremented by every save
 
     def payload(self) -> dict[str, Any]:
@@ -91,6 +135,7 @@ class _State:
             "public_key": self.public_key.hex(),
             "contacts": {name: key.hex() for name, key in sorted(self.contacts.items())},
             "groups": dict(sorted(self.groups.items())),
+            "relay": self.relay.to_json() if self.relay is not None else None,
             "version": self.version,
         }
 
@@ -111,7 +156,11 @@ class _State:
                 raise KeyStoreError(f"group {name!r} is corrupt")
             for member in members:
                 _check_name(member, "member name")
-        return cls(data["username"], _parse_key(data["public_key"]), contacts, data["groups"], version)
+        try:
+            relay = Relay.from_json(data["relay"]) if data.get("relay") is not None else None
+        except (ValueError, TypeError) as exc:
+            raise KeyStoreError("store.json is corrupt: invalid relay") from exc
+        return cls(data["username"], _parse_key(data["public_key"]), contacts, data["groups"], relay, version)
 
 
 def _parse_key(text: Any) -> PublicIdentity:
@@ -361,6 +410,18 @@ class KeyStore:
             raise KeyStoreError(f"not verified contacts: {', '.join(unknown)}")
         return unique
 
+    # --- relay -----------------------------------------------------------------
+
+    def relay(self) -> Relay | None:
+        """The relay you chat on, if one is saved."""
+        return self._load().relay
+
+    @_exclusive
+    def set_relay(self, relay: Relay | None) -> None:
+        state = self._load()
+        state.relay = relay
+        self._save(state)
+
     # --- signed store ---------------------------------------------------------
 
     @contextlib.contextmanager
@@ -415,7 +476,7 @@ class KeyStore:
             data = json.loads(raw)
         except ValueError as exc:
             raise KeyStoreError("store.json is corrupt") from exc
-        if not isinstance(data, dict) or data.keys() not in (_STORE_FIELDS, _LEGACY_FIELDS):
+        if not isinstance(data, dict) or not _STORE_FIELDS <= data.keys() <= _STORE_FIELDS | _NEWER_FIELDS:
             raise KeyStoreError("store.json is corrupt or was modified outside Chatty")
         signature = data.pop("signature")
         # Only your own identity's signature counts. The public key written in the

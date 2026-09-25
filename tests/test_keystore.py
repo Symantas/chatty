@@ -8,7 +8,7 @@ import pytest
 
 from chatty import keystore
 from chatty.crypto import Identity, PublicIdentity
-from chatty.keystore import KeyStore, KeyStoreError, default_anchor  # the real one, not conftest's
+from chatty.keystore import KeyStore, KeyStoreError, Relay, default_anchor  # the real one, not conftest's
 
 PW = b"correct horse battery"
 
@@ -599,3 +599,116 @@ class TestConcurrentProcesses:
         finally:
             go.set()
             first.join(5)
+
+
+class TestRelaySettings:
+    """Where to chat (host, port, pinned TLS certificate) is kept in the signed
+    store, so it is as tamper-evident and rollback-protected as contacts."""
+
+    RELAY = Relay("relay.example.org", 7878, bytes(range(32)))
+
+    def test_no_relay_until_one_is_set(self, store):
+        assert store.relay() is None
+
+    def test_set_relay_survives_reopening(self, store):
+        store.set_relay(self.RELAY)
+        assert opened(store.home).relay() == self.RELAY
+        store.set_relay(Relay("10.0.0.1", 9000))  # no pin: verified with the system's CAs
+        assert opened(store.home).relay() == Relay("10.0.0.1", 9000, None)
+
+    def test_relay_is_signed(self, store):
+        store.set_relay(self.RELAY)
+        path = store.home / "store.json"
+        data = json.loads(path.read_text())
+        data["relay"]["fingerprint"] = "ab" * 32  # an attacker pins their own relay
+        path.write_text(json.dumps(data))
+        with pytest.raises(KeyStoreError, match="modified"):
+            KeyStore(store.home).unlock(PW)
+
+    @pytest.mark.parametrize("change", [
+        lambda d: d.update(relay={"host": "evil.example", "port": 7878, "fingerprint": None}),
+        lambda d: d.update(relay=None),
+        lambda d: d.pop("relay"),
+    ])
+    def test_any_relay_edit_is_detected(self, store, change):
+        store.set_relay(self.RELAY)
+        path = store.home / "store.json"
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+        with pytest.raises(KeyStoreError, match="modified|corrupt"):
+            KeyStore(store.home).unlock(PW)
+
+    def test_an_old_relay_setting_cannot_be_rolled_back(self, store):
+        store.set_relay(Relay("evil.example", 7878, bytes(32)))
+        old = (store.home / "store.json").read_bytes()
+        store.set_relay(self.RELAY)
+        (store.home / "store.json").write_bytes(old)
+        with pytest.raises(KeyStoreError, match="rolled back"):
+            KeyStore(store.home).unlock(PW)
+
+    def test_relay_is_not_readable_before_unlock(self, store):
+        store.set_relay(self.RELAY)
+        with pytest.raises(KeyStoreError, match="unlock"):
+            KeyStore(store.home).relay()
+
+    def test_setting_the_relay_needs_unlock(self, store):
+        with pytest.raises(KeyStoreError, match="unlock"):
+            KeyStore(store.home).set_relay(self.RELAY)
+
+    def test_store_from_before_relays_is_accepted(self, store, anchors):
+        # store.json written by an older Chatty: no "relay" field.
+        identity = store.unlock(PW)
+        data = json.loads((store.home / "store.json").read_text())
+        del data["relay"], data["signature"]
+        signature = identity.sign(keystore._signed_bytes(data))
+        (store.home / "store.json").write_text(json.dumps({**data, "signature": signature.hex()}))
+        anchors.clear()
+        upgraded = opened(store.home)
+        assert upgraded.relay() is None
+        upgraded.set_relay(self.RELAY)
+        assert opened(store.home).relay() == self.RELAY
+
+    @pytest.mark.parametrize("relay", [
+        "relay.example.org",
+        {"host": "relay.example.org", "port": 7878},
+        {"host": "relay.example.org", "port": 7878, "fingerprint": None, "extra": 1},
+        {"host": "Relay.Example.org", "port": 7878, "fingerprint": None},
+        {"host": "relay.example.org", "port": 0, "fingerprint": None},
+        {"host": "relay.example.org", "port": 65536, "fingerprint": None},
+        {"host": "relay.example.org", "port": "7878", "fingerprint": None},
+        {"host": "relay.example.org", "port": True, "fingerprint": None},
+        {"host": "relay.example.org", "port": 7878, "fingerprint": "ab" * 31},
+        {"host": "relay.example.org", "port": 7878, "fingerprint": "AB" * 32},
+        {"host": "relay.example.org", "port": 7878, "fingerprint": "zz" * 32},
+        {"host": "relay.example.org", "port": 7878, "fingerprint": " ".join(["ab"] * 32)},
+    ])
+    def test_a_signed_but_invalid_relay_is_corrupt(self, store, relay):
+        identity = store.unlock(PW)
+        data = json.loads((store.home / "store.json").read_text())
+        del data["signature"]
+        data["relay"] = relay
+        signature = identity.sign(keystore._signed_bytes(data))
+        (store.home / "store.json").write_text(json.dumps({**data, "signature": signature.hex()}))
+        with pytest.raises(KeyStoreError, match="corrupt"):
+            KeyStore(store.home, anchor=keystore.NullAnchor()).unlock(PW)
+
+
+class TestRelay:
+    def test_host_is_validated_and_lowercase_only(self):
+        for host in ("", "Relay.example.org", "a b", "x" * 254):
+            with pytest.raises(ValueError):
+                Relay(host, 7878)
+
+    @pytest.mark.parametrize("port", [0, -1, 65536, "7878", True, 1.0])
+    def test_port_is_validated(self, port):
+        with pytest.raises(ValueError):
+            Relay("relay.example.org", port)
+
+    @pytest.mark.parametrize("fingerprint", [b"", bytes(31), bytes(33), "ab" * 32])
+    def test_fingerprint_is_32_bytes(self, fingerprint):
+        with pytest.raises(ValueError):
+            Relay("relay.example.org", 7878, fingerprint)
+
+    def test_str(self):
+        assert str(Relay("relay.example.org", 7878)) == "relay.example.org:7878"
