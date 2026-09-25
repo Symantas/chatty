@@ -467,6 +467,8 @@ def chat_destination(args, store: KeyStore):
 def login_advice(exc: LoginError, *, tls: bool) -> str:
     """What to do about a failed login, when there is something to do."""
     cause = exc.__cause__
+    if isinstance(cause, ConnectionRefusedError):
+        return "Is the relay running? Nothing answers on that port; ask the relay's host."
     if isinstance(exc, PinMismatch):
         return ("If the relay's host tells you they replaced its certificate, ask them for their new "
                 "invite code and add it with 'chatty add <code>'. Otherwise do not connect: "

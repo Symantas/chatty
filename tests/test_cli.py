@@ -774,6 +774,13 @@ def test_chat_explains_a_tls_relay_dialed_without_tls(alice_home, tmp_path, caps
     assert "leave out --no-tls" in capsys.readouterr().err
 
 
+def test_chat_asks_whether_the_relay_runs_when_nothing_listens(alice_home, tmp_path, capsys):
+    with relay_running(tmp_path, tls_on=True) as (port, fingerprint):
+        opened(alice_home).set_relay(Relay("127.0.0.1", port, fingerprint))
+    assert chatty(alice_home, "chat") == 1  # the relay has stopped: its port is closed
+    assert "Is the relay running?" in capsys.readouterr().err
+
+
 def test_chat_says_what_to_do_when_the_pinned_certificate_changed(alice_home, tmp_path, capsys):
     with relay_running(tmp_path, tls_on=True) as (port, _):
         opened(alice_home).set_relay(Relay("127.0.0.1", port, bytes(32)))
