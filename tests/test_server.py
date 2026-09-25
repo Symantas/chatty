@@ -419,6 +419,32 @@ def test_slow_reader_is_dropped_instead_of_blocking_others():
     run(scenario())
 
 
+def test_failed_write_drops_the_client_so_senders_are_told():
+    # If writing to bob fails but his socket is not noticed as closed (half-open),
+    # later messages must be refused - otherwise they vanish into a queue that
+    # nobody drains and senders never learn they were not delivered.
+    class BrokenConnection:
+        closed = False
+
+        async def send(self, message):
+            raise ConnectionResetError("peer went away")
+
+        async def close(self):
+            self.closed = True
+
+    async def scenario():
+        conn = BrokenConnection()
+        handle = ClientHandle("bob", conn)
+        handle.start()
+        assert handle.deliver(cipher("bob"))
+        await asyncio.sleep(0.01)  # the writer hits the error
+        assert not handle.deliver(cipher("bob"))
+        assert conn.closed
+        await handle.stop()
+
+    run(scenario())
+
+
 def test_queue_budget_counts_bytes_not_messages():
     async def scenario():
         small = Undeliverable(peer="bob")

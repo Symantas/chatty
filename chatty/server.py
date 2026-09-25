@@ -125,7 +125,7 @@ class ClientHandle:
     def close_now(self) -> None:
         """Close immediately, discarding anything still queued."""
         self._dropped = True
-        if self._writer:
+        if self._writer and self._writer is not asyncio.current_task():
             self._writer.cancel()
         if self._closer is None:
             self._closer = asyncio.create_task(self._conn.close())
@@ -137,7 +137,9 @@ class ClientHandle:
                 self._queued_bytes -= size
                 await self._conn.send(message)
         except (ProtocolError, ConnectionError, OSError):
-            pass
+            # A dead writer must not leave the client looking reachable, or
+            # later messages would vanish without senders being told.
+            self.close_now()
 
 
 class RelayServer:
