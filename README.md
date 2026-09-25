@@ -192,6 +192,10 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
    `chatty reanchor` (it asks you to confirm, and for your passphrase).
+   A running chat checks the keyring at every re-read too (a copy put back
+   mid-chat is caught at once), so if your keyring locks, the chat counts
+   the list as empty, or waits for the keyring's unlock prompt, until you
+   unlock it.
 
 All cryptography comes from the audited
 [`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.
