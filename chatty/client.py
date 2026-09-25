@@ -485,7 +485,6 @@ class ChattyClient:
                     f"WARNING: {lost} message(s) from {peer} in the previous session were "
                     f"never delivered; they were lost or withheld by the relay"
                 )
-        link.prev_received = None  # only the first message of a session announces
         if body.acked is not None:
             # Carried texts wait for a peer that could check them (see _Link).
             while link.unconfirmed and link.unconfirmed[0][0] <= body.acked and (
@@ -535,7 +534,7 @@ class ChattyClient:
         if link.unconfirmed:
             delay = link.unconfirmed[0][1] + self._confirm_timeout - time.monotonic()
             link.confirm_timer = asyncio.get_running_loop().call_later(
-                max(delay, 0), self._confirmation_overdue, peer, link
+                delay, self._confirmation_overdue, peer, link
             )
 
     def _confirmation_overdue(self, peer: str, link: _Link) -> None:
