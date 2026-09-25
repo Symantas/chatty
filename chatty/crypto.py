@@ -312,6 +312,11 @@ class Session:
         self._recv_counter = 0  # next counter we expect
 
     @property
+    def next_send_counter(self) -> int:
+        """How many messages were sent in this session."""
+        return self._send_counter
+
+    @property
     def next_receive_counter(self) -> int:
         """The counter the next message should carry; a larger one means a gap."""
         return self._recv_counter

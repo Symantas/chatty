@@ -9,14 +9,25 @@ overtake each other.
 ``contacts`` may change while the client runs (the CLI passes a live view of
 the key store). Everything kept for a peer is tied to the key it was made
 with, and is thrown away as soon as that key is removed or replaced.
+
+Delivery accounting: a counter gap proves that messages in the middle were
+withheld, but nothing reveals a withheld *last* message. So every message
+acknowledges what arrived from the peer, a peer that got a chat message and
+has nothing to say answers with an "ack" after a short delay, and the user
+is told when a sent message stays unconfirmed. When a session is replaced,
+its first message says how many were sent in the previous one, so messages
+withheld just before a (forced) re-key are noticed too.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import time
 from abc import ABC, abstractmethod
-from typing import Mapping
+from collections import deque
+from typing import Awaitable, Callable, Mapping
 
 from .chats import ChatBody, Conversation, pad, unpad
 from .crypto import CryptoError, Handshake, HandshakeOffer, Identity, PublicIdentity, Session
@@ -60,6 +71,37 @@ class ClientListener(ABC):
         """Status information or a security warning."""
 
 
+class _Link:
+    """A session with one peer, and what is known about delivery on it."""
+
+    def __init__(self, session: Session, replaced: _Link | None = None):
+        self.session = session
+        self.received = 0  # messages received from counter 0 on, with none missing
+        self.unconfirmed: deque[tuple[int, float]] = deque()  # (counter, time sent) of our texts
+        self.ack_due = False  # we owe the peer a message that carries ``acked``
+        self.ack_timer: asyncio.TimerHandle | None = None
+        self.confirm_timer: asyncio.TimerHandle | None = None
+        self.prev_sent: int | None = None  # announced in our first message
+        self.prev_received: int | None = None  # compared with the peer's announcement
+        if replaced:
+            self.prev_sent = replaced.session.next_send_counter
+            # Counts messages that were reported missing too, so nothing is reported twice.
+            self.prev_received = replaced.session.next_receive_counter
+            # Our first message here announces prev_sent. Once the peer acks it,
+            # the peer has either received these or been told they are missing.
+            self.unconfirmed.extend((0, sent) for _, sent in replaced.unconfirmed)
+
+    @property
+    def acked(self) -> int | None:
+        return self.received - 1 if self.received else None
+
+    def stop(self) -> None:
+        for timer in (self.ack_timer, self.confirm_timer):
+            if timer:
+                timer.cancel()
+        self.ack_timer = self.confirm_timer = None
+
+
 class ChattyClient:
     MAX_OUTBOX = 100  # messages waiting for a handshake, per peer
 
@@ -71,20 +113,25 @@ class ChattyClient:
         listener: ClientListener,
         *,
         ping_interval: float = 60.0,
+        ack_delay: float = 2.0,
+        confirm_timeout: float = 60.0,
     ):
         self.username = username
         self._identity = identity
         self._contacts = contacts
         self._listener = listener
         self._ping_interval = ping_interval
+        self._ack_delay = ack_delay  # wait this long for a reply to carry the ack
+        self._confirm_timeout = confirm_timeout
 
         self._conn: Connection | None = None
         self._closing = False
         self._lock = asyncio.Lock()
-        self._sessions: dict[str, Session] = {}
+        self._links: dict[str, _Link] = {}
         self._pending: dict[str, Handshake] = {}
-        self._outbox: dict[str, list[bytes]] = {}
+        self._outbox: dict[str, list[ChatBody]] = {}
         self._keys: dict[str, PublicIdentity] = {}  # the key each peer's state above belongs to
+        self._tasks: set[asyncio.Task] = set()  # idle acks being sent
         self._handlers = {
             Offer: self._on_offer,
             Cipher: self._on_cipher,
@@ -148,6 +195,10 @@ class ChattyClient:
 
     async def close(self) -> None:
         self._closing = True
+        for link in self._links.values():
+            link.stop()
+        for task in self._tasks:
+            task.cancel()
         if self._conn:
             await self._conn.close()
 
@@ -168,7 +219,7 @@ class ChattyClient:
 
     async def send(self, conversation: Conversation, text: str) -> None:
         try:
-            body = ChatBody(text=text, group=conversation.group).encode()
+            body = ChatBody(text=text, group=conversation.group)
         except ProtocolError as exc:
             raise ClientError(f"cannot send this text: {exc}") from exc
         recipients = conversation.recipients()
@@ -181,11 +232,10 @@ class ChattyClient:
             for peer in recipients:
                 await self._send_body(peer, body)
 
-    async def _send_body(self, peer: str, body: bytes) -> None:
-        session = self._sessions.get(peer)
-        if session:
-            counter, ciphertext = session.encrypt(pad(body), self._associated_data(self.username, peer))
-            await self._write(Cipher(peer=peer, counter=counter, ciphertext=ciphertext))
+    async def _send_body(self, peer: str, body: ChatBody) -> None:
+        link = self._links.get(peer)
+        if link:
+            await self._transmit(peer, link, body)
             return
         outbox = self._outbox.setdefault(peer, [])
         if len(outbox) >= self.MAX_OUTBOX:
@@ -193,6 +243,31 @@ class ChattyClient:
         outbox.append(body)
         if peer not in self._pending:
             await self._start_handshake(peer)
+
+    async def _transmit(self, peer: str, link: _Link, body: ChatBody) -> None:
+        """Encrypt and send ``body`` with the accounting it carries. Callers hold the lock."""
+        first = link.session.next_send_counter == 0
+        body = dataclasses.replace(body, acked=link.acked, prev_sent=link.prev_sent if first else None)
+        counter, ciphertext = link.session.encrypt(
+            pad(body.encode()), self._associated_data(self.username, peer)
+        )
+        link.ack_due = False  # this message carries the ack
+        if body.kind == "text":
+            link.unconfirmed.append((counter, time.monotonic()))
+            self._watch_confirmations(peer, link)
+        await self._write(Cipher(peer=peer, counter=counter, ciphertext=ciphertext))
+
+    async def _install(self, peer: str, session: Session) -> None:
+        """Start using a new session, and send what waited for it. Callers hold the lock."""
+        replaced = self._links.get(peer)
+        if replaced:
+            replaced.stop()
+        link = self._links[peer] = _Link(session, replaced)
+        if link.unconfirmed:  # announce prev_sent soon, even with nothing to say
+            self._owe_ack(peer, link)
+            self._watch_confirmations(peer, link)
+        for body in self._outbox.pop(peer, []):
+            await self._transmit(peer, link, body)
 
     async def _start_handshake(self, peer: str) -> None:
         handshake = Handshake(self._identity, self._keys[peer])
@@ -220,7 +295,9 @@ class ChattyClient:
 
     def _forget(self, peer: str) -> int:
         """Drop all state for ``peer``; returns how many queued messages were lost."""
-        self._sessions.pop(peer, None)
+        link = self._links.pop(peer, None)
+        if link:
+            link.stop()
         self._pending.pop(peer, None)
         self._keys.pop(peer, None)
         return len(self._outbox.pop(peer, []))
@@ -263,9 +340,7 @@ class ChattyClient:
             self._pending.pop(peer, None)
             if answering:  # answer only offers that verified
                 await self._write(self._offer_message(peer, handshake.offer()))
-            self._sessions[peer] = session
-            for body in self._outbox.pop(peer, []):
-                await self._send_body(peer, body)
+            await self._install(peer, session)
 
     async def _on_cipher(self, message: Cipher) -> None:
         peer = message.peer
@@ -273,12 +348,12 @@ class ChattyClient:
             if self._current_key(peer) is None:
                 self._listener.on_notice(f"ignored a message from unknown user {peer!r}")
                 return
-            session = self._sessions.get(peer)
+            link = self._links.get(peer)
             try:
-                if session is None:
+                if link is None:
                     raise CryptoError("no session")
-                expected = session.next_receive_counter
-                plaintext = session.decrypt(
+                expected = link.session.next_receive_counter
+                plaintext = link.session.decrypt(
                     message.counter, message.ciphertext, self._associated_data(peer, self.username)
                 )
             except CryptoError:
@@ -291,20 +366,89 @@ class ChattyClient:
                 if peer not in self._pending:
                     await self._start_handshake(peer)
                 return
-        try:
-            body = ChatBody.decode(unpad(plaintext))
-        except ProtocolError:
-            self._listener.on_notice(f"{peer} sent a malformed message")
-            return
-        # Only authentic messages get here, so a jump in the counter really
-        # means messages in between were lost or withheld by the relay.
-        missing = message.counter - expected
-        if missing:
-            self._listener.on_notice(
-                f"WARNING: {missing} message(s) from {peer} are missing; "
-                f"they were lost or withheld by the relay"
+            if message.counter == link.received:
+                link.received += 1
+            try:
+                body = ChatBody.decode(unpad(plaintext))
+            except ProtocolError:
+                self._listener.on_notice(f"{peer} sent a malformed message")
+                return
+            # Only authentic messages get here, so a jump in the counter really
+            # means messages in between were lost or withheld by the relay.
+            missing = message.counter - expected
+            if missing:
+                self._listener.on_notice(
+                    f"WARNING: {missing} message(s) from {peer} are missing; "
+                    f"they were lost or withheld by the relay"
+                )
+            self._account(peer, link, body)
+        if body.kind == "text":
+            self._listener.on_message(peer, body.text, body.group)
+
+    def _account(self, peer: str, link: _Link, body: ChatBody) -> None:
+        """Check the delivery accounting of an authentic message. Callers hold the lock."""
+        if body.prev_sent is not None and link.prev_received is not None:
+            lost = body.prev_sent - link.prev_received
+            if lost > 0:
+                self._listener.on_notice(
+                    f"WARNING: {lost} message(s) from {peer} in the previous session were "
+                    f"never delivered; they were lost or withheld by the relay"
+                )
+        link.prev_received = None  # only the first message of a session announces
+        if body.acked is not None:
+            while link.unconfirmed and link.unconfirmed[0][0] <= body.acked:
+                link.unconfirmed.popleft()
+            self._watch_confirmations(peer, link)
+        # Acks are not acked (no ping-pong), except an announcement that the
+        # peer may be waiting on to confirm messages of the previous session.
+        if body.kind == "text" or body.prev_sent:
+            self._owe_ack(peer, link)
+
+    # --- timers -----------------------------------------------------------------
+
+    def _owe_ack(self, peer: str, link: _Link) -> None:
+        """Send an ack after ``ack_delay`` unless another message carries it first."""
+        link.ack_due = True
+        if link.ack_timer is None:
+            link.ack_timer = asyncio.get_running_loop().call_later(
+                self._ack_delay, self._ack_timer_fired, peer, link
             )
-        self._listener.on_message(peer, body.text, body.group)
+
+    def _ack_timer_fired(self, peer: str, link: _Link) -> None:
+        link.ack_timer = None
+        self._spawn(self._send_idle_ack, peer, link)
+
+    async def _send_idle_ack(self, peer: str, link: _Link) -> None:
+        async with self._lock:
+            if link.ack_due and self._links.get(peer) is link:
+                with contextlib.suppress(ProtocolError, OSError, ClientError):  # connection lost
+                    await self._transmit(peer, link, ChatBody(kind="ack"))
+
+    def _spawn(self, work: Callable[..., Awaitable[None]], *args: object) -> None:
+        task = asyncio.create_task(work(*args))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _watch_confirmations(self, peer: str, link: _Link) -> None:
+        """Wake up when the oldest unconfirmed message runs out of time."""
+        if link.confirm_timer:
+            link.confirm_timer.cancel()
+            link.confirm_timer = None
+        if link.unconfirmed:
+            delay = link.unconfirmed[0][1] + self._confirm_timeout - time.monotonic()
+            link.confirm_timer = asyncio.get_running_loop().call_later(
+                max(delay, 0), self._report_unconfirmed, peer, link
+            )
+
+    def _report_unconfirmed(self, peer: str, link: _Link) -> None:
+        # Acks are cumulative: if the oldest is not confirmed, none of the later ones are.
+        link.confirm_timer = None
+        count = len(link.unconfirmed)
+        link.unconfirmed.clear()  # tell the user once
+        self._listener.on_notice(
+            f"{count} message(s) to {peer} not confirmed delivered: no acknowledgement for "
+            f"{self._confirm_timeout:g} s. The relay may be withholding them."
+        )
 
     async def _on_undeliverable(self, message: Undeliverable) -> None:
         peer = message.peer

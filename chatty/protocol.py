@@ -22,6 +22,7 @@ from typing import Any, ClassVar
 
 MAX_FRAME = 64 * 1024
 MAX_CIPHERTEXT = 32 * 1024  # base64 grows data by 4/3, so this fits in a frame
+MAX_COUNTER = 2**64 - 1  # message counters are 64-bit
 _HEADER = 4
 _AUTH_DOMAIN = b"chatty/auth/v2"
 
@@ -147,9 +148,9 @@ USERNAME = Text(max_len=32, pattern=r"[a-z0-9_]+")
 SERVER_NAME = Text(max_len=253, pattern=r"[a-z0-9.:-]+")  # lowercase hostname or IP address
 
 
-def spec(field: Field) -> Any:
-    """Attach a validator to a dataclass field."""
-    return dataclasses.field(metadata={"spec": field})
+def spec(field: Field, default: Any = dataclasses.MISSING) -> Any:
+    """Attach a validator (and optionally a default) to a dataclass field."""
+    return dataclasses.field(default=default, metadata={"spec": field})
 
 
 # --- records and messages -------------------------------------------------
@@ -313,7 +314,7 @@ class Cipher(Routed):
     """An end-to-end encrypted chat message."""
 
     TYPE: ClassVar[str] = "cipher"
-    counter: int = spec(Int(0, 2**64 - 1))
+    counter: int = spec(Int(0, MAX_COUNTER))
     ciphertext: bytes = spec(Blob(max_size=MAX_CIPHERTEXT))
 
 

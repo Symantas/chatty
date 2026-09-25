@@ -32,6 +32,37 @@ class TestChatBody:
         with pytest.raises(ProtocolError):
             ChatBody.decode(raw)
 
+    def test_ack_roundtrip(self):
+        ack = ChatBody(kind="ack", acked=41, prev_sent=7)
+        assert ChatBody.decode(ack.encode()) == ack
+        assert ack.text is None and ack.group is None
+
+    def test_accounting_fields_default_to_absent(self):
+        body = ChatBody(text="hi", group=None)
+        assert (body.kind, body.acked, body.prev_sent) == ("text", None, None)
+
+    @pytest.mark.parametrize("fields", [
+        {"kind": "text", "text": None},               # text messages need text
+        {"kind": "ack", "text": "hi"},                # acks carry no text...
+        {"kind": "ack", "group": "friends"},          # ...and belong to no conversation
+        {"kind": "read", "text": "hi"},               # unknown kind
+        {"kind": "", "text": "hi"},
+        {"text": "hi", "acked": -1},
+        {"text": "hi", "acked": True},
+        {"text": "hi", "acked": 2**64},
+        {"text": "hi", "prev_sent": -1},
+        {"text": "hi", "prev_sent": "3"},
+    ])
+    def test_invalid_accounting_rejected(self, fields):
+        with pytest.raises(ProtocolError):
+            ChatBody(**fields)
+
+    def test_decoding_needs_every_field(self):
+        full = ChatBody(text="hi", group=None).to_json()
+        for missing in full:
+            with pytest.raises(ProtocolError):
+                ChatBody.from_json({k: v for k, v in full.items() if k != missing})
+
     def test_chat_body_is_not_a_wire_message(self):
         # A chat body only ever travels encrypted; it must not parse as a message.
         with pytest.raises(ProtocolError):
@@ -103,5 +134,5 @@ class TestPadding:
 
     def test_longest_possible_body_still_fits(self):
         # JSON escapes every 4-byte UTF-8 character as a 12-byte surrogate pair.
-        body = ChatBody(text="\U0001f600" * MAX_TEXT, group="g" * 32)
+        body = ChatBody(text="\U0001f600" * MAX_TEXT, group="g" * 32, acked=2**64 - 1, prev_sent=2**64)
         assert len(pad(body.encode())) == PADDED_SIZES[-1]

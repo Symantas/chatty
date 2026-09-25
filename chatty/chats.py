@@ -6,7 +6,7 @@ import dataclasses
 from abc import ABC, abstractmethod
 
 from .crypto import TAG_SIZE
-from .protocol import MAX_CIPHERTEXT, USERNAME, Optional, ProtocolError, Record, Text, spec
+from .protocol import MAX_CIPHERTEXT, MAX_COUNTER, USERNAME, Int, Optional, ProtocolError, Record, Text, spec
 
 MAX_TEXT = 2000
 
@@ -44,10 +44,29 @@ class ChatBody(Record):
     The group name travels inside the ciphertext, so the relay cannot even
     learn which groups exist. Text is validated like every protocol field, so a
     friend cannot inject terminal escape sequences into your screen.
+
+    The delivery accounting is encrypted too, and padded like everything else,
+    so the relay cannot tell an acknowledgement from a chat message:
+
+    * ``kind``: "text" (shown to the user) or "ack" (only accounting).
+    * ``acked``: the highest counter received from the peer in this session
+      with nothing missing before it; None until something arrived.
+    * ``prev_sent``: only in the first message of a session that replaced an
+      earlier one: how many messages the sender sent in that earlier session.
     """
 
-    text: str = spec(Text(max_len=MAX_TEXT))
-    group: str | None = spec(Optional(USERNAME))
+    text: str | None = spec(Optional(Text(max_len=MAX_TEXT)), None)
+    group: str | None = spec(Optional(USERNAME), None)
+    kind: str = spec(Text(max_len=4, pattern="text|ack"), "text")
+    acked: int | None = spec(Optional(Int(0, MAX_COUNTER)), None)
+    prev_sent: int | None = spec(Optional(Int(0, MAX_COUNTER + 1)), None)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (self.kind == "text") != (self.text is not None):
+            raise ProtocolError("text messages, and only they, carry text")
+        if self.kind == "ack" and self.group is not None:
+            raise ProtocolError("an ack belongs to no conversation")
 
 
 class Conversation(ABC):

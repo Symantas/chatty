@@ -55,10 +55,15 @@ class SpyServer(RelayServer):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.seen: list[bytes] = []
+        self.routed: list[tuple[str, Message]] = []  # (sender, message)
 
     def _route(self, sender, message):
         self.seen.append(message.encode())
+        self.routed.append((sender.username, message))
         super()._route(sender, message)
+
+    def ciphers(self, sender):
+        return [m for s, m in self.routed if s == sender and isinstance(m, Cipher)]
 
 
 class Network:
@@ -69,13 +74,13 @@ class Network:
         self.listeners = {}
         self._tasks = []
 
-    async def join(self, name, *, identity=None, contacts=None, login_as=None):
+    async def join(self, name, *, identity=None, contacts=None, login_as=None, **options):
         identity = identity or self.identities.get(name) or Identity.generate()
         self.identities.setdefault(name, identity)
         if contacts is None:
             contacts = {n: i.public for n, i in self.identities.items() if n != name}
         listener = Recorder()
-        client = ChattyClient(login_as or name, identity, contacts, listener)
+        client = ChattyClient(login_as or name, identity, contacts, listener, **options)
         await client.connect(HOST, self.server.port)
         self._tasks.append(asyncio.create_task(client.run()))
         self.clients[name], self.listeners[name] = client, listener
@@ -562,5 +567,154 @@ def test_unpadded_body_is_rejected_as_a_malformed_message():
             await send_raw(conn, session, "bob", "alice", pad(ChatBody(text="padded", group=None).encode()))
             assert await alice_inbox.next_message() == ("bob", "padded", None)
             await conn.close()
+
+    run(scenario())
+
+
+# --- delivery accounting ----------------------------------------------------------
+
+FAST = {"ack_delay": 0.05, "confirm_timeout": 0.5}  # short timers, so tests are quick
+
+
+async def until(condition):
+    """Wait until ``condition()`` holds (or fail after TIMEOUT)."""
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), TIMEOUT)
+
+
+def accounting_notices(inbox):
+    return [n for n in inbox.notices if any(w in n for w in ("missing", "never delivered", "not confirmed"))]
+
+
+class MeddlingRelay(SpyServer):
+    """A malicious relay the test steers: it drops, or garbles once, what alice encrypts."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.mode = None  # None, "drop" or "garble"
+        self.dropped = 0
+
+    def _route(self, sender, message):
+        if isinstance(message, Cipher) and sender.username == "alice" and self.mode:
+            if self.mode == "drop":
+                self.dropped += 1
+                return
+            self.mode = None
+            message = dataclasses.replace(message, ciphertext=b"\x00" * len(message.ciphertext))
+        super()._route(sender, message)
+
+
+def test_withheld_last_message_is_reported_as_not_confirmed():
+    # No later message reveals a gap at the end, so only the missing
+    # acknowledgement can tell the sender.
+    async def scenario():
+        async with network("alice", "bob", server_cls=MeddlingRelay) as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "meet at 8")
+            assert (await bob_inbox.next_message())[1] == "meet at 8"
+            net.server.mode = "drop"
+            await alice.send(DirectChat("bob"), "bring the documents")
+            await alice_inbox.wait_for_notice("not confirmed", "bob")
+            assert accounting_notices(alice_inbox) == [n for n in alice_inbox.notices if "not confirmed" in n]
+            assert len(accounting_notices(alice_inbox)) == 1 and "1 message(s) to bob" in alice_inbox.notices[-1]
+            assert bob_inbox.messages.empty() and bob_inbox.notices == []
+
+    run(scenario())
+
+
+def test_normal_traffic_is_confirmed_without_warnings():
+    async def scenario():
+        async with network("alice", "bob", "carol") as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            bob, bob_inbox = await net.join("bob", **FAST)
+            _, carol_inbox = await net.join("carol", **FAST)
+            for i in range(5):
+                await alice.send(GroupChat("friends", ["bob", "carol"]), f"hi {i}")
+                await bob.send(DirectChat("alice"), f"yo {i}")
+            for inbox in (bob_inbox, carol_inbox, alice_inbox):
+                for _ in range(5):
+                    await inbox.next_message()
+            await asyncio.sleep(3 * FAST["confirm_timeout"])  # every timer has run out
+            for inbox in (alice_inbox, bob_inbox, carol_inbox):
+                assert inbox.notices == [] and inbox.messages.empty()
+
+    run(scenario())
+
+
+def test_acks_are_never_shown_and_never_acknowledged():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one message")
+            assert (await bob_inbox.next_message())[1] == "one message"
+            await until(lambda: net.server.ciphers("bob"))
+            await asyncio.sleep(10 * FAST["ack_delay"])  # long enough for any ack ping-pong
+            assert len(net.server.ciphers("alice")) == 1  # the text; bob's ack was not acked
+            assert len(net.server.ciphers("bob")) == 1    # a single idle ack
+            assert alice_inbox.messages.empty() and bob_inbox.messages.empty()
+            assert alice_inbox.notices == [] and bob_inbox.notices == []
+
+    run(scenario())
+
+
+def test_a_reply_carries_the_ack_so_no_separate_ack_is_sent():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", ack_delay=0.3, confirm_timeout=1.0)
+            bob, bob_inbox = await net.join("bob", ack_delay=0.3, confirm_timeout=1.0)
+            await alice.send(DirectChat("bob"), "pizza?")
+            await bob_inbox.next_message()
+            await bob.send(DirectChat("alice"), "yes")  # well within bob's ack delay
+            await alice_inbox.next_message()
+            await asyncio.sleep(1.5)  # past every timer: alice idle-acks bob's reply
+            assert len(net.server.ciphers("bob")) == 1
+            assert len(net.server.ciphers("alice")) == 2
+            assert alice_inbox.notices == [] and bob_inbox.notices == []
+
+    run(scenario())
+
+
+def test_forced_rekey_reports_messages_lost_at_the_end_of_the_previous_session():
+    # The relay withholds the tail of the session, then forces a re-key so the
+    # counters restart and no later message in the old session reveals the gap.
+    async def scenario():
+        async with network("alice", "bob", server_cls=MeddlingRelay) as net:
+            alice, _ = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one")
+            assert (await bob_inbox.next_message())[1] == "one"
+            net.server.mode = "drop"
+            await alice.send(DirectChat("bob"), "two")
+            await alice.send(DirectChat("bob"), "three")
+            await until(lambda: net.server.dropped == 2)
+            net.server.mode = "garble"
+            await alice.send(DirectChat("bob"), "four")
+            await bob_inbox.wait_for_notice("could not decrypt")
+            await bob_inbox.wait_for_notice("previous session", "never delivered")
+            lost = [n for n in bob_inbox.notices if "never delivered" in n]
+            assert lost == [n for n in lost if "3 message(s) from alice" in n] and len(lost) == 1
+            assert bob_inbox.messages.empty()
+
+    run(scenario())
+
+
+def test_messages_to_an_offline_peer_are_not_also_reported_unconfirmed():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            bob, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "hi")
+            await bob_inbox.next_message()
+            await bob.close()
+            await until(lambda: "bob" not in net.server._online)
+            await alice.send(DirectChat("bob"), "still there?")
+            await alice_inbox.wait_for_notice("bob", "not online")
+            await asyncio.sleep(2 * FAST["confirm_timeout"])
+            assert not any("not confirmed" in n for n in alice_inbox.notices)
 
     run(scenario())

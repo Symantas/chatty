@@ -143,16 +143,26 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    **replays** are all rejected. A jump in the counter means the relay
    withheld messages, and you are warned. If the relay instead forces a
    re-key (which restarts the counter), you get a "could not decrypt ...
-   may have been lost" warning.
-5. **Groups** send a separately encrypted copy to each member over the
+   may have been lost" warning, and the first message of the new session
+   says how many were sent in the old one, so you are told exactly how many
+   "were never delivered".
+5. **Delivery confirmation.** No later message reveals that the relay
+   withheld the *last* ones, so every message also acknowledges what has
+   arrived so far (inside the encryption, invisible to the relay). If your
+   friend has nothing to say, their Chatty sends an acknowledgement of its
+   own after 2 seconds, padded like any message. If a message you sent is
+   not acknowledged within a minute, you see "N message(s) to bob not
+   confirmed delivered". That is a suspicion, not a proof: a friend whose
+   computer went to sleep looks the same.
+6. **Groups** send a separately encrypted copy to each member over the
    pairwise sessions. The group name travels *inside* the encryption, and
    there is no shared group key that could leak.
-6. **Relay.** You log in by signing a random challenge together with the
+7. **Relay.** You log in by signing a random challenge together with the
    relay's name, and only if that name is the address you dialed, so one
    relay cannot pass your login on to another. The relay stamps the
    authenticated sender on every message, so it cannot be spoofed by other
    users.
-7. **Your contact list** (`store.json`) is signed with your identity key.
+8. **Your contact list** (`store.json`) is signed with your identity key.
    Anyone who edits it without your passphrase, for example to swap a
    friend's key for their own, is detected. The signature is only checked
    against your *decrypted* identity, so every command that reads or changes
@@ -187,7 +197,8 @@ All cryptography comes from the audited
   cannot stall the relay or fill its memory (at most 1 MiB is queued for
   each client);
 - a relay that deletes messages in the middle of a conversation (you get a
-  warning, even if it also forces a re-key);
+  warning, even if it also forces a re-key), or holds back the last ones
+  (your messages stay "not confirmed delivered");
 - someone who can write your files but does not know your passphrase and
   tries to swap a friend's key or replace your whole contact list (the store
   refuses to unlock, and `whoami` never shows a key that is not yours), or,
@@ -214,8 +225,14 @@ All cryptography comes from the audited
 - **Message history.** There is none on purpose. Messages exist only in your
   terminal while Chatty runs.
 - **Denial of service by the relay.** A malicious relay can always drop
-  messages. Dropping the *last* messages before a pause is only noticed once
-  a later message arrives.
+  messages. A gap in the middle is proven, but when it holds back
+  everything from some point on, you only get "not confirmed delivered"
+  after a timeout: it cannot be told apart from a friend going offline
+  without saying so. After a proven gap, later messages in that session
+  cannot be confirmed any more (acknowledgements only cover messages with
+  nothing missing before them) until the next re-key.
+- **Timing.** Acknowledgements are padded like messages, but their timing
+  tells the relay that a message was received about two seconds earlier.
 - **Rolling back your contact list, without a keyring or against malware.**
   Without an OS keyring (you are warned), someone who saved an old copy of
   your signed `store.json` could put it back, for example to restore a
@@ -244,6 +261,6 @@ All cryptography comes from the audited
 | `chatty/keystore.py` | identity, pinned contacts and groups on disk                          |
 | `chatty/server.py`   | the relay: login, routing, rate and resource limits                   |
 | `chatty/chats.py`    | `Conversation` → `DirectChat` / `GroupChat`, and the encrypted body    |
-| `chatty/client.py`   | sessions on demand, outbox, re-keying, listener interface             |
+| `chatty/client.py`   | sessions on demand, outbox, re-keying, delivery accounting            |
 | `chatty/cli.py`      | commands and the interactive `ChatShell`                              |
 | `chatty/hardening.py`| no core dumps, not ptrace-able (best effort)                          |
