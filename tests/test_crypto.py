@@ -162,17 +162,35 @@ class TestHandshake:
         hs_a = Handshake(alice, bob.public)
         hs_b = Handshake(bob, alice.public, reply=True)
         assert hs_a.offer().reply is False
+        s_b = hs_b.complete(hs_a.offer())  # a reply names the offer it answers, so comes after
         assert hs_b.offer().reply is True
-        s_a, s_b = hs_a.complete(hs_b.offer()), hs_b.complete(hs_a.offer())
+        s_a = hs_a.complete(hs_b.offer())
         assert s_b.decrypt(*s_a.encrypt(b"ok", b""), b"") == b"ok"
 
     def test_flipped_reply_flag_is_rejected(self, alice, bob):
         # The relay must not be able to turn a reply into a new offer (or back),
         # which could otherwise start an endless handshake ping-pong.
-        offer = Handshake(bob, alice.public, reply=True).offer()
+        hs_a = Handshake(alice, bob.public)
+        answer = Handshake(bob, alice.public, reply=True)
+        answer.complete(hs_a.offer())
+        offer = answer.offer()
         flipped = HandshakeOffer(ephemeral=offer.ephemeral, signature=offer.signature, reply=False)
         with pytest.raises(CryptoError):
-            Handshake(alice, bob.public).complete(flipped)
+            hs_a.complete(flipped)
+
+    def test_reply_to_another_offer_is_rejected(self, alice, bob):
+        # A late or replayed reply to an earlier offer must not complete a newer
+        # one: the two sides would derive different sessions.
+        first, second = Handshake(alice, bob.public), Handshake(alice, bob.public)
+        answer = Handshake(bob, alice.public, reply=True)
+        answer.complete(first.offer())
+        with pytest.raises(CryptoError):
+            second.complete(answer.offer())
+        assert first.complete(answer.offer())  # it does answer the first one
+
+    def test_reply_is_made_only_after_completing_the_offer(self, alice, bob):
+        with pytest.raises(CryptoError):
+            Handshake(bob, alice.public, reply=True).offer()
 
     def test_reply_flag_must_be_bool(self):
         with pytest.raises(CryptoError):
@@ -259,6 +277,15 @@ class TestSession:
         for _ in range(10):
             s_a.encrypt(b"lost", b"")
         assert s_b.decrypt(*s_a.encrypt(b"arrives", b""), b"") == b"arrives"
+
+    def test_next_receive_counter_reveals_gaps(self, alice, bob):
+        s_a, s_b = establish(alice, bob)
+        assert s_b.next_receive_counter == 0
+        s_a.encrypt(b"withheld by the relay", b"")
+        counter, ct = s_a.encrypt(b"later", b"")
+        assert counter - s_b.next_receive_counter == 1  # one message is missing
+        s_b.decrypt(counter, ct, b"")
+        assert s_b.next_receive_counter == 2
 
     def test_gap_too_large_is_rejected(self, alice, bob):
         s_a, s_b = establish(alice, bob)

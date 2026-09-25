@@ -5,9 +5,49 @@ from __future__ import annotations
 import dataclasses
 from abc import ABC, abstractmethod
 
-from .protocol import USERNAME, Optional, Record, Text, spec
+from .crypto import TAG_SIZE
+from .files import FilePart
+from .protocol import (
+    MAX_CIPHERTEXT,
+    MAX_COUNTER,
+    USERNAME,
+    Int,
+    Nested,
+    Omittable,
+    Optional,
+    ProtocolError,
+    Record,
+    Text,
+    spec,
+)
 
 MAX_TEXT = 2000
+
+# Plaintext sizes after padding. The last one fills a whole ciphertext, which
+# is enough for MAX_TEXT characters even when every one is JSON-escaped.
+PADDED_SIZES = (256, 1024, 4096, 16384, MAX_CIPHERTEXT - TAG_SIZE)
+_MARKER = b"\x80"
+
+
+def pad(data: bytes) -> bytes:
+    """Pad to the smallest size in ``PADDED_SIZES`` (ISO/IEC 7816-4: 0x80, then zeros).
+
+    Without this the relay would learn the length of every message, and so
+    tell a quick "ok" from a long story.
+    """
+    size = next((s for s in PADDED_SIZES if s > len(data)), None)
+    if size is None:
+        raise ValueError("too large to pad")
+    return data + _MARKER + bytes(size - len(data) - 1)
+
+
+def unpad(padded: bytes) -> bytes:
+    """Strictly undo ``pad``: each message has exactly one valid padding."""
+    data = padded.rstrip(b"\x00")[:-1]
+    # Comparing with a fresh padding also rejects a missing marker or a needlessly large bucket.
+    if len(padded) not in PADDED_SIZES or pad(data) != padded:
+        raise ProtocolError("invalid padding")
+    return data
 
 
 @dataclasses.dataclass(frozen=True)
@@ -17,10 +57,33 @@ class ChatBody(Record):
     The group name travels inside the ciphertext, so the relay cannot even
     learn which groups exist. Text is validated like every protocol field, so a
     friend cannot inject terminal escape sequences into your screen.
+
+    The delivery accounting is encrypted too, and padded like everything else,
+    so the relay cannot tell an acknowledgement from a chat message:
+
+    * ``kind``: "text" (shown to the user), "file" (one part of a file, in
+      ``file``) or "ack" (only accounting).
+    * ``acked``: the highest counter received from the peer in this session
+      with nothing missing before it; None until something arrived.
+    * ``prev_sent``: only in the first message of a session that replaced an
+      earlier one: how many messages the sender sent in that earlier session.
     """
 
-    text: str = spec(Text(max_len=MAX_TEXT))
-    group: str | None = spec(Optional(USERNAME))
+    text: str | None = spec(Optional(Text(max_len=MAX_TEXT)), None)
+    group: str | None = spec(Optional(USERNAME), None)
+    kind: str = spec(Text(max_len=4, pattern="text|ack|file"), "text")
+    acked: int | None = spec(Optional(Int(0, MAX_COUNTER)), None)
+    prev_sent: int | None = spec(Optional(Int(0, MAX_COUNTER + 1)), None)
+    file: FilePart | None = spec(Omittable(Nested(FilePart)), None)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (self.kind == "text") != (self.text is not None):
+            raise ProtocolError("text messages, and only they, carry text")
+        if (self.kind == "file") != (self.file is not None):
+            raise ProtocolError("file messages, and only they, carry a file")
+        if self.kind == "ack" and self.group is not None:
+            raise ProtocolError("an ack belongs to no conversation")
 
 
 class Conversation(ABC):

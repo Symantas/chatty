@@ -35,9 +35,10 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 KEY_SIZE = 32
+TAG_SIZE = 16  # the ChaCha20-Poly1305 authentication tag on every ciphertext
 SIGNATURE_SIZE = 64
 _FINGERPRINT_DOMAIN = b"chatty/fingerprint/v1"
-_HANDSHAKE_DOMAIN = b"chatty/handshake/v1"
+_HANDSHAKE_DOMAIN = b"chatty/handshake/v2"
 _SESSION_DOMAIN = b"chatty/session/v1"
 
 
@@ -223,7 +224,9 @@ class Handshake:
     """One side of a signed ephemeral X25519 key exchange.
 
     Each side signs ``(its ephemeral key, its identity, the peer's identity,
-    whether it is a reply)``.
+    whether it is a reply)``, and a reply also the ephemeral key of the offer
+    it answers: a late or replayed reply can never complete a newer offer
+    (the two sides would end up with different sessions).
     Verifying the peer's signature against the *pinned* public identity of the
     contact is what stops a man-in-the-middle: he cannot sign as your friend.
     Ephemeral keys give forward secrecy: once a session ends and its keys are
@@ -240,17 +243,24 @@ class Handshake:
         self._ephemeral_public = self._ephemeral.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
+        self._peer_ephemeral: bytes | None = None  # known once completed
 
     @staticmethod
     def signed_payload(
-        ephemeral: bytes, sender: PublicIdentity, recipient: PublicIdentity, *, reply: bool
+        ephemeral: bytes, sender: PublicIdentity, recipient: PublicIdentity, *, reply: bool,
+        answered: bytes = b"",
     ) -> bytes:
+        """``answered``: for a reply, the ephemeral key of the offer it answers."""
         role = b"R" if reply else b"I"
-        return _HANDSHAKE_DOMAIN + role + ephemeral + sender.raw + recipient.raw
+        return _HANDSHAKE_DOMAIN + role + ephemeral + answered + sender.raw + recipient.raw
 
     def offer(self) -> HandshakeOffer:
+        """Our offer. A reply is made only after ``complete``, to name what it answers."""
+        if self._reply and self._peer_ephemeral is None:
+            raise CryptoError("complete the offer before replying to it")
         payload = self.signed_payload(
-            self._ephemeral_public, self._identity.public, self._peer, reply=self._reply
+            self._ephemeral_public, self._identity.public, self._peer, reply=self._reply,
+            answered=self._peer_ephemeral if self._reply else b"",
         )
         return HandshakeOffer(self._ephemeral_public, self._identity.sign(payload), self._reply)
 
@@ -261,7 +271,8 @@ class Handshake:
         self._peer.verify(
             peer_offer.signature,
             self.signed_payload(
-                peer_offer.ephemeral, self._peer, self._identity.public, reply=peer_offer.reply
+                peer_offer.ephemeral, self._peer, self._identity.public, reply=peer_offer.reply,
+                answered=self._ephemeral_public if peer_offer.reply else b"",
             ),
         )
         try:
@@ -269,6 +280,7 @@ class Handshake:
         except ValueError as exc:  # malformed or low-order point
             raise CryptoError("invalid ephemeral key") from exc
         self._ephemeral = None  # forget the private ephemeral key
+        self._peer_ephemeral = peer_offer.ephemeral
         return self._derive_session(shared, peer_offer.ephemeral)
 
     def _derive_session(self, shared: bytes, peer_ephemeral: bytes) -> Session:
@@ -309,6 +321,16 @@ class Session:
         self._send_counter = 0
         self._recv_chain = recv_chain
         self._recv_counter = 0  # next counter we expect
+
+    @property
+    def next_send_counter(self) -> int:
+        """How many messages were sent in this session."""
+        return self._send_counter
+
+    @property
+    def next_receive_counter(self) -> int:
+        """The counter the next message should carry; a larger one means a gap."""
+        return self._recv_counter
 
     @staticmethod
     def _step(chain: bytes) -> tuple[bytes, bytes]:
