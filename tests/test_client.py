@@ -1,0 +1,331 @@
+"""End-to-end tests: a real relay server and several clients over localhost."""
+
+import asyncio
+import contextlib
+
+import pytest
+
+from chatty.chats import DirectChat, GroupChat
+from chatty.client import ChattyClient, ClientError, ClientListener, LoginError
+from chatty.crypto import Handshake, Identity
+from chatty.protocol import Auth, Cipher, Connection, ConnectionClosed, Hello, Offer, Welcome, auth_payload
+from chatty.server import RelayServer
+
+TIMEOUT = 3
+
+
+class Recorder(ClientListener):
+    def __init__(self):
+        self.messages: asyncio.Queue = asyncio.Queue()
+        self.notices: list[str] = []
+
+    def on_message(self, sender, text, group):
+        self.messages.put_nowait((sender, text, group))
+
+    def on_notice(self, text):
+        self.notices.append(text)
+
+    async def next_message(self):
+        return await asyncio.wait_for(self.messages.get(), TIMEOUT)
+
+    async def wait_for_notice(self, *words):
+        async def poll():
+            while not any(all(w in n for w in words) for n in self.notices):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(poll(), TIMEOUT)
+
+
+class SpyServer(RelayServer):
+    """Records every routed message exactly as the relay sees it."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.seen: list[bytes] = []
+
+    def _route(self, sender, message):
+        self.seen.append(message.encode())
+        super()._route(sender, message)
+
+
+class Network:
+    def __init__(self, server):
+        self.server = server
+        self.identities = {}
+        self.clients = {}
+        self.listeners = {}
+        self._tasks = []
+
+    async def join(self, name, *, identity=None, contacts=None, login_as=None):
+        identity = identity or self.identities.get(name) or Identity.generate()
+        self.identities.setdefault(name, identity)
+        if contacts is None:
+            contacts = {n: i.public for n, i in self.identities.items() if n != name}
+        listener = Recorder()
+        client = ChattyClient(login_as or name, identity, contacts, listener)
+        await client.connect("127.0.0.1", self.server.port)
+        self._tasks.append(asyncio.create_task(client.run()))
+        self.clients[name], self.listeners[name] = client, listener
+        return client, listener
+
+    async def close(self):
+        for client in self.clients.values():
+            await client.close()
+        for task in self._tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(task, TIMEOUT)
+
+
+@contextlib.asynccontextmanager
+async def network(*names, server_cls=SpyServer, **server_options):
+    server = server_cls(**server_options)
+    await server.start("127.0.0.1", 0)
+    net = Network(server)
+    for name in names:  # everyone knows everyone
+        net.identities[name] = Identity.generate()
+    try:
+        yield net
+    finally:
+        await net.close()
+        await server.stop()
+
+
+def run(coro):
+    asyncio.run(coro)
+
+
+def test_direct_messages_both_ways():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice")
+            bob, bob_inbox = await net.join("bob")
+            await alice.send(DirectChat("bob"), "hi bob")
+            assert await bob_inbox.next_message() == ("alice", "hi bob", None)
+            await bob.send(DirectChat("alice"), "hi alice")
+            assert await net.listeners["alice"].next_message() == ("bob", "hi alice", None)
+
+    run(scenario())
+
+
+def test_messages_sent_before_handshake_arrive_in_order():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            for i in range(5):
+                await alice.send(DirectChat("bob"), f"msg {i}")
+            got = [(await bob_inbox.next_message())[1] for _ in range(5)]
+            assert got == [f"msg {i}" for i in range(5)]
+
+    run(scenario())
+
+
+def test_group_message_reaches_every_member():
+    async def scenario():
+        async with network("alice", "bob", "carol") as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            _, carol_inbox = await net.join("carol")
+            await alice.send(GroupChat("friends", ["bob", "carol"]), "party at 8")
+            assert await bob_inbox.next_message() == ("alice", "party at 8", "friends")
+            assert await carol_inbox.next_message() == ("alice", "party at 8", "friends")
+
+    run(scenario())
+
+
+def test_relay_never_sees_plaintext_or_group_names():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            await alice.send(GroupChat("secretclub", ["bob"]), "the password is swordfish")
+            await bob_inbox.next_message()
+            assert net.server.seen, "the spy should have seen traffic"
+            for wire in net.server.seen:
+                assert b"swordfish" not in wire
+                assert b"secretclub" not in wire
+
+    run(scenario())
+
+
+def test_strangers_are_ignored():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            _, bob_inbox = await net.join("bob")
+            mallory, _ = await net.join(
+                "mallory", identity=Identity.generate(), contacts={"bob": net.identities["bob"].public}
+            )
+            await mallory.send(DirectChat("bob"), "click this link")
+            await bob_inbox.wait_for_notice("mallory")
+            assert bob_inbox.messages.empty()
+
+    run(scenario())
+
+
+async def raw_login(server, username, identity) -> Connection:
+    """Log in without ChattyClient, to act like a modified (malicious) client."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    conn = Connection(reader, writer, read_timeout=TIMEOUT)
+    await conn.send(Hello(username=username, identity=identity.public.raw))
+    challenge = await conn.receive()
+    await conn.send(Auth(signature=identity.sign(auth_payload(challenge.nonce, username))))
+    assert isinstance(await conn.receive(), Welcome)
+    return conn
+
+
+def test_impostor_cannot_complete_handshake():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            # Mallory grabbed the username "bob" on the relay before the real Bob,
+            # and runs a modified client that answers handshakes with her own key.
+            mallory = Identity.generate()
+            fake_bob = await raw_login(net.server, "bob", mallory)
+            alice, alice_inbox = await net.join("alice")
+            await alice.send(DirectChat("bob"), "my secret")
+
+            offer = await fake_bob.receive()
+            assert isinstance(offer, Offer) and offer.peer == "alice"
+            forged = Handshake(mallory, net.identities["alice"].public, reply=True).offer()
+            await fake_bob.send(Offer(peer="alice", ephemeral=forged.ephemeral,
+                                      signature=forged.signature, reply=True))
+
+            await alice_inbox.wait_for_notice("WARNING", "bob")
+            with pytest.raises(ConnectionClosed):  # Alice sent nothing more
+                fake_bob.read_timeout = 0.2
+                await fake_bob.receive()
+            assert all(b"my secret" not in w for w in net.server.seen)
+            await fake_bob.close()
+
+    run(scenario())
+
+
+def test_honest_client_refuses_offers_meant_for_another_key():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            # A relay that sends Alice's offer to the wrong "bob" gets no answer at all.
+            _, wrong_bob_inbox = await net.join(
+                "wrongbob", identity=Identity.generate(), login_as="bob",
+                contacts={"alice": net.identities["alice"].public},
+            )
+            alice, _ = await net.join("alice")
+            await alice.send(DirectChat("bob"), "my secret")
+            await wrong_bob_inbox.wait_for_notice("WARNING", "alice")
+            assert wrong_bob_inbox.messages.empty()
+
+    run(scenario())
+
+
+def test_offline_contact_is_reported():
+    async def scenario():
+        async with network("alice", "dave") as net:
+            alice, alice_inbox = await net.join("alice")
+            await alice.send(DirectChat("dave"), "are you there?")
+            await alice_inbox.wait_for_notice("dave", "not online")
+
+    run(scenario())
+
+
+def test_session_recovers_after_peer_restarts():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice")
+            bob, bob_inbox = await net.join("bob")
+            await alice.send(DirectChat("bob"), "first")
+            assert (await bob_inbox.next_message())[1] == "first"
+
+            await bob.close()                 # Bob restarts: his session keys are gone
+            await asyncio.sleep(0.05)
+            _, bob_inbox = await net.join("bob")
+            await alice.send(DirectChat("bob"), "lost while re-keying")
+            await bob_inbox.wait_for_notice("alice")
+            await asyncio.sleep(0.1)
+            await alice.send(DirectChat("bob"), "after recovery")
+            assert (await bob_inbox.next_message())[1] == "after recovery"
+
+    run(scenario())
+
+
+class ReplayingServer(SpyServer):
+    """A malicious relay that delivers every encrypted message twice."""
+
+    def _route(self, sender, message):
+        super()._route(sender, message)
+        if isinstance(message, Cipher):
+            super()._route(sender, message)
+
+
+def test_replayed_messages_are_shown_only_once():
+    async def scenario():
+        async with network("alice", "bob", server_cls=ReplayingServer) as net:
+            alice, _ = await net.join("alice")
+            _, bob_inbox = await net.join("bob")
+            await alice.send(DirectChat("bob"), "transfer 5 euro")
+            assert (await bob_inbox.next_message())[1] == "transfer 5 euro"
+            await bob_inbox.wait_for_notice("could not decrypt")
+            await asyncio.sleep(0.1)
+            assert bob_inbox.messages.empty()
+
+    run(scenario())
+
+
+def test_closing_on_purpose_is_not_reported_as_disconnect():
+    async def scenario():
+        async with network("alice") as net:
+            alice, alice_inbox = await net.join("alice")
+            await alice.close()
+            await asyncio.sleep(0.05)
+            assert not any("disconnected" in n for n in alice_inbox.notices)
+
+    run(scenario())
+
+
+def test_server_going_away_is_reported():
+    async def scenario():
+        async with network("alice") as net:
+            alice, alice_inbox = await net.join("alice")
+            await net.server.stop()
+            await alice_inbox.wait_for_notice("disconnected")
+
+    run(scenario())
+
+
+def test_sending_to_unknown_contact_is_refused():
+    async def scenario():
+        async with network("alice") as net:
+            alice, _ = await net.join("alice")
+            with pytest.raises(ClientError):
+                await alice.send(DirectChat("zed"), "hi")
+            with pytest.raises(ClientError):
+                await alice.send(GroupChat("g", ["zed"]), "hi")
+
+    run(scenario())
+
+
+def test_invalid_text_is_refused():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice")
+            with pytest.raises(ClientError):
+                await alice.send(DirectChat("bob"), "\x1b[2Jgotcha")
+
+    run(scenario())
+
+
+def test_login_refused_by_allowlist():
+    async def scenario():
+        async with network(members={}) as net:
+            with pytest.raises(LoginError) as refused:
+                await net.join("alice")
+            assert "not a member" in str(refused.value)
+            assert refused.value.__cause__ is not refused.value
+
+    run(scenario())
+
+
+def test_send_when_not_connected():
+    async def scenario():
+        client = ChattyClient("alice", Identity.generate(), {"bob": Identity.generate().public}, Recorder())
+        with pytest.raises(ClientError):
+            await client.send(DirectChat("bob"), "hi")
+
+    run(scenario())
