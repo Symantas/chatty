@@ -742,3 +742,15 @@ class TestReadOnly:
         bob = Identity.generate().public
         opened(store.home).add_contact("bob", bob)
         assert store.contact("bob") == bob
+
+
+def test_a_signed_store_with_unknown_fields_is_corrupt(store):
+    # Only fields this version understands: nothing in the file goes unchecked.
+    identity = store.unlock(PW)
+    data = json.loads((store.home / "store.json").read_text())
+    del data["signature"]
+    data["servers"] = ["evil.example"]
+    signature = identity.sign(keystore._signed_bytes(data))
+    (store.home / "store.json").write_text(json.dumps({**data, "signature": signature.hex()}))
+    with pytest.raises(KeyStoreError, match="corrupt"):
+        KeyStore(store.home, anchor=keystore.NullAnchor()).unlock(PW)

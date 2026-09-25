@@ -90,6 +90,7 @@ def test_a_valid_hand_built_code_decodes():
     user_part() + relay_part(host=b"relay example"),
     user_part() + relay_part(port=b"\x00\x00"),
     user_part() + relay_part(flag=b"\x02"),
+    user_part() + relay_part(flag=b"\x02", fingerprint=b""),
     user_part() + relay_part(fingerprint=bytes(31)),
     user_part() + relay_part(flag=b"\x00", fingerprint=b"") + b"\x00",  # trailing data
     user_part() + relay_part() + b"\x00",  # trailing data

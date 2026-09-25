@@ -184,4 +184,5 @@ def test_no_certificate_has_no_fingerprint():
 
 
 def test_pinned_context_refuses_old_tls():
+    # Python's default for PROTOCOL_TLS_CLIENT; checked so it stays that way.
     assert tls.pinned_context().minimum_version == ssl.TLSVersion.TLSv1_2

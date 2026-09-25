@@ -725,15 +725,17 @@ def test_relay_admits_nobody_while_the_operator_store_is_tampered_with(alice_hom
     alice_identity = KeyStore(alice_home).unlock(PW.encode())
     bob = Identity.generate()
     opened(alice_home).add_contact("bob", bob.public)
+    opened_before_tampering = opened(alice_home)
     path = alice_home / "store.json"
     good = path.read_bytes()
     data = json.loads(good)
     data["contacts"]["mallory"] = Identity.generate().public.hex()
     path.write_text(json.dumps(data))
 
+    assert dict(cli.LiveMembers(opened_before_tampering)) == {}
     assert not logs_in(live_relay.port, "bob", bob)
     assert not logs_in(live_relay.port, "alice", alice_identity)
-    assert "modified outside Chatty" in caplog.text
+    assert "admitting nobody" in caplog.text and "modified outside Chatty" in caplog.text
 
     path.write_bytes(good)
     assert logs_in(live_relay.port, "bob", bob)
@@ -1031,3 +1033,10 @@ def test_greeting_fails_closed_on_a_tampered_store(alice_home):
     sh = cli.ChatShell(FakeClient(), store, lines.append)
     sh.greet()
     assert sh.current is None and any("contact list" in line for line in lines)
+
+
+def test_setup_warns_when_rollback_protection_is_off(home, monkeypatch, capsys):
+    monkeypatch.setattr(keystore, "default_anchor", lambda home: keystore.NullAnchor())
+    answers(monkeypatch, "alice", "")
+    assert chatty(home, "setup") == 0
+    assert capsys.readouterr().err.count("rollback protection is off") == 1
