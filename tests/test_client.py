@@ -708,6 +708,23 @@ def test_forced_rekey_reports_messages_lost_at_the_end_of_the_previous_session()
     run(scenario())
 
 
+def test_a_bounced_automatic_ack_does_not_claim_a_message_was_lost():
+    # Bob only received; his automatic ack bounces because Alice already quit.
+    # He wrote nothing, so he must not be told a message was not delivered.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "bye")
+            await bob_inbox.next_message()
+            await alice.close()
+            await until(lambda: "alice" not in net.server._online)
+            await bob_inbox.wait_for_notice("alice", "not online")
+            assert not any("not delivered" in n for n in bob_inbox.notices)
+
+    run(scenario())
+
+
 def test_messages_to_an_offline_peer_are_not_also_reported_unconfirmed():
     async def scenario():
         async with network("alice", "bob") as net:

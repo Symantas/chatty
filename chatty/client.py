@@ -590,7 +590,12 @@ class ChattyClient:
             link = self._links.get(peer)
             unconfirmed = len(link.unconfirmed) if link else 0
             lost = self._forget(peer)
-        notice = f"{peer} is not online; message not delivered"
+        notice = f"{peer} is not online"
+        # The relay does not say which message bounced. A text of ours is always
+        # queued or unconfirmed, so if neither holds one, only an automatic ack
+        # or handshake bounced, and nothing the user wrote was lost.
+        if lost or unconfirmed:
+            notice += "; message not delivered"
         if lost > 1:
             notice += f" ({lost} queued message(s) dropped)"
         if unconfirmed:  # the relay's word only: it may be hiding what it withheld
