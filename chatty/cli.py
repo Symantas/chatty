@@ -12,6 +12,7 @@ import ssl
 import sys
 import threading
 import time
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Callable
 
@@ -202,7 +203,8 @@ def cmd_chat(args, store: KeyStore) -> None:
 
 
 async def _chat(host, port, tls, store: KeyStore, identity) -> None:
-    client = ChattyClient(store.username, identity, store.contacts(), TerminalListener(groups=store.groups))
+    listener = TerminalListener(groups=lambda: _read_or_empty(store.groups))
+    client = ChattyClient(store.username, identity, LiveContacts(store), listener)
     await client.connect(host, port, ssl=tls)
     print(f"* connected to {host}:{port} as {store.username}. Type /help for commands.")
     shell = ChatShell(client, store)
@@ -238,6 +240,37 @@ def _stdin_lines() -> asyncio.Queue:
 
     threading.Thread(target=pump, daemon=True).start()
     return queue
+
+
+def _read_or_empty(read: Callable[[], dict]) -> dict:
+    """Fail closed: a store that became unreadable mid-chat (e.g. tampered with) is empty."""
+    try:
+        return read()
+    except (KeyStoreError, OSError):
+        return {}
+
+
+class LiveContacts(Mapping[str, PublicIdentity]):
+    """The store's contacts, re-read on every access.
+
+    A chat can run for hours: removing or re-keying a compromised contact in
+    another terminal must take effect in it at once, not after a restart.
+    """
+
+    def __init__(self, store: KeyStore):
+        self._store = store
+
+    def _current(self) -> dict[str, PublicIdentity]:
+        return _read_or_empty(self._store.contacts)
+
+    def __getitem__(self, name: str) -> PublicIdentity:
+        return self._current()[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._current())
+
+    def __len__(self) -> int:
+        return len(self._current())
 
 
 # --- interactive chat -----------------------------------------------------------

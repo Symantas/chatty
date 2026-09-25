@@ -5,6 +5,10 @@ handshake; messages written meanwhile wait in a small outbox and are sent, in
 order, once the session exists. Every state change together with the message
 it sends happens under one lock, so a handshake and a chat message can never
 overtake each other.
+
+``contacts`` may change while the client runs (the CLI passes a live view of
+the key store). Everything kept for a peer is tied to the key it was made
+with, and is thrown away as soon as that key is removed or replaced.
 """
 
 from __future__ import annotations
@@ -80,6 +84,7 @@ class ChattyClient:
         self._sessions: dict[str, Session] = {}
         self._pending: dict[str, Handshake] = {}
         self._outbox: dict[str, list[bytes]] = {}
+        self._keys: dict[str, PublicIdentity] = {}  # the key each peer's state above belongs to
         self._handlers = {
             Offer: self._on_offer,
             Cipher: self._on_cipher,
@@ -167,12 +172,12 @@ class ChattyClient:
         except ProtocolError as exc:
             raise ClientError(f"cannot send this text: {exc}") from exc
         recipients = conversation.recipients()
-        unknown = [r for r in recipients if r not in self._contacts]
-        if unknown:
-            raise ClientError(f"not verified contacts: {', '.join(unknown)}")
-        if self._conn is None:
-            raise ClientError("not connected")
         async with self._lock:
+            unknown = [r for r in recipients if self._current_key(r) is None]
+            if unknown:
+                raise ClientError(f"not verified contacts: {', '.join(unknown)}")
+            if self._conn is None:
+                raise ClientError("not connected")
             for peer in recipients:
                 await self._send_body(peer, body)
 
@@ -190,9 +195,30 @@ class ChattyClient:
             await self._start_handshake(peer)
 
     async def _start_handshake(self, peer: str) -> None:
-        handshake = Handshake(self._identity, self._contacts[peer])
+        handshake = Handshake(self._identity, self._keys[peer])
         self._pending[peer] = handshake
         await self._write(self._offer_message(peer, handshake.offer()))
+
+    def _current_key(self, peer: str) -> PublicIdentity | None:
+        """The peer's verified key right now, or None if they are no longer a contact.
+
+        A session, pending handshake or outbox made for a different key is
+        discarded first, so a removed or re-keyed contact never keeps working
+        through old state. Callers must hold ``self._lock``.
+        """
+        key = self._contacts.get(peer)
+        if self._keys.get(peer) != key:
+            self._forget(peer)
+            if key is not None:
+                self._keys[peer] = key
+        return key
+
+    def _forget(self, peer: str) -> int:
+        """Drop all state for ``peer``; returns how many queued messages were lost."""
+        self._sessions.pop(peer, None)
+        self._pending.pop(peer, None)
+        self._keys.pop(peer, None)
+        return len(self._outbox.pop(peer, []))
 
     @staticmethod
     def _offer_message(peer: str, offer: HandshakeOffer) -> Offer:
@@ -208,11 +234,11 @@ class ChattyClient:
 
     async def _on_offer(self, message: Offer) -> None:
         peer = message.peer
-        key = self._contacts.get(peer)
-        if key is None:
-            self._listener.on_notice(f"ignored a connection attempt from unknown user {peer!r}")
-            return
         async with self._lock:
+            key = self._current_key(peer)
+            if key is None:
+                self._listener.on_notice(f"ignored a connection attempt from unknown user {peer!r}")
+                return
             handshake = self._pending.get(peer)
             answering = handshake is None
             if answering:
@@ -238,10 +264,10 @@ class ChattyClient:
 
     async def _on_cipher(self, message: Cipher) -> None:
         peer = message.peer
-        if peer not in self._contacts:
-            self._listener.on_notice(f"ignored a message from unknown user {peer!r}")
-            return
         async with self._lock:
+            if self._current_key(peer) is None:
+                self._listener.on_notice(f"ignored a message from unknown user {peer!r}")
+                return
             session = self._sessions.get(peer)
             try:
                 if session is None:
@@ -278,10 +304,8 @@ class ChattyClient:
     async def _on_undeliverable(self, message: Undeliverable) -> None:
         peer = message.peer
         async with self._lock:
-            lost = len(self._outbox.pop(peer, []))
-            self._pending.pop(peer, None)
             # They will come back with fresh keys, so start over next time.
-            self._sessions.pop(peer, None)
+            lost = self._forget(peer)
         detail = f" ({lost} queued message(s) dropped)" if lost > 1 else ""
         self._listener.on_notice(f"{peer} is not online; message not delivered{detail}")
 

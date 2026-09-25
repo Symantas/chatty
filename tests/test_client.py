@@ -438,6 +438,49 @@ def test_login_refused_by_allowlist():
     run(scenario())
 
 
+def test_removing_a_contact_mid_chat_stops_sending_and_receiving():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            contacts = {"bob": net.identities["bob"].public}  # live: edited below
+            alice, alice_inbox = await net.join("alice", contacts=contacts)
+            bob, _ = await net.join("bob")
+            await bob.send(DirectChat("alice"), "hello")
+            assert await alice_inbox.next_message() == ("bob", "hello", None)
+
+            del contacts["bob"]  # e.g. removed in another terminal: key compromised
+            with pytest.raises(ClientError):
+                await alice.send(DirectChat("bob"), "still there?")
+            await bob.send(DirectChat("alice"), "let me in")
+            await alice_inbox.wait_for_notice("unknown user", "bob")
+            assert alice_inbox.messages.empty()
+
+    run(scenario())
+
+
+def test_changed_contact_key_discards_the_old_session():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            contacts = {"bob": net.identities["bob"].public}
+            alice, alice_inbox = await net.join("alice", contacts=contacts)
+            bob, bob_inbox = await net.join("bob")
+            await alice.send(DirectChat("bob"), "hi")
+            assert (await bob_inbox.next_message())[1] == "hi"
+
+            # Alice now trusts a different key for "bob": the session made with
+            # the old key must not be used in either direction.
+            contacts["bob"] = Identity.generate().public
+            await bob.send(DirectChat("alice"), "from the old key")
+            await alice_inbox.wait_for_notice("could not decrypt", "bob")
+            await alice.send(DirectChat("bob"), "for the new key only")
+            # Alice re-keys for the new key, which the real Bob cannot answer.
+            await bob_inbox.wait_for_notice("WARNING", "invalid handshake", "alice")
+            await asyncio.sleep(0.1)
+            assert alice_inbox.messages.empty() and bob_inbox.messages.empty()
+            assert all(b"for the new key only" not in w for w in net.server.seen)
+
+    run(scenario())
+
+
 def test_send_when_not_connected():
     async def scenario():
         client = ChattyClient("alice", Identity.generate(), {"bob": Identity.generate().public}, Recorder())

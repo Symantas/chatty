@@ -163,6 +163,31 @@ def test_serve_requires_a_valid_relay_name():
     assert parser.parse_args(["serve", "--name", "Relay.Example.org"]).name == "relay.example.org"
 
 
+# --- live contacts ----------------------------------------------------------
+
+def test_live_contacts_follow_changes_made_elsewhere(alice_home):
+    bob = Identity.generate().public
+    live = cli.LiveContacts(opened(alice_home))
+    assert dict(live) == {}
+    opened(alice_home).add_contact("bob", bob)  # e.g. from another terminal
+    assert live["bob"] == bob and "bob" in live and len(live) == 1
+    opened(alice_home).remove_contact("bob")
+    assert live.get("bob") is None and dict(live) == {}
+
+
+def test_live_contacts_fail_closed_on_a_tampered_store(alice_home):
+    store = opened(alice_home)
+    store.add_contact("bob", Identity.generate().public)
+    live = cli.LiveContacts(store)
+    path = alice_home / "store.json"
+    data = json.loads(path.read_text())
+    data["contacts"]["bob"] = Identity.generate().public.hex()  # swapped behind our back
+    path.write_text(json.dumps(data))
+    assert "bob" not in live and live.get("bob") is None and len(live) == 0 and list(live) == []
+    path.unlink()
+    assert dict(live) == {}
+
+
 # --- interactive shell ------------------------------------------------------
 
 class FakeClient:

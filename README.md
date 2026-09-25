@@ -129,6 +129,9 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    friend's key for their own, is detected. The signature is only checked
    against your *decrypted* identity, so every command that reads or changes
    the store (`whoami` and `contacts` included) asks for your passphrase.
+   A running chat re-reads the list for every message: `chatty
+   remove-contact` in another terminal takes effect at once and ends any
+   session with that key, and a list tampered with mid-chat counts as empty.
 
 All cryptography comes from the audited
 [`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.
@@ -177,8 +180,6 @@ All cryptography comes from the audited
 - **Rolling back your contact list.** Someone who saved an old copy of your
   signed `store.json` could put it back, for example to restore a contact you
   removed. Keep `~/.chatty` out of shared or synced folders.
-- **Changes during a chat.** A running `chatty chat` keeps the contact list it
-  started with. Restart it after removing a contact.
 - **Secrets in memory.** Python cannot reliably wipe keys from memory.
 
 ## Development
