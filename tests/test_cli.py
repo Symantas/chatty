@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import stat
 import threading
@@ -635,7 +636,8 @@ def test_chat_with_a_host_ignores_the_saved_relay(alice_home, dialed):
     assert chatty(alice_home, "chat", "10.0.0.1") == 1
     assert chatty(alice_home, "chat", "10.0.0.1", "--port", "9000", "--tls") == 1
     assert [(h, p, pin) for h, p, _, pin in dialed] == [("10.0.0.1", cli.DEFAULT_PORT, None), ("10.0.0.1", 9000, None)]
-    assert dialed[0][2] is None and dialed[1][2].verify_mode == cli.ssl.CERT_REQUIRED
+    # TLS either way: it is the default now, and --tls is still accepted.
+    assert all(context.verify_mode == cli.ssl.CERT_REQUIRED for _, _, context, _ in dialed)
 
 
 def test_chat_without_a_saved_relay_says_how_to_get_one(alice_home, dialed, capsys):
@@ -658,6 +660,94 @@ def test_chat_never_dials_a_relay_from_a_tampered_store(alice_home, dialed, caps
     path.write_text(json.dumps(data))
     assert chatty(alice_home, "chat") == 1
     assert dialed == [] and "modified outside Chatty" in capsys.readouterr().err
+
+
+def test_chat_with_a_host_uses_tls_checked_by_certificate_authorities(alice_home, dialed):
+    assert chatty(alice_home, "chat", "Relay.Example.org") == 1
+    [(host, port, context, pin)] = dialed
+    assert (host, port, pin) == ("relay.example.org", cli.DEFAULT_PORT, None)
+    assert context.verify_mode == cli.ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_chat_with_a_host_pins_a_given_fingerprint(alice_home, dialed):
+    assert chatty(alice_home, "chat", "relay.example.org", "--fingerprint", RELAY.fingerprint.hex()) == 1
+    assert dialed == [("relay.example.org", cli.DEFAULT_PORT, None, RELAY.fingerprint)]
+
+
+def test_chat_without_tls_only_when_asked(alice_home, dialed):
+    assert chatty(alice_home, "chat", "relay.example.org", "--no-tls") == 1
+    assert dialed == [("relay.example.org", cli.DEFAULT_PORT, None, None)]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--no-tls", "--fingerprint", RELAY.fingerprint.hex()],
+    ["--no-tls", "--tls-ca", "relay.crt"],
+    ["--no-tls", "--tls"],
+    ["--fingerprint", RELAY.fingerprint.hex(), "--tls-ca", "relay.crt"],
+    ["--fingerprint", "abcd"],
+])
+def test_chat_refuses_conflicting_or_bad_tls_options(alice_home, dialed, argv):
+    with pytest.raises(SystemExit):
+        chatty(alice_home, "chat", "relay.example.org", *argv)
+    assert dialed == []
+
+
+@pytest.mark.parametrize("option", [["--fingerprint", RELAY.fingerprint.hex()], ["--no-tls"]])
+def test_chat_tls_options_without_a_host_are_refused(alice_home, dialed, option, capsys):
+    opened(alice_home).set_relay(RELAY)
+    assert chatty(alice_home, "chat", *option) == 1
+    assert "HOST" in capsys.readouterr().err and dialed == []
+
+
+@contextlib.contextmanager
+def relay_running(tmp_path, *, tls_on):
+    """A relay for anyone on 127.0.0.1 in its own thread; yields (port, certificate fingerprint)."""
+    context, fingerprint = None, None
+    if tls_on:
+        cert, key = tls.ensure_certificate(tmp_path / "relay-cert", "127.0.0.1")
+        context, fingerprint = cli.server_tls(str(cert), str(key)), tls.certificate_fingerprint(cert)
+    loop = asyncio.new_event_loop()
+    server = cli.RelayServer(name="127.0.0.1")
+    loop.run_until_complete(server.start("127.0.0.1", 0, ssl=context))
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.port, fingerprint
+    finally:
+        asyncio.run_coroutine_threadsafe(server.stop(), loop).result(5)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        loop.close()
+
+
+def test_chat_explains_a_relay_certificate_no_authority_vouches_for(alice_home, tmp_path, capsys):
+    with relay_running(tmp_path, tls_on=True) as (port, _):
+        assert chatty(alice_home, "chat", "127.0.0.1", "--port", str(port)) == 1
+    err = capsys.readouterr().err
+    assert "certificate" in err and "--fingerprint" in err and "chatty add" in err
+
+
+def test_chat_explains_a_relay_without_tls(alice_home, tmp_path, capsys):
+    with relay_running(tmp_path, tls_on=False) as (port, _):
+        assert chatty(alice_home, "chat", "127.0.0.1", "--port", str(port)) == 1
+        assert "--no-tls" in capsys.readouterr().err
+        assert chatty(alice_home, "chat", "127.0.0.1", "--port", str(port), "--fingerprint", "00" * 32) == 1
+        assert "--no-tls" in capsys.readouterr().err
+
+
+def test_chat_explains_a_tls_relay_dialed_without_tls(alice_home, tmp_path, capsys):
+    with relay_running(tmp_path, tls_on=True) as (port, _):
+        assert chatty(alice_home, "chat", "127.0.0.1", "--port", str(port), "--no-tls") == 1
+    assert "leave out --no-tls" in capsys.readouterr().err
+
+
+def test_chat_says_what_to_do_when_the_pinned_certificate_changed(alice_home, tmp_path, capsys):
+    with relay_running(tmp_path, tls_on=True) as (port, _):
+        opened(alice_home).set_relay(Relay("127.0.0.1", port, bytes(32)))
+        assert chatty(alice_home, "chat") == 1
+    err = capsys.readouterr().err
+    assert "did not show the certificate you pinned" in err
+    assert "new invite code" in err and "chatty add" in err
 
 
 # --- serve: allowlist and automatic TLS -------------------------------------------
@@ -877,6 +967,16 @@ def test_serve_hardens_the_process_before_the_passphrase_is_read(alice_home, har
     hardening.clear()
     assert chatty(alice_home, "serve", "--name", "127.0.0.1") == 1
     assert hardening[:2] == ["harden", "passphrase"]
+
+
+def test_serve_without_tls_tells_friends_to_connect_without_tls(home, monkeypatch, capsys):
+    async def stop_at_once(self):
+        pass
+
+    monkeypatch.setattr(cli.RelayServer, "serve_forever", stop_at_once)
+    assert chatty(home, "serve", "--name", "127.0.0.1", "--port", "0", "--open", "--no-tls") == 0
+    command = [line for line in capsys.readouterr().out.splitlines() if "chatty chat" in line]
+    assert len(command) == 1 and command[0].endswith(" --no-tls")
 
 
 def test_serve_makes_an_existing_chatty_home_private(home):

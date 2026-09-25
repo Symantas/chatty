@@ -66,6 +66,10 @@ class LoginError(ClientError):
     """The relay refused the login or did not follow the protocol."""
 
 
+class PinMismatch(LoginError):
+    """The relay's certificate is not the pinned one: nothing was sent to it."""
+
+
 class ClientListener(ABC):
     """Receives what the client wants to show to the user."""
 
@@ -212,14 +216,14 @@ class ChattyClient:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=ssl), timeout)
         except asyncio.TimeoutError as exc:  # before OSError: it is one (and has no message)
             raise LoginError(f"cannot reach {host}:{port}: no answer within {timeout:g} seconds") from exc
-        except OSError as exc:
-            raise LoginError(f"cannot reach {host}:{port}: {exc}") from exc
+        except OSError as exc:  # some (a reset connection) have no message either
+            raise LoginError(f"cannot reach {host}:{port}: {str(exc) or 'the connection was cut off'}") from exc
         conn = Connection(reader, writer, read_timeout=timeout)
         try:
             if pin is not None:
                 presented = tls.peer_fingerprint(writer.get_extra_info("ssl_object"))
                 if not hmac.compare_digest(presented, pin):
-                    raise LoginError(
+                    raise PinMismatch(
                         f"the relay at {host}:{port} did not show the certificate you pinned "
                         f"(it may be an impostor, or its certificate was replaced); refusing to connect"
                     )

@@ -79,7 +79,7 @@ and the host must have added all of them.
 | `chatty contacts`, `chatty remove-contact bob` | list or forget contacts (a removed friend can no longer log in to your relay) |
 | `chatty group create friends bob carol`, `chatty group add friends dave` | groups: local lists of verified contacts |
 | `chatty relay` | show your saved relay; `chatty relay HOST --port N --fingerprint F` sets one |
-| `chatty chat HOST [--port N] [--tls \| --tls-ca FILE]` | chat on another relay just once |
+| `chatty chat HOST [--port N] [--fingerprint F \| --no-tls]` | chat on another relay just once (TLS, checked by certificate authorities unless you give the fingerprint) |
 | `chatty whoami`, `chatty init NAME`, `chatty add-contact NAME KEY` | the manual way: raw public keys instead of invite codes |
 | `chatty reanchor` | trust `store.json` again after restoring it from a backup on purpose |
 
@@ -102,7 +102,7 @@ signature made for one relay is useless on any other. Other options:
 - `--tls-cert relay.crt --tls-key relay.key`: a certificate from a
   certificate authority (e.g. Let's Encrypt). Friends then set the relay
   without `--fingerprint`, and their system's authorities check it.
-- `--no-tls`: plain TCP; friends connect with `chatty chat HOST`.
+- `--no-tls`: plain TCP; friends connect with `chatty chat HOST --no-tls`.
 
 If the relay's certificate is ever replaced (say `~/.chatty/relay/` was
 lost), every friend's Chatty refuses it until they set the new fingerprint

@@ -17,12 +17,12 @@ from pathlib import Path
 from typing import Callable
 
 from .chats import Conversation, DirectChat, GroupChat
-from .client import ChattyClient, ClientError, ClientListener
+from .client import ChattyClient, ClientError, ClientListener, LoginError, PinMismatch
 from .crypto import CryptoError, PublicIdentity
 from .hardening import harden_process
 from .invite import Invite, InviteError
 from .keystore import KeyStore, KeyStoreError, Relay
-from .protocol import SERVER_NAME, USERNAME, ProtocolError
+from .protocol import SERVER_NAME, USERNAME, ConnectionClosed, ProtocolError
 from .server import RelayServer
 from .tls import certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint
 
@@ -166,14 +166,6 @@ def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
     harden_process()  # the relay's private key is a secret too
     context.load_cert_chain(cert, key)
     return context
-
-
-def client_tls(use_tls: bool, ca_file: str | None) -> ssl.SSLContext | None:
-    if ca_file:  # pin a self-signed relay certificate
-        return ssl.create_default_context(cafile=ca_file)
-    if use_tls:
-        return ssl.create_default_context()
-    return None
 
 
 # --- commands -----------------------------------------------------------------
@@ -404,7 +396,7 @@ async def _serve(args, members, tls, fingerprint: bytes | None, operator: KeySto
         access = "OPEN to anyone who connects"
     print(f"Chatty relay {args.name} on {args.host}:{server.port}, {'TLS' if tls else 'no TLS'}, {access}")
     if tls is None:
-        print(f"Friends connect with: chatty chat {args.name} --port {server.port}")
+        print(f"Friends connect with: chatty chat {args.name} --port {server.port} --no-tls")
     else:
         announce(Relay(args.name, server.port, fingerprint), operator)
     if operator is not None:
@@ -442,24 +434,56 @@ def cmd_chat(args, store: KeyStore) -> None:
 
 
 def chat_destination(args, store: KeyStore):
-    """``(host, port, TLS context, certificate pin)``: as given, else your saved relay."""
-    if args.host is not None:
-        return args.host, args.port or DEFAULT_PORT, client_tls(args.tls, args.tls_ca), None
-    if args.port or args.tls or args.tls_ca:
-        raise CliError("--port, --tls and --tls-ca need a HOST; without one, your saved relay is used")
-    relay = store.relay()  # trusted: from your signed store
-    if relay is None:
-        raise CliError("no relay saved yet. Add a friend's invite with 'chatty add <code>', "
-                       "or give one: 'chatty relay HOST' or 'chatty chat HOST'")
+    """``(host, port, TLS context, certificate pin)``: as given, else your saved relay.
+
+    Always TLS, unless ``--no-tls`` says otherwise: pinned to a fingerprint
+    if there is one, else checked by the system's certificate authorities.
+    """
+    if args.host is None:
+        if args.port or args.fingerprint or args.tls or args.tls_ca or args.no_tls:
+            raise CliError("--port and the TLS options need a HOST; without one, your saved relay is used")
+        relay = store.relay()  # trusted: from your signed store
+        if relay is None:
+            raise CliError("no relay saved yet. Add a friend's invite with 'chatty add <code>', "
+                           "or give one: 'chatty relay HOST' or 'chatty chat HOST'")
+    else:
+        relay = Relay(args.host, args.port or DEFAULT_PORT, args.fingerprint)
+    if args.no_tls:
+        return relay.host, relay.port, None, None
+    if args.tls_ca:  # trust exactly this certificate (authority)
+        return relay.host, relay.port, ssl.create_default_context(cafile=args.tls_ca), None
     if relay.fingerprint is None:
-        return relay.host, relay.port, client_tls(True, None), None
+        return relay.host, relay.port, ssl.create_default_context(), None
     return relay.host, relay.port, None, relay.fingerprint
+
+
+def login_advice(exc: LoginError, *, tls: bool) -> str:
+    """What to do about a failed login, when there is something to do."""
+    cause = exc.__cause__
+    if isinstance(exc, PinMismatch):
+        return ("If the relay's host tells you they replaced its certificate, ask them for their new "
+                "invite code and add it with 'chatty add <code>'. Otherwise do not connect: "
+                "someone may be posing as the relay.")
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return ("No certificate authority vouches for this relay's certificate. A Chatty relay makes "
+                "its own: add the host's invite code with 'chatty add <code>', or pass the "
+                "fingerprint 'chatty serve' printed: chatty chat HOST --fingerprint F")
+    if tls and isinstance(cause, (ConnectionResetError, ssl.SSLError)):
+        return ("The relay did not answer in TLS. If it runs without TLS ('chatty serve --no-tls'), "
+                "connect with: chatty chat HOST --no-tls")
+    if not tls and isinstance(cause, (ConnectionClosed, ConnectionResetError)):
+        return "If the relay uses TLS (the default for 'chatty serve'), leave out --no-tls."
+    return ""
 
 
 async def _chat(host, port, tls, pin, store: KeyStore, identity) -> None:
     listener = TerminalListener(groups=lambda: _read_or_empty(store.groups))
     client = ChattyClient(store.username, identity, LiveContacts(store), listener)
-    await client.connect(host, port, ssl=tls, pin=pin)
+    try:
+        await client.connect(host, port, ssl=tls, pin=pin)
+    except LoginError as exc:
+        advice = login_advice(exc, tls=tls is not None or pin is not None)
+        raise ClientError(f"{exc}\n{advice}" if advice else str(exc)) from exc
     print(f"* connected to {host}:{port} as {store.username}")
     shell = ChatShell(client, store)
     shell.greet()
@@ -785,10 +809,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("chat", help="connect to a relay and chat (default: your saved relay)")
-    p.add_argument("host", nargs="?", help="a relay other than your saved one")
+    p.add_argument("host", nargs="?", type=relay_name, help="a relay other than your saved one")
     p.add_argument("--port", type=port_number)
-    p.add_argument("--tls", action="store_true", help="use TLS (system certificate authorities)")
-    p.add_argument("--tls-ca", help="use TLS and trust only this certificate (PEM)")
+    security = p.add_mutually_exclusive_group()  # TLS in any case, unless --no-tls
+    security.add_argument("--fingerprint", type=fingerprint_arg,
+                          help="the relay's certificate fingerprint, as 'chatty serve' prints it "
+                               "(without: a certificate authority must vouch for its certificate)")
+    security.add_argument("--tls-ca", help="trust only this certificate (PEM)")
+    security.add_argument("--no-tls", action="store_true", help="connect without TLS")
+    security.add_argument("--tls", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old scripts
     p.set_defaults(func=cmd_chat)
     return parser
 

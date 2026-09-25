@@ -478,6 +478,24 @@ def test_a_relay_that_never_answers_gives_a_readable_error():
     run(scenario())
 
 
+def test_a_relay_that_cuts_the_tls_handshake_off_gives_a_readable_error():
+    # A relay without TLS resets the connection when a TLS hello arrives, and
+    # that ConnectionResetError has no message of its own.
+    async def scenario():
+        server = RelayServer(name=HOST)
+        await server.start(HOST, 0)
+        client = ChattyClient("alice", Identity.generate(), {}, Recorder())
+        try:
+            with pytest.raises(LoginError) as failed:
+                await client.connect(HOST, server.port, pin=bytes(32), timeout=5)
+            assert str(failed.value.__cause__) == ""
+            assert str(failed.value) == f"cannot reach {HOST}:{server.port}: the connection was cut off"
+        finally:
+            await server.stop()
+
+    run(scenario())
+
+
 def test_removing_a_contact_mid_chat_stops_sending_and_receiving():
     async def scenario():
         async with network("alice", "bob") as net:
