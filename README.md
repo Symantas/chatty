@@ -139,7 +139,8 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    until then (**post-compromise security**). If your friend does not answer
    a re-key within a minute, you are warned and the next message tries
    again. Messages already on their way are not lost: when your friend
-   started the re-key, the old session still *receives* until the first
+   started the re-key (or you both did at once), the old session still
+   *receives* until the first
    message in the new one arrives, or for 30 seconds (so stolen old keys
    could still forge a message in that window), but is never used to send
    again. When you started it, your friend switched before answering, so the
