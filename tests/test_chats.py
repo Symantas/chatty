@@ -128,6 +128,10 @@ class TestPadding:
         with pytest.raises(ProtocolError):
             unpad(padded)
 
+    def test_more_than_the_largest_bucket_is_a_protocol_error(self):
+        with pytest.raises(ProtocolError):
+            unpad(b"a" * PADDED_SIZES[-1] + b"\x80")
+
     def test_short_texts_pad_to_the_same_size(self):
         sizes = {len(pad(ChatBody(text=t, group=None).encode())) for t in ("k", "see you at eight, bring the cake")}
         assert sizes == {PADDED_SIZES[0]}

@@ -1186,3 +1186,116 @@ def test_a_late_reply_cannot_complete_a_newer_handshake():
             assert bob_inbox.notices == []
 
     run(scenario())
+
+
+def test_acks_are_not_acknowledged_after_a_rekey_either():
+    # Only a session's first message announces the previous session, and only
+    # that announcement is acked: acks carrying it again would be acked in
+    # turn, forever (until the next re-key).
+    async def scenario():
+        async with network("alice", "bob", server_cls=MeddlingRelay) as net:
+            alice, _ = await net.join("alice", **FAST)
+            bob, bob_inbox = await net.join("bob", **FAST)
+            await bob.send(DirectChat("alice"), "hi")  # both send in the first session
+            await net.listeners["alice"].next_message()
+            await alice.send(DirectChat("bob"), "one")
+            await bob_inbox.next_message()
+            old = session_of(alice, "bob")
+            net.server.mode = "garble"
+            await alice.send(DirectChat("bob"), "two")  # bob cannot decrypt it: re-key
+            await rekeyed(alice, "bob", old)
+            await asyncio.sleep(10 * FAST["ack_delay"])  # any ping-pong is under way by now
+            sent = len(net.server.ciphers("alice")) + len(net.server.ciphers("bob"))
+            await asyncio.sleep(10 * FAST["ack_delay"])
+            assert len(net.server.ciphers("alice")) + len(net.server.ciphers("bob")) == sent
+
+    run(scenario())
+
+
+def test_a_message_after_a_gap_does_not_confirm_the_missing_one():
+    async def scenario():
+        async with network("alice", "bob", server_cls=MeddlingRelay) as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one")
+            await bob_inbox.next_message()
+            net.server.mode = "drop"
+            await alice.send(DirectChat("bob"), "two")
+            await until(lambda: net.server.dropped == 1)
+            net.server.mode = None
+            await alice.send(DirectChat("bob"), "three")
+            assert (await bob_inbox.next_message())[1] == "three"
+            await alice_inbox.wait_for_notice("not confirmed", "bob")
+            assert "2 message(s) to bob" in alice_inbox.notices[0]  # "two" and "three"
+
+    run(scenario())
+
+
+def test_messages_carried_over_are_not_reported_again_later():
+    # Bob restarts; Alice reports her unconfirmed message at his first
+    # message, and must not be woken again by the deadline it had.
+    async def scenario():
+        async with network("alice", "bob", server_cls=MeddlingRelay) as net:
+            alice, alice_inbox = await net.join("alice", ack_delay=0.05, confirm_timeout=1.0)
+            bob, bob_inbox = await net.join("bob", ack_delay=0.05, confirm_timeout=1.0)
+            await alice.send(DirectChat("bob"), "one")
+            await bob_inbox.next_message()
+            await until(lambda: net.server.ciphers("bob"))  # bob's ack of "one"
+            net.server.mode = "drop"
+            await alice.send(DirectChat("bob"), "two")
+            await until(lambda: net.server.dropped == 1)
+            net.server.mode = None
+
+            await bob.close()
+            await until(lambda: "bob" not in net.server._online)
+            # Bob's next ack comes after that deadline.
+            bob, bob_inbox = await net.join("bob", ack_delay=2.0, confirm_timeout=1.0)
+            await bob.send(DirectChat("alice"), "back")
+            await alice_inbox.wait_for_notice("1 message(s) to bob", "not confirmed")
+            await asyncio.sleep(1.2)  # past the deadline of "two"
+            assert len(accounting_notices(alice_inbox)) == 1
+
+    run(scenario())
+
+
+def test_a_reply_to_a_handshake_given_up_on_is_ignored_quietly():
+    # It is late, not forged: no warning, and nothing is answered.
+    async def scenario():
+        async with network("alice", "bob", server_cls=LateReplyRelay) as net:
+            alice, alice_inbox = await net.join("alice", **FAST)
+            await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "one")
+            await alice_inbox.wait_for_notice("1 message(s) to bob", "not sent yet")
+            offers = len([m for s, m in net.server.routed if s == "alice" and isinstance(m, Offer)])
+            net.server.release()
+            await asyncio.sleep(0.2)  # time to (wrongly) react
+            assert len(alice_inbox.notices) == 1 and "bob" not in alice._links
+            assert len([m for s, m in net.server.routed if s == "alice" and isinstance(m, Offer)]) == offers
+
+    run(scenario())
+
+
+def test_timers_of_a_replaced_session_have_no_effect():
+    # A timer can fire just before its session is replaced; the task it starts
+    # then waits for the lock and runs afterwards. It must not use the old keys.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", rekey_after_messages=2, **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "m0")
+            await until(lambda: "bob" in alice._links)
+            old = alice._links["bob"]
+            await alice.send(DirectChat("bob"), "m1")
+            await rekeyed(alice, "bob", old.session)
+            for _ in range(2):
+                await bob_inbox.next_message()
+            await asyncio.sleep(2 * FAST["ack_delay"])  # traffic has settled
+            routed = len(net.server.routed)
+            old.ack_due = True  # it owed an ack when its timer fired
+            await alice._send_idle_ack("bob", old)
+            await alice._renew("bob", old)  # its confirmation deadline had passed
+            await asyncio.sleep(0.2)  # time for anything sent to reach the relay
+            assert len(net.server.routed) == routed
+            assert alice_inbox.notices == [] and bob_inbox.notices == []
+
+    run(scenario())
