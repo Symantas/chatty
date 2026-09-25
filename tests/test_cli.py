@@ -881,7 +881,17 @@ def test_relay_admits_nobody_from_a_rolled_back_operator_store(alice_home, live_
     assert not logs_in(live_relay.port, "bob", bob)
 
 
-def test_serve_refuses_to_run_an_open_relay_by_default(home, capsys):
+@pytest.fixture
+def relay_must_not_start(monkeypatch):
+    """For tests where serve must refuse: fail at once if a relay starts
+    running anyway, instead of a regression hanging the whole suite."""
+    async def must_not_run(self):
+        raise AssertionError("the relay started although serve should have refused")
+
+    monkeypatch.setattr(cli.RelayServer, "serve_forever", must_not_run)
+
+
+def test_serve_refuses_to_run_an_open_relay_by_default(home, capsys, relay_must_not_start):
     assert chatty(home, "serve", "--name", "relay.example.org") == 1
     err = capsys.readouterr().err
     assert "chatty setup" in err and "--members" in err and "--open" in err
@@ -893,7 +903,7 @@ def test_serve_members_and_open_do_not_mix(home, tmp_path):
         cli.build_parser().parse_args(["serve", "--name", "x", "--open", "--members", str(tmp_path / "m.json")])
 
 
-def test_serve_no_tls_does_not_mix_with_a_certificate(alice_home, capsys):
+def test_serve_no_tls_does_not_mix_with_a_certificate(alice_home, capsys, relay_must_not_start):
     assert chatty(alice_home, "serve", "--name", "x", "--open", "--no-tls", "--tls-cert", "c", "--tls-key", "k") == 1
     assert "--no-tls" in capsys.readouterr().err
 
@@ -941,9 +951,9 @@ def test_serve_certificate_directory_can_be_chosen(home, tmp_path):
     assert not home.exists()
 
 
-def test_serve_refuses_a_certificate_directory_with_other_files(home, tmp_path, capsys):
+def test_serve_refuses_a_certificate_directory_with_other_files(home, tmp_path, capsys, relay_must_not_start):
     (tmp_path / "notes.txt").write_text("mine")
-    assert chatty(home, "serve", "--name", "127.0.0.1", "--open", "--dir", str(tmp_path)) == 1
+    assert chatty(home, "serve", "--name", "127.0.0.1", "--port", "0", "--open", "--dir", str(tmp_path)) == 1
     assert "of its own" in capsys.readouterr().err
     assert not (tmp_path / "relay.key").exists()
 
