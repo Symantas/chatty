@@ -40,12 +40,8 @@ from .protocol import USERNAME, ProtocolError
 
 try:  # optional: without it there is no rollback anchor, and the CLI says so
     import keyring
-    from keyring.errors import KeyringError
 except ImportError:
     keyring = None
-
-    class KeyringError(Exception):
-        """Stand-in: nothing raises it without the keyring package."""
 
 
 _STORE_DOMAIN = b"chatty/store/v1"
@@ -161,7 +157,7 @@ class KeyringAnchor(RollbackAnchor):
     def load(self) -> tuple[int, str] | None:
         try:
             value = self._backend.get_password(self._SERVICE, self._name)
-        except KeyringError as exc:
+        except Exception as exc:  # KeyringError, or a backend's own error that keyring passes on
             raise KeyStoreError(f"cannot read the rollback anchor from your OS keyring: {exc}") from exc
         if value is None:
             return None
@@ -173,7 +169,7 @@ class KeyringAnchor(RollbackAnchor):
     def store(self, version: int, digest: str) -> None:
         try:
             self._backend.set_password(self._SERVICE, self._name, f"{version}:{digest}")
-        except KeyringError as exc:
+        except Exception as exc:  # as in load(): fail closed, with a readable message
             raise KeyStoreError(f"cannot save the rollback anchor in your OS keyring: {exc}") from exc
 
 

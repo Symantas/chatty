@@ -421,9 +421,17 @@ class TestKeyringAnchor:
         with pytest.raises(KeyStoreError, match="reanchor"):
             anchor.load()
 
-    def test_keyring_errors_become_keystore_errors(self, tmp_path):
+    class KeyringLocked(Exception):
+        """Like keyring.errors.KeyringLocked (the package is optional here)."""
+
+    class SecretServiceNotAvailable(Exception):
+        """keyring does not wrap every backend error: SecretService raises
+        secretstorage's own exceptions when D-Bus goes away, for example."""
+
+    @pytest.mark.parametrize("error", [KeyringLocked("locked"), SecretServiceNotAvailable("no D-Bus")])
+    def test_keyring_errors_become_keystore_errors(self, tmp_path, error):
         backend = FakeKeyring()
-        backend.error = keystore.KeyringError("locked")
+        backend.error = error
         anchor = keystore.KeyringAnchor(tmp_path, backend)
         with pytest.raises(KeyStoreError, match="keyring"):
             anchor.load()
