@@ -2,13 +2,14 @@
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 
 import pytest
 
 from chatty.chats import PADDED_SIZES, ChatBody, DirectChat, GroupChat, pad
 from chatty.client import ChattyClient, ClientError, ClientListener, LoginError
-from chatty.crypto import TAG_SIZE, Handshake, HandshakeOffer, Identity
+from chatty.crypto import TAG_SIZE, CryptoError, Handshake, HandshakeOffer, Identity
 from chatty.protocol import (
     Auth,
     Challenge,
@@ -716,5 +717,183 @@ def test_messages_to_an_offline_peer_are_not_also_reported_unconfirmed():
             await alice_inbox.wait_for_notice("bob", "not online")
             await asyncio.sleep(2 * FAST["confirm_timeout"])
             assert not any("not confirmed" in n for n in alice_inbox.notices)
+
+    run(scenario())
+
+
+# --- periodic re-key --------------------------------------------------------------
+
+def session_of(client, peer):
+    return client._links[peer].session
+
+
+async def rekeyed(client, peer, old):
+    await until(lambda: peer in client._links and session_of(client, peer) is not old)
+
+
+def test_rekey_after_n_messages_stops_using_the_old_session():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", rekey_after_messages=3, **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "m0")
+            await until(lambda: "bob" in alice._links)
+            old = session_of(alice, "bob")
+            for i in range(1, 3):
+                await alice.send(DirectChat("bob"), f"m{i}")
+            await rekeyed(alice, "bob", old)
+            for i in range(3, 5):
+                await alice.send(DirectChat("bob"), f"m{i}")
+            assert [(await bob_inbox.next_message())[1] for _ in range(5)] == [f"m{i}" for i in range(5)]
+            assert old.next_send_counter == 3  # nothing more was sent with the old keys
+            assert alice_inbox.notices == [] and bob_inbox.notices == []
+
+    run(scenario())
+
+
+def test_rekey_after_some_time_in_use():
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, alice_inbox = await net.join("alice", rekey_after_seconds=0.2, **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "early")
+            await until(lambda: "bob" in alice._links)
+            old = session_of(alice, "bob")
+            await asyncio.sleep(0.3)
+            assert session_of(alice, "bob") is old  # only a session in use is re-keyed
+            await alice.send(DirectChat("bob"), "later")
+            await rekeyed(alice, "bob", old)
+            await alice.send(DirectChat("bob"), "fresh keys")
+            assert [(await bob_inbox.next_message())[1] for _ in range(3)] == ["early", "later", "fresh keys"]
+            assert alice_inbox.notices == [] and bob_inbox.notices == []
+
+    run(scenario())
+
+
+UNLIMITED = {"rate": 1000.0, "burst": 1000}  # bursts of test traffic, not a flood
+
+
+def test_messages_in_flight_during_a_rekey_are_delivered_without_warnings():
+    # Alice keeps writing while her re-key is under way: Bob switches to the
+    # new session first, then still receives her messages in the old one.
+    async def scenario():
+        async with network("alice", "bob", **UNLIMITED) as net:
+            alice, alice_inbox = await net.join("alice", rekey_after_messages=2, **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "m0")
+            await until(lambda: "bob" in alice._links)
+            first = session_of(alice, "bob")
+            for i in range(1, 20):
+                await alice.send(DirectChat("bob"), f"m{i}")
+            assert [(await bob_inbox.next_message())[1] for _ in range(20)] == [f"m{i}" for i in range(20)]
+            assert session_of(alice, "bob") is not first
+            await asyncio.sleep(2 * FAST["confirm_timeout"])
+            assert alice_inbox.notices == [] and bob_inbox.notices == []
+
+    run(scenario())
+
+
+def test_many_messages_across_several_rekeys_both_ways():
+    async def scenario():
+        async with network("alice", "bob", **UNLIMITED) as net:
+            alice, alice_inbox = await net.join("alice", rekey_after_messages=3, **FAST)
+            bob, bob_inbox = await net.join("bob", rekey_after_messages=4, **FAST)
+            await alice.send(DirectChat("bob"), "hi")
+            await bob_inbox.next_message()
+            first = session_of(alice, "bob")
+            for i in range(30):  # both sides re-key, often at the same moment
+                await asyncio.gather(alice.send(DirectChat("bob"), f"a{i}"), bob.send(DirectChat("alice"), f"b{i}"))
+            assert [(await bob_inbox.next_message())[1] for _ in range(30)] == [f"a{i}" for i in range(30)]
+            assert [(await alice_inbox.next_message())[1] for _ in range(30)] == [f"b{i}" for i in range(30)]
+            await asyncio.sleep(2 * FAST["confirm_timeout"])
+            assert alice_inbox.notices == [] and bob_inbox.notices == []
+            assert alice_inbox.messages.empty() and bob_inbox.messages.empty()
+            assert session_of(alice, "bob") is not first
+            # Both ended on the same session: it still works both ways.
+            await alice.send(DirectChat("bob"), "still in sync?")
+            await bob.send(DirectChat("alice"), "yes")
+            assert (await bob_inbox.next_message())[1] == "still in sync?"
+            assert (await alice_inbox.next_message())[1] == "yes"
+
+    run(scenario())
+
+
+def test_stolen_session_keys_stop_working_after_a_rekey():
+    # Post-compromise security: someone who copied Bob's session keys (a
+    # memory snapshot) can read Alice's messages only until the next re-key.
+    async def scenario():
+        async with network("alice", "bob") as net:
+            alice, _ = await net.join("alice", rekey_after_messages=3, **FAST)
+            _, bob_inbox = await net.join("bob", **FAST)
+            await alice.send(DirectChat("bob"), "m0")
+            await bob_inbox.next_message()
+            snapshot = copy.deepcopy(session_of(net.clients["bob"], "alice"))
+            old = session_of(alice, "bob")
+            await alice.send(DirectChat("bob"), "m1")
+            await alice.send(DirectChat("bob"), "m2")
+            await rekeyed(alice, "bob", old)
+            sent_before = len(net.server.ciphers("alice"))
+            for i in range(3, 9):
+                await alice.send(DirectChat("bob"), f"m{i}")
+            for _ in range(8):
+                await bob_inbox.next_message()
+
+            ad = ChattyClient._associated_data("alice", "bob")
+            m1 = net.server.ciphers("alice")[1]
+            assert b"m1" in copy.deepcopy(snapshot).decrypt(m1.counter, m1.ciphertext, ad)  # the thief could
+            after = net.server.ciphers("alice")[sent_before:]
+            assert len(after) >= 6
+            for cipher in after:
+                if cipher.counter < snapshot.next_receive_counter:
+                    continue  # rejected by the counter alone; proves nothing
+                with pytest.raises(CryptoError, match="failed authentication"):
+                    copy.deepcopy(snapshot).decrypt(cipher.counter, cipher.ciphertext, ad)
+
+    run(scenario())
+
+
+class HoldingRelay(SpyServer):
+    """Holds back alice's next encrypted message until the test releases it,
+    so it arrives after a re-key (a slow or malicious relay)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.hold = False
+        self.held = None
+
+    def _route(self, sender, message):
+        if self.hold and sender.username == "alice" and isinstance(message, Cipher):
+            self.hold, self.held = False, (sender, message)
+            return
+        super()._route(sender, message)
+
+    def release(self):
+        super()._route(*self.held)
+
+
+@pytest.mark.parametrize("release", ["within the grace period", "after a newer message", "after the grace period"])
+def test_old_session_accepts_late_messages_only_briefly(release):
+    async def scenario():
+        async with network("alice", "bob", server_cls=HoldingRelay) as net:
+            alice, _ = await net.join("alice", rekey_after_messages=1, ack_delay=2.0, confirm_timeout=5.0)
+            _, bob_inbox = await net.join("bob", old_session_grace=0.3, **FAST)
+            await alice.send(DirectChat("bob"), "hello")
+            await bob_inbox.next_message()
+            old = session_of(alice, "bob")
+            net.server.hold = True
+            await alice.send(DirectChat("bob"), "late")  # the last message of the old session
+            await rekeyed(alice, "bob", old)
+            if release == "after a newer message":
+                await alice.send(DirectChat("bob"), "newer")
+                assert (await bob_inbox.next_message())[1] == "newer"
+            elif release == "after the grace period":
+                await asyncio.sleep(0.4)
+            net.server.release()
+            if release == "within the grace period":
+                assert (await bob_inbox.next_message())[1] == "late"
+                assert bob_inbox.notices == []
+            else:  # the old keys are no longer accepted
+                await bob_inbox.wait_for_notice("could not decrypt", "alice")
+                assert bob_inbox.messages.empty()
 
     run(scenario())

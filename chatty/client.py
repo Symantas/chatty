@@ -6,6 +6,9 @@ order, once the session exists. Every state change together with the message
 it sends happens under one lock, so a handshake and a chat message can never
 overtake each other.
 
+A session in use is replaced by a fresh handshake every so many messages or
+minutes, so keys stolen from memory stop working (post-compromise security).
+
 ``contacts`` may change while the client runs (the CLI passes a live view of
 the key store). Everything kept for a peer is tied to the key it was made
 with, and is thrown away as soon as that key is removed or replaced.
@@ -72,10 +75,17 @@ class ClientListener(ABC):
 
 
 class _Link:
-    """A session with one peer, and what is known about delivery on it."""
+    """A session with one peer, and what is known about delivery on it.
 
-    def __init__(self, session: Session, replaced: _Link | None = None):
+    After a re-key the replaced session is kept for *receiving only*: the
+    peer may have sent messages in it before it switched. It is dropped at
+    the first message in the new session (the relay keeps each sender's
+    messages in order, so none can follow) or after a grace period.
+    """
+
+    def __init__(self, session: Session, replaced: _Link | None = None, grace: float = 0.0):
         self.session = session
+        self.started = time.monotonic()
         self.received = 0  # messages received from counter 0 on, with none missing
         self.unconfirmed: deque[tuple[int, float]] = deque()  # (counter, time sent) of our texts
         self.ack_due = False  # we owe the peer a message that carries ``acked``
@@ -83,10 +93,11 @@ class _Link:
         self.confirm_timer: asyncio.TimerHandle | None = None
         self.prev_sent: int | None = None  # announced in our first message
         self.prev_received: int | None = None  # compared with the peer's announcement
+        self.previous: Session | None = None  # the replaced session, receive-only
+        self.previous_until = 0.0
         if replaced:
+            self.previous, self.previous_until = replaced.session, self.started + grace
             self.prev_sent = replaced.session.next_send_counter
-            # Counts messages that were reported missing too, so nothing is reported twice.
-            self.prev_received = replaced.session.next_receive_counter
             # Our first message here announces prev_sent. Once the peer acks it,
             # the peer has either received these or been told they are missing.
             self.unconfirmed.extend((0, sent) for _, sent in replaced.unconfirmed)
@@ -94,6 +105,32 @@ class _Link:
     @property
     def acked(self) -> int | None:
         return self.received - 1 if self.received else None
+
+    def decrypt(self, counter: int, ciphertext: bytes, ad: bytes) -> tuple[bool, int, bytes]:
+        """Returns (in the current session?, the counter expected there, plaintext).
+
+        Tries the current session first, then the previous one. Authenticated
+        encryption means only the right one can succeed.
+        """
+        expected = self.session.next_receive_counter
+        try:
+            plaintext = self.session.decrypt(counter, ciphertext, ad)
+        except CryptoError:
+            if self.previous is None or time.monotonic() >= self.previous_until:
+                self.retire_previous()
+                raise
+            expected = self.previous.next_receive_counter
+            return False, expected, self.previous.decrypt(counter, ciphertext, ad)
+        self.retire_previous()  # the peer has switched
+        if counter == self.received:
+            self.received += 1
+        return True, expected, plaintext
+
+    def retire_previous(self) -> None:
+        if self.previous is not None:
+            # Counts messages reported missing too, so nothing is reported twice.
+            self.prev_received = self.previous.next_receive_counter
+            self.previous = None
 
     def stop(self) -> None:
         for timer in (self.ack_timer, self.confirm_timer):
@@ -115,6 +152,9 @@ class ChattyClient:
         ping_interval: float = 60.0,
         ack_delay: float = 2.0,
         confirm_timeout: float = 60.0,
+        rekey_after_messages: int = 100,
+        rekey_after_seconds: float = 600.0,
+        old_session_grace: float = 30.0,
     ):
         self.username = username
         self._identity = identity
@@ -123,6 +163,10 @@ class ChattyClient:
         self._ping_interval = ping_interval
         self._ack_delay = ack_delay  # wait this long for a reply to carry the ack
         self._confirm_timeout = confirm_timeout
+        # A new handshake mixes in fresh randomness, so stolen session keys stop working.
+        self._rekey_after_messages = rekey_after_messages
+        self._rekey_after_seconds = rekey_after_seconds
+        self._old_session_grace = old_session_grace
 
         self._conn: Connection | None = None
         self._closing = False
@@ -256,13 +300,18 @@ class ChattyClient:
             link.unconfirmed.append((counter, time.monotonic()))
             self._watch_confirmations(peer, link)
         await self._write(Cipher(peer=peer, counter=counter, ciphertext=ciphertext))
+        if peer not in self._pending and (
+            link.session.next_send_counter >= self._rekey_after_messages
+            or time.monotonic() - link.started >= self._rekey_after_seconds
+        ):
+            await self._start_handshake(peer)  # keep sending on this session until it completes
 
     async def _install(self, peer: str, session: Session) -> None:
         """Start using a new session, and send what waited for it. Callers hold the lock."""
         replaced = self._links.get(peer)
         if replaced:
             replaced.stop()
-        link = self._links[peer] = _Link(session, replaced)
+        link = self._links[peer] = _Link(session, replaced, self._old_session_grace)
         if link.unconfirmed:  # announce prev_sent soon, even with nothing to say
             self._owe_ack(peer, link)
             self._watch_confirmations(peer, link)
@@ -352,8 +401,7 @@ class ChattyClient:
             try:
                 if link is None:
                     raise CryptoError("no session")
-                expected = link.session.next_receive_counter
-                plaintext = link.session.decrypt(
+                current, expected, plaintext = link.decrypt(
                     message.counter, message.ciphertext, self._associated_data(peer, self.username)
                 )
             except CryptoError:
@@ -366,8 +414,6 @@ class ChattyClient:
                 if peer not in self._pending:
                     await self._start_handshake(peer)
                 return
-            if message.counter == link.received:
-                link.received += 1
             try:
                 body = ChatBody.decode(unpad(plaintext))
             except ProtocolError:
@@ -381,7 +427,8 @@ class ChattyClient:
                     f"WARNING: {missing} message(s) from {peer} are missing; "
                     f"they were lost or withheld by the relay"
                 )
-            self._account(peer, link, body)
+            if current:  # the accounting of a replaced session was taken over at the switch
+                self._account(peer, link, body)
         if body.kind == "text":
             self._listener.on_message(peer, body.text, body.group)
 
