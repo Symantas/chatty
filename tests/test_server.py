@@ -431,6 +431,7 @@ def test_queue_budget_counts_bytes_not_messages():
 
         many = ClientHandle("carol", StuckConnection(), max_queue_bytes=budget)
         assert all(many.deliver(small) for _ in range(budget // len(small.encode())))
+        assert not many.deliver(small)
         await many.stop()
 
     run(scenario())

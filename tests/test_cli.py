@@ -6,7 +6,7 @@ import pytest
 from chatty import cli
 from chatty.chats import DirectChat, GroupChat
 from chatty.client import ClientError
-from chatty.crypto import Identity
+from chatty.crypto import Identity, PublicIdentity
 from chatty.keystore import KeyStore
 
 PW = "correct horse battery"
@@ -249,6 +249,20 @@ def test_shell_verify_shows_both_fingerprints(shell):
     text = "\n".join(out)
     assert sh.store.contact("bob").fingerprint in text
     assert sh.store.public_key.fingerprint in text
+
+
+@pytest.mark.parametrize("line", ["/to bob", "/msg bob hi", "/group friends hi", "/verify bob", "/contacts"])
+def test_shell_fails_closed_when_the_store_is_tampered_with_mid_chat(shell, alice_home, line):
+    sh, out = shell
+    path = alice_home / "store.json"
+    data = json.loads(path.read_text())
+    data["contacts"]["bob"] = Identity.generate().public.hex()  # swapped behind our back
+    path.write_text(json.dumps(data))
+    assert feed(sh, line) == [True]  # the chat goes on...
+    assert sh.client.sent == [] and sh.current is None  # ...but nothing is trusted
+    assert any("contact list" in text and "modified outside Chatty" in text for text in out)
+    forged = PublicIdentity.from_hex(data["contacts"]["bob"]).fingerprint
+    assert not any(forged in text for text in out)
 
 
 def test_shell_client_errors_are_shown_not_raised(shell):

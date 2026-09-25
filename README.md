@@ -129,9 +129,9 @@ chatty chat relay.example.org --tls-ca relay.crt     # trust exactly this certif
    friend's key for their own, is detected. The signature is only checked
    against your *decrypted* identity, so every command that reads or changes
    the store (`whoami` and `contacts` included) asks for your passphrase.
-   A running chat re-reads the list for every message: `chatty
-   remove-contact` in another terminal takes effect at once and ends any
-   session with that key, and a list tampered with mid-chat counts as empty.
+   A running chat re-reads the list for every message and command: after
+   `chatty remove-contact` in another terminal, nothing more is sent to or
+   accepted from that key, and a list tampered with mid-chat counts as empty.
 
 All cryptography comes from the audited
 [`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.

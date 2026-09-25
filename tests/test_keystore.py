@@ -76,6 +76,14 @@ class TestIdentityStorage:
         with pytest.raises(KeyStoreError):
             ks.username
 
+    def test_unreadable_store_is_a_keystore_error(self, store):
+        # One error type for "cannot trust the store", whatever the cause.
+        path = store.home / "store.json"
+        path.unlink()
+        path.mkdir()  # reading it raises IsADirectoryError
+        with pytest.raises(KeyStoreError, match="cannot read store.json"):
+            store.contacts()
+
 
 class TestContacts:
     def test_add_and_get_contact(self, store):

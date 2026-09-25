@@ -246,7 +246,7 @@ def _read_or_empty(read: Callable[[], dict]) -> dict:
     """Fail closed: a store that became unreadable mid-chat (e.g. tampered with) is empty."""
     try:
         return read()
-    except (KeyStoreError, OSError):
+    except KeyStoreError:
         return {}
 
 
@@ -334,7 +334,13 @@ class ChatShell:
             if command is None:
                 self.out("* unknown command; type /help")
                 return True
-            return await command(rest.strip()) is not False
+            try:
+                return await command(rest.strip()) is not False
+            except KeyStoreError as exc:
+                # Fail closed: commands read the store before acting, so
+                # nothing was sent or changed. The chat itself goes on.
+                self.out(f"* cannot use your contact list: {exc}")
+                return True
         if self.current is None:
             self.out("* choose who to talk to first: /to <contact|group>  (or use /msg)")
             return True
@@ -389,18 +395,19 @@ class ChatShell:
         if not rest:
             self.out("* usage: /verify <contact>")
             return
-        key = self.store.contact(rest)
+        key, own = self.store.contact(rest), self.store.public_key
         if key is None:
             self.out(f"* unknown contact {rest!r}")
             return
         self.out(f"  {rest}'s safety number:  {key.fingerprint}")
-        self.out(f"  your safety number:     {self.store.public_key.fingerprint}")
+        self.out(f"  your safety number:     {own.fingerprint}")
         self.out("  Compare both with them in person or on a call. If they differ, stop using this contact.")
 
     async def _contacts(self, rest: str) -> None:
-        for name, key in self.store.contacts().items():
+        contacts, groups = self.store.contacts(), self.store.groups()
+        for name, key in contacts.items():
             self.out(f"  {name:<16} {key.fingerprint}")
-        for name, members in self.store.groups().items():
+        for name, members in groups.items():
             self.out(f"  [{name}] {', '.join(members)}")
 
     async def _help(self, rest: str) -> None:

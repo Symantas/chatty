@@ -253,6 +253,8 @@ class KeyStore:
         except FileNotFoundError as exc:
             hint = "run 'chatty init' first" if not self.exists() else "restore it from a backup"
             raise KeyStoreError(f"{name} is missing from {self.home}; {hint}") from exc
+        except OSError as exc:  # e.g. permissions: callers handle one error type
+            raise KeyStoreError(f"cannot read {name}: {exc}") from exc
 
     def _write(self, name: str, data: bytes) -> None:
         """Write atomically with owner-only permissions."""
