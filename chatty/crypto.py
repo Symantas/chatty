@@ -62,9 +62,19 @@ class PublicIdentity:
             raise CryptoError("invalid public identity") from exc
         self._raw = raw
 
+    @classmethod
+    def from_hex(cls, text: str) -> PublicIdentity:
+        try:
+            return cls(bytes.fromhex(text))
+        except (ValueError, TypeError) as exc:
+            raise CryptoError("public key must be 64 hex characters") from exc
+
     @property
     def raw(self) -> bytes:
         return self._raw
+
+    def hex(self) -> str:
+        return self._raw.hex()
 
     @property
     def fingerprint(self) -> str:
@@ -116,7 +126,7 @@ class Identity:
         return self._key.sign(data)
 
     def export_encrypted(self, passphrase: bytes) -> bytes:
-        if not passphrase:
+        if not isinstance(passphrase, bytes) or not passphrase:
             raise CryptoError("a passphrase is required")
         return self._key.private_bytes(
             serialization.Encoding.PEM,
