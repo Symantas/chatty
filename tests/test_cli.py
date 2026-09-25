@@ -712,17 +712,17 @@ def test_chat_without_tls_only_when_asked(alice_home, dialed):
     assert dialed == [("relay.example.org", cli.DEFAULT_PORT, None, None)]
 
 
-@pytest.mark.parametrize("argv", [
-    ["--no-tls", "--fingerprint", RELAY.fingerprint.hex()],
-    ["--no-tls", "--tls-ca", "relay.crt"],
-    ["--no-tls", "--tls"],
-    ["--fingerprint", RELAY.fingerprint.hex(), "--tls-ca", "relay.crt"],
-    ["--fingerprint", "abcd"],
+@pytest.mark.parametrize("argv, message", [
+    (["--no-tls", "--fingerprint", RELAY.fingerprint.hex()], "not allowed with"),
+    (["--no-tls", "--tls-ca", "relay.crt"], "not allowed with"),
+    (["--no-tls", "--tls"], "not allowed with"),
+    (["--fingerprint", RELAY.fingerprint.hex(), "--tls-ca", "relay.crt"], "not allowed with"),
+    (["--fingerprint", "abcd"], "64 hex characters"),
 ])
-def test_chat_refuses_conflicting_or_bad_tls_options(alice_home, dialed, argv):
+def test_chat_refuses_conflicting_or_bad_tls_options(alice_home, dialed, argv, message, capsys):
     with pytest.raises(SystemExit):
         chatty(alice_home, "chat", "relay.example.org", *argv)
-    assert dialed == []
+    assert message in capsys.readouterr().err and dialed == []
 
 
 @pytest.mark.parametrize("option", [["--fingerprint", RELAY.fingerprint.hex()], ["--no-tls"]])
