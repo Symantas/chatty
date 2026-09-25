@@ -81,6 +81,12 @@ class Int(Field):
             raise ProtocolError(f"{name}: expected integer in {self.low}..{self.high}")
 
 
+class Bool(Field):
+    def validate(self, name: str, value: Any) -> None:
+        if not isinstance(value, bool):
+            raise ProtocolError(f"{name}: expected true or false")
+
+
 class Blob(Field):
     """Binary data, sent as canonical base64. Either an exact or a maximum size."""
 
@@ -113,6 +119,23 @@ class Blob(Field):
         return value
 
 
+class Optional(Field):
+    """Wraps another field so that ``None`` (JSON ``null``) is also accepted."""
+
+    def __init__(self, inner: Field):
+        self.inner = inner
+
+    def validate(self, name: str, value: Any) -> None:
+        if value is not None:
+            self.inner.validate(name, value)
+
+    def to_json(self, value: Any) -> Any:
+        return None if value is None else self.inner.to_json(value)
+
+    def from_json(self, name: str, raw: Any) -> Any:
+        return None if raw is None else self.inner.from_json(name, raw)
+
+
 USERNAME = Text(max_len=32, pattern=r"[a-z0-9_]+")
 
 
@@ -121,14 +144,47 @@ def spec(field: Field) -> Any:
     return dataclasses.field(metadata={"spec": field})
 
 
-# --- messages ---------------------------------------------------------------
+# --- records and messages -------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Record:
+    """A frozen dataclass whose fields are checked by their ``Field`` specs.
+
+    Encodes to a strict JSON object; decoding demands exactly the declared fields.
+    """
+
+    def __post_init__(self) -> None:
+        for f in dataclasses.fields(self):
+            f.metadata["spec"].validate(f.name, getattr(self, f.name))
+
+    def to_json(self) -> dict[str, Any]:
+        return {f.name: f.metadata["spec"].to_json(getattr(self, f.name)) for f in dataclasses.fields(self)}
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Record:
+        fields = {f.name: f for f in dataclasses.fields(cls)}
+        if data.keys() != fields.keys():
+            raise ProtocolError("unexpected or missing fields")
+        return cls(**{name: f.metadata["spec"].from_json(name, data[name]) for name, f in fields.items()})
+
+    def encode(self) -> bytes:
+        return json.dumps(self.to_json(), separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> Record:
+        return cls.from_json(_parse_object(raw))
+
 
 _REGISTRY: dict[str, type[Message]] = {}
 
 
 @dataclasses.dataclass(frozen=True)
-class Message:
-    """Base class of all messages. Subclasses only declare ``TYPE`` and fields."""
+class Message(Record):
+    """A record sent on the wire, tagged with its ``TYPE``.
+
+    Subclasses only declare ``TYPE`` and their fields; ``Message.decode``
+    looks up the right subclass from the tag.
+    """
 
     TYPE: ClassVar[str] = ""
 
@@ -139,36 +195,28 @@ class Message:
                 raise TypeError(f"duplicate message type {cls.TYPE!r}")
             _REGISTRY[cls.TYPE] = cls
 
-    def __post_init__(self) -> None:
-        for f in dataclasses.fields(self):
-            f.metadata["spec"].validate(f.name, getattr(self, f.name))
+    def to_json(self) -> dict[str, Any]:
+        return {"type": self.TYPE, **super().to_json()}
 
-    def encode(self) -> bytes:
-        data = {"type": self.TYPE}
-        for f in dataclasses.fields(self):
-            data[f.name] = f.metadata["spec"].to_json(getattr(self, f.name))
-        return json.dumps(data, separators=(",", ":")).encode("utf-8")
-
-    @staticmethod
-    def decode(raw: bytes) -> Message:
-        try:
-            text = raw.decode("utf-8")  # json.loads(bytes) would also guess UTF-16/32
-            data = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constants)
-        except (ValueError, RecursionError) as exc:
-            raise ProtocolError("malformed JSON") from exc
-        if not isinstance(data, dict):
-            raise ProtocolError("message must be a JSON object")
-
+    @classmethod
+    def decode(cls, raw: bytes) -> Message:
+        data = _parse_object(raw)
         kind = data.pop("type", None)
-        cls = _REGISTRY.get(kind) if isinstance(kind, str) else None
-        if cls is None:
+        subclass = _REGISTRY.get(kind) if isinstance(kind, str) else None
+        if subclass is None:
             raise ProtocolError("unknown message type")
-        fields = {f.name: f for f in dataclasses.fields(cls)}
-        if data.keys() != fields.keys():
-            raise ProtocolError("unexpected or missing fields")
-        return cls(**{
-            name: f.metadata["spec"].from_json(name, data[name]) for name, f in fields.items()
-        })
+        return subclass.from_json(data)
+
+
+def _parse_object(raw: bytes) -> dict[str, Any]:
+    try:
+        text = raw.decode("utf-8")  # json.loads(bytes) would also guess UTF-16/32
+        data = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constants)
+    except (ValueError, RecursionError) as exc:
+        raise ProtocolError("malformed JSON") from exc
+    if not isinstance(data, dict):
+        raise ProtocolError("expected a JSON object")
+    return data
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -222,6 +270,14 @@ class Error(Message):
 
 
 @dataclasses.dataclass(frozen=True)
+class Undeliverable(Message):
+    """Server -> client: a message to ``peer`` could not be delivered (offline)."""
+
+    TYPE: ClassVar[str] = "undeliverable"
+    peer: str = spec(USERNAME)
+
+
+@dataclasses.dataclass(frozen=True)
 class Routed(Message):
     """A message between two users that the server forwards without reading.
 
@@ -240,6 +296,7 @@ class Offer(Routed):
     TYPE: ClassVar[str] = "offer"
     ephemeral: bytes = spec(Blob(size=32))
     signature: bytes = spec(Blob(size=64))
+    reply: bool = spec(Bool())
 
 
 @dataclasses.dataclass(frozen=True)

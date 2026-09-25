@@ -19,6 +19,7 @@ from chatty.protocol import (
     Ping,
     ProtocolError,
     Routed,
+    Undeliverable,
     Welcome,
 )
 
@@ -31,7 +32,9 @@ SAMPLES = [
     Auth(signature=SIG),
     Welcome(),
     Ping(),
-    Offer(peer="bob", ephemeral=KEY, signature=SIG),
+    Offer(peer="bob", ephemeral=KEY, signature=SIG, reply=False),
+    Offer(peer="bob", ephemeral=KEY, signature=SIG, reply=True),
+    Undeliverable(peer="bob"),
     Cipher(peer="bob", counter=7, ciphertext=b"\x00" * 40),
     Error(reason="bob is not online"),
 ]
@@ -49,9 +52,11 @@ def test_roundtrip_every_message_type(msg):
 
 
 def test_routed_messages_share_a_base_class():
-    assert isinstance(Offer(peer="bob", ephemeral=KEY, signature=SIG), Routed)
+    assert isinstance(Offer(peer="bob", ephemeral=KEY, signature=SIG, reply=False), Routed)
     assert isinstance(Cipher(peer="bob", counter=0, ciphertext=b"x" * 16), Routed)
     assert not isinstance(Hello(username="a", identity=KEY), Routed)
+    # Only the server may say a message was undeliverable; clients cannot route it.
+    assert not isinstance(Undeliverable(peer="bob"), Routed)
 
 
 @pytest.mark.parametrize(
@@ -97,6 +102,13 @@ def test_malformed_messages_are_rejected(raw):
 def test_invalid_field_values_are_rejected(fields):
     data = {"type": "cipher", "peer": "bob", "counter": 0, "ciphertext": b64(b"x" * 16)}
     data.update(fields)
+    with pytest.raises(ProtocolError):
+        Message.decode(json.dumps(data).encode())
+
+
+@pytest.mark.parametrize("reply", [1, 0, "true", None])
+def test_bool_field_rejects_non_bools(reply):
+    data = {"type": "offer", "peer": "bob", "ephemeral": b64(KEY), "signature": b64(SIG), "reply": reply}
     with pytest.raises(ProtocolError):
         Message.decode(json.dumps(data).encode())
 

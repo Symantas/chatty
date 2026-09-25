@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 
 import pytest
 
@@ -15,6 +16,7 @@ from chatty.protocol import (
     Hello,
     Offer,
     Ping,
+    Undeliverable,
     Welcome,
     auth_payload,
 )
@@ -211,11 +213,11 @@ def test_messages_are_routed_with_authenticated_sender():
         async with running() as server:
             alice, _ = await login(server, "alice", ALICE)
             bob, _ = await login(server, "bob", BOB)
-            offer = Offer(peer="bob", ephemeral=b"\x01" * 32, signature=b"\x02" * 64)
+            offer = Offer(peer="bob", ephemeral=b"\x01" * 32, signature=b"\x02" * 64, reply=True)
             await alice.send(offer)
             await alice.send(cipher("bob"))
             got_offer, got_cipher = await bob.receive(), await bob.receive()
-            assert got_offer == Offer(peer="alice", ephemeral=offer.ephemeral, signature=offer.signature)
+            assert got_offer == dataclasses.replace(offer, peer="alice")
             assert got_cipher == Cipher(peer="alice", counter=0, ciphertext=b"\x99" * 32)
             await alice.close()
             await bob.close()
@@ -223,13 +225,12 @@ def test_messages_are_routed_with_authenticated_sender():
     run(scenario())
 
 
-def test_offline_recipient_gets_error():
+def test_offline_recipient_is_reported_undeliverable():
     async def scenario():
         async with running() as server:
             alice, _ = await login(server, "alice", ALICE)
             await alice.send(cipher("bob"))
-            reply = await alice.receive()
-            assert isinstance(reply, Error) and "bob" in reply.reason
+            assert await alice.receive() == Undeliverable(peer="bob")
             await alice.close()
 
     run(scenario())
@@ -280,8 +281,18 @@ def test_disconnected_user_goes_offline():
             await bob.close()
             await asyncio.sleep(0.05)
             await alice.send(cipher("bob"))
-            assert isinstance(await alice.receive(), Error)
+            assert await alice.receive() == Undeliverable(peer="bob")
             await alice.close()
+
+    run(scenario())
+
+
+def test_clients_cannot_send_undeliverable():
+    async def scenario():
+        async with running() as server:
+            alice, _ = await login(server, "alice", ALICE)
+            await alice.send(Undeliverable(peer="bob"))
+            await assert_closed(alice)
 
     run(scenario())
 

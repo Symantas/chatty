@@ -157,39 +157,49 @@ class HandshakeOffer:
 
     ephemeral: bytes
     signature: bytes
+    reply: bool = False  # True when answering the peer's offer; covered by the signature
 
     def __post_init__(self) -> None:
         _require_bytes(self.ephemeral, KEY_SIZE, "ephemeral key")
         _require_bytes(self.signature, SIGNATURE_SIZE, "signature")
+        if not isinstance(self.reply, bool):
+            raise CryptoError("reply flag must be a bool")
 
 
 class Handshake:
     """One side of a signed ephemeral X25519 key exchange.
 
-    Each side signs ``(its ephemeral key, its identity, the peer's identity)``.
+    Each side signs ``(its ephemeral key, its identity, the peer's identity,
+    whether it is a reply)``.
     Verifying the peer's signature against the *pinned* public identity of the
     contact is what stops a man-in-the-middle: he cannot sign as your friend.
     Ephemeral keys give forward secrecy: once a session ends and its keys are
     dropped, a later theft of the identity key does not reveal old messages.
     """
 
-    def __init__(self, identity: Identity, peer: PublicIdentity):
+    def __init__(self, identity: Identity, peer: PublicIdentity, *, reply: bool = False):
         if peer == identity.public:
             raise CryptoError("cannot open a session with yourself")
         self._identity = identity
         self._peer = peer
+        self._reply = reply
         self._ephemeral: X25519PrivateKey | None = X25519PrivateKey.generate()
         self._ephemeral_public = self._ephemeral.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
 
     @staticmethod
-    def signed_payload(ephemeral: bytes, sender: PublicIdentity, recipient: PublicIdentity) -> bytes:
-        return _HANDSHAKE_DOMAIN + ephemeral + sender.raw + recipient.raw
+    def signed_payload(
+        ephemeral: bytes, sender: PublicIdentity, recipient: PublicIdentity, *, reply: bool
+    ) -> bytes:
+        role = b"R" if reply else b"I"
+        return _HANDSHAKE_DOMAIN + role + ephemeral + sender.raw + recipient.raw
 
     def offer(self) -> HandshakeOffer:
-        payload = self.signed_payload(self._ephemeral_public, self._identity.public, self._peer)
-        return HandshakeOffer(self._ephemeral_public, self._identity.sign(payload))
+        payload = self.signed_payload(
+            self._ephemeral_public, self._identity.public, self._peer, reply=self._reply
+        )
+        return HandshakeOffer(self._ephemeral_public, self._identity.sign(payload), self._reply)
 
     def complete(self, peer_offer: HandshakeOffer) -> Session:
         """Verify the peer's offer and derive the session. Usable only once."""
@@ -197,7 +207,9 @@ class Handshake:
             raise CryptoError("handshake already completed")
         self._peer.verify(
             peer_offer.signature,
-            self.signed_payload(peer_offer.ephemeral, self._peer, self._identity.public),
+            self.signed_payload(
+                peer_offer.ephemeral, self._peer, self._identity.public, reply=peer_offer.reply
+            ),
         )
         try:
             shared = self._ephemeral.exchange(X25519PublicKey.from_public_bytes(peer_offer.ephemeral))

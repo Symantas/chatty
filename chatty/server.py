@@ -36,6 +36,7 @@ from .protocol import (
     Ping,
     ProtocolError,
     Routed,
+    Undeliverable,
     Welcome,
     auth_payload,
 )
@@ -279,7 +280,7 @@ class RelayServer:
         target = self._online.get(message.peer)
         # The server stamps the authenticated sender, so it cannot be forged.
         if target is None or not target.deliver(dataclasses.replace(message, peer=sender.username)):
-            sender.deliver(Error(reason=f"{message.peer} is not online"))
+            sender.deliver(Undeliverable(peer=message.peer))
             return
         log.debug("%s -> %s: %s", sender.username, message.peer, message.TYPE)
 

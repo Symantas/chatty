@@ -137,6 +137,26 @@ class TestHandshake:
         with pytest.raises(CryptoError):
             hs_a.complete(offer_b)
 
+    def test_reply_flag_is_part_of_the_offer(self, alice, bob):
+        hs_a = Handshake(alice, bob.public)
+        hs_b = Handshake(bob, alice.public, reply=True)
+        assert hs_a.offer().reply is False
+        assert hs_b.offer().reply is True
+        s_a, s_b = hs_a.complete(hs_b.offer()), hs_b.complete(hs_a.offer())
+        assert s_b.decrypt(*s_a.encrypt(b"ok", b""), b"") == b"ok"
+
+    def test_flipped_reply_flag_is_rejected(self, alice, bob):
+        # The relay must not be able to turn a reply into a new offer (or back),
+        # which could otherwise start an endless handshake ping-pong.
+        offer = Handshake(bob, alice.public, reply=True).offer()
+        flipped = HandshakeOffer(ephemeral=offer.ephemeral, signature=offer.signature, reply=False)
+        with pytest.raises(CryptoError):
+            Handshake(alice, bob.public).complete(flipped)
+
+    def test_reply_flag_must_be_bool(self):
+        with pytest.raises(CryptoError):
+            HandshakeOffer(ephemeral=b"\x01" * 32, signature=b"\x00" * 64, reply=1)
+
     def test_cannot_handshake_with_self(self, alice):
         with pytest.raises(CryptoError):
             Handshake(alice, alice.public)
@@ -145,7 +165,7 @@ class TestHandshake:
         # The all-zero X25519 point would give an all-zero shared secret.
         zero = b"\x00" * 32
         hs_a = Handshake(alice, bob.public)
-        sig = bob.sign(Handshake.signed_payload(zero, bob.public, alice.public))
+        sig = bob.sign(Handshake.signed_payload(zero, bob.public, alice.public, reply=False))
         offer = HandshakeOffer(ephemeral=zero, signature=sig)
         with pytest.raises(CryptoError):
             hs_a.complete(offer)
