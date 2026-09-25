@@ -1407,6 +1407,18 @@ def test_terminal_listener_shows_where_a_received_file_was_saved(tmp_path):
     assert lines[0].parts[1] == ("sender", "bob")
 
 
+def test_a_received_file_s_group_label_is_confirmed_against_your_groups(tmp_path):
+    # The sender picks the label, as for messages: a file "from the family"
+    # sent by someone not in your family group is flagged.
+    lines = []
+    listener = cli.TerminalListener(lines.append, clock=lambda: "12:00", groups=lambda: {"family": ["bob"]})
+    listener.on_file("carol", "invoice.pdf", 5, tmp_path / "invoice.pdf", "family")
+    assert lines == [
+        f"[12:00] [family (unconfirmed)] carol sent invoice.pdf (5 bytes) → saved to {tmp_path / 'invoice.pdf'}",
+    ]
+    assert lines[0].parts[1] == ("warning", "[family (unconfirmed)] ")
+
+
 def test_received_files_go_to_a_folder_in_downloads_if_there_is_one(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     assert cli.downloads_folder(tmp_path / ".chatty") == tmp_path / ".chatty" / "received"
