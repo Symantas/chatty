@@ -860,13 +860,11 @@ def test_chat_explains_a_tls_relay_dialed_without_tls(alice_home, tmp_path, caps
     assert "leave out --no-tls" in capsys.readouterr().err
 
 
-def test_chat_opens_without_the_relay_and_asks_whether_it_runs(alice_home, tmp_path, capsys):
-    # The relay may be off for now: you can still write, and it is sent later.
+def test_chat_asks_whether_the_relay_runs_when_nothing_listens(alice_home, tmp_path, capsys):
     with relay_running(tmp_path, tls_on=True) as (port, fingerprint):
         opened(alice_home).set_relay(Relay("127.0.0.1", port, fingerprint))
-    assert chatty(alice_home, "chat") == 0  # the relay has stopped: its port is closed; input ends the chat
-    out = capsys.readouterr().out
-    assert "Is the relay running?" in out and "saved and sent then" in out
+    assert chatty(alice_home, "chat") == 1  # the relay has stopped: its port is closed
+    assert "Is the relay running?" in capsys.readouterr().err
 
 
 def test_chat_says_what_to_do_when_the_pinned_certificate_changed(alice_home, tmp_path, capsys):
@@ -1376,17 +1374,21 @@ def test_unreadable_input_ends_the_chat_instead_of_hanging_it(monkeypatch, error
 # --- sending and receiving files in the chat ----------------------------------------
 
 class FileClient(FakeClient):
-    """Also takes files: records what each file held when it was given to the client."""
+    """Also takes files: records every part, and reports progress like the real client."""
 
     def __init__(self, fail=None):
         super().__init__()
         self.files = []
         self.file_failure = fail
 
-    async def send_saved_file(self, conversation, outgoing):
-        if self.file_failure:
-            raise ClientError(self.file_failure)
-        self.files.append((conversation.recipients(), conversation.group, outgoing.name, outgoing.path.read_bytes()))
+    async def send_file(self, conversation, parts, progress=None):
+        for part in parts:
+            if self.file_failure:
+                raise ClientError(self.file_failure)
+            self.files.append((conversation.recipients(), conversation.group, part))
+            if progress:
+                progress(part)
+            await asyncio.sleep(0)
 
 
 @pytest.fixture
@@ -1397,17 +1399,22 @@ def file_shell(shell):
 
 
 def sending(sh, *lines):
-    """Type ``lines``."""
+    """Type ``lines``, then wait for the files they send (in the background) to be sent."""
     async def scenario():
         for line in lines:
             await sh.handle_line(line)
+        await asyncio.wait_for(asyncio.gather(*sh.transfers), 5)
 
     asyncio.run(scenario())
 
 
 def sent_files(sh):
     """{(recipients, group, name): content} of what the client was given."""
-    return {(tuple(recipients), group, name): data for recipients, group, name, data in sh.client.files}
+    files = {}
+    for recipients, group, part in sh.client.files:
+        key = (tuple(recipients), group, part.name)
+        files[key] = files.get(key, b"") + part.data
+    return files
 
 
 def test_send_sends_a_file_to_the_current_chat(file_shell, tmp_path):
@@ -1416,7 +1423,13 @@ def test_send_sends_a_file_to_the_current_chat(file_shell, tmp_path):
     (tmp_path / "photo.jpg").write_bytes(data)
     sending(sh, "/to bob", f"/send {tmp_path / 'photo.jpg'}")
     assert sent_files(sh) == {(("bob",), None, "photo.jpg"): data}
-    assert str(out[-1]) == "* sending photo.jpg (60.0 KB) to bob; you can go on chatting"
+    assert [str(line) for line in out[-5:]] == [
+        "* sending photo.jpg (60.0 KB) to bob; you can go on chatting",
+        "* sending photo.jpg to bob: 25%",
+        "* sending photo.jpg to bob: 50%",
+        "* sending photo.jpg to bob: 75%",
+        "* sent photo.jpg to bob",
+    ]
 
 
 @pytest.mark.parametrize("line, to", [
@@ -1461,12 +1474,34 @@ def test_send_says_what_is_wrong(file_shell, tmp_path, lines, message):
     assert sh.client.files == [] and message in out[-1]
 
 
-def test_a_file_that_cannot_be_saved_is_not_sent(file_shell, tmp_path):
+def test_a_failed_transfer_is_reported(file_shell, tmp_path):
     sh, out = file_shell
-    sh.client = FileClient(fail="not saved, so not sent: 1000 messages already wait for bob")
+    sh.client = FileClient(fail="bob cannot be reached any more")
     (tmp_path / "a.txt").write_bytes(b"a")
     sending(sh, "/to bob", f"/send {tmp_path / 'a.txt'}")
-    assert out[-1] == "* not sent: not saved, so not sent: 1000 messages already wait for bob"
+    assert out[-1] == "* stopped sending a.txt: bob cannot be reached any more"
+
+
+def test_leaving_the_chat_stops_sending(file_shell, tmp_path):
+    class Stuck(FileClient):
+        async def send_file(self, conversation, parts, progress=None):
+            self.files.append(next(iter(parts)))
+            await asyncio.Event().wait()  # until cancelled
+
+    sh, out = file_shell
+    sh.client = Stuck()
+    (tmp_path / "big.bin").write_bytes(b"x" * (3 * CHUNK_SIZE))
+
+    async def scenario():
+        await sh.handle_line("/to bob")
+        await sh.handle_line(f"/send {tmp_path / 'big.bin'}")
+        while not sh.client.files:
+            await asyncio.sleep(0)
+        await asyncio.wait_for(sh.close(), 5)
+        assert not sh.transfers
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert out[-1] == "* stopped sending big.bin: the chat ended"
 
 
 def test_help_mentions_sending_files(shell):

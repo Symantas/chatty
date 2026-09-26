@@ -11,7 +11,6 @@ from .protocol import (
     MAX_CIPHERTEXT,
     MAX_COUNTER,
     USERNAME,
-    Blob,
     Int,
     Nested,
     Omittable,
@@ -63,25 +62,19 @@ class ChatBody(Record):
     so the relay cannot tell an acknowledgement from a chat message:
 
     * ``kind``: "text" (shown to the user), "file" (one part of a file, in
-      ``file``), "got" (the receipt for a whole file: saved or refused, so
-      no need to send it again; its ``transfer`` id is the ``id``) or "ack"
-      (only accounting).
+      ``file``) or "ack" (only accounting).
     * ``acked``: the highest counter received from the peer in this session
       with nothing missing before it; None until something arrived.
     * ``prev_sent``: only in the first message of a session that replaced an
       earlier one: how many messages the sender sent in that earlier session.
-    * ``id``: a text's own random id, the same when it is sent again (a saved
-      message whose confirmation did not arrive), so it is shown only once.
-      A file's ``transfer`` id does the same for files.
     """
 
     text: str | None = spec(Optional(Text(max_len=MAX_TEXT)), None)
     group: str | None = spec(Optional(USERNAME), None)
-    kind: str = spec(Text(max_len=4, pattern="text|ack|file|got"), "text")
+    kind: str = spec(Text(max_len=4, pattern="text|ack|file"), "text")
     acked: int | None = spec(Optional(Int(0, MAX_COUNTER)), None)
     prev_sent: int | None = spec(Optional(Int(0, MAX_COUNTER + 1)), None)
     file: FilePart | None = spec(Omittable(Nested(FilePart)), None)
-    id: bytes | None = spec(Omittable(Blob(size=16)), None)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -89,10 +82,8 @@ class ChatBody(Record):
             raise ProtocolError("text messages, and only they, carry text")
         if (self.kind == "file") != (self.file is not None):
             raise ProtocolError("file messages, and only they, carry a file")
-        if self.kind in ("ack", "got") and self.group is not None:
-            raise ProtocolError("an ack or receipt belongs to no conversation")
-        if (self.id is not None) != (self.kind == "got") and self.kind != "text":
-            raise ProtocolError("a receipt, and besides it only a text, carries an id")
+        if self.kind == "ack" and self.group is not None:
+            raise ProtocolError("an ack belongs to no conversation")
 
 
 class Conversation(ABC):

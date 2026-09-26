@@ -40,7 +40,6 @@ SIGNATURE_SIZE = 64
 _FINGERPRINT_DOMAIN = b"chatty/fingerprint/v1"
 _HANDSHAKE_DOMAIN = b"chatty/handshake/v2"
 _SESSION_DOMAIN = b"chatty/session/v1"
-_DERIVED_DOMAIN = b"chatty/derived/v1/"
 
 
 PRODUCTION_SCRYPT_N = 2**17  # scrypt cost for the identity file: ~128 MiB of memory
@@ -157,18 +156,6 @@ class Identity:
 
     def sign(self, data: bytes) -> bytes:
         return self._key.sign(data)
-
-    def derive_key(self, purpose: bytes) -> bytes:
-        """A secret key for ``purpose`` (say, sealing files on this computer).
-
-        The same every time you unlock, different for every purpose, and
-        derived one-way: it reveals nothing about the signing key.
-        """
-        raw = self._key.private_bytes(
-            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
-        )
-        return HKDF(algorithm=hashes.SHA256(), length=KEY_SIZE, salt=None,
-                    info=_DERIVED_DOMAIN + purpose).derive(raw)
 
     def export_encrypted(self, passphrase: bytes) -> bytes:
         """Seal the private key under a passphrase.

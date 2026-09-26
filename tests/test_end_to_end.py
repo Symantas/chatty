@@ -317,15 +317,12 @@ def test_what_you_type_in_a_terminal_survives_incoming_messages(tmp_path, friend
 
 
 @posix_terminal
-def test_a_chat_in_a_terminal_goes_on_when_the_relay_goes_away_and_ends_cleanly(tmp_path, friends, terminals):
+def test_a_chat_in_a_terminal_ends_cleanly_when_the_relay_goes_away(tmp_path, friends, terminals):
     relay, chat = friends
     bob, prompt = chatting_in_a_terminal(terminals, tmp_path / "bob", chat)
     bob.write("half-typed")
     bob.expect("half-typed", prompt)
     relay.stop()
-    shown = bob.expect("connecting again as soon as it is back", prompt)
-    bob.expect("half-typed", shown)  # what you were typing is still there
-    bob.write("\x15\x04")  # clear the line, leave
     code, drawn = bob.finish()
     assert code == 0 and "disconnected from the server" in drawn and "Traceback" not in drawn
     assert drawn.rindex("\x1b[?2004l") > drawn.rindex("\x1b[?2004h")  # the terminal was given back
@@ -350,25 +347,3 @@ def test_friends_send_a_file_in_the_chat(tmp_path, friends, processes, private):
         process.write("/quit\n")
         code, out = process.finish()
         assert code == 0, out
-
-
-def test_a_message_waits_for_a_friend_who_is_offline_even_after_the_sender_quits(tmp_path, friends, processes):
-    _, chat = friends
-    alice = processes(tmp_path / "alice", *chat, stdin=f"{PW}\n")
-    alice.expect(r"talking to bob")
-    alice.write("see you tomorrow\n")
-    alice.expect(r"^\* bob is not online; 1 saved message\(s\) will be sent when you are both online$")
-    alice.write("/quit\n")
-    assert alice.finish()[0] == 0
-
-    bob = processes(tmp_path / "bob", *chat, stdin=f"{PW}\n")
-    bob.expect(r"talking to alice")
-    alice = processes(tmp_path / "alice", *chat, stdin=f"{PW}\n")
-    alice.expect(r"^\* saved, still to be sent: 1 to bob$")
-    bob.expect(r"\] alice: see you tomorrow$")
-
-    for process in (alice, bob):
-        process.write("/quit\n")
-        code, out = process.finish()
-        assert code == 0, out
-    assert not list((tmp_path / "alice" / "backlog").iterdir())  # delivered, so no longer kept

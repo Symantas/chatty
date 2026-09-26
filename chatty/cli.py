@@ -16,7 +16,6 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Callable
 
-from .backlog import Backlog
 from .chats import Conversation, DirectChat, GroupChat
 from .client import ChattyClient, ClientError, ClientListener, LoginError, PinMismatch
 from .crypto import CryptoError, PublicIdentity
@@ -532,30 +531,20 @@ async def _chat(host, port, tls, pin, store: KeyStore, identity, max_file_size: 
     screen = open_screen()
     listener = TerminalListener(screen.show, groups=lambda: _read_or_empty(store.groups))
     inbox = FileInbox(downloads_folder(store.home), listener, max_size=max_file_size)
-    backlog = Backlog(store.home / "backlog", identity.derive_key(b"backlog"))
-    client = ChattyClient(store.username, identity, LiveContacts(store), listener, inbox=inbox, backlog=backlog)
+    client = ChattyClient(store.username, identity, LiveContacts(store), listener, inbox=inbox)
     try:
         await client.connect(host, port, ssl=tls, pin=pin)
     except LoginError as exc:
         advice = login_advice(exc, tls=tls is not None or pin is not None)
-        if not exc.transient:
-            raise ClientError(f"{exc}\n{advice}" if advice else str(exc)) from exc
-        # The relay may just be off for now: chat anyway, and send when it is back.
-        screen.show(notice(f"{exc}. {advice + ' ' if advice else ''}Connecting again as soon as it is back; "
-                           f"what you send meanwhile is saved and sent then."))
-    else:
-        screen.show(notice(f"connected to {host}:{port} as {store.username}"))
-    for problem in backlog.problems:
-        screen.show(notice(problem))
-    waiting = backlog.waiting()
-    if waiting:
-        screen.show(notice("saved, still to be sent: " + ", ".join(f"{n} to {peer}" for peer, n in waiting.items())))
+        raise ClientError(f"{exc}\n{advice}" if advice else str(exc)) from exc
+    screen.show(notice(f"connected to {host}:{port} as {store.username}"))
     shell = ChatShell(client, store, screen.show, max_file_size=max_file_size)
     shell.greet()
-    receiver = asyncio.create_task(client.stay_connected(host, port, ssl=tls, pin=pin))
+    receiver = asyncio.create_task(client.run())
     try:
         await converse(screen, shell, receiver)
     finally:
+        await shell.close()
         await client.close()
         await asyncio.gather(receiver, return_exceptions=True)
 
@@ -718,6 +707,7 @@ class ChatShell:
         self.out = out
         self.max_file_size = max_file_size
         self.current: Conversation | None = None
+        self.transfers: set[asyncio.Task] = set()  # files being sent, in the background
         self._commands = {
             "/to": self._to,
             "/msg": self._msg,
@@ -836,14 +826,40 @@ class ChatShell:
         except FileError as exc:
             self.out(notice(f"not sent: {exc}"))
             return
-        try:
-            # A copy is saved first: sent in the background, and again after a restart until it arrives.
-            await self.client.send_saved_file(conversation, outgoing)
-        except ClientError as exc:
-            self.out(notice(f"not sent: {exc}"))
-            return
         self.out(notice(f"sending {outgoing.name} ({human_size(outgoing.size)}) to {conversation}; "
                         f"you can go on chatting"))
+        transfer = asyncio.create_task(self._transfer(conversation, outgoing))
+        self.transfers.add(transfer)
+        transfer.add_done_callback(self.transfers.discard)
+
+    async def _transfer(self, conversation: Conversation, outgoing: OutgoingFile) -> None:
+        shown = 0  # percent
+
+        def progress(part) -> None:
+            nonlocal shown
+            percent = 100 * (part.index + 1) // part.count // 25 * 25
+            if shown < percent < 100:
+                shown = percent
+                self.out(notice(f"sending {outgoing.name} to {conversation}: {percent}%"))
+
+        parts = outgoing.parts()
+        try:
+            await self.client.send_file(conversation, parts, progress)
+        except (ClientError, FileError, ProtocolError, OSError) as exc:
+            self.out(notice(f"stopped sending {outgoing.name}: {exc}"))
+        except asyncio.CancelledError:
+            self.out(notice(f"stopped sending {outgoing.name}: the chat ended"))
+            raise
+        else:
+            self.out(notice(f"sent {outgoing.name} to {conversation}"))
+        finally:
+            parts.close()
+
+    async def close(self) -> None:
+        """Stop sending files."""
+        for transfer in self.transfers:
+            transfer.cancel()
+        await asyncio.gather(*self.transfers, return_exceptions=True)
 
     async def _verify(self, rest: str) -> None:
         if not rest:
