@@ -188,10 +188,11 @@ def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
 def cmd_init(args, store: KeyStore) -> None:
     if store.exists():
         raise CliError(f"an identity already exists in {store.home}")
-    identity = store.create(args.username, ask_passphrase(confirm=True))
+    name = username_from(args.username)
+    identity = store.create(name, ask_passphrase(confirm=True))
     warn_if_unanchored(store)
     print(f"Created your Chatty identity in {store.home}\n")
-    print_identity(args.username, identity.public)
+    print_identity(name, identity.public)
     print("\nSend your username and public key to your friends, then compare the")
     print("safety number with each of them in person or on a call.")
 
@@ -235,12 +236,28 @@ def ask_invite() -> Invite | None:
 
 def ask_username() -> str:
     while True:
-        name = ask("Pick a username (1-32 of a-z, 0-9, _): ")
+        typed = ask("Pick a username (1-32 of a-z, 0-9, _): ")
         try:
-            USERNAME.validate("username", name)
-            return name
-        except ProtocolError:
-            print(f"{name!r} does not work as a username.")
+            return username_from(typed)
+        except CliError as exc:
+            print(f"{exc}.")
+
+
+def username_from(typed: str) -> str:
+    """Your username as you typed it at setup, in lowercase (and you are told so).
+
+    Only ASCII capitals are lowered: ``str.lower`` turns a few other
+    characters (the Kelvin sign) into a-z letters, a name you did not type.
+    """
+    name = typed.lower() if typed.isascii() else typed
+    try:
+        USERNAME.validate("username", name)
+    except ProtocolError:
+        raise CliError(f"{typed!r} does not work as a username. Use 1 to 32 letters a-z, digits 0-9 and _ "
+                       f"(no spaces, no accented letters)") from None
+    if name != typed:
+        print(f"Usernames are lowercase: using {name}")
+    return name
 
 
 def cmd_whoami(args, store: KeyStore) -> None:

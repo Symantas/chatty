@@ -1062,6 +1062,36 @@ def test_setup_asks_again_for_an_invalid_username(home, monkeypatch, capsys):
     assert sum("username" in prompt.lower() for prompt in asked) == 2
 
 
+def test_setup_takes_a_username_with_capitals_in_lowercase_and_says_so(home, monkeypatch, capsys):
+    asked = answers(monkeypatch, "Symantas", "")
+    assert chatty(home, "setup") == 0
+    assert opened(home).username == "symantas"
+    assert sum("username" in prompt.lower() for prompt in asked) == 1  # not asked again
+    assert "using symantas" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["Šarūnas", "Alice Smith", "a" * 33, "\u212aate"])  # \u212a: the Kelvin sign
+def test_setup_says_which_characters_a_username_may_have(home, monkeypatch, capsys, name):
+    answers(monkeypatch, name, "alice", "")
+    assert chatty(home, "setup") == 0
+    assert opened(home).username == "alice"  # only ASCII capitals are made lowercase
+    out = capsys.readouterr().out
+    assert f"{name!r} does not work as a username" in out
+    assert "1 to 32" in out and "letters a-z, digits 0-9 and _" in out and "no spaces" in out
+
+
+def test_init_takes_a_username_with_capitals_in_lowercase(home, capsys):
+    assert chatty(home, "init", "Symantas") == 0
+    assert opened(home).username == "symantas"
+    assert "using symantas" in capsys.readouterr().out
+
+
+def test_init_says_which_characters_a_username_may_have(home, capsys):
+    assert chatty(home, "init", "Alice Smith") == 1
+    assert "letters a-z, digits 0-9 and _" in capsys.readouterr().err
+    assert not KeyStore(home).exists()
+
+
 def test_setup_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
     answers(monkeypatch, "alice", "")
