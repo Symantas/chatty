@@ -31,7 +31,8 @@ class Process:
     """A running `chatty`, with its output (stdout and stderr) read line by line."""
 
     def __init__(self, home, *args, stdin=""):
-        env = {**os.environ, "CHATTY_HOME": str(home), "PYTHONUNBUFFERED": "1"}
+        env = {**os.environ, "CHATTY_HOME": str(home)}
+        env.pop("PYTHONUNBUFFERED", None)  # as a script runs it: output into a pipe must still come at once
         # A new session has no controlling terminal, so getpass reads the
         # passphrase from stdin, as it does when Chatty is scripted.
         self.proc = subprocess.Popen(

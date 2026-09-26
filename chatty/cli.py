@@ -526,20 +526,25 @@ async def _chat(host, port, tls, pin, store: KeyStore, identity, max_file_size: 
     shell.greet()
     receiver = asyncio.create_task(client.run())
     try:
-        while True:
-            next_line = asyncio.create_task(screen.read_line(shell.prompt()))
-            done, _ = await asyncio.wait({next_line, receiver}, return_when=asyncio.FIRST_COMPLETED)
-            if receiver in done:
-                next_line.cancel()
-                await asyncio.gather(next_line, return_exceptions=True)  # the terminal is restored
-                break
-            line = next_line.result()
-            if line is None or not await shell.handle_line(line):
-                break
+        await converse(screen, shell, receiver)
     finally:
         await shell.close()
         await client.close()
         await asyncio.gather(receiver, return_exceptions=True)
+
+
+async def converse(screen: Screen, shell: ChatShell, connection: asyncio.Future) -> None:
+    """Handle what you type until you leave, or until ``connection`` (receiving) ends."""
+    while True:
+        next_line = asyncio.create_task(screen.read_line(shell.prompt()))
+        done, _ = await asyncio.wait({next_line, connection}, return_when=asyncio.FIRST_COMPLETED)
+        if connection in done:
+            next_line.cancel()
+            await asyncio.gather(next_line, return_exceptions=True)  # the terminal is restored
+            return
+        line = next_line.result()
+        if line is None or not await shell.handle_line(line):
+            return
 
 
 def downloads_folder(home: Path) -> Path:
@@ -960,6 +965,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Each line at once, also into a pipe (a script, a log file, Git Bash on Windows):
+    # the relay and the chat print while they wait, and nothing may stay in a buffer.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] in (["help"], ["/help"]):  # how people ask, as in the chat: same as --help
