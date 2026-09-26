@@ -8,10 +8,10 @@ version = "0.1.0"
 description = "End-to-end encrypted command-line messenger for a small circle of friends"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["cryptography>=41", "prompt_toolkit>=3.0.38"]
+dependencies = ["cryptography>=41", "keyring>=23", "prompt_toolkit>=3.0.38"]
 
 [project.optional-dependencies]
-keyring = ["keyring>=23"]  # optional: rollback protection for store.json
+keyring = []  # rollback protection for store.json: now always included, kept for old commands
 test = ["pytest>=7", "pyte>=0.8"]  # pyte: what a terminal shows, for the chat screen tests
 
 [project.scripts]

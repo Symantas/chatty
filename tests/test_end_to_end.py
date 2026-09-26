@@ -24,6 +24,9 @@ from chatty.keystore import KeyStore
 PW = "correct horse battery"
 WAIT = 30  # seconds; an upper bound for slow machines, not a sleep
 
+# Like the rest of the tests, never touch the real OS keyring (Chatty installs keyring support).
+NO_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
+
 _LAUNCHER = Path(sys.executable).with_name("chatty")
 CHATTY = [str(_LAUNCHER)] if _LAUNCHER.exists() else [sys.executable, "-m", "chatty.cli"]
 
@@ -33,7 +36,7 @@ class Process:
 
     def __init__(self, home, *args, stdin=""):
         # Output in UTF-8 on every platform (Windows would use its code page for a pipe).
-        env = {**os.environ, "CHATTY_HOME": str(home), "PYTHONIOENCODING": "utf-8"}
+        env = {**os.environ, "CHATTY_HOME": str(home), "PYTHONIOENCODING": "utf-8", **NO_KEYRING}
         env.pop("PYTHONUNBUFFERED", None)  # as a script runs it: output into a pipe must still come at once
         # A new session has no controlling terminal, so getpass reads the
         # passphrase from stdin, as it does when Chatty is scripted (on
@@ -191,7 +194,7 @@ class Terminal:
     def __init__(self, home, *args):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-        env = {**os.environ, "CHATTY_HOME": str(home), "TERM": "xterm"}
+        env = {**os.environ, "CHATTY_HOME": str(home), "TERM": "xterm", **NO_KEYRING}
         self.proc = subprocess.Popen(
             [*CHATTY, *args], stdin=slave, stdout=slave, stderr=slave, env=env,
             start_new_session=True, preexec_fn=_take_terminal,

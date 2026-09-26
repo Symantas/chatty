@@ -88,8 +88,8 @@ def warn_if_unanchored(store: KeyStore) -> None:
     if not store.rollback_protected:
         print(
             "warning: rollback protection is off (no OS keyring found). An old copy of "
-            f"store.json put back into {store.home} would not be noticed. Install the "
-            "'keyring' package with a working keyring to turn it on.",
+            f"store.json put back into {store.home} would not be noticed. It turns on by itself "
+            "where one runs (on Linux: GNOME Keyring or KWallet, as on most desktops).",
             file=sys.stderr,
         )
 

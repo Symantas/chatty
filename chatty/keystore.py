@@ -48,7 +48,7 @@ from typing import Any, Callable, ClassVar, Iterator
 from .crypto import CryptoError, Identity, PublicIdentity
 from .protocol import SERVER_NAME, USERNAME, ProtocolError
 
-try:  # optional: without it there is no rollback anchor, and the CLI says so
+try:  # installed with Chatty; if missing anyway, there is no rollback anchor, and the CLI says so
     import keyring
 except ImportError:
     keyring = None
@@ -268,7 +268,12 @@ class KeyringAnchor(RollbackAnchor):
 
 
 def default_anchor(home: Path) -> RollbackAnchor:
-    """The OS keyring if the optional ``keyring`` package has a real backend, else none."""
+    """The OS keyring if the ``keyring`` package has a real backend, else none.
+
+    Windows (Credential Locker) and macOS (Keychain) always have one; Linux
+    one where a Secret Service runs (GNOME Keyring, KWallet), so a server
+    without a desktop has none.
+    """
     if keyring is None:
         return NullAnchor()
     backend = keyring.get_keyring()
