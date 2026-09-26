@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.10", "3.12"]
+        python: ["3.10", "3.12", "3.14"]  # the oldest, a middle one and the newest Chatty supports
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -26,8 +26,8 @@ jobs:
           python -m pip install --require-hashes -r requirements.lock
           python -m pip install --no-deps --no-build-isolation -e .
           python -m pip install pytest pyte
-      - name: Run the tests (skipped ones are listed with their reason)
-        run: python -m pytest -q -rs
+      - name: Run the tests (failures, errors and skips are listed at the end, skips with their reason)
+        run: python -m pytest -q -rfEs
       - name: Rollback protection is on out of the box (an OS keyring is always there)
         if: runner.os != 'Linux'
         run: >-
