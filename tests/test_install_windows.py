@@ -27,9 +27,9 @@ def test_install_ps1_is_plain_ascii():
     PS1.read_bytes().decode("ascii")
 
 
-def install(tmp_path, *args, python):
+def install(tmp_path, *args, python, bat=BAT):
     env = {**os.environ, "LOCALAPPDATA": str(tmp_path / "AppData"), "PYTHON": python}
-    return subprocess.run([os.environ.get("COMSPEC", "cmd.exe"), "/c", str(BAT), *args], env=env,
+    return subprocess.run([os.environ.get("COMSPEC", "cmd.exe"), "/c", str(bat), *args], env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
 
 
@@ -59,4 +59,15 @@ def test_refuses_a_python_it_cannot_use(tmp_path, answer, message):
 def test_refuses_unknown_options(tmp_path):
     result = install(tmp_path, "/bogus", python=stand_in_python(tmp_path, "3.12.1 win-amd64"))
     assert result.returncode == 1 and "/quiet" in result.stdout
+    assert not (tmp_path / "AppData").exists()
+
+
+@windows
+def test_asks_to_unpack_the_zip_first(tmp_path):
+    # Opened from inside the ZIP, Windows extracts install.bat alone into a temporary folder.
+    alone = tmp_path / "Temp1_chatty-main.zip" / "install.bat"
+    alone.parent.mkdir()
+    alone.write_bytes(BAT.read_bytes())
+    result = install(tmp_path, "/quiet", python=stand_in_python(tmp_path, "3.12.1 win-amd64"), bat=alone)
+    assert result.returncode == 1 and "Unpack the whole ZIP first" in result.stdout, result.stdout + result.stderr
     assert not (tmp_path / "AppData").exists()
