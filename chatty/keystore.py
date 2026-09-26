@@ -320,7 +320,10 @@ class KeyStore:
         try:
             identity = Identity.import_encrypted(self._read(self._IDENTITY), passphrase)
         except CryptoError as exc:
-            raise KeyStoreError(str(exc)) from exc
+            raise KeyStoreError(
+                f"{exc}. Is Caps Lock on, or your keyboard layout (language) not the one you chose the "
+                f"passphrase with? It must be typed exactly as then; it cannot be recovered."
+            ) from exc
         self._identity, self._own_key = identity, identity.public
         try:
             check()

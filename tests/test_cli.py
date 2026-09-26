@@ -124,6 +124,20 @@ def test_whoami_without_identity(home, capsys):
     assert "chatty init" in capsys.readouterr().err
 
 
+def test_a_wrong_passphrase_gets_a_hint(alice_home, monkeypatch, capsys):
+    # A Lithuanian keyboard types ąčęėįšųūž on the number row; Caps Lock swaps letters.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "ąorrect horse battery")
+    assert chatty(alice_home, "whoami") == 1
+    err = capsys.readouterr().err
+    assert "wrong passphrase" in err and "Caps Lock" in err and "keyboard layout" in err
+    assert "cannot be recovered" in err
+
+
+def test_other_errors_get_no_passphrase_hint(home, capsys):
+    assert chatty(home, "whoami") == 1
+    assert "Caps Lock" not in capsys.readouterr().err
+
+
 def test_add_contact_requires_confirmation(alice_home, monkeypatch, capsys):
     bob = Identity.generate().public
     monkeypatch.setattr("builtins.input", lambda prompt="": "n")
