@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from chatty import cli, keystore, tls
+from chatty import cli, hosting, keystore, tls
 from chatty.chats import DirectChat, GroupChat
 from chatty.client import ClientError, LoginError
 from chatty.crypto import Identity, PublicIdentity
@@ -369,10 +369,10 @@ def test_load_members_rejects_bad_files(tmp_path, content):
 
 def test_serve_requires_a_valid_relay_name():
     parser = cli.build_parser()
-    for argv in (["serve"], ["serve", "--name", "not a hostname"]):
-        with pytest.raises(SystemExit):
-            parser.parse_args(argv)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["serve", "--name", "not a hostname"])
     assert parser.parse_args(["serve", "--name", "Relay.Example.org"]).name == "relay.example.org"
+    assert parser.parse_args(["serve"]).name is None  # your relay on this computer
 
 
 # --- live contacts ----------------------------------------------------------
@@ -1132,7 +1132,7 @@ def test_serve_makes_an_existing_chatty_home_private(home, private):
 # --- guided setup and the default command -------------------------------------
 
 def test_setup_creates_your_identity_and_shows_your_invite(home, monkeypatch, capsys):
-    answers(monkeypatch, "alice", "")
+    answers(monkeypatch, "alice", "", "")
     assert chatty(home, "setup") == 0
     store = opened(home)
     assert store.username == "alice" and store.contacts() == {}
@@ -1140,14 +1140,14 @@ def test_setup_creates_your_identity_and_shows_your_invite(home, monkeypatch, ca
 
 
 def test_setup_asks_again_for_an_invalid_username(home, monkeypatch, capsys):
-    asked = answers(monkeypatch, "Alice Smith", "alice", "")
+    asked = answers(monkeypatch, "Alice Smith", "alice", "", "")
     assert chatty(home, "setup") == 0
     assert opened(home).username == "alice"
     assert sum("username" in prompt.lower() for prompt in asked) == 2
 
 
 def test_setup_takes_a_username_with_capitals_in_lowercase_and_says_so(home, monkeypatch, capsys):
-    asked = answers(monkeypatch, "Symantas", "")
+    asked = answers(monkeypatch, "Symantas", "", "")
     assert chatty(home, "setup") == 0
     assert opened(home).username == "symantas"
     assert sum("username" in prompt.lower() for prompt in asked) == 1  # not asked again
@@ -1156,7 +1156,7 @@ def test_setup_takes_a_username_with_capitals_in_lowercase_and_says_so(home, mon
 
 @pytest.mark.parametrize("name", ["Šarūnas", "Alice Smith", "a" * 33, "\u212aate"])  # \u212a: the Kelvin sign
 def test_setup_says_which_characters_a_username_may_have(home, monkeypatch, capsys, name):
-    answers(monkeypatch, name, "alice", "")
+    answers(monkeypatch, name, "alice", "", "")
     assert chatty(home, "setup") == 0
     assert opened(home).username == "alice"  # only ASCII capitals are made lowercase
     out = capsys.readouterr().out
@@ -1178,7 +1178,7 @@ def test_init_says_which_characters_a_username_may_have(home, capsys):
 
 def test_setup_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
-    answers(monkeypatch, "alice", "")
+    answers(monkeypatch, "alice", "", "")
     assert chatty(home, "setup") == 0
     assert hardening[:2] == ["harden", "passphrase"]
 
@@ -1215,7 +1215,7 @@ def test_setup_adds_a_friend_from_an_invite_after_verification(home, monkeypatch
 
 def test_setup_does_not_add_an_unverified_friend(home, monkeypatch, capsys):
     _, code = friend_invite(relay=RELAY)
-    answers(monkeypatch, "alice", code, "n")
+    answers(monkeypatch, "alice", code, "n", "")
     assert chatty(home, "setup") == 0
     store = opened(home)
     assert store.contacts() == {} and store.relay() is None
@@ -1225,7 +1225,7 @@ def test_setup_does_not_add_an_unverified_friend(home, monkeypatch, capsys):
 def test_setup_asks_again_for_a_mistyped_invite(home, monkeypatch, capsys):
     bob, code = friend_invite()
     typo = code[:20] + ("A" if code[20] != "A" else "B") + code[21:]
-    answers(monkeypatch, "alice", typo, code, "yes")
+    answers(monkeypatch, "alice", typo, code, "yes", "")
     assert chatty(home, "setup") == 0
     assert opened(home).contact("bob") == bob
     assert "invite code" in capsys.readouterr().out
@@ -1237,7 +1237,7 @@ def test_setup_twice_fails(alice_home, capsys):
 
 
 def test_chatty_without_a_command_sets_you_up_first(home, monkeypatch):
-    answers(monkeypatch, "alice", "")
+    answers(monkeypatch, "alice", "", "")
     assert chatty(home) == 0
     assert opened(home).username == "alice"
 
@@ -1311,7 +1311,7 @@ def test_greeting_fails_closed_on_a_tampered_store(alice_home):
 
 def test_setup_warns_when_rollback_protection_is_off(home, monkeypatch, capsys):
     monkeypatch.setattr(keystore, "default_anchor", lambda home: keystore.NullAnchor())
-    answers(monkeypatch, "alice", "")
+    answers(monkeypatch, "alice", "", "")
     assert chatty(home, "setup") == 0
     assert capsys.readouterr().err.count("rollback protection is off") == 1
 
@@ -1335,6 +1335,150 @@ def test_setup_ended_at_the_invite_question_still_finishes(home, monkeypatch, ca
     monkeypatch.setattr("builtins.input", lambda prompt="": next(replies, None) or (_ for _ in ()).throw(EOFError))
     assert chatty(home, "setup") == 0
     assert code_in(capsys.readouterr().out) == Invite("alice", opened(home).public_key, None)
+
+
+# --- hosting the relay on this computer ---------------------------------------------
+
+HOME_ADDRESS = hosting.Address(public="84.15.1.2", local="192.168.1.20", forwarded=True)
+
+
+@pytest.fixture
+def found(monkeypatch):
+    """What looking for this computer's address finds (by default: all went well); records the ports asked."""
+    asked, result = [], [HOME_ADDRESS]
+
+    def find(port):
+        asked.append(port)
+        return result[0]
+
+    monkeypatch.setattr(cli.hosting, "find_address", find)
+    return asked, result
+
+
+def test_setup_can_make_this_computer_the_relay(home, monkeypatch, capsys, found, private):
+    asked = answers(monkeypatch, "alice", "", "yes")
+    assert chatty(home, "setup") == 0
+    assert "run the relay on this computer" in asked[2]
+    store = opened(home)
+    fingerprint = tls.certificate_fingerprint(home / "relay" / "relay.crt")
+    assert store.relay() == Relay("84.15.1.2", 7878, fingerprint) and found[0] == [7878]
+    assert private(home / "relay" / "relay.key", 0o600)
+    out = capsys.readouterr().out
+    assert "Your router now forwards port 7878 to this computer (192.168.1.20)." in out
+    assert code_in(out) == Invite("alice", store.public_key, store.relay())  # friends need nothing else
+    assert "chatty serve" in out
+
+
+def test_setup_says_what_to_do_on_the_router_when_it_could_not(home, monkeypatch, capsys, found):
+    found[1][0] = hosting.Address(public="84.15.1.2", local="192.168.1.20",
+                                  notes=["Forward TCP port 7878 on your router to 192.168.1.20: ..."])
+    answers(monkeypatch, "alice", "", "y")
+    assert chatty(home, "setup") == 0
+    assert "Forward TCP port 7878 on your router to 192.168.1.20" in capsys.readouterr().out
+    assert opened(home).relay().host == "84.15.1.2"
+
+
+def test_setup_finishes_when_no_address_is_found(home, monkeypatch, capsys, found):
+    found[1][0] = hosting.Address(public=None, local=None, notes=["Could not find your public address."])
+    answers(monkeypatch, "alice", "", "y")
+    assert chatty(home, "setup") == 0
+    out = capsys.readouterr().out
+    assert "Could not find your public address." in out and "chatty host" in out
+    store = opened(home)
+    assert store.relay() is None and code_in(out) == Invite("alice", store.public_key, None)
+
+
+def test_setup_does_not_offer_to_host_when_a_friend_s_invite_brought_a_relay(home, monkeypatch, found):
+    _, code = friend_invite(relay=RELAY)
+    asked = answers(monkeypatch, "alice", code, "yes")
+    assert chatty(home, "setup") == 0
+    assert not any("run the relay" in prompt for prompt in asked) and found[0] == []
+
+
+def test_host_makes_this_computer_the_relay_and_prints_the_invite(alice_home, capsys, found):
+    assert chatty(alice_home, "host", "--port", "8000") == 0
+    store = opened(alice_home)
+    assert store.relay().host == "84.15.1.2" and store.relay().port == 8000 and found[0] == [8000]
+    assert code_in(capsys.readouterr().out).relay == store.relay()
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """Stop `chatty serve` just before the relay would start; returns what it would serve as."""
+    calls = []
+
+    async def serve(args, members, tls_context, fingerprint, operator, address=None):
+        calls.append((args.name, args.port, fingerprint, address))
+
+    monkeypatch.setattr(cli, "_serve", serve)
+    return calls
+
+
+def test_serve_without_a_name_sets_up_the_relay_on_this_computer(alice_home, found, served, capsys):
+    assert chatty(alice_home, "serve") == 0
+    ((name, port, fingerprint, _),) = served
+    assert (name, port) == ("84.15.1.2", 7878)
+    assert opened(alice_home).relay() == Relay(name, port, fingerprint)
+
+
+def test_serve_without_a_name_serves_your_relay_and_opens_its_port_again(alice_home, found, served, capsys):
+    assert chatty(alice_home, "host", "--port", "8000") == 0
+    assert chatty(alice_home, "serve") == 0
+    assert found[0] == [8000, 8000]  # the router is asked again: it may have forgotten
+    assert served[0][:2] == ("84.15.1.2", 8000) and served[0][3] is HOME_ADDRESS
+    assert "changed" not in capsys.readouterr().out
+
+
+def test_serve_follows_a_changed_public_address_and_says_so(alice_home, found, served, capsys):
+    assert chatty(alice_home, "host") == 0
+    fingerprint = opened(alice_home).relay().fingerprint
+    found[1][0] = hosting.Address(public="84.15.9.9", local="192.168.1.20", forwarded=True)
+    assert chatty(alice_home, "serve") == 0
+    assert served[0][0] == "84.15.9.9"
+    assert opened(alice_home).relay() == Relay("84.15.9.9", 7878, fingerprint)
+    out = capsys.readouterr().out
+    assert "changed from 84.15.1.2 to 84.15.9.9" in out
+    assert cli.relay_command(Relay("84.15.9.9", 7878, fingerprint)) in out
+
+
+def test_serve_keeps_your_address_when_none_is_found_this_time(alice_home, found, served):
+    assert chatty(alice_home, "host") == 0
+    found[1][0] = hosting.Address(public=None, local="192.168.1.20")
+    assert chatty(alice_home, "serve") == 0
+    assert served[0][0] == "84.15.1.2"
+
+
+def test_serve_does_not_take_a_friend_s_relay_for_its_own(alice_home, found, served):
+    opened(alice_home).set_relay(RELAY)  # bob's relay: its certificate is not here
+    assert chatty(alice_home, "serve") == 0
+    assert served[0][0] == "84.15.1.2" and opened(alice_home).relay().host == "84.15.1.2"
+
+
+@pytest.mark.parametrize("option", [["--open"], ["--no-tls"]])
+def test_serve_needs_a_name_when_there_is_no_saved_relay_to_use(alice_home, found, served, option, capsys):
+    assert chatty(alice_home, "serve", *option) == 1
+    assert "--name" in capsys.readouterr().err and served == []
+
+
+def test_a_port_forwarding_for_a_while_is_renewed_in_time():
+    class Router:
+        calls = []
+
+        def forward(self, port, to):
+            self.calls.append((port, to))
+            return 0
+
+    address = hosting.Address(public="84.15.1.2", local="192.168.1.20", forwarded=True, lease=0.04,
+                              gateway=Router())
+
+    async def scenario():
+        renewing = asyncio.create_task(cli.keep_forwarding(address, 7878))
+        while len(Router.calls) < 3:  # timers are coarse on Windows: wait for them, not a set time
+            await asyncio.sleep(0.01)
+        renewing.cancel()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert Router.calls[:3] == [(7878, "192.168.1.20")] * 3
 
 
 @pytest.mark.parametrize("argv", [
