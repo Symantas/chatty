@@ -46,13 +46,29 @@ def default_home() -> Path:
 def ask_passphrase(*, confirm: bool = False) -> bytes:
     """Every command that handles secrets starts here, so harden the process first."""
     harden_process()
-    passphrase = getpass.getpass("Passphrase: ")
-    if confirm:
-        if len(passphrase) < MIN_PASSPHRASE:
-            raise CliError(f"use a passphrase of at least {MIN_PASSPHRASE} characters")
-        if getpass.getpass("Repeat passphrase: ") != passphrase:
-            raise CliError("passphrases do not match")
+    try:
+        passphrase = read_secret("Passphrase: ")
+        if confirm:
+            if len(passphrase) < MIN_PASSPHRASE:
+                raise CliError(f"use a passphrase of at least {MIN_PASSPHRASE} characters")
+            if read_secret("Repeat passphrase: ") != passphrase:
+                raise CliError("passphrases do not match")
+    except EOFError:
+        raise CliError("stopped: no passphrase") from None
     return passphrase.encode()
+
+
+def read_secret(prompt: str, *, platform: str = sys.platform) -> str:
+    """Read a passphrase without showing it, where the terminal allows.
+
+    On Windows getpass reads the console even when input comes from a pipe (a
+    script, Git Bash's terminal), and waits there for keys that never come.
+    Then read the pipe, as getpass does elsewhere when there is no terminal.
+    (A replaced ``sys.stdin`` getpass reads itself.)
+    """
+    if platform == "win32" and sys.stdin is sys.__stdin__ and not sys.stdin.isatty():
+        return getpass.fallback_getpass(prompt)
+    return getpass.getpass(prompt)
 
 
 def unlock(store: KeyStore, *, quiet: bool = False):
@@ -72,8 +88,8 @@ def warn_if_unanchored(store: KeyStore) -> None:
     if not store.rollback_protected:
         print(
             "warning: rollback protection is off (no OS keyring found). An old copy of "
-            f"store.json put back into {store.home} would not be noticed. Install the "
-            "'keyring' package with a working keyring to turn it on.",
+            f"store.json put back into {store.home} would not be noticed. It turns on by itself "
+            "where one runs (on Linux: GNOME Keyring or KWallet, as on most desktops).",
             file=sys.stderr,
         )
 
@@ -188,10 +204,11 @@ def server_tls(cert: str | None, key: str | None) -> ssl.SSLContext | None:
 def cmd_init(args, store: KeyStore) -> None:
     if store.exists():
         raise CliError(f"an identity already exists in {store.home}")
-    identity = store.create(args.username, ask_passphrase(confirm=True))
+    name = username_from(args.username)
+    identity = store.create(name, ask_passphrase(confirm=True))
     warn_if_unanchored(store)
     print(f"Created your Chatty identity in {store.home}\n")
-    print_identity(args.username, identity.public)
+    print_identity(name, identity.public)
     print("\nSend your username and public key to your friends, then compare the")
     print("safety number with each of them in person or on a call.")
 
@@ -235,12 +252,28 @@ def ask_invite() -> Invite | None:
 
 def ask_username() -> str:
     while True:
-        name = ask("Pick a username (1-32 of a-z, 0-9, _): ")
+        typed = ask("Pick a username (1-32 of a-z, 0-9, _): ")
         try:
-            USERNAME.validate("username", name)
-            return name
-        except ProtocolError:
-            print(f"{name!r} does not work as a username.")
+            return username_from(typed)
+        except CliError as exc:
+            print(f"{exc}.")
+
+
+def username_from(typed: str) -> str:
+    """Your username as you typed it at setup, in lowercase (and you are told so).
+
+    Only ASCII capitals are lowered: ``str.lower`` turns a few other
+    characters (the Kelvin sign) into a-z letters, a name you did not type.
+    """
+    name = typed.lower() if typed.isascii() else typed
+    try:
+        USERNAME.validate("username", name)
+    except ProtocolError:
+        raise CliError(f"{typed!r} does not work as a username. Use 1 to 32 letters a-z, digits 0-9 and _ "
+                       f"(no spaces, no accented letters)") from None
+    if name != typed:
+        print(f"Usernames are lowercase: using {name}")
+    return name
 
 
 def cmd_whoami(args, store: KeyStore) -> None:
@@ -509,20 +542,25 @@ async def _chat(host, port, tls, pin, store: KeyStore, identity, max_file_size: 
     shell.greet()
     receiver = asyncio.create_task(client.run())
     try:
-        while True:
-            next_line = asyncio.create_task(screen.read_line(shell.prompt()))
-            done, _ = await asyncio.wait({next_line, receiver}, return_when=asyncio.FIRST_COMPLETED)
-            if receiver in done:
-                next_line.cancel()
-                await asyncio.gather(next_line, return_exceptions=True)  # the terminal is restored
-                break
-            line = next_line.result()
-            if line is None or not await shell.handle_line(line):
-                break
+        await converse(screen, shell, receiver)
     finally:
         await shell.close()
         await client.close()
         await asyncio.gather(receiver, return_exceptions=True)
+
+
+async def converse(screen: Screen, shell: ChatShell, connection: asyncio.Future) -> None:
+    """Handle what you type until you leave, or until ``connection`` (receiving) ends."""
+    while True:
+        next_line = asyncio.create_task(screen.read_line(shell.prompt()))
+        done, _ = await asyncio.wait({next_line, connection}, return_when=asyncio.FIRST_COMPLETED)
+        if connection in done:
+            next_line.cancel()
+            await asyncio.gather(next_line, return_exceptions=True)  # the terminal is restored
+            return
+        line = next_line.result()
+        if line is None or not await shell.handle_line(line):
+            return
 
 
 def downloads_folder(home: Path) -> Path:
@@ -943,8 +981,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Each line at once, also into a pipe (a script, a log file, Git Bash on Windows):
+    # the relay and the chat print while they wait, and nothing may stay in a buffer.
+    # There, Windows encodes in its code page: a letter it lacks becomes "?", not a crash.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True, errors="replace")
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (["help"], ["/help"]):  # how people ask, as in the chat: same as --help
+        argv = [*argv[1:], "--help"]
     args = parser.parse_args(argv)
     if args.command is None:  # plain `chatty`: set up the first time, then chat
         default = "chat" if KeyStore(args.home).exists() else "setup"

@@ -4,6 +4,7 @@ the rich screen that keeps what you type intact while messages arrive."""
 import asyncio
 import io
 
+import pyte
 import pytest
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
@@ -190,3 +191,36 @@ def test_ctrl_d_and_ctrl_c_end_the_chat(rich, key):
         return await asyncio.wait_for(reading, WAIT)
 
     assert asyncio.run(scenario()) is None
+
+
+def on_screen(drawn):
+    """What a terminal shows after all that was drawn: its lines, without trailing spaces."""
+    terminal = pyte.Screen(80, 24)
+    pyte.Stream(terminal).feed(drawn.getvalue())
+    return [line.rstrip() for line in terminal.display]
+
+
+def test_help_in_the_chat_stays_on_the_screen(rich, alice_shell):
+    # Typed as a command, answered between one prompt and the next: every
+    # line must be there, and stay there once the next prompt is drawn.
+    screen, keyboard, drawn = rich
+    shell, _ = alice_shell
+    shell.out = screen.show
+
+    async def scenario():
+        connection = asyncio.get_running_loop().create_future()  # stays open
+        chatting = asyncio.create_task(cli.converse(screen, shell, connection))
+        prompt = await drawn_after(drawn, 0, ">")
+        keyboard.send_text("/help\r")
+        helped = await drawn_after(drawn, prompt, "leave")  # the end of the help
+        await drawn_after(drawn, helped, ">")  # the next prompt
+        shown = on_screen(drawn)
+        keyboard.send_text("/quit\r")
+        await asyncio.wait_for(chatting, WAIT)
+        return shown
+
+    shown = asyncio.run(scenario())
+    help_lines = cli.ChatShell.HELP.splitlines()
+    start = shown.index("> /help") + 1
+    assert shown[start:start + len(help_lines)] == [line.rstrip() for line in help_lines]
+    assert shown[start + len(help_lines)] == ">"  # the next prompt, below it

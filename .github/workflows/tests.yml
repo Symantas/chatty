@@ -1,0 +1,89 @@
+# The whole test suite on Linux, Windows and macOS, and a real install with
+# each installer: install.bat on Windows, install.sh on Linux and macOS.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.12", "3.14"]  # the oldest, a middle one and the newest Chatty supports
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Chatty with its hash-pinned dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install --no-deps --no-build-isolation -e .
+          python -m pip install pytest pyte
+      - name: Run the tests (failures, errors and skips are listed at the end, skips with their reason)
+        run: python -m pytest -q -rfEs
+      - name: Rollback protection is on out of the box (an OS keyring is always there)
+        if: runner.os != 'Linux'
+        run: >-
+          python -c "import sys; from chatty.keystore import default_anchor;
+          anchor = default_anchor('.'); print(type(anchor).__name__); sys.exit(not anchor.available)"
+
+  install-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install.bat, twice (the second time upgrades)
+        shell: cmd
+        run: |
+          call install.bat /quiet || exit /b 1
+          call install.bat /quiet || exit /b 1
+      - name: A new terminal finds chatty (on the user PATH, once)
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:LOCALAPPDATA 'chatty\bin'
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $count = @($userPath -split ';' | Where-Object { $_.TrimEnd('\') -eq $bin }).Count
+          if ($count -ne 1) { throw "expected $bin once on the user PATH, found it $count times: $userPath" }
+          $env:Path = "$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$userPath"
+          chatty --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          chatty help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: A folder name with spaces and Lithuanian letters (as in C:\Users\Šarūnas), for Chatty and its download
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP 'chatty ąčę download'
+          New-Item -ItemType Directory -Path $source | Out-Null
+          Copy-Item -Recurse -Path chatty, install.bat, install.ps1, pyproject.toml, README.md, requirements.lock -Destination $source
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
+          & (Join-Path $source 'install.bat') /quiet
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  install-unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install.sh, twice (the second time upgrades)
+        run: sh install.sh && sh install.sh
+      - name: chatty runs
+        run: ~/.local/bin/chatty --help && ~/.local/bin/chatty help

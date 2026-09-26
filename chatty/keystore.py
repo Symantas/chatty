@@ -7,6 +7,9 @@ Layout of the Chatty home directory (``~/.chatty`` by default, mode 0700)::
                    SIGNED with your identity key
     store.lock     lets one Chatty process at a time change store.json
 
+(Windows has no such modes: there the files are as private as the folder
+they are in, your user profile by default. See the README.)
+
 Contacts are *pinned*: once a friend's key is stored, a different key for the
 same name is refused until the old one is removed on purpose.
 
@@ -40,6 +43,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Iterator
@@ -47,15 +51,45 @@ from typing import Any, Callable, ClassVar, Iterator
 from .crypto import CryptoError, Identity, PublicIdentity
 from .protocol import SERVER_NAME, USERNAME, ProtocolError
 
-try:  # optional: without it there is no rollback anchor, and the CLI says so
+try:  # installed with Chatty; if missing anyway, there is no rollback anchor, and the CLI says so
     import keyring
 except ImportError:
     keyring = None
 
-try:
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        """Where a Windows file lock starts (all zero: at the first byte)."""
+
+        _fields_ = [("internal", ctypes.c_void_p), ("internal_high", ctypes.c_void_p),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD), ("event", wintypes.HANDLE)]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _DWORD = wintypes.DWORD
+    _kernel32.LockFileEx.argtypes = [wintypes.HANDLE, _DWORD, _DWORD, _DWORD, _DWORD, ctypes.POINTER(_Overlapped)]
+    _kernel32.UnlockFileEx.argtypes = [wintypes.HANDLE, _DWORD, _DWORD, _DWORD, ctypes.POINTER(_Overlapped)]
+    _LOCKFILE_EXCLUSIVE_LOCK = 2
+
+    def _lock(fd: int, exclusive: bool) -> None:
+        """Wait for a shared or exclusive lock on the file's first byte: flock's equivalent."""
+        flags = _LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0
+        if not _kernel32.LockFileEx(msvcrt.get_osfhandle(fd), flags, 0, 1, 0, ctypes.byref(_Overlapped())):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _unlock(fd: int) -> None:
+        # Windows releases the lock of a closed file only "eventually": release it now.
+        _kernel32.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(_Overlapped()))
+else:
     import fcntl
-except ImportError:  # Windows: no lock, so do not run two Chatty commands at once there
-    fcntl = None
+
+    def _lock(fd: int, exclusive: bool) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+
+    def _unlock(fd: int) -> None:
+        pass  # closing the file releases the lock
 
 
 _STORE_DOMAIN = b"chatty/store/v1"
@@ -237,7 +271,12 @@ class KeyringAnchor(RollbackAnchor):
 
 
 def default_anchor(home: Path) -> RollbackAnchor:
-    """The OS keyring if the optional ``keyring`` package has a real backend, else none."""
+    """The OS keyring if the ``keyring`` package has a real backend, else none.
+
+    Windows (Credential Locker) and macOS (Keychain) always have one; Linux
+    one where a Secret Service runs (GNOME Keyring, KWallet), so a server
+    without a desktop has none.
+    """
     if keyring is None:
         return NullAnchor()
     backend = keyring.get_keyring()
@@ -320,7 +359,10 @@ class KeyStore:
         try:
             identity = Identity.import_encrypted(self._read(self._IDENTITY), passphrase)
         except CryptoError as exc:
-            raise KeyStoreError(str(exc)) from exc
+            raise KeyStoreError(
+                f"{exc}. Is Caps Lock on, or your keyboard layout (language) not the one you chose the "
+                f"passphrase with? It must be typed exactly as then; it cannot be recovered."
+            ) from exc
         self._identity, self._own_key = identity, identity.public
         try:
             check()
@@ -437,7 +479,7 @@ class KeyStore:
     @contextlib.contextmanager
     def _locked(self, *, exclusive: bool) -> Iterator[None]:
         """Hold ``store.lock`` (shared for reading), unless this store already holds it."""
-        if self._holding_lock or fcntl is None:
+        if self._holding_lock:
             yield
             return
         try:
@@ -446,12 +488,14 @@ class KeyStore:
             yield
             return
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            _lock(fd, exclusive)
             self._holding_lock = True
             yield
         finally:
-            self._holding_lock = False
-            os.close(fd)  # also releases the lock
+            if self._holding_lock:
+                self._holding_lock = False
+                _unlock(fd)
+            os.close(fd)
 
     def _load(self) -> _State:
         with self._locked(exclusive=False):
