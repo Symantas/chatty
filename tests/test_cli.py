@@ -175,7 +175,8 @@ def test_letters_the_output_cannot_encode_are_replaced_not_a_crash(tmp_path):
     home = tmp_path / "Šarūnas"
     result = subprocess.run(
         [sys.executable, "-m", "chatty.cli", "--home", str(home), "reanchor"], stdin=subprocess.DEVNULL,
-        capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"}, timeout=60,
+        capture_output=True, timeout=60,
+        env={**os.environ, "PYTHONIOENCODING": "ascii", "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"},
         cwd=Path(__file__).parents[1],
     )
     assert b"Traceback" not in result.stderr and result.returncode == 1
