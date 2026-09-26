@@ -29,7 +29,9 @@ on Windows, macOS and Linux.
 | Open a new terminal (Command Prompt or PowerShell). | If it says `~/.local/bin` is not on your PATH, run the line it prints. |
 | Type `chatty` | Type `chatty` |
 
-On Windows, if Windows asks whether to run `install.bat`, choose to run it.
+On Windows, if Windows asks whether to run `install.bat`, choose to run it
+(if it says "Windows protected your PC": click "More info", then "Run
+anyway").
 Chatty needs the standard (64-bit) Python from python.org there.
 
 **2. Set up** (everyone): run `chatty` and answer three questions: a
@@ -85,6 +87,10 @@ warnings in colour. Up and down recall what you typed; Ctrl-D, Ctrl-C or
 `/quit` leave. (When Chatty's input or output is not a terminal, say in a
 script or Git Bash's terminal on Windows, it reads and prints plain lines
 instead.) `chatty help` lists the commands.
+
+On Windows, use Command Prompt, PowerShell or Windows Terminal. Git Bash's
+terminal may not let Chatty hide your passphrase as you type it (Chatty
+then warns that it "may be echoed"); there, start it with `winpty chatty`.
 
 **Files** of up to 25 MB are sent in the background while you keep
 chatting (you can also drop a file onto the terminal after `/send `). A
@@ -433,9 +439,11 @@ All cryptography comes from the audited
 ## Development
 
 ```sh
-.venv/bin/pip install -e '.[test]'
+.venv/bin/pip install -e ".[test]"
 .venv/bin/pytest
 ```
+
+(On Windows: `.venv\Scripts\pip install -e ".[test]"`, then `.venv\Scripts\pytest`.)
 
 GitHub Actions runs the tests on Linux, Windows and macOS, and installs
 Chatty with `install.bat` and `install.sh` (`.github/workflows/tests.yml`).
