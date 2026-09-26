@@ -12,7 +12,7 @@ dependencies = ["cryptography>=41", "prompt_toolkit>=3.0.38"]
 
 [project.optional-dependencies]
 keyring = ["keyring>=23"]  # optional: rollback protection for store.json
-test = ["pytest>=7"]
+test = ["pytest>=7", "pyte>=0.8"]  # pyte: what a terminal shows, for the chat screen tests
 
 [project.scripts]
 chatty = "chatty.cli:main"
