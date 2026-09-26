@@ -962,6 +962,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (["help"], ["/help"]):  # how people ask, as in the chat: same as --help
+        argv = [*argv[1:], "--help"]
     args = parser.parse_args(argv)
     if args.command is None:  # plain `chatty`: set up the first time, then chat
         default = "chat" if KeyStore(args.home).exists() else "setup"

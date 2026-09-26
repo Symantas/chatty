@@ -113,6 +113,25 @@ def test_process_is_hardened_before_the_passphrase_is_read(alice_home, hardening
     assert hardening[:2] == ["harden", "passphrase"]
 
 
+def help_shown(capsys, *argv):
+    with pytest.raises(SystemExit) as exit:
+        cli.main(list(argv))
+    assert exit.value.code == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("word", ["help", "/help", "-h", "--help"])
+def test_help_is_shown_however_you_ask(capsys, word):
+    out = help_shown(capsys, word)
+    assert out == cli.build_parser().format_help() and "setup" in out and "chat" in out
+
+
+@pytest.mark.parametrize("word", ["help", "/help"])
+def test_help_about_one_command(capsys, word):
+    assert help_shown(capsys, word, "serve") == help_shown(capsys, "serve", "--help")
+    assert "--name" in help_shown(capsys, word, "serve")
+
+
 def test_init_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
     assert chatty(home, "init", "alice") == 0
