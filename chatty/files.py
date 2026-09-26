@@ -148,7 +148,9 @@ class OutgoingFile:
         transfer = os.urandom(16)
         count = -(-self.size // CHUNK_SIZE)
         digest = hashlib.sha256()
-        with open(self.path, "rb") as file:
+        # Unbuffered: each part is read from the file when it is sent. A buffer (Windows',
+        # or Python 3.14's of 128 KiB) would read ahead, and not notice the file change.
+        with open(self.path, "rb", buffering=0) as file:
             for index in range(count):
                 data = file.read(min(CHUNK_SIZE, self.size - index * CHUNK_SIZE))
                 if len(data) != min(CHUNK_SIZE, self.size - index * CHUNK_SIZE):
