@@ -15,22 +15,25 @@ to bob> see you there
 
 ## Quick start
 
-You need Python 3.10 or newer, and one friend with a computer the others
-can reach (a small server, or a home computer with port 7878 forwarded) to
-run the relay.
+You need [Python](https://www.python.org/downloads/) 3.10 or newer, and
+one friend with a computer the others can reach (a small server, or a home
+computer with port 7878 forwarded) to run the relay. Chatty works the same
+on Windows, macOS and Linux.
 
 **1. Install** (everyone):
 
-```sh
-git clone https://github.com/Symantas/chatty
-cd chatty
-./install.sh
-```
+| Windows | Linux and macOS |
+|---|---|
+| Download Chatty ([ZIP](https://github.com/Symantas/chatty/archive/refs/heads/main.zip)) and unpack it. | `git clone https://github.com/Symantas/chatty` |
+| Double-click `install.bat` in the unpacked folder. | `cd chatty && ./install.sh` |
+| Open a new terminal (Command Prompt or PowerShell). | If it says `~/.local/bin` is not on your PATH, run the line it prints. |
+| Type `chatty` | Type `chatty` |
 
-If it says `~/.local/bin` is not on your PATH, run the line it prints.
+On Windows, if Windows asks whether to run `install.bat`, choose to run it.
+Chatty needs the standard (64-bit) Python from python.org there.
 
 **2. Set up** (everyone): run `chatty` and answer three questions: a
-username, a passphrase (it locks your keys; nobody can recover it for you),
+username (lowercase letters, digits and `_`), a passphrase (it locks your keys; nobody can recover it for you),
 and a friend's invite code if you already have one (just press Enter if
 not). At the end Chatty prints **your invite code**, a line starting with
 `chatty1.`.
@@ -80,14 +83,15 @@ The prompt shows who you are talking to. New messages appear above the
 line you are typing, never in the middle of it, with names, notices and
 warnings in colour. Up and down recall what you typed; Ctrl-D, Ctrl-C or
 `/quit` leave. (When Chatty's input or output is not a terminal, say in a
-script, it reads and prints plain lines instead.)
+script or Git Bash's terminal on Windows, it reads and prints plain lines
+instead.) `chatty help` lists the commands.
 
 **Files** of up to 25 MB are sent in the background while you keep
 chatting (you can also drop a file onto the terminal after `/send `). A
 file takes a while, to stay within what the relay allows: about 9 seconds
 per MB (times the number of members for a group). Files your friends send you are saved into `Downloads/chatty` in
 your home folder (or `~/.chatty/received` if you have no `Downloads`),
-readable only by you:
+readable only by you (see [Your files](#your-files) for Windows):
 
 ```
 [20:16] bob sent photo.jpg (1.2 MB) → saved to /home/alice/Downloads/chatty/photo.jpg
@@ -120,7 +124,8 @@ label from someone who is not in *your* group of that name is shown as
 **The relay.** `chatty serve --name HOST` uses TLS with a certificate of its
 own, made on the first run and kept in `~/.chatty/relay/` (the private key
 file is readable only by you; `--dir` puts it in another directory of its
-own). Friends' Chatty
+own). On Windows, the first time, Windows asks whether Python may accept
+connections: allow it, or friends cannot reach the relay. Friends' Chatty
 remembers its SHA-256 fingerprint from the invite code. `--name` must be
 the address your friends connect to: logins are signed for that name, so a
 signature made for one relay is useless on any other. Other options:
@@ -141,14 +146,36 @@ with the `chatty relay ...` line that `serve` prints, or add a fresh invite.
 
 ## Install, in detail
 
-`install.sh` creates a virtual environment in `~/.local/share/chatty/venv`,
-installs the dependencies from the hash-pinned `requirements.lock` (pip
-refuses any package whose contents differ from the pinned release: a
-tampered mirror, a hijacked download), builds Chatty with the pinned
-`setuptools` and links `chatty` into `~/.local/bin`. Run it again to
-upgrade. Chatty needs two packages: [`cryptography`](https://cryptography.io)
-and, for the chat screen, [`prompt_toolkit`](https://python-prompt-toolkit.readthedocs.io)
-(with its one dependency, `wcwidth`). By hand, that is:
+Both installers put Chatty in a Python environment of its own, install its
+dependencies from the hash-pinned `requirements.lock` (pip refuses any
+package whose contents differ from the pinned release: a tampered mirror,
+a hijacked download), build Chatty with the pinned `setuptools`, and make
+the `chatty` command. Run them again to upgrade. Nothing outside your home
+folder is touched, and no administrator rights are needed.
+
+| | Windows (`install.bat`) | Linux and macOS (`install.sh`) |
+|---|---|---|
+| Python | `py -3`, else `python` (or `%PYTHON%`) | `python3` (or `$PYTHON`) |
+| environment | `%LOCALAPPDATA%\chatty\venv` | `~/.local/share/chatty/venv` |
+| `chatty` command | copied into `%LOCALAPPDATA%\chatty\bin`, which is added to your own PATH | linked into `~/.local/bin` |
+| uninstall | delete `%LOCALAPPDATA%\chatty`, and that folder from your PATH (Settings, "Edit environment variables for your account") | delete `~/.local/share/chatty` and `~/.local/bin/chatty` |
+
+`install.bat` runs `install.ps1` (Windows does not run PowerShell scripts
+by default; it allows this one for that run) and keeps its window open at
+the end; `install.bat /quiet` does not wait, for scripts. Your identity and
+contacts stay in `~/.chatty` (`%USERPROFILE%\.chatty` on Windows) when you
+uninstall.
+
+Chatty needs three packages: [`cryptography`](https://cryptography.io);
+for the chat screen, [`prompt_toolkit`](https://python-prompt-toolkit.readthedocs.io)
+(with its one dependency, `wcwidth`); and, for rollback protection (see
+[How it works](#how-it-works)), [`keyring`](https://pypi.org/project/keyring/),
+which uses your OS keyring: the Windows Credential Locker, the macOS
+Keychain, or on Linux GNOME Keyring or KWallet. Windows and macOS always
+have one. A Linux computer without one (a server, say) works just the
+same, without rollback protection: Chatty says so at setup, when a chat or
+relay starts, and by `chatty invite`, `whoami`, `contacts` and
+`remove-contact`. By hand, that is:
 
 ```sh
 python3 -m venv .venv
@@ -157,25 +184,30 @@ python3 -m venv .venv
 .venv/bin/chatty --help
 ```
 
-To update the pins, review the new versions, then regenerate the file with
-[pip-tools](https://pip-tools.readthedocs.io):
+(On Windows: `py -3 -m venv .venv`, then `.venv\Scripts\pip` and
+`.venv\Scripts\chatty`.)
+
+`requirements.lock` holds one list for every platform and Python 3.10 and
+newer, each platform's extra packages marked as such (for example
+`pywin32-ctypes`, which `keyring` needs on Windows). The pinned
+`cryptography` comes ready-made for 64-bit Windows, Apple silicon Macs and
+Linux. To update the pins, review the new versions, then regenerate it
+with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-pip-compile --generate-hashes --allow-unsafe --build-deps-for wheel \
-    --strip-extras --no-emit-index-url -o requirements.lock pyproject.toml
+echo "setuptools>=61" | uv pip compile --universal --python-version 3.10 --generate-hashes pyproject.toml - -o requirements.lock
 ```
 
-**Rollback protection (recommended).** With the optional
-[`keyring`](https://pypi.org/project/keyring/) package and a working OS
-keyring (macOS Keychain, Windows Credential Locker, GNOME Keyring or
-KWallet), Chatty notices when an old copy of your contact list is put back
-(see [How it works](#how-it-works)). On Linux with Python 3.11, run
-`./install.sh --keyring` (it uses `requirements-keyring.lock`, which pins
-`keyring` and its dependencies by hash too). Elsewhere, regenerate that file
-with the command above plus `--extra keyring -o requirements-keyring.lock`.
-Without a keyring, Chatty says that rollback protection is off at setup,
-when a chat or relay starts, and by `chatty invite`, `whoami`, `contacts`
-and `remove-contact`.
+### Your files
+
+On Linux and macOS, `~/.chatty` and the folder received files go to are
+readable only by you (mode 0700), and so is each file in them (0600).
+Windows has no such modes: there a file is as private as the folder it is
+in, and your user folder (`C:\Users\you`, where `.chatty` and `Downloads`
+are) is open only to you, Windows itself and the computer's
+administrators. So on Windows keep Chatty's folders in your user folder:
+`--home`, `CHATTY_HOME` or `serve --dir` somewhere else, say `D:\`, may
+be readable by everyone who uses the computer.
 
 ## How it works
 
@@ -283,7 +315,7 @@ and `remove-contact`.
    another relay by editing a file.
    Every save also increments a **version** inside the signed file, and the
    newest version and file hash are remembered in your **OS keyring**
-   (optional, see Install). A signed but older copy of `store.json`, or a
+   (where there is one, see [Install, in detail](#install-in-detail)). A signed but older copy of `store.json`, or a
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
    `chatty reanchor` (it asks you to confirm, and for your passphrase).
@@ -363,7 +395,7 @@ All cryptography comes from the audited
   the relay. They still cannot read your messages, because you pinned your
   friends' keys, but they can cause "not online" errors.
 - **The relay machine.** Its TLS private key sits unencrypted (readable only
-  by you) in `~/.chatty/relay/`; whoever copies it can pose as the relay,
+  by you; see [Your files](#your-files)) in `~/.chatty/relay/`; whoever copies it can pose as the relay,
   which again means metadata and dropped messages, not content. A relay
   admitting your contacts reads your contact list while it runs; run it
   where you would run Chatty anyway, or use `--members` on a separate
@@ -393,7 +425,10 @@ All cryptography comes from the audited
   its TLS key), Chatty turns off core dumps and, on Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not
   write keys to disk and other programs running as you cannot attach a
   debugger or read its memory. This is best effort and does nothing against
-  root, or malware that replaces Chatty or logs your keystrokes.
+  root, or malware that replaces Chatty or logs your keystrokes. Windows
+  offers neither: there other programs running as you can read Chatty's
+  memory, and a crash writes a memory dump only where crash dumps were
+  turned on (Windows Error Reporting's LocalDumps).
 
 ## Development
 
@@ -402,10 +437,13 @@ All cryptography comes from the audited
 .venv/bin/pytest
 ```
 
+GitHub Actions runs the tests on Linux, Windows and macOS, and installs
+Chatty with `install.bat` and `install.sh` (`.github/workflows/tests.yml`).
 `tests/test_end_to_end.py` runs the quick start with the real `chatty`
-command in separate processes. The test suite runs `install.sh` offline,
-without installing packages; try a real install into a throwaway home with
-`HOME=$(mktemp -d) sh install.sh`.
+command in separate processes. The test suite runs the installers without
+installing packages; try a real install into a throwaway home with
+`HOME=$(mktemp -d) sh install.sh`. A few tests need one platform: they say
+so when skipped (`pytest -rs`).
 
 | Module               | Responsibility                                                       |
 |----------------------|----------------------------------------------------------------------|
@@ -420,4 +458,4 @@ without installing packages; try a real install into a throwaway home with
 | `chatty/tls.py`      | the relay's self-signed certificate and its fingerprint               |
 | `chatty/cli.py`      | commands, guided setup, relay allowlist and the interactive `ChatShell` |
 | `chatty/screen.py`   | the chat screen: styled lines, prompt and colours (prompt_toolkit), or plain lines |
-| `chatty/hardening.py`| no core dumps, not ptrace-able (best effort)                          |
+| `chatty/hardening.py`| no core dumps, not ptrace-able (best effort; Linux and macOS)         |

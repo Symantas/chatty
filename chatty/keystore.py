@@ -7,6 +7,9 @@ Layout of the Chatty home directory (``~/.chatty`` by default, mode 0700)::
                    SIGNED with your identity key
     store.lock     lets one Chatty process at a time change store.json
 
+(Windows has no such modes: there the files are as private as the folder
+they are in, your user profile by default. See the README.)
+
 Contacts are *pinned*: once a friend's key is stored, a different key for the
 same name is refused until the old one is removed on purpose.
 
