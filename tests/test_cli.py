@@ -1473,11 +1473,12 @@ def test_a_port_forwarding_for_a_while_is_renewed_in_time():
 
     async def scenario():
         renewing = asyncio.create_task(cli.keep_forwarding(address, 7878))
-        await asyncio.sleep(0.1)
+        while len(Router.calls) < 3:  # timers are coarse on Windows: wait for them, not a set time
+            await asyncio.sleep(0.01)
         renewing.cancel()
 
-    asyncio.run(scenario())
-    assert len(Router.calls) >= 3 and Router.calls[0] == (7878, "192.168.1.20")
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert Router.calls[:3] == [(7878, "192.168.1.20")] * 3
 
 
 @pytest.mark.parametrize("argv", [
