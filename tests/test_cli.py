@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import io
 import json
 import os
 import stat
@@ -130,6 +131,40 @@ def test_help_is_shown_however_you_ask(capsys, word):
 def test_help_about_one_command(capsys, word):
     assert help_shown(capsys, word, "serve") == help_shown(capsys, "serve", "--help")
     assert "--name" in help_shown(capsys, word, "serve")
+
+
+class Piped(io.StringIO):
+    def isatty(self):
+        return False
+
+
+@pytest.fixture
+def piped_stdin(monkeypatch):
+    """Chatty's standard input is a pipe, e.g. a script's, or Git Bash's terminal on Windows."""
+    stdin = Piped(f"{PW}\n")
+    monkeypatch.setattr(cli.sys, "stdin", stdin)
+    monkeypatch.setattr(cli.sys, "__stdin__", stdin)
+    return stdin
+
+
+def test_on_windows_a_piped_passphrase_is_read_from_the_pipe(piped_stdin, monkeypatch, capsys):
+    # Windows' getpass would read the console instead: nothing there, so it would wait forever.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": pytest.fail("read the console"))
+    with pytest.warns(cli.getpass.GetPassWarning):  # "may be echoed", as getpass says without a terminal
+        assert cli.read_secret("Passphrase: ", platform="win32") == PW
+    assert "Passphrase: " in capsys.readouterr().err
+
+
+def test_elsewhere_getpass_reads_the_passphrase(piped_stdin, monkeypatch):
+    # It reads the terminal, if there is one, else the pipe itself.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "from getpass")
+    assert cli.read_secret("Passphrase: ", platform="linux") == "from getpass"
+
+
+def test_input_ending_at_the_passphrase_stops_cleanly(alice_home, monkeypatch, capsys):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(EOFError))
+    assert chatty(alice_home, "whoami") == 1
+    assert "stopped" in capsys.readouterr().err
 
 
 def test_init_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):

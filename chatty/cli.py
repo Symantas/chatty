@@ -46,13 +46,29 @@ def default_home() -> Path:
 def ask_passphrase(*, confirm: bool = False) -> bytes:
     """Every command that handles secrets starts here, so harden the process first."""
     harden_process()
-    passphrase = getpass.getpass("Passphrase: ")
-    if confirm:
-        if len(passphrase) < MIN_PASSPHRASE:
-            raise CliError(f"use a passphrase of at least {MIN_PASSPHRASE} characters")
-        if getpass.getpass("Repeat passphrase: ") != passphrase:
-            raise CliError("passphrases do not match")
+    try:
+        passphrase = read_secret("Passphrase: ")
+        if confirm:
+            if len(passphrase) < MIN_PASSPHRASE:
+                raise CliError(f"use a passphrase of at least {MIN_PASSPHRASE} characters")
+            if read_secret("Repeat passphrase: ") != passphrase:
+                raise CliError("passphrases do not match")
+    except EOFError:
+        raise CliError("stopped: no passphrase") from None
     return passphrase.encode()
+
+
+def read_secret(prompt: str, *, platform: str = sys.platform) -> str:
+    """Read a passphrase without showing it, where the terminal allows.
+
+    On Windows getpass reads the console even when input comes from a pipe (a
+    script, Git Bash's terminal), and waits there for keys that never come.
+    Then read the pipe, as getpass does elsewhere when there is no terminal.
+    (A replaced ``sys.stdin`` getpass reads itself.)
+    """
+    if platform == "win32" and sys.stdin is sys.__stdin__ and not sys.stdin.isatty():
+        return getpass.fallback_getpass(prompt)
+    return getpass.getpass(prompt)
 
 
 def unlock(store: KeyStore, *, quiet: bool = False):
