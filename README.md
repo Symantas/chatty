@@ -37,20 +37,32 @@ Chatty needs the standard (64-bit) Python from python.org there.
 **2. Set up** (everyone): run `chatty` and answer three questions: a
 username (lowercase letters, digits and `_`), a passphrase (it locks your keys; nobody can recover it for you),
 and a friend's invite code if you already have one (just press Enter if
-not). At the end Chatty prints **your invite code**, a line starting with
-`chatty1.`.
+not). Without one, Chatty asks whether you will **run the relay** on this
+computer; the host answers yes (see step 3). At the end Chatty prints
+**your invite code**, a line starting with `chatty1.`.
 
-**3. Start the relay** (one person, the host), using the address friends
-will connect to (a domain name or IP address; `127.0.0.1` to try Chatty on
-one computer):
+**3. Start the relay** (one person, the host). If you said yes in step 2
+(or ran `chatty host` later), Chatty has already found your address and
+put it in your invite code. Start it, and leave it running:
 
 ```sh
-chatty serve --name relay.example.org
+chatty serve
 ```
 
-It asks for your passphrase and prints your invite code, now including the
-relay: send friends this one. Leave it running. Only you and the friends
-you add can log in.
+It asks for your passphrase and prints your invite code: send friends this
+one. Only you and the friends you add can log in. Chat in another terminal
+with `chatty`.
+
+To find your address, Chatty asks your router (with UPnP, which most home
+routers have), which also **opens the relay's port** (7878) for your
+friends; nothing leaves your network for this. If the router does not
+answer, Chatty asks a "what is my IP" service (api.ipify.org, which sees
+your address as any website does) and tells you to forward TCP port 7878 on
+your router to this computer yourself. `chatty serve` asks the router again
+each time it starts (routers forget), and if your public address changed
+it saves the new one and prints the `chatty relay ...` line your friends
+need. To use a name of your own instead (a domain name, or `127.0.0.1` to
+try Chatty on one computer): `chatty serve --name relay.example.org`.
 
 **4. Swap invite codes and compare safety numbers.** Send your invite code
 to each friend (chat, email, anything; it is not secret), and add theirs:
@@ -118,6 +130,7 @@ and the host must have added all of them.
 | `chatty invite` | print your invite code again |
 | `chatty contacts`, `chatty remove-contact bob` | list or forget contacts (a removed friend can no longer log in to your relay) |
 | `chatty group create friends bob carol`, `chatty group add friends dave` | groups: local lists of verified contacts |
+| `chatty host` | make this computer the relay: finds your address, opens the port on your router, puts the relay in your invite |
 | `chatty relay` | show your saved relay; `chatty relay HOST --port N --fingerprint F` sets one |
 | `chatty chat HOST [--port N] [--fingerprint F \| --no-tls]` | chat on another relay just once (TLS, checked by certificate authorities unless you give the fingerprint) |
 | `chatty whoami`, `chatty init NAME`, `chatty add-contact NAME KEY` | the manual way: raw public keys instead of invite codes |
@@ -127,7 +140,7 @@ Each member of a group should create the same group on their side. A group
 label from someone who is not in *your* group of that name is shown as
 `(unconfirmed)`.
 
-**The relay.** `chatty serve --name HOST` uses TLS with a certificate of its
+**The relay.** `chatty serve` (or `chatty serve --name HOST`) uses TLS with a certificate of its
 own, made on the first run and kept in `~/.chatty/relay/` (the private key
 file is readable only by you; `--dir` puts it in another directory of its
 own). On Windows, the first time, Windows asks whether Python may accept
@@ -136,7 +149,10 @@ remembers its SHA-256 fingerprint from the invite code. `--name` must be
 the address your friends connect to: logins are signed for that name, so a
 signature made for one relay is useless on any other. Other options:
 
-- `--port N` (default 7878), `--host ADDRESS` to listen on (default all).
+- `--port N` (default 7878, or your relay's), `--host ADDRESS` to listen on (default all).
+- Without `--name`: your relay on this computer, set up by `chatty host`
+  (or setup), or set up then. Needs your identity and the relay's own
+  certificate (not `--members`, `--open`, `--no-tls` or `--tls-cert`).
 - `--members members.json`: admit exactly the people in
   `{"alice": "<public key>", ...}` instead of your contacts. Needs no
   identity on the relay machine.
@@ -366,6 +382,10 @@ All cryptography comes from the audited
 
 **Chatty does not protect against:**
 
+- **Your home address.** A relay on your computer is reached at your
+  public IP address, so everyone with your invite code learns it (roughly
+  where you are, and your internet provider). The port it opens on your
+  router lets anyone on the internet knock; only your contacts can log in.
 - **Metadata.** The relay knows who talks to whom, when, and how many
   messages. Padding hides a message's exact length, but not its size bucket.
   TLS (on by default) hides this from the network, but not from the relay

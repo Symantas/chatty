@@ -16,6 +16,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Callable
 
+from . import hosting
 from .chats import Conversation, DirectChat, GroupChat
 from .client import ChattyClient, ClientError, ClientListener, LoginError, PinMismatch
 from .crypto import CryptoError, PublicIdentity
@@ -26,7 +27,7 @@ from .keystore import KeyStore, KeyStoreError, Relay
 from .protocol import SERVER_NAME, USERNAME, ConnectionClosed, ProtocolError
 from .screen import Line, PlainScreen, RichScreen, Screen, notice
 from .server import RelayServer
-from .tls import certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint
+from .tls import CERT_FILE, certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint
 
 DEFAULT_PORT = 7878
 log = logging.getLogger("chatty.cli")
@@ -230,12 +231,82 @@ def cmd_setup(args, store: KeyStore) -> None:
             add_invited(store, invite, ask=True)  # the new store is unlocked already
         except (CliError, KeyStoreError) as exc:
             print(f"{exc}. You can add them later with: chatty add <code>")
+    hosting_here = store.relay() is None and ask_to_host()
+    if hosting_here:
+        try:
+            host_relay(store, DEFAULT_PORT)
+        except CliError as exc:  # your identity is made: finish, and say how to go on
+            print(f"{exc}. Or try again later: chatty host")
+            hosting_here = False
     print("\nAll set. This is your invite code; send it to your friends:")
     print(Invite(username, identity.public, store.relay()).encode())
     print(f"When they add you, compare your safety number with theirs: {identity.public.fingerprint}")
-    print("Then start chatting with: chatty" if store.relay() else
-          "To chat you need a relay: add the invite of a friend who runs one ('chatty add <code>'), "
-          "or run one yourself ('chatty serve --name <your address>').")
+    if hosting_here:
+        print("Start the relay with 'chatty serve' and leave it running; then chat in another terminal: chatty")
+    else:
+        print("Then start chatting with: chatty" if store.relay() else
+              "To chat you need a relay: add the invite of a friend who runs one ('chatty add <code>'), "
+              "or run one on this computer ('chatty host').")
+
+
+def ask_to_host() -> bool:
+    print("\nFriends chat through a relay: a small server one of you runs, which passes along")
+    print("messages it cannot read. It has to be running while you chat.")
+    try:
+        return confirm("Will you run the relay on this computer? (Chatty finds your address and sets it up)")
+    except CliError:  # input ended: finish without one
+        print()
+        return False
+
+
+def host_relay(store: KeyStore, port: int, find: Callable[..., hosting.Address] | None = None,
+               directory: Path | None = None) -> Relay:
+    """Make this computer the relay: find its public address (opening the port
+    on the router if it lets us), make the relay's certificate, and save the
+    relay, so that your invite carries it. ``store`` must be unlocked."""
+    print("Looking for your address: asking your router (UPnP), then a 'what is my IP' service...")
+    address = (find or hosting.find_address)(port)
+    show_address(address, port)
+    if address.public is None:
+        raise CliError("could not find this computer's address. Give it yourself: chatty serve --name ADDRESS")
+    harden_process()  # before the relay's private key is made
+    if directory is None:
+        store.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(store.home, 0o700)
+    cert, _ = ensure_certificate(directory or store.home / "relay", address.public)
+    relay = Relay(address.public, port, certificate_fingerprint(cert))
+    store.set_relay(relay)
+    print(f"Your relay: {describe_relay(relay)}. Your invite code now includes it.")
+    return relay
+
+
+def show_address(address: hosting.Address, port: int) -> None:
+    if address.forwarded:
+        print(f"Your router now forwards port {port} to this computer ({address.local}).")
+    for note in address.notes:
+        print(note)
+    if address.public:
+        print(f"Friends reach you at {address.public}, port {port}.")
+
+
+def own_relay(store: KeyStore, directory: Path) -> Relay | None:
+    """Your saved relay, if it is the relay on this computer (its certificate is the one in ``directory``)."""
+    relay, cert = store.relay(), directory / CERT_FILE
+    if relay is None or relay.fingerprint is None or not cert.exists():
+        return None
+    return relay if relay.fingerprint == certificate_fingerprint(cert) else None
+
+
+def cmd_host(args, store: KeyStore) -> None:
+    identity = unlock(store)
+    before = store.relay()
+    relay = host_relay(store, args.port)
+    if before is not None and before != relay:
+        print(f"It replaces your relay before, {describe_relay(before)}: friends who chat there "
+              f"need your new invite, or: {relay_command(relay)}")
+    print("Your invite, with this relay (send it to friends, then compare safety numbers):")
+    print(Invite(store.username, identity.public, store.relay()).encode())
+    print("Start the relay with 'chatty serve' and leave it running; then chat in another terminal: chatty")
 
 
 def ask_invite() -> Invite | None:
@@ -397,11 +468,44 @@ def cmd_serve(args, store: KeyStore) -> None:
     if args.no_tls and (args.tls_cert or args.tls_key):
         raise CliError("--no-tls does not go with --tls-cert/--tls-key")
     members, operator = relay_members(args, store)
+    address = None
+    if args.name is None:
+        address = serve_here(args, operator)
+    args.port = DEFAULT_PORT if args.port is None else args.port
     tls, fingerprint = relay_tls(args, store)
     try:
-        asyncio.run(_serve(args, members, tls, fingerprint, operator))
+        asyncio.run(_serve(args, members, tls, fingerprint, operator, address))
     except KeyboardInterrupt:
         print("\nRelay stopped.")
+
+
+def serve_here(args, operator: KeyStore | None) -> hosting.Address | None:
+    """Without ``--name``: serve as your saved relay on this computer, or set one up now.
+
+    Each time, the router is asked again to forward the port (routers forget
+    that when they restart), and a changed public address is saved and told.
+    Returns what was found, for renewing the port forwarding.
+    """
+    if operator is None or args.no_tls or args.tls_cert:
+        raise CliError("give the address friends connect to with --name (only your own relay, "
+                       "with its own certificate, is found by itself)")
+    relay = own_relay(operator, args.dir or operator.home / "relay")
+    if relay is None:
+        relay = host_relay(operator, args.port or DEFAULT_PORT, directory=args.dir)
+        args.name, args.port = relay.host, relay.port
+        return None
+    args.port = args.port or relay.port
+    print("Checking your address: asking your router (UPnP), then a 'what is my IP' service...")
+    address = hosting.find_address(args.port)
+    show_address(address, args.port)
+    if address.public and address.public != relay.host and address.public != address.local:
+        operator.set_relay(Relay(address.public, args.port, relay.fingerprint))
+        print(f"Your public address changed from {relay.host} to {address.public}. Friends must set it: "
+              f"{relay_command(Relay(address.public, args.port, relay.fingerprint))}")
+        args.name = address.public
+    else:
+        args.name = relay.host
+    return address
 
 
 def relay_members(args, store: KeyStore) -> tuple[Mapping[str, PublicIdentity] | None, KeyStore | None]:
@@ -434,9 +538,13 @@ def relay_tls(args, store: KeyStore) -> tuple[ssl.SSLContext | None, bytes | Non
     return server_tls(str(cert), str(key)), certificate_fingerprint(cert)
 
 
-async def _serve(args, members, tls, fingerprint: bytes | None, operator: KeyStore | None) -> None:
+async def _serve(args, members, tls, fingerprint: bytes | None, operator: KeyStore | None,
+                 address: hosting.Address | None = None) -> None:
     server = RelayServer(name=args.name, members=members)
     await server.start(args.host, args.port, ssl=tls)
+    renewing = None
+    if address is not None and address.lease:  # the router forgets the forwarding after a while
+        renewing = asyncio.create_task(keep_forwarding(address, args.port))
     if isinstance(members, LiveMembers):
         access = "for you and your contacts (checked at every login, so 'chatty add' takes effect at once)"
     elif members is not None:
@@ -453,7 +561,19 @@ async def _serve(args, members, tls, fingerprint: bytes | None, operator: KeySto
     try:
         await server.serve_forever()
     finally:
+        if renewing:
+            renewing.cancel()
         await server.stop()
+
+
+async def keep_forwarding(address: hosting.Address, port: int) -> None:
+    """Ask the router again, before the port forwarding it made runs out."""
+    while True:
+        await asyncio.sleep(address.lease / 2)
+        try:
+            await asyncio.to_thread(address.gateway.forward, port, address.local)
+        except hosting.UpnpError as exc:
+            log.warning("could not renew the port forwarding on your router: %s", exc)
 
 
 def announce(relay: Relay, operator: KeyStore | None) -> None:
@@ -947,11 +1067,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("member")
     p.set_defaults(func=cmd_group_add)
 
+    p = sub.add_parser("host", help="make this computer the relay: find its address, open the port "
+                                    "on your router, and add the relay to your invite")
+    p.add_argument("--port", type=port_number, default=DEFAULT_PORT)
+    p.set_defaults(func=cmd_host)
+
     p = sub.add_parser("serve", help="run a relay server")
-    p.add_argument("--name", required=True, type=relay_name,
-                   help="the address friends use to connect, e.g. relay.example.org")
+    p.add_argument("--name", type=relay_name,
+                   help="the address friends use to connect, e.g. relay.example.org "
+                        "(default: your relay on this computer, found and set up by itself)")
     p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=listen_port, default=DEFAULT_PORT)
+    p.add_argument("--port", type=listen_port, help=f"default: your relay's, or {DEFAULT_PORT}")
     access = p.add_mutually_exclusive_group()
     access.add_argument("--members", type=Path,
                         help="JSON allowlist {username: public key} (default: you and your contacts)")
