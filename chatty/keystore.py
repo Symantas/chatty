@@ -270,6 +270,39 @@ class KeyringAnchor(RollbackAnchor):
             raise KeyStoreError(f"cannot save the rollback anchor in your OS keyring: {exc}") from exc
 
 
+class UntilReadableAnchor(RollbackAnchor):
+    """Another anchor, skipped while it cannot be read (the OS keyring is locked).
+
+    For a relay that starts at boot, before you log in: until then no system
+    lets it read your keyring, and failing closed would admit nobody after
+    every restart. Meanwhile only the signature is checked (a restored older
+    store.json is not noticed), and ``on_skip`` is told once. As soon as the
+    keyring can be read, every check is made again.
+    """
+
+    def __init__(self, inner: RollbackAnchor, on_skip: Callable[[str], None]):
+        self._inner, self._on_skip, self._skipping = inner, on_skip, False
+
+    @property
+    def available(self) -> bool:  # type: ignore[override]
+        return self._inner.available
+
+    def load(self) -> tuple[int, str] | None:
+        try:
+            value = self._inner.load()
+        except KeyStoreError as exc:
+            if not self._skipping:
+                self._skipping = True
+                self._on_skip(str(exc))
+            return None
+        self._skipping = False
+        return value
+
+    def store(self, version: int, digest: str) -> None:
+        if not self._skipping:
+            self._inner.store(version, digest)
+
+
 def default_anchor(home: Path) -> RollbackAnchor:
     """The OS keyring if the ``keyring`` package has a real backend, else none.
 
@@ -370,6 +403,22 @@ class KeyStore:
             self._identity = self._own_key = None  # a failed unlock must leave nothing trusted
             raise
         return identity
+
+    def open_public(self, public_key: PublicIdentity) -> None:
+        """Read and check the store with your *public* key only, never unlocking the private one.
+
+        For a relay started without anyone to type the passphrase (at boot): it
+        only reads the contact list, whose signature the public key checks. The
+        key must come from somewhere trusted (recorded when you set the relay
+        up with your passphrase), not from store.json itself. Changing the
+        store then fails ("unlock ... first").
+        """
+        self._identity, self._own_key = None, public_key
+        try:
+            self._load()
+        except KeyStoreError:
+            self._own_key = None
+            raise
 
     def drop_private_key(self) -> None:
         """Keep reading and checking the store, but forget the private key.

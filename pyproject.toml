@@ -16,6 +16,7 @@ test = ["pytest>=7", "pyte>=0.8"]  # pyte: what a terminal shows, for the chat s
 
 [project.scripts]
 chatty = "chatty.cli:main"
+chatty-relay = "chatty.daemon:main"
 
 [tool.setuptools]
 packages = ["chatty"]

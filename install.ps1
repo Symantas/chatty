@@ -87,8 +87,10 @@ if (-not $built) { Fail "could not install Chatty (see above)." }
 $command = Join-Path $bin 'chatty.exe'
 try {
     Copy-Item -Force -Path (Join-Path $venv 'Scripts\chatty.exe') -Destination $command -ErrorAction Stop
+    # chatty-relay: this computer as the always-on relay.
+    Copy-Item -Force -Path (Join-Path $venv 'Scripts\chatty-relay.exe') -Destination (Join-Path $bin 'chatty-relay.exe') -ErrorAction Stop
 } catch {
-    Fail "could not copy chatty.exe into $bin. If Chatty is running, close it and try again."
+    Fail "could not copy chatty.exe and chatty-relay.exe into $bin. If Chatty is running, close it and try again."
 }
 
 # Put that folder on your own PATH, once: in the registry, as Windows' own settings

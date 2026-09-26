@@ -59,6 +59,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           chatty help
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          chatty-relay --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: A folder name with spaces and Lithuanian letters (as in C:\Users\Šarūnas), for Chatty and its download
         shell: pwsh
         run: |
@@ -86,4 +88,4 @@ jobs:
       - name: install.sh, twice (the second time upgrades)
         run: sh install.sh && sh install.sh
       - name: chatty runs
-        run: ~/.local/bin/chatty --help && ~/.local/bin/chatty help
+        run: ~/.local/bin/chatty --help && ~/.local/bin/chatty help && ~/.local/bin/chatty-relay --help

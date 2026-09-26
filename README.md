@@ -64,6 +64,10 @@ it saves the new one and prints the `chatty relay ...` line your friends
 need. To use a name of your own instead (a domain name, or `127.0.0.1` to
 try Chatty on one computer): `chatty serve --name relay.example.org`.
 
+**Or make it always on:** `chatty-relay install` (see
+[An always-on relay](#an-always-on-relay)) runs the relay in the background
+from then on, even after a restart, and keeps the computer from sleeping.
+
 **4. Swap invite codes and compare safety numbers.** Send your invite code
 to each friend (chat, email, anything; it is not secret), and add theirs:
 
@@ -165,6 +169,43 @@ signature made for one relay is useless on any other. Other options:
 If the relay's certificate is ever replaced (say `~/.chatty/relay/` was
 lost), every friend's Chatty refuses it until they set the new fingerprint
 with the `chatty relay ...` line that `serve` prints, or add a fresh invite.
+
+## An always-on relay
+
+A relay helps only while it runs. To make a computer that is usually on
+(an old laptop, a desktop at home) the relay for good, run once, on it:
+
+```sh
+chatty-relay install
+```
+
+It asks for your passphrase, sets the relay up as `chatty host` does, and
+has the system start it **whenever the computer starts, before anyone logs
+in**; it is started again if it ever stops. While it runs it **keeps the
+computer from going to sleep** (the screen still turns off): a sleeping
+computer runs nothing, its network is off, and friends could not chat. Leave
+it plugged in and on; a laptop may still sleep when its lid is closed. Every
+hour it asks the router again to forward the port and checks your public
+address; if that changed, the relay continues under the new one and
+`chatty-relay logs` shows the `chatty relay ...` line friends need.
+
+| Command | Does |
+|---|---|
+| `chatty-relay status` | whether it is set up and running, and what it did last |
+| `chatty-relay logs` | what it did (`~/.chatty/service/relay.log`) |
+| `chatty-relay uninstall` | stop starting it at boot (your identity and the relay's certificate stay) |
+
+Starting before anyone logs in needs administrator rights once, at install:
+Windows asks (a Task Scheduler task that runs as you, and a firewall rule
+for the relay's port), and so does macOS (a LaunchDaemon that runs as you,
+`sudo`). Linux needs none: a systemd user service, started at boot by
+`loginctl enable-linger`. Chat on the same computer as usual, with `chatty`.
+
+Nobody is there to type your passphrase at boot, so the always-on relay never
+unlocks your private key: it checks your signed contact list with your
+*public* key, recorded at install. Adding or removing a friend with `chatty
+add` or `chatty remove-contact` takes effect at their next login, as with
+`chatty serve`.
 
 ## Install, in detail
 
@@ -382,6 +423,13 @@ All cryptography comes from the audited
 
 **Chatty does not protect against:**
 
+- **An always-on relay before you log in.** Your OS keyring, where the
+  rollback check lives, stays locked until you log in (on macOS, a
+  LaunchDaemon may never read it). Until then the always-on relay checks
+  only the signature of your contact list: an older copy of `store.json` put
+  back would be accepted, letting a friend you removed log in again. And
+  someone who can change your files can replace both the contact list and
+  the public key recorded in `~/.chatty/service/service.json`.
 - **Your home address.** A relay on your computer is reached at your
   public IP address, so everyone with your invite code learns it (roughly
   where you are, and your internet provider). The port it opens on your

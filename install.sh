@@ -50,7 +50,8 @@ pip install --no-deps --no-build-isolation "$src"
 
 mkdir -p "$bin"
 ln -sf "$venv/bin/chatty" "$bin/chatty"
-echo "Installed: $bin/chatty"
+ln -sf "$venv/bin/chatty-relay" "$bin/chatty-relay"  # this computer as the always-on relay
+echo "Installed: $bin/chatty (and $bin/chatty-relay)"
 
 case ":$PATH:" in
     *":$bin:"*)
