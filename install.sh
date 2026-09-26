@@ -1,8 +1,9 @@
 #!/bin/sh
 # Install Chatty for the current user, or upgrade it: run this again.
+# (On Windows, double-click install.bat instead.)
 #
-#   ./install.sh             Chatty and its hash-pinned dependencies
-#   ./install.sh --keyring   also the OS keyring support (rollback protection)
+#   ./install.sh             Chatty and its hash-pinned dependencies,
+#                            OS keyring support (rollback protection) included
 #
 # Everything goes into ~/.local/share/chatty/venv; the `chatty` command is
 # linked into ~/.local/bin. Nothing outside your home directory is touched.
@@ -16,9 +17,8 @@ fail() {
 here=$(cd "$(dirname "$0")" && pwd)
 lock="$here/requirements.lock"
 case "${1:-}" in
-    "") ;;
-    --keyring) lock="$here/requirements-keyring.lock" ;;
-    *) fail "unknown option '$1' (the only option is --keyring)" ;;
+    "" | --keyring) ;;  # keyring support used to be optional: --keyring is still accepted
+    *) fail "unknown option '$1' (install.sh has none; --keyring is no longer needed)" ;;
 esac
 
 python=${PYTHON:-python3}

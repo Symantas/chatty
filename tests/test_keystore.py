@@ -1,6 +1,8 @@
 import json
 import shutil
 import stat
+import subprocess
+import sys
 import threading
 import time
 
@@ -58,10 +60,22 @@ class TestIdentityStorage:
         with pytest.raises(KeyStoreError):
             KeyStore(tmp_path / "home").create(name, PW)
 
-    def test_private_permissions(self, store):
-        assert mode(store.home) == 0o700
+    def test_private_permissions(self, store, private):
+        assert private(store.home, 0o700)
         for f in store.home.iterdir():
-            assert mode(f) == 0o600, f
+            assert private(f, 0o600), f
+
+    def test_the_private_check_sees_a_file_others_may_read(self, tmp_path, private):
+        # What test_private_permissions relies on: private() is not simply true.
+        path = tmp_path / "file"
+        path.write_bytes(b"x")
+        path.chmod(0o600)
+        assert private(path, 0o600)
+        if sys.platform == "win32":  # let Everyone (S-1-1-0) read it
+            subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:(R)"], capture_output=True, check=True)
+        else:
+            path.chmod(0o644)
+        assert not private(path, 0o600)
 
     def test_private_key_not_stored_in_plaintext(self, store):
         identity = store.unlock(PW)

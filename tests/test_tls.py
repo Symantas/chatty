@@ -51,13 +51,13 @@ def test_certificate_is_made_once_and_then_reused(tmp_path):
     assert (cert.read_bytes(), key.read_bytes()) == first
 
 
-def test_private_key_and_directory_are_private(tmp_path):
+def test_private_key_and_directory_are_private(tmp_path, private):
     directory = tmp_path / "relay"
     directory.mkdir(mode=0o755)
     directory.chmod(0o755)
     cert, key = tls.ensure_certificate(directory, "relay.example.org")
-    assert mode(directory) == 0o700
-    assert mode(key) == 0o600
+    assert private(directory, 0o700)
+    assert private(key, 0o600)
     assert b"PRIVATE KEY" in key.read_bytes() and b"ENCRYPTED" not in key.read_bytes()
 
 
@@ -66,10 +66,11 @@ def test_a_directory_with_other_files_is_refused_and_left_alone(tmp_path):
     directory = tmp_path / "home"
     directory.mkdir(mode=0o755)
     directory.chmod(0o755)
+    before = mode(directory)  # 0o755; Windows has no such modes, and shows 0o777
     (directory / "notes.txt").write_text("mine")
     with pytest.raises(FileExistsError, match="of its own"):
         tls.ensure_certificate(directory, "relay.example.org")
-    assert mode(directory) == 0o755
+    assert mode(directory) == before
     assert sorted(p.name for p in directory.iterdir()) == ["notes.txt"]
 
 

@@ -1,27 +1,31 @@
 """The whole quick start, driving the real `chatty` command in separate processes:
 setup -> serve (automatic TLS) -> invite -> add (both ways) -> chat."""
 
-import fcntl
 import os
-import pty
 import queue
-import stat
 import re
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
+if sys.platform != "win32":  # pseudo-terminals: POSIX only
+    import fcntl
+    import pty
+    import termios
+
 from chatty.invite import Invite
 from chatty.keystore import KeyStore
 
 PW = "correct horse battery"
 WAIT = 30  # seconds; an upper bound for slow machines, not a sleep
+
+# Like the rest of the tests, never touch the real OS keyring (Chatty installs keyring support).
+NO_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
 
 _LAUNCHER = Path(sys.executable).with_name("chatty")
 CHATTY = [str(_LAUNCHER)] if _LAUNCHER.exists() else [sys.executable, "-m", "chatty.cli"]
@@ -31,12 +35,15 @@ class Process:
     """A running `chatty`, with its output (stdout and stderr) read line by line."""
 
     def __init__(self, home, *args, stdin=""):
-        env = {**os.environ, "CHATTY_HOME": str(home), "PYTHONUNBUFFERED": "1"}
+        # Output in UTF-8 on every platform (Windows would use its code page for a pipe).
+        env = {**os.environ, "CHATTY_HOME": str(home), "PYTHONIOENCODING": "utf-8", **NO_KEYRING}
+        env.pop("PYTHONUNBUFFERED", None)  # as a script runs it: output into a pipe must still come at once
         # A new session has no controlling terminal, so getpass reads the
-        # passphrase from stdin, as it does when Chatty is scripted.
+        # passphrase from stdin, as it does when Chatty is scripted (on
+        # Windows, where a new session means nothing, Chatty itself does).
         self.proc = subprocess.Popen(
             [*CHATTY, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=env, text=True, start_new_session=True,
+            env=env, encoding="utf-8", start_new_session=True,
         )
         self.lines: queue.Queue = queue.Queue()
         self.seen: list[str] = []
@@ -170,6 +177,11 @@ def test_a_relay_with_another_certificate_is_refused(tmp_path, processes):
 
 # --- as a person at a terminal sees it ------------------------------------------
 
+# Windows has no pseudo-terminals like these; there test_screen.py drives the same
+# chat screen through prompt_toolkit's pipe input.
+posix_terminal = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal (pty)")
+
+
 def _take_terminal():
     """In the child, after setsid: make the pseudo-terminal its controlling terminal,
     so it is what getpass and prompt_toolkit talk to, as in a real terminal."""
@@ -182,7 +194,7 @@ class Terminal:
     def __init__(self, home, *args):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
-        env = {**os.environ, "CHATTY_HOME": str(home), "TERM": "xterm"}
+        env = {**os.environ, "CHATTY_HOME": str(home), "TERM": "xterm", **NO_KEYRING}
         self.proc = subprocess.Popen(
             [*CHATTY, *args], stdin=slave, stdout=slave, stderr=slave, env=env,
             start_new_session=True, preexec_fn=_take_terminal,
@@ -247,6 +259,7 @@ def friends(tmp_path, processes, monkeypatch):
     Returns the relay, and the arguments that start a chat on it.
     """
     monkeypatch.setenv("HOME", str(tmp_path))  # nothing is ever saved into the real home
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows' home
     stores = {}
     for name in ("alice", "bob"):
         stores[name] = KeyStore(tmp_path / name)
@@ -280,6 +293,7 @@ def chatting_in_a_terminal(terminals, home, chat):
     return terminal, terminal.expect(">", terminal.expect("talking to "))
 
 
+@posix_terminal
 @pytest.mark.parametrize("key", ["\x04", "\x03"])  # leave with Ctrl-D or Ctrl-C
 def test_what_you_type_in_a_terminal_survives_incoming_messages(tmp_path, friends, processes, terminals, key):
     _, chat = friends
@@ -302,6 +316,7 @@ def test_what_you_type_in_a_terminal_survives_incoming_messages(tmp_path, friend
     assert alice.finish()[0] == 0
 
 
+@posix_terminal
 def test_a_chat_in_a_terminal_ends_cleanly_when_the_relay_goes_away(tmp_path, friends, terminals):
     relay, chat = friends
     bob, prompt = chatting_in_a_terminal(terminals, tmp_path / "bob", chat)
@@ -313,7 +328,7 @@ def test_a_chat_in_a_terminal_ends_cleanly_when_the_relay_goes_away(tmp_path, fr
     assert drawn.rindex("\x1b[?2004l") > drawn.rindex("\x1b[?2004h")  # the terminal was given back
 
 
-def test_friends_send_a_file_in_the_chat(tmp_path, friends, processes):
+def test_friends_send_a_file_in_the_chat(tmp_path, friends, processes, private):
     _, chat = friends
     data = os.urandom(50_000)
     (tmp_path / "holiday photo.jpg").write_bytes(data)
@@ -326,7 +341,7 @@ def test_friends_send_a_file_in_the_chat(tmp_path, friends, processes):
     bob.expect(r"^\* sent holiday photo\.jpg to alice$")
     saved = Path(alice.expect(r"\] bob sent holiday photo\.jpg \(48\.8 KB\) → saved to (.+)$")[1])
     assert saved == tmp_path / "alice" / "received" / "holiday photo.jpg"  # no ~/Downloads here
-    assert saved.read_bytes() == data and stat.S_IMODE(saved.stat().st_mode) == 0o600
+    assert saved.read_bytes() == data and private(saved, 0o600)
 
     for process in (alice, bob):
         process.write("/quit\n")

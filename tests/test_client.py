@@ -856,7 +856,7 @@ def test_messages_in_flight_during_a_rekey_are_delivered_without_warnings():
             for i in range(1, 20):
                 await alice.send(DirectChat("bob"), f"m{i}")
             assert [(await bob_inbox.next_message())[1] for _ in range(20)] == [f"m{i}" for i in range(20)]
-            assert session_of(alice, "bob") is not first
+            await rekeyed(alice, "bob", first)  # Bob's answer may arrive after his last message
             await asyncio.sleep(2 * FAST["confirm_timeout"])
             assert alice_inbox.notices == [] and bob_inbox.notices == []
 
@@ -1345,7 +1345,7 @@ def test_timers_of_a_replaced_session_have_no_effect():
     async def scenario():
         async with network("alice", "bob") as net:
             alice, alice_inbox = await net.join("alice", rekey_after_messages=2, **FAST)
-            _, bob_inbox = await net.join("bob", **FAST)
+            bob, bob_inbox = await net.join("bob", **FAST)
             await alice.send(DirectChat("bob"), "m0")
             await until(lambda: "bob" in alice._links)
             old = alice._links["bob"]
@@ -1353,7 +1353,10 @@ def test_timers_of_a_replaced_session_have_no_effect():
             await rekeyed(alice, "bob", old.session)
             for _ in range(2):
                 await bob_inbox.next_message()
-            await asyncio.sleep(2 * FAST["ack_delay"])  # traffic has settled
+            # Traffic has settled: Bob has confirmed m0 and m1 in the new session
+            # (after Alice's announcement of them there), and nobody owes an ack.
+            new, bobs = alice._links["bob"], bob._links["alice"]
+            await until(lambda: not new.unconfirmed and not new.ack_due and not bobs.ack_due)
             routed = len(net.server.routed)
             old.ack_due = True  # it owed an ack when its timer fired
             await alice._send_idle_ack("bob", old)

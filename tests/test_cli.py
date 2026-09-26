@@ -1,9 +1,12 @@
 import asyncio
 import contextlib
+import io
 import json
 import os
-import stat
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -113,6 +116,73 @@ def test_process_is_hardened_before_the_passphrase_is_read(alice_home, hardening
     assert hardening[:2] == ["harden", "passphrase"]
 
 
+def help_shown(capsys, *argv):
+    with pytest.raises(SystemExit) as exit:
+        cli.main(list(argv))
+    assert exit.value.code == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("word", ["help", "/help", "-h", "--help"])
+def test_help_is_shown_however_you_ask(capsys, word):
+    out = help_shown(capsys, word)
+    assert out == cli.build_parser().format_help() and "setup" in out and "chat" in out
+
+
+@pytest.mark.parametrize("word", ["help", "/help"])
+def test_help_about_one_command(capsys, word):
+    assert help_shown(capsys, word, "serve") == help_shown(capsys, "serve", "--help")
+    assert "--name" in help_shown(capsys, word, "serve")
+
+
+class Piped(io.StringIO):
+    def isatty(self):
+        return False
+
+
+@pytest.fixture
+def piped_stdin(monkeypatch):
+    """Chatty's standard input is a pipe, e.g. a script's, or Git Bash's terminal on Windows."""
+    stdin = Piped(f"{PW}\n")
+    monkeypatch.setattr(cli.sys, "stdin", stdin)
+    monkeypatch.setattr(cli.sys, "__stdin__", stdin)
+    return stdin
+
+
+def test_on_windows_a_piped_passphrase_is_read_from_the_pipe(piped_stdin, monkeypatch, capsys):
+    # Windows' getpass would read the console instead: nothing there, so it would wait forever.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": pytest.fail("read the console"))
+    with pytest.warns(cli.getpass.GetPassWarning):  # "may be echoed", as getpass says without a terminal
+        assert cli.read_secret("Passphrase: ", platform="win32") == PW
+    assert "Passphrase: " in capsys.readouterr().err
+
+
+def test_elsewhere_getpass_reads_the_passphrase(piped_stdin, monkeypatch):
+    # It reads the terminal, if there is one, else the pipe itself.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "from getpass")
+    assert cli.read_secret("Passphrase: ", platform="linux") == "from getpass"
+
+
+def test_input_ending_at_the_passphrase_stops_cleanly(alice_home, monkeypatch, capsys):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(EOFError))
+    assert chatty(alice_home, "whoami") == 1
+    assert "stopped" in capsys.readouterr().err
+
+
+def test_letters_the_output_cannot_encode_are_replaced_not_a_crash(tmp_path):
+    # Into a pipe or file, Windows encodes output in its code page, which may
+    # lack a letter of your folder's name (or of a friend's message).
+    home = tmp_path / "Šarūnas"
+    result = subprocess.run(
+        [sys.executable, "-m", "chatty.cli", "--home", str(home), "reanchor"], stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=60,
+        env={**os.environ, "PYTHONIOENCODING": "ascii", "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"},
+        cwd=Path(__file__).parents[1],
+    )
+    assert b"Traceback" not in result.stderr and result.returncode == 1
+    assert f"store.json now in {tmp_path / '?ar?nas'}".encode() in result.stdout
+
+
 def test_init_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": hardening.append("passphrase") or PW)
     assert chatty(home, "init", "alice") == 0
@@ -122,6 +192,20 @@ def test_init_hardens_the_process_before_asking_for_a_passphrase(home, hardening
 def test_whoami_without_identity(home, capsys):
     assert chatty(home, "whoami") == 1
     assert "chatty init" in capsys.readouterr().err
+
+
+def test_a_wrong_passphrase_gets_a_hint(alice_home, monkeypatch, capsys):
+    # A Lithuanian keyboard types ąčęėįšųūž on the number row; Caps Lock swaps letters.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "ąorrect horse battery")
+    assert chatty(alice_home, "whoami") == 1
+    err = capsys.readouterr().err
+    assert "wrong passphrase" in err and "Caps Lock" in err and "keyboard layout" in err
+    assert "cannot be recovered" in err
+
+
+def test_other_errors_get_no_passphrase_hint(home, capsys):
+    assert chatty(home, "whoami") == 1
+    assert "Caps Lock" not in capsys.readouterr().err
 
 
 def test_add_contact_requires_confirmation(alice_home, monkeypatch, capsys):
@@ -929,12 +1013,12 @@ def test_serve_with_members_file_or_open_asks_no_passphrase(alice_home, tmp_path
     assert cli.relay_members(serve_args(alice_home, "--open"), KeyStore(alice_home)) == (None, None)
 
 
-def test_serve_makes_a_certificate_in_the_chatty_home_and_reuses_it(home, hardening):
+def test_serve_makes_a_certificate_in_the_chatty_home_and_reuses_it(home, hardening, private):
     context, fingerprint = cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
     assert isinstance(context, cli.ssl.SSLContext) and context.minimum_version == cli.ssl.TLSVersion.TLSv1_2
-    assert stat.S_IMODE(home.stat().st_mode) == 0o700
-    assert stat.S_IMODE((home / "relay").stat().st_mode) == 0o700
-    assert stat.S_IMODE((home / "relay" / "relay.key").stat().st_mode) == 0o600
+    assert private(home, 0o700)
+    assert private(home / "relay", 0o700)
+    assert private(home / "relay" / "relay.key", 0o600)
     assert fingerprint == tls.certificate_fingerprint(home / "relay" / "relay.crt")
     assert cli.relay_tls(serve_args(home, "--open"), KeyStore(home))[1] == fingerprint
     assert hardening[0] == "harden"
@@ -1038,11 +1122,11 @@ def test_serve_without_tls_tells_friends_to_connect_without_tls(home, monkeypatc
     assert len(command) == 1 and command[0].endswith(" --no-tls")
 
 
-def test_serve_makes_an_existing_chatty_home_private(home):
+def test_serve_makes_an_existing_chatty_home_private(home, private):
     home.mkdir(mode=0o755)
     home.chmod(0o755)
     cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
-    assert stat.S_IMODE(home.stat().st_mode) == 0o700
+    assert private(home, 0o700)
 
 
 # --- guided setup and the default command -------------------------------------
@@ -1060,6 +1144,36 @@ def test_setup_asks_again_for_an_invalid_username(home, monkeypatch, capsys):
     assert chatty(home, "setup") == 0
     assert opened(home).username == "alice"
     assert sum("username" in prompt.lower() for prompt in asked) == 2
+
+
+def test_setup_takes_a_username_with_capitals_in_lowercase_and_says_so(home, monkeypatch, capsys):
+    asked = answers(monkeypatch, "Symantas", "")
+    assert chatty(home, "setup") == 0
+    assert opened(home).username == "symantas"
+    assert sum("username" in prompt.lower() for prompt in asked) == 1  # not asked again
+    assert "using symantas" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["Šarūnas", "Alice Smith", "a" * 33, "\u212aate"])  # \u212a: the Kelvin sign
+def test_setup_says_which_characters_a_username_may_have(home, monkeypatch, capsys, name):
+    answers(monkeypatch, name, "alice", "")
+    assert chatty(home, "setup") == 0
+    assert opened(home).username == "alice"  # only ASCII capitals are made lowercase
+    out = capsys.readouterr().out
+    assert f"{name!r} does not work as a username" in out
+    assert "1 to 32" in out and "letters a-z, digits 0-9 and _" in out and "no spaces" in out
+
+
+def test_init_takes_a_username_with_capitals_in_lowercase(home, capsys):
+    assert chatty(home, "init", "Symantas") == 0
+    assert opened(home).username == "symantas"
+    assert "using symantas" in capsys.readouterr().out
+
+
+def test_init_says_which_characters_a_username_may_have(home, capsys):
+    assert chatty(home, "init", "Alice Smith") == 1
+    assert "letters a-z, digits 0-9 and _" in capsys.readouterr().err
+    assert not KeyStore(home).exists()
 
 
 def test_setup_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
@@ -1339,6 +1453,7 @@ def test_send_to_a_named_contact_or_group(file_shell, tmp_path, line, to):
 def test_send_takes_paths_as_typed_or_dropped_into_the_terminal(file_shell, tmp_path, monkeypatch, typed):
     sh, _ = file_shell
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows' home
     (tmp_path / "my notes.txt").write_bytes(b"notes")
     sending(sh, "/to bob", "/send " + typed.format(dir=tmp_path))
     assert sent_files(sh) == {(("bob",), None, "my notes.txt"): b"notes"}
@@ -1421,6 +1536,7 @@ def test_a_received_file_s_group_label_is_confirmed_against_your_groups(tmp_path
 
 def test_received_files_go_to_a_folder_in_downloads_if_there_is_one(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows' home
     assert cli.downloads_folder(tmp_path / ".chatty") == tmp_path / ".chatty" / "received"
     (tmp_path / "Downloads").mkdir()
     assert cli.downloads_folder(tmp_path / ".chatty") == tmp_path / "Downloads" / "chatty"

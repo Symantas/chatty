@@ -6,7 +6,6 @@ import dataclasses
 import hashlib
 import json
 import os
-import stat
 import time
 
 import pytest
@@ -183,23 +182,23 @@ def receive_all(inbox, parts, sender="bob", group=None):
     asyncio.run(scenario())
 
 
-def test_a_whole_file_is_saved_privately(received):
+def test_a_whole_file_is_saved_privately(received, private):
     data = os.urandom(2 * CHUNK_SIZE + 123)
     inbox, shown = inbox_for(received)
     receive_all(inbox, parts_of(data), group="friends")
     path = received / "photo.jpg"
     assert shown.files == [("bob", "photo.jpg", len(data), path, "friends")] and shown.notices == []
     assert path.read_bytes() == data
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600  # yours alone, and never executable
-    assert stat.S_IMODE(received.stat().st_mode) == 0o700
+    assert private(path, 0o600)  # yours alone, and never executable
+    assert private(received, 0o700)
     assert everything_in(received) == ["photo.jpg"]  # no temporary file left behind
 
 
-def test_an_existing_folder_is_made_private(received):
+def test_an_existing_folder_is_made_private(received, private):
     received.mkdir(parents=True, mode=0o755)
     inbox, _ = inbox_for(received)
     receive_all(inbox, parts_of(b"data"))
-    assert stat.S_IMODE(received.stat().st_mode) == 0o700
+    assert private(received, 0o700)
 
 
 def test_nothing_is_created_until_a_file_arrives(received):
@@ -225,6 +224,14 @@ def test_a_symlink_in_the_way_is_not_followed(received, tmp_path):
     inbox, _ = inbox_for(received)
     receive_all(inbox, parts_of(b"data"))
     assert not target.exists() and (received / "photo (1).jpg").read_bytes() == b"data"
+
+
+def test_a_symlink_in_the_way_is_not_followed_where_creating_a_file_follows_it(received, tmp_path, monkeypatch):
+    # On Windows, O_CREAT | O_EXCL on a symlink to nowhere creates its target
+    # (POSIX refuses): here os.open behaves that way, as on Windows.
+    real_open = os.open
+    monkeypatch.setattr(os, "open", lambda path, *args, **kwargs: real_open(os.path.realpath(path), *args, **kwargs))
+    test_a_symlink_in_the_way_is_not_followed(received, tmp_path)
 
 
 @pytest.mark.parametrize("name, saved", [
@@ -390,13 +397,13 @@ def test_unfinished_files_are_discarded_when_asked(received):
     asyncio.run(scenario())
 
 
-def test_the_file_being_written_is_private(received):
+def test_the_file_being_written_is_private(received, private):
     inbox, _ = inbox_for(received)
 
     async def scenario():
         inbox.receive("bob", parts_of(b"x" * (CHUNK_SIZE + 1))[0], None)
         (temp,) = received.iterdir()
-        assert temp.name.startswith(".") and stat.S_IMODE(temp.stat().st_mode) == 0o600
+        assert temp.name.startswith(".") and private(temp, 0o600)
         inbox.discard("done")
 
     asyncio.run(scenario())

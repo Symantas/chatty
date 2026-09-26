@@ -4,9 +4,13 @@ throwaway HOME; see the README's Development section.)"""
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="install.sh is the Linux and macOS installer; "
+                                "Windows has install.bat (test_install_windows.py)")
 
 SCRIPT = Path(__file__).resolve().parent.parent / "install.sh"
 
