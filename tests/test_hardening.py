@@ -28,6 +28,8 @@ def probe(before: str = "") -> list[str]:
     return result.stdout.split("\n")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no core dump limit (resource module); "
+                    "test_is_a_harmless_no_op_where_unsupported runs there for real")
 def test_core_dumps_are_disabled():
     assert probe()[0] == "(0, 0)"
 

@@ -58,10 +58,10 @@ class TestIdentityStorage:
         with pytest.raises(KeyStoreError):
             KeyStore(tmp_path / "home").create(name, PW)
 
-    def test_private_permissions(self, store):
-        assert mode(store.home) == 0o700
+    def test_private_permissions(self, store, private):
+        assert private(store.home, 0o700)
         for f in store.home.iterdir():
-            assert mode(f) == 0o600, f
+            assert private(f, 0o600), f
 
     def test_private_key_not_stored_in_plaintext(self, store):
         identity = store.unlock(PW)

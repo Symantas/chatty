@@ -3,7 +3,6 @@ import contextlib
 import io
 import json
 import os
-import stat
 import subprocess
 import sys
 import threading
@@ -1013,12 +1012,12 @@ def test_serve_with_members_file_or_open_asks_no_passphrase(alice_home, tmp_path
     assert cli.relay_members(serve_args(alice_home, "--open"), KeyStore(alice_home)) == (None, None)
 
 
-def test_serve_makes_a_certificate_in_the_chatty_home_and_reuses_it(home, hardening):
+def test_serve_makes_a_certificate_in_the_chatty_home_and_reuses_it(home, hardening, private):
     context, fingerprint = cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
     assert isinstance(context, cli.ssl.SSLContext) and context.minimum_version == cli.ssl.TLSVersion.TLSv1_2
-    assert stat.S_IMODE(home.stat().st_mode) == 0o700
-    assert stat.S_IMODE((home / "relay").stat().st_mode) == 0o700
-    assert stat.S_IMODE((home / "relay" / "relay.key").stat().st_mode) == 0o600
+    assert private(home, 0o700)
+    assert private(home / "relay", 0o700)
+    assert private(home / "relay" / "relay.key", 0o600)
     assert fingerprint == tls.certificate_fingerprint(home / "relay" / "relay.crt")
     assert cli.relay_tls(serve_args(home, "--open"), KeyStore(home))[1] == fingerprint
     assert hardening[0] == "harden"
@@ -1122,11 +1121,11 @@ def test_serve_without_tls_tells_friends_to_connect_without_tls(home, monkeypatc
     assert len(command) == 1 and command[0].endswith(" --no-tls")
 
 
-def test_serve_makes_an_existing_chatty_home_private(home):
+def test_serve_makes_an_existing_chatty_home_private(home, private):
     home.mkdir(mode=0o755)
     home.chmod(0o755)
     cli.relay_tls(serve_args(home, "--open"), KeyStore(home))
-    assert stat.S_IMODE(home.stat().st_mode) == 0o700
+    assert private(home, 0o700)
 
 
 # --- guided setup and the default command -------------------------------------
@@ -1453,6 +1452,7 @@ def test_send_to_a_named_contact_or_group(file_shell, tmp_path, line, to):
 def test_send_takes_paths_as_typed_or_dropped_into_the_terminal(file_shell, tmp_path, monkeypatch, typed):
     sh, _ = file_shell
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows' home
     (tmp_path / "my notes.txt").write_bytes(b"notes")
     sending(sh, "/to bob", "/send " + typed.format(dir=tmp_path))
     assert sent_files(sh) == {(("bob",), None, "my notes.txt"): b"notes"}
@@ -1535,6 +1535,7 @@ def test_a_received_file_s_group_label_is_confirmed_against_your_groups(tmp_path
 
 def test_received_files_go_to_a_folder_in_downloads_if_there_is_one(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows' home
     assert cli.downloads_folder(tmp_path / ".chatty") == tmp_path / ".chatty" / "received"
     (tmp_path / "Downloads").mkdir()
     assert cli.downloads_folder(tmp_path / ".chatty") == tmp_path / "Downloads" / "chatty"
