@@ -76,7 +76,9 @@ def test_routed_messages_share_a_base_class():
         b'{"type": []}',                                     # unhashable type
         b'{"type": {"a": 1}}',
         '{"type": "welcome"}'.encode("utf-16"),              # only UTF-8 accepted
-        b"[" * 100_000,                                      # deep nesting
+        # deep nesting (named: pytest puts a test's name into an environment
+        # variable, and Windows refuses one of 100,000 characters)
+        pytest.param(b"[" * 100_000, id="deep-nesting"),
     ],
 )
 def test_malformed_messages_are_rejected(raw):
