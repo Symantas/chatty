@@ -54,11 +54,17 @@ _OTHER_PEOPLE = {  # Windows security identifiers that stand for someone other t
 
 def _let_in(path: Path) -> set[str]:
     """Who the access control list of ``path`` lets in, as Windows security identifiers."""
-    script = ("(Get-Acl -LiteralPath $env:CHATTY_ACL_PATH).Access | Where-Object AccessControlType -eq Allow | "
-              "ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }")
+    # .NET itself, no PowerShell module: Windows PowerShell started from PowerShell 7
+    # (as in GitHub Actions) inherits its PSModulePath, and cannot load Get-Acl's module.
+    script = ("$p = $env:CHATTY_ACL_PATH; "
+              "$acl = if ([IO.Directory]::Exists($p)) { [IO.Directory]::GetAccessControl($p) } "
+              "else { [IO.File]::GetAccessControl($p) }; "
+              "$acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | "
+              "Where-Object { $_.AccessControlType -eq 'Allow' } | ForEach-Object { $_.IdentityReference.Value }")
+    env = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
     result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                            env={**os.environ, "CHATTY_ACL_PATH": str(path)},
-                            capture_output=True, text=True, timeout=60, check=True)
+                            env={**env, "CHATTY_ACL_PATH": str(path)}, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
     return set(result.stdout.split())
 
 
