@@ -59,6 +59,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           chatty help
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: A folder name with spaces and Lithuanian letters (as in C:\Users\Šarūnas), for Chatty and its download
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP 'chatty ąčę download'
+          New-Item -ItemType Directory -Path $source | Out-Null
+          Copy-Item -Recurse -Path chatty, install.bat, install.ps1, pyproject.toml, README.md, requirements.lock -Destination $source
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
+          & (Join-Path $source 'install.bat') /quiet
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
   install-unix:
     strategy:
