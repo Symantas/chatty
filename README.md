@@ -111,6 +111,22 @@ chat with `chatty chat --max-file-size 100` (in MB; both of you need it).
 To chat with each other, friends must also add each other's invite codes,
 and the host must have added all of them.
 
+**When a friend or the relay is offline**, what you send is not lost: Chatty
+keeps it on your computer (encrypted, in `~/.chatty/backlog`) until your
+friend's Chatty confirms it arrived, and sends it as soon as it can, also
+after you quit and start Chatty again:
+
+```
+* bob is not online; 1 saved message(s) will be sent when you are both online
+* saved, still to be sent: 2 to bob
+```
+
+If the relay is off, the chat opens anyway and connects as soon as it is
+back (and again whenever the connection is lost). For now a message still
+travels only while you and your friend are online at the same time; your
+Chatty asks every 30 seconds whether they are back. When you quit, Chatty
+waits a few seconds for your friend to confirm what you just sent.
+
 ## More
 
 | Command | Does |
@@ -301,14 +317,27 @@ be readable by everyone who uses the computer.
    your contacts, and when you leave the chat. At most 6 parts a second
    are sent (to all recipients together), so a big file never runs into the
    relay's rate limit and your messages keep flowing.
-9. **Invite codes** are `chatty1.` plus, in base64, your username, public
+9. **The backlog.** Everything you send is first saved in
+   `~/.chatty/backlog`, sealed with ChaCha20-Poly1305 under a key derived
+   from your identity key (so only your unlocked Chatty can read it) and
+   bound to its file name, so it cannot be read, changed, swapped or cut
+   short unnoticed. A file is saved as a copy, as it was when you sent it.
+   A message stays saved until your friend's Chatty acknowledges it (step 5),
+   a file until your friend's Chatty sends a receipt for it (saved, or
+   refused), and is sent again otherwise: whenever a new session with that
+   friend starts, and from the first part for a file. Sent again, a message
+   keeps its random id (inside the encryption), so your friend's Chatty shows
+   it only once, and a file already saved is not saved twice. What was saved
+   for a contact you removed, or whose key changed, is not sent. At most
+   1000 messages wait for each friend, and 512 MB of files in all.
+10. **Invite codes** are `chatty1.` plus, in base64, your username, public
    key and relay (name, port, certificate fingerprint), with a 4-byte
    checksum so a mistyped or truncated code is refused. They are public,
    like a public key, and grant nothing: what makes the key trustworthy is
    the safety number you compare. The relay part is not covered by the
    safety number, so Chatty shows it, saves it only if you have no relay
    yet, and asks before replacing the one you have (`--yes` never does).
-10. **Your contact list** (`store.json`) is signed with your identity key.
+11. **Your contact list** (`store.json`) is signed with your identity key.
    Anyone who edits it without your passphrase, for example to swap a
    friend's key for their own, is detected. The signature is only checked
    against your *decrypted* identity, so every command that reads or changes
@@ -366,6 +395,10 @@ All cryptography comes from the audited
 
 **Chatty does not protect against:**
 
+- **A deleted backlog.** Someone who can write your files can delete a
+  message waiting in `~/.chatty/backlog` (it is then never sent), or put back
+  one already delivered (sent again: your friend's Chatty only remembers the
+  last 1000 it showed, and only while it runs).
 - **Metadata.** The relay knows who talks to whom, when, and how many
   messages. Padding hides a message's exact length, but not its size bucket.
   TLS (on by default) hides this from the network, but not from the relay

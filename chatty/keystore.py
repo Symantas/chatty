@@ -6,6 +6,7 @@ Layout of the Chatty home directory (``~/.chatty`` by default, mode 0700)::
     store.json     username, public key, contacts, groups and relay (0600),
                    SIGNED with your identity key
     store.lock     lets one Chatty process at a time change store.json
+    backlog/       what you sent, until it is delivered (see ``backlog``)
 
 (Windows has no such modes: there the files are as private as the folder
 they are in, your user profile by default. See the README.)

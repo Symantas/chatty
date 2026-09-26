@@ -23,6 +23,7 @@ import re
 import shutil
 import stat
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Iterator
 
@@ -38,6 +39,7 @@ MAX_FILE_SIZE = 25 * 2**20  # the default limit for files sent and received
 MAX_TRANSFERS = 3  # files each friend may be sending you at once
 TRANSFER_TIMEOUT = 60.0  # seconds without a part before an unfinished file is discarded
 KEEP_FREE = 2**30  # disk space never filled by received files
+REMEMBERED = 1000  # files saved, remembered so that one sent again is not saved twice
 
 MAX_SAVED_NAME, MAX_SAVED_BYTES = 120, 200  # characters, and UTF-8 bytes (file systems allow 255)
 _NOT_IN_NAMES = set('<>:"|?*')  # Windows refuses these
@@ -188,6 +190,10 @@ class FileInbox:
     than ``max_size`` or leaving less than ``keep_free`` bytes free on the
     disk, and an unfinished one is discarded after ``timeout`` seconds
     without a new part.
+
+    A friend's Chatty sends a file again when it did not get the
+    confirmation that it arrived: one already saved is not saved twice, and
+    one that starts over (its first part again) replaces what arrived of it.
     """
 
     def __init__(self, folder: Path, listener: ClientListener, *, max_size: int = MAX_FILE_SIZE,
@@ -199,26 +205,39 @@ class FileInbox:
         self._timeout = timeout
         self._keep_free = keep_free
         self._transfers: dict[tuple[str, bytes], _Transfer] = {}  # by (sender, transfer id)
+        self._saved: OrderedDict[tuple[str, bytes], None] = OrderedDict()  # the latest files saved
 
-    def receive(self, sender: str, part: FilePart, group: str | None) -> None:
+    def receive(self, sender: str, part: FilePart, group: str | None) -> bool:
+        """Take one part. True when the sender may stop sending this file: it
+        was saved, or refused as a whole, now or before."""
         key = (sender, part.transfer)
+        if key in self._saved:
+            return part.index == 0  # sent again, but saved already
         transfer = self._transfers.get(key)
+        if transfer is not None and part.index == 0:  # sent again from the start
+            self._close(self._transfers.pop(key))
+            transfer = None
         if transfer is None:
             if part.index:
-                return  # the rest of a file refused (and reported) or discarded before
+                return False  # the rest of a file refused (and reported) or discarded before
             try:
                 transfer = self._transfers[key] = self._start(key, part)
             except (FileError, OSError) as exc:
                 self._refused(sender, safe_name(part.name), exc)
-                return
+                return True
         try:
             path = self._add(key, transfer, part)
         except (FileError, OSError) as exc:
-            self._drop(key, exc)
-            return
-        if path is not None:
-            del self._transfers[key]
-            self._listener.on_file(sender, path.name, part.size, path, group)
+            self._drop(key, exc)  # damaged on the way: sent again, it may arrive whole
+            return False
+        if path is None:
+            return False
+        del self._transfers[key]
+        self._saved[key] = None
+        if len(self._saved) > REMEMBERED:
+            self._saved.popitem(last=False)
+        self._listener.on_file(sender, path.name, part.size, path, group)
+        return True
 
     def discard(self, reason: str, sender: str | None = None) -> None:
         """Discard the unfinished files of ``sender`` (or everyone's), saying why."""
@@ -287,10 +306,15 @@ class FileInbox:
 
     def _drop(self, key: tuple[str, bytes], reason: object) -> None:
         transfer = self._transfers.pop(key)
+        self._close(transfer)
+        self._refused(key[0], transfer.name, reason)
+
+    @staticmethod
+    def _close(transfer: _Transfer) -> None:
+        """Stop receiving ``transfer``, and delete what arrived of it."""
         transfer.timer.cancel()
         transfer.file.close()
         transfer.temp.unlink(missing_ok=True)
-        self._refused(key[0], transfer.name, reason)
 
     def _refused(self, sender: str, name: str, reason: object) -> None:
         self._listener.on_notice(f"did not save {name} from {sender}: {reason}")
