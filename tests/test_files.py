@@ -226,6 +226,14 @@ def test_a_symlink_in_the_way_is_not_followed(received, tmp_path):
     assert not target.exists() and (received / "photo (1).jpg").read_bytes() == b"data"
 
 
+def test_a_symlink_in_the_way_is_not_followed_where_creating_a_file_follows_it(received, tmp_path, monkeypatch):
+    # On Windows, O_CREAT | O_EXCL on a symlink to nowhere creates its target
+    # (POSIX refuses): here os.open behaves that way, as on Windows.
+    real_open = os.open
+    monkeypatch.setattr(os, "open", lambda path, *args, **kwargs: real_open(os.path.realpath(path), *args, **kwargs))
+    test_a_symlink_in_the_way_is_not_followed(received, tmp_path)
+
+
 @pytest.mark.parametrize("name, saved", [
     ("../../../escaped.sh", "escaped.sh"),
     (".profile", "profile"),

@@ -273,6 +273,8 @@ class FileInbox:
         stem, suffix = Path(name).stem, Path(name).suffix
         for n in range(1000):
             path = self._folder / (f"{stem} ({n}){suffix}" if n else name)
+            if os.path.lexists(path):  # Windows' O_EXCL follows a symlink to nowhere, and makes its target
+                continue
             try:
                 os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # also refuses symlinks
             except FileExistsError:
