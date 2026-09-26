@@ -983,8 +983,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     # Each line at once, also into a pipe (a script, a log file, Git Bash on Windows):
     # the relay and the chat print while they wait, and nothing may stay in a buffer.
+    # There, Windows encodes in its code page: a letter it lacks becomes "?", not a crash.
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(line_buffering=True)
+        sys.stdout.reconfigure(line_buffering=True, errors="replace")
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] in (["help"], ["/help"]):  # how people ask, as in the chat: same as --help

@@ -4,7 +4,10 @@ import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -165,6 +168,19 @@ def test_input_ending_at_the_passphrase_stops_cleanly(alice_home, monkeypatch, c
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(EOFError))
     assert chatty(alice_home, "whoami") == 1
     assert "stopped" in capsys.readouterr().err
+
+
+def test_letters_the_output_cannot_encode_are_replaced_not_a_crash(tmp_path):
+    # Into a pipe or file, Windows encodes output in its code page, which may
+    # lack a letter of your folder's name (or of a friend's message).
+    home = tmp_path / "Šarūnas"
+    result = subprocess.run(
+        [sys.executable, "-m", "chatty.cli", "--home", str(home), "reanchor"], stdin=subprocess.DEVNULL,
+        capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"}, timeout=60,
+        cwd=Path(__file__).parents[1],
+    )
+    assert b"Traceback" not in result.stderr and result.returncode == 1
+    assert f"store.json now in {tmp_path / '?ar?nas'}".encode() in result.stdout
 
 
 def test_init_hardens_the_process_before_asking_for_a_passphrase(home, hardening, monkeypatch):
