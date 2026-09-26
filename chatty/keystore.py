@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Iterator
@@ -52,10 +53,40 @@ try:  # optional: without it there is no rollback anchor, and the CLI says so
 except ImportError:
     keyring = None
 
-try:
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        """Where a Windows file lock starts (all zero: at the first byte)."""
+
+        _fields_ = [("internal", ctypes.c_void_p), ("internal_high", ctypes.c_void_p),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD), ("event", wintypes.HANDLE)]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _DWORD = wintypes.DWORD
+    _kernel32.LockFileEx.argtypes = [wintypes.HANDLE, _DWORD, _DWORD, _DWORD, _DWORD, ctypes.POINTER(_Overlapped)]
+    _kernel32.UnlockFileEx.argtypes = [wintypes.HANDLE, _DWORD, _DWORD, _DWORD, ctypes.POINTER(_Overlapped)]
+    _LOCKFILE_EXCLUSIVE_LOCK = 2
+
+    def _lock(fd: int, exclusive: bool) -> None:
+        """Wait for a shared or exclusive lock on the file's first byte: flock's equivalent."""
+        flags = _LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0
+        if not _kernel32.LockFileEx(msvcrt.get_osfhandle(fd), flags, 0, 1, 0, ctypes.byref(_Overlapped())):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _unlock(fd: int) -> None:
+        # Windows releases the lock of a closed file only "eventually": release it now.
+        _kernel32.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(_Overlapped()))
+else:
     import fcntl
-except ImportError:  # Windows: no lock, so do not run two Chatty commands at once there
-    fcntl = None
+
+    def _lock(fd: int, exclusive: bool) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+
+    def _unlock(fd: int) -> None:
+        pass  # closing the file releases the lock
 
 
 _STORE_DOMAIN = b"chatty/store/v1"
@@ -440,7 +471,7 @@ class KeyStore:
     @contextlib.contextmanager
     def _locked(self, *, exclusive: bool) -> Iterator[None]:
         """Hold ``store.lock`` (shared for reading), unless this store already holds it."""
-        if self._holding_lock or fcntl is None:
+        if self._holding_lock:
             yield
             return
         try:
@@ -449,12 +480,14 @@ class KeyStore:
             yield
             return
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            _lock(fd, exclusive)
             self._holding_lock = True
             yield
         finally:
-            self._holding_lock = False
-            os.close(fd)  # also releases the lock
+            if self._holding_lock:
+                self._holding_lock = False
+                _unlock(fd)
+            os.close(fd)
 
     def _load(self) -> _State:
         with self._locked(exclusive=False):
