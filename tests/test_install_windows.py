@@ -52,6 +52,7 @@ def test_refuses_a_python_it_cannot_use(tmp_path, answer, message):
     out = result.stdout + result.stderr
     assert result.returncode == 1, out
     assert message.format(python=python) in out and "https://www.python.org/downloads/" in out
+    assert "as the PYTHON environment variable says" in out  # which may be set for other programs
     assert not (tmp_path / "AppData").exists()  # nothing made
 
 

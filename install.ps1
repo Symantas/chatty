@@ -31,16 +31,21 @@ foreach ($candidate in $candidates) {
     if (-not $unusable) { $unusable = $python }
 }
 if (-not $found) {
+    $only = ''  # PYTHON may be set for other programs (node-gyp, say), to an old or missing Python
+    if ($env:PYTHON) {
+        $only = (" (install.bat looked only at '$env:PYTHON', as the PYTHON environment variable says. To let " +
+                 "it find Python itself, run  set PYTHON=  in a Command Prompt, then install.bat there.)")
+    }
     if (-not $unusable) {
         Fail ("Chatty needs Python 3.10 or newer, and none was found. Install it from " +
-              "https://www.python.org/downloads/ (the standard options are right), then run install.bat again.")
+              "https://www.python.org/downloads/ (the standard options are right), then run install.bat again.$only")
     }
     if (-not $unusable.New) {
         Fail ("Chatty needs Python 3.10 or newer; '$($unusable.Name)' is Python $($unusable.Version). Install a " +
-              "newer one from https://www.python.org/downloads/, then run install.bat again.")
+              "newer one from https://www.python.org/downloads/, then run install.bat again.$only")
     }
     Fail ("Chatty needs the 64-bit (x64) Python for Windows; '$($unusable.Name)' is for $($unusable.Platform). " +
-          "Install 'Windows installer (64-bit)' from https://www.python.org/downloads/windows/.")
+          "Install 'Windows installer (64-bit)' from https://www.python.org/downloads/windows/.$only")
 }
 
 $here = $PSScriptRoot
