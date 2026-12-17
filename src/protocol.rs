@@ -265,19 +265,40 @@ pub fn parse_object(raw: &[u8]) -> Result<Value, ProtocolError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// Client -> server login: Hello, (server) Challenge, Auth, (server) Welcome.
-    Hello { username: String, identity: [u8; 32] },
-    Challenge { nonce: [u8; 32], server: String },
-    Auth { signature: [u8; 64] },
+    Hello {
+        username: String,
+        identity: [u8; 32],
+    },
+    Challenge {
+        nonce: [u8; 32],
+        server: String,
+    },
+    Auth {
+        signature: [u8; 64],
+    },
     Welcome,
     /// Keep-alive sent by an idle client so the server does not time it out.
     Ping,
-    Error { reason: String },
+    Error {
+        reason: String,
+    },
     /// Server -> client: a message to `peer` could not be delivered (offline).
-    Undeliverable { peer: String },
+    Undeliverable {
+        peer: String,
+    },
     /// Routed: signed ephemeral key, starting or answering a handshake.
-    Offer { peer: String, ephemeral: [u8; 32], signature: [u8; 64], reply: bool },
+    Offer {
+        peer: String,
+        ephemeral: [u8; 32],
+        signature: [u8; 64],
+        reply: bool,
+    },
     /// Routed: an end-to-end encrypted chat message.
-    Cipher { peer: String, counter: u64, ciphertext: Vec<u8> },
+    Cipher {
+        peer: String,
+        counter: u64,
+        ciphertext: Vec<u8>,
+    },
 }
 
 impl Message {

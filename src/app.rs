@@ -336,7 +336,8 @@ impl State {
             let which = groups
                 .iter()
                 .map(|g| {
-                    let outside: Vec<Conversation> = directs.iter().filter(|c| !g.recipients().contains(&c.name().to_owned())).cloned().collect();
+                    let outside: Vec<Conversation> =
+                        directs.iter().filter(|c| !g.recipients().contains(&c.name().to_owned())).cloned().collect();
                     (label(Some(g)), pick_contact(&format!("Add who to {}?", label(Some(g))), &outside, &format!("/groupadd {}", g.name())))
                 })
                 .collect();
@@ -394,7 +395,9 @@ impl State {
         found.sort();
         found.dedup();
         let Some(first) = found.first() else { return };
-        let common: String = found.iter().fold(first.clone(), |common, f| common.chars().zip(f.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect());
+        let common: String = found
+            .iter()
+            .fold(first.clone(), |common, f| common.chars().zip(f.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect());
         self.hint = if found.len() > 1 { found.iter().map(|f| f.trim_end()).collect::<Vec<_>>().join("  ") } else { String::new() };
         let before: String = text.chars().take(text[..start].chars().count()).collect();
         let after: String = self.input.text[self.input.cursor..].iter().collect();
@@ -407,7 +410,10 @@ impl State {
 /// File names that start as `typed` does (a path, maybe with ~).
 fn complete_path(typed: &str) -> Vec<String> {
     let expanded = if let Some(rest) = typed.strip_prefix('~') {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|home| format!("{}{rest}", home.to_string_lossy())).unwrap_or(typed.to_owned())
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|home| format!("{}{rest}", home.to_string_lossy()))
+            .unwrap_or(typed.to_owned())
     } else {
         typed.to_owned()
     };
@@ -517,7 +523,8 @@ impl Screen for ChatApp {
                 if prompt == YES_OR_NO {
                     // "No" first: Enter alone never agrees to anything
                     let title = if state.last_notice.is_empty() { "Your answer".to_owned() } else { state.last_notice.clone() };
-                    state.menu = Some(Menu::new(&title, vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))]));
+                    state.menu =
+                        Some(Menu::new(&title, vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))]));
                 }
                 state.prompt = prompt;
             }
@@ -568,6 +575,7 @@ async fn run(
     leaving: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let mut terminal = ratatui::try_init()?; // restores the terminal on a panic too
+    terminal.clear()?; // whatever was printed before must not show through
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -781,9 +789,14 @@ fn render(frame: &mut Frame, state: &mut State) {
     let rule = Look::default().fg(Color::DarkGray);
     let reverse = Look::default().add_modifier(Modifier::REVERSED);
     let [header, body, line, typing, status] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).areas(frame.area());
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
+            .areas(frame.area());
 
-    let state_look = if state.connection == "connected" { reverse.add_modifier(Modifier::BOLD) } else { reverse.add_modifier(Modifier::BOLD).fg(Color::Red) };
+    let state_look = if state.connection == "connected" {
+        reverse.add_modifier(Modifier::BOLD)
+    } else {
+        reverse.add_modifier(Modifier::BOLD).fg(Color::Red)
+    };
     frame.render_widget(
         Paragraph::new(Row::from(vec![
             Span::styled(format!(" {} · ", state.title), reverse),
@@ -795,7 +808,8 @@ fn render(frame: &mut Frame, state: &mut State) {
 
     let widest = std::iter::once(HOME.len()).chain(state.list.iter().map(|c| label(Some(c)).chars().count())).max().unwrap_or(4);
     let list_width = (widest + 9).clamp(14, 30) as u16;
-    let [chats, bar, messages] = Layout::horizontal([Constraint::Length(list_width), Constraint::Length(1), Constraint::Min(1)]).areas(body);
+    let [chats, bar, messages] =
+        Layout::horizontal([Constraint::Length(list_width), Constraint::Length(1), Constraint::Min(1)]).areas(body);
     let here = state.open_key();
     let mut rows = vec![Row::from(Span::styled(" Chats", Look::default().add_modifier(Modifier::BOLD)))];
     for entry in state.entries() {
@@ -881,7 +895,8 @@ fn render(frame: &mut Frame, state: &mut State) {
     frame.render_widget(Paragraph::new(status_row), status);
 
     if let Some(menu) = &state.menu {
-        let mut rows = vec![Row::from(Span::styled(format!(" {} ", menu.title), Look::default().add_modifier(Modifier::BOLD))), Row::default()];
+        let mut rows =
+            vec![Row::from(Span::styled(format!(" {} ", menu.title), Look::default().add_modifier(Modifier::BOLD))), Row::default()];
         for (number, (text, _)) in menu.choices.iter().enumerate() {
             let chosen = number == menu.chosen;
             let style = if chosen { reverse.add_modifier(Modifier::BOLD) } else { Look::default() };
@@ -889,12 +904,8 @@ fn render(frame: &mut Frame, state: &mut State) {
         }
         let width = (rows.iter().map(Row::width).max().unwrap_or(10) as u16 + 2).min(72).min(frame.area().width);
         let height = (rows.len() as u16 + 2).min(frame.area().height);
-        let area = Rect {
-            x: (frame.area().width.saturating_sub(width)) / 2,
-            y: (frame.area().height.saturating_sub(height)) / 2,
-            width,
-            height,
-        };
+        let area =
+            Rect { x: (frame.area().width.saturating_sub(width)) / 2, y: (frame.area().height.saturating_sub(height)) / 2, width, height };
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL)), area);
     }
@@ -1043,7 +1054,10 @@ mod tests {
         // As read_line sets it up (without starting the window).
         let mut state = app.state.lock().unwrap();
         state.question = true;
-        state.menu = Some(Menu::new(&state.last_notice.clone(), vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))]));
+        state.menu = Some(Menu::new(
+            &state.last_notice.clone(),
+            vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))],
+        ));
         let (typed, mut received) = mpsc::unbounded_channel();
         handle(&mut state, key(KeyCode::Enter), &typed);
         assert_eq!(received.try_recv().unwrap(), Some("no".into()));

@@ -181,6 +181,10 @@ fn ask_passphrase(confirm_it: bool) -> Result<Zeroizing<Vec<u8>>> {
 /// list a little: setup and the commands that show your contact list,
 /// identity or chat say it, and that is enough to stay informed.
 fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
+    if !store.exists() {
+        // say so before asking for a passphrase that cannot unlock anything
+        return fail(format!("no Chatty identity in {}; run 'chatty setup' first", store.home.display()));
+    }
     let identity = store.unlock(&ask_passphrase(false)?)?;
     if !quiet {
         warn_if_unanchored(store);
@@ -420,7 +424,9 @@ fn cmd_host(port: u16, store: &Arc<KeyStore>) -> Result<()> {
     }
     println!("Your invite, with this relay (send it to friends, then compare safety numbers):");
     println!("{}", Invite::new(&store.username()?, *identity.public(), store.relay()?).encode());
-    println!("Now run 'chatty': it runs your relay while it is open, and you chat in it. (Or 'chatty serve' for a relay that runs on its own.)");
+    println!(
+        "Now run 'chatty': it runs your relay while it is open, and you chat in it. (Or 'chatty serve' for a relay that runs on its own.)"
+    );
     Ok(())
 }
 
@@ -645,9 +651,7 @@ fn cmd_serve(args: &ServeArgs, store: &Arc<KeyStore>) -> Result<()> {
 /// Returns what was found, for renewing the port forwarding.
 fn serve_here(args: &mut ServeArgs, operator: Option<&KeyStore>) -> Result<Option<Address>> {
     let Some(operator) = operator.filter(|_| args.tls_cert.is_none()) else {
-        return fail(
-            "give the address friends connect to with --name (only your own relay, with its own certificate, is found by itself)",
-        );
+        return fail("give the address friends connect to with --name (only your own relay, with its own certificate, is found by itself)");
     };
     let directory = args.dir.clone().unwrap_or_else(|| operator.home.join("relay"));
     let Some(relay) = own_relay(operator, &directory)? else {
@@ -1002,8 +1006,7 @@ impl ChatList for ChatState {
 
     /// Talk to `conversation` from now on (None: nobody), as it is now in your store.
     fn open(&self, conversation: Option<Conversation>) {
-        let conversation =
-            conversation.and_then(|c| self.resolve(c.name(), Some(c.group().is_some())).ok().flatten());
+        let conversation = conversation.and_then(|c| self.resolve(c.name(), Some(c.group().is_some())).ok().flatten());
         self.set_current(conversation);
     }
 
@@ -1299,6 +1302,7 @@ impl ChatShell {
             });
             let sending = client.send_file(conversation, outgoing, progress);
             let said = tokio::select! {
+                biased; // a transfer that is done was sent, even as the chat ends
                 result = sending => match result {
                     Ok(()) => format!("sent {name} to {to}"),
                     Err(e) => format!("stopped sending {name}: {e}"),
@@ -1453,7 +1457,12 @@ impl ChatShell {
     /// Compare safety numbers with `name`, then add them with `key`. Some(true)
     /// if added, None if you left the chat instead of answering, else Some(false)
     /// (and you are told why).
-    async fn verify_and_add(&mut self, name: &str, key: PublicIdentity, terminal_command: &str) -> std::result::Result<Option<bool>, KeyStoreError> {
+    async fn verify_and_add(
+        &mut self,
+        name: &str,
+        key: PublicIdentity,
+        terminal_command: &str,
+    ) -> std::result::Result<Option<bool>, KeyStoreError> {
         match self.store().contact(name)? {
             Some(known) if known == key => {
                 self.say(&format!("{name} is a contact already. /to {name} to talk"));
@@ -1473,7 +1482,12 @@ impl ChatShell {
         }
         let theirs = format!("{name}'s safety number:");
         self.say(&format!("{theirs} {}", key.fingerprint()));
-        self.say(&format!("{:<width$} {}", "your safety number:", self.store().public_key()?.fingerprint(), width = theirs.chars().count()));
+        self.say(&format!(
+            "{:<width$} {}",
+            "your safety number:",
+            self.store().public_key()?.fingerprint(),
+            width = theirs.chars().count()
+        ));
         self.say(&format!("Call {name} (or meet) and read both numbers aloud. If someone is posing as {name}, they will not match."));
         match self.yes(&format!("Do they match what {name} reads to you? (yes/no)")).await {
             None => return Ok(None),
@@ -1740,7 +1754,8 @@ async fn connect(
         let limits = InboxLimits { max_size: max_file_size, ..InboxLimits::default() };
         let inbox = FileInbox::new(downloads_folder(&store.home), listener.clone(), limits);
         let contacts = Arc::new(LiveContacts(store.clone()));
-        let result = Client::connect(&store.username()?, identity.clone(), contacts, listener.clone(), Some(inbox), Options::default(), &dial).await;
+        let result =
+            Client::connect(&store.username()?, identity.clone(), contacts, listener.clone(), Some(inbox), Options::default(), &dial).await;
         let error = match result {
             Ok(client) => {
                 if waiting {
@@ -1799,7 +1814,8 @@ async fn chat_until_done(
     target: &Target,
     notices: Option<Arc<RelayNotices>>,
 ) {
-    let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests: notices.as_ref().map(|n| n.requests.clone()) });
+    let state =
+        Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests: notices.as_ref().map(|n| n.requests.clone()) });
     let mut shell = ChatShell::new(Arc::new(client.clone()), state.clone(), screen.clone(), max_file_size).for_app(app.is_some());
     if let Some(app) = &app {
         app.attach(state);
@@ -1839,7 +1855,12 @@ async fn converse(screen: &Arc<dyn Screen>, shell: &mut ChatShell, client: &Clie
 // --- argument parsing -----------------------------------------------------------------
 
 #[derive(Parser, Debug)]
-#[command(name = "chatty", version, about = "End-to-end encrypted chat for friends.", after_help = "Without a command: 'setup' the first time, then 'chat'.")]
+#[command(
+    name = "chatty",
+    version,
+    about = "End-to-end encrypted chat for friends.",
+    after_help = "Without a command: 'setup' the first time, then 'chat'."
+)]
 pub struct Cli {
     /// Where your keys are kept (default: $CHATTY_HOME or ~/.chatty)
     #[arg(long, value_name = "HOME")]

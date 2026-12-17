@@ -176,7 +176,9 @@ mod tests {
 
     #[test]
     fn roundtrip_with_and_without_a_relay() {
-        for relay in [None, Some(Relay::new("relay.example.org", 7878, Some([3; 32])).unwrap()), Some(Relay::new("1.2.3.4", 1, None).unwrap())] {
+        for relay in
+            [None, Some(Relay::new("relay.example.org", 7878, Some([3; 32])).unwrap()), Some(Relay::new("1.2.3.4", 1, None).unwrap())]
+        {
             let i = invite(relay);
             let code = i.encode();
             assert!(code.starts_with(PREFIX) && !code.contains(char::is_whitespace) && !code.contains('='));

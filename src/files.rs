@@ -417,7 +417,11 @@ impl FileInbox {
 
     fn start(&self, sender: &str, part: &FilePart) -> Result<Transfer, FileError> {
         if part.size > self.limits.max_size {
-            return Err(FileError(format!("it is {}, more than the {} you accept", human_size(part.size), human_size(self.limits.max_size))));
+            return Err(FileError(format!(
+                "it is {}, more than the {} you accept",
+                human_size(part.size),
+                human_size(self.limits.max_size)
+            )));
         }
         if self.transfers.iter().filter(|t| t.sender == sender).count() >= self.limits.max_transfers {
             return Err(FileError(format!("{sender} is already sending you {} files", self.limits.max_transfers)));
@@ -564,7 +568,9 @@ pub(crate) mod tests {
     }
 
     fn folder_names(dir: &tempfile::TempDir) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir.path().join("in")).map(|r| r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        let mut names: Vec<String> = fs::read_dir(dir.path().join("in"))
+            .map(|r| r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
         names.sort();
         names
     }

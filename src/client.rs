@@ -201,9 +201,17 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     let unreachable = |e: &io::Error| {
         let kind = if e.kind() == io::ErrorKind::ConnectionRefused { LoginFailure::ConnectionRefused } else { LoginFailure::Other };
         let reason = e.to_string();
-        LoginError::new(kind, format!("cannot reach {host}:{port}: {}", if reason.is_empty() { "the connection was cut off".into() } else { reason }))
+        LoginError::new(
+            kind,
+            format!("cannot reach {host}:{port}: {}", if reason.is_empty() { "the connection was cut off".into() } else { reason }),
+        )
     };
-    let no_answer = || LoginError::new(LoginFailure::Other, format!("cannot reach {host}:{port}: no answer within {} seconds", fmt_seconds(target.timeout)));
+    let no_answer = || {
+        LoginError::new(
+            LoginFailure::Other,
+            format!("cannot reach {host}:{port}: no answer within {} seconds", fmt_seconds(target.timeout)),
+        )
+    };
     let tcp = match tokio::time::timeout(target.timeout, TcpStream::connect((host.as_str(), port))).await {
         Err(_) => return Err(no_answer()),
         Ok(Err(e)) => return Err(unreachable(&e)),
@@ -233,7 +241,10 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
                     ))
                 }
                 Ok(Err(e)) => {
-                    let unknown = e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()).is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
+                    let unknown = e
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                        .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
                     let mut error = unreachable(&e);
                     if unknown {
                         error.kind = LoginFailure::UnknownCertificate;
@@ -255,7 +266,13 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     Ok((reader, writer))
 }
 
-async fn handshake_login(username: &str, identity: &Identity, target: &Target, reader: &mut Reader, writer: &mut Writer) -> Result<(), LoginError> {
+async fn handshake_login(
+    username: &str,
+    identity: &Identity,
+    target: &Target,
+    reader: &mut Reader,
+    writer: &mut Writer,
+) -> Result<(), LoginError> {
     let failed = |e: ProtocolError| LoginError::new(LoginFailure::Other, format!("login failed: {e}"));
     writer.send(&Message::Hello { username: username.to_owned(), identity: *identity.public().raw() }).await.map_err(failed)?;
     let (nonce, server) = match expect(reader.receive().await.map_err(failed)?)? {
@@ -491,8 +508,12 @@ impl Link {
             // provided the peer still had the replaced session to compare with.
             // That covers texts carried into the replaced session only if the
             // peer showed it had the session before too; the others are stranded.
-            let carried: Vec<Instant> =
-                replaced.unconfirmed.iter().filter(|(counter, _)| counter.is_some() || replaced.peer_continued).map(|(_, sent)| *sent).collect();
+            let carried: Vec<Instant> = replaced
+                .unconfirmed
+                .iter()
+                .filter(|(counter, _)| counter.is_some() || replaced.peer_continued)
+                .map(|(_, sent)| *sent)
+                .collect();
             link.stranded = replaced.unconfirmed.len() - carried.len();
             link.unconfirmed.extend(carried.into_iter().map(|sent| (None, sent)));
             link.previous = Some(replaced.session);
@@ -581,7 +602,11 @@ struct Actor {
 }
 
 impl Actor {
-    async fn run(&mut self, mut incoming: mpsc::UnboundedReceiver<Result<Message, ProtocolError>>, mut commands: mpsc::UnboundedReceiver<Command>) {
+    async fn run(
+        &mut self,
+        mut incoming: mpsc::UnboundedReceiver<Result<Message, ProtocolError>>,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+    ) {
         let mut close_done = None;
         while !self.broken {
             let wake = self.next_wake();
@@ -684,7 +709,9 @@ impl Actor {
 
     async fn handle(&mut self, message: Message) {
         match message {
-            Message::Offer { peer, ephemeral, signature, reply } => self.on_offer(&peer, HandshakeOffer { ephemeral, signature, reply }).await,
+            Message::Offer { peer, ephemeral, signature, reply } => {
+                self.on_offer(&peer, HandshakeOffer { ephemeral, signature, reply }).await
+            }
             Message::Cipher { peer, counter, ciphertext } => self.on_cipher(&peer, counter, &ciphertext).await,
             Message::Undeliverable { peer } => self.on_undeliverable(&peer),
             Message::Error { reason } => self.listener.on_notice(&format!("server: {reason}")),
@@ -702,8 +729,11 @@ impl Actor {
     }
 
     async fn file_part(&mut self, recipients: &[String], body: ChatBody, index: u64) -> Result<(), ClientError> {
-        let gone: Vec<&str> =
-            recipients.iter().filter(|r| index > 0 && !self.links.contains_key(*r) && !self.pending.contains_key(*r)).map(String::as_str).collect();
+        let gone: Vec<&str> = recipients
+            .iter()
+            .filter(|r| index > 0 && !self.links.contains_key(*r) && !self.pending.contains_key(*r))
+            .map(String::as_str)
+            .collect();
         if !gone.is_empty() {
             // The relay said they went offline, or they never answered.
             return Err(ClientError(format!("{} cannot be reached any more", gone.join(", "))));
@@ -751,7 +781,8 @@ impl Actor {
         let plaintext = pad(&body.encode().map_err(|e| ClientError(e.to_string()))?).map_err(|e| ClientError(e.to_string()))?;
         let (counter, ciphertext) = link.session.encrypt(&plaintext, &ad).map_err(|e| ClientError(e.0))?;
         link.ack_due = false; // this message carries the ack
-        let due = link.session.next_send_counter() >= self.options.rekey_after_messages || link.started.elapsed() >= self.options.rekey_after;
+        let due =
+            link.session.next_send_counter() >= self.options.rekey_after_messages || link.started.elapsed() >= self.options.rekey_after;
         // Texts carried over from the replaced session are confirmed only once
         // the peer shows it had that session (see Link). Replacing this one
         // before then would strand them, and report them falsely as
@@ -858,7 +889,8 @@ impl Actor {
             Ok(session) => session,
             Err(_) => {
                 if let Some(id) = id {
-                    self.pending.insert(peer.to_owned(), Pending { id, handshake }); // still waiting for the real answer
+                    self.pending.insert(peer.to_owned(), Pending { id, handshake });
+                    // still waiting for the real answer
                 }
                 self.listener.on_notice(&format!(
                     "WARNING: invalid handshake from '{peer}'. Someone may be impersonating them. Nothing was sent. \
@@ -907,7 +939,8 @@ impl Actor {
         // means messages in between were lost or withheld by the relay.
         let missing = counter - expected;
         if missing > 0 {
-            self.listener.on_notice(&format!("WARNING: {missing} message(s) from {peer} are missing; they were lost or withheld by the relay"));
+            self.listener
+                .on_notice(&format!("WARNING: {missing} message(s) from {peer} are missing; they were lost or withheld by the relay"));
         }
         if current {
             // The accounting of a replaced session was taken over at the switch.

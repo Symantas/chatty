@@ -155,10 +155,7 @@ impl State {
             ("username", Value::str(&self.username)),
             ("public_key", Value::str(self.public_key.hex())),
             ("contacts", Value::object(self.contacts.iter().map(|(n, k)| (n.clone(), Value::str(k.hex()))))),
-            (
-                "groups",
-                Value::object(self.groups.iter().map(|(n, m)| (n.clone(), Value::Array(m.iter().map(Value::str).collect())))),
-            ),
+            ("groups", Value::object(self.groups.iter().map(|(n, m)| (n.clone(), Value::Array(m.iter().map(Value::str).collect()))))),
             ("relay", self.relay.as_ref().map(Relay::to_value).unwrap_or(Value::Null)),
             ("version", Value::int(self.version)),
         ])
@@ -654,10 +651,8 @@ impl KeyStore {
             if payload.get("public_key").and_then(Value::as_str) != Some(own_key.hex().as_str()) {
                 return err("store.json is not signed by your identity; it has been replaced");
             }
-            return err(
-                "store.json was modified outside Chatty (bad signature). Do not trust its \
-                 contacts; restore it from a backup or re-add your contacts.",
-            );
+            return err("store.json was modified outside Chatty (bad signature). Do not trust its \
+                 contacts; restore it from a backup or re-add your contacts.");
         }
         Ok((State::parse(&payload)?, hex::encode(crypto::sha256(&raw))))
     }
@@ -929,7 +924,8 @@ pub(crate) mod tests {
         let digest = "a".repeat(64);
         assert_eq!(KeyringAnchor::parse_value(&format!("12:{digest}")).unwrap(), (12, digest.clone()));
         assert_eq!(KeyringAnchor::parse_value(&format!("0:{digest}")).unwrap().0, 0);
-        for bad in [format!("012:{digest}"), format!("-1:{digest}"), format!(":{digest}"), "1:abc".into(), format!("1:{}", "A".repeat(64))] {
+        for bad in [format!("012:{digest}"), format!("-1:{digest}"), format!(":{digest}"), "1:abc".into(), format!("1:{}", "A".repeat(64))]
+        {
             assert!(KeyringAnchor::parse_value(&bad).is_err(), "{bad}");
         }
     }

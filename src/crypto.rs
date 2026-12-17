@@ -127,11 +127,7 @@ impl PublicIdentity {
         let mut data = FINGERPRINT_DOMAIN.to_vec();
         data.extend_from_slice(&self.raw);
         let digest = hex::encode(sha256(&data));
-        digest.as_bytes()[..32]
-            .chunks(4)
-            .map(|chunk| std::str::from_utf8(chunk).expect("hex is ASCII"))
-            .collect::<Vec<_>>()
-            .join(" ")
+        digest.as_bytes()[..32].chunks(4).map(|chunk| std::str::from_utf8(chunk).expect("hex is ASCII")).collect::<Vec<_>>().join(" ")
     }
 
     pub fn verify(&self, signature: &[u8], data: &[u8]) -> Result<(), CryptoError> {
@@ -250,9 +246,7 @@ impl Identity {
         let key = passphrase_key(passphrase, &salt, log_n).map_err(|_| ())?;
         let header = keyfile_header(1 << log_n);
         let seed = Zeroizing::new(
-            ChaCha20Poly1305::new(key.as_ref().into())
-                .decrypt((&nonce).into(), Payload { msg: &sealed, aad: &header })
-                .map_err(|_| ())?,
+            ChaCha20Poly1305::new(key.as_ref().into()).decrypt((&nonce).into(), Payload { msg: &sealed, aad: &header }).map_err(|_| ())?,
         );
         let seed: Zeroizing<[u8; 32]> = Zeroizing::new(seed.as_slice().try_into().map_err(|_| ())?);
         Self::from_signing_key(SigningKey::from_bytes(&seed)).map_err(|_| ())
@@ -320,13 +314,7 @@ impl Handshake {
     }
 
     /// `answered`: for a reply, the ephemeral key of the offer it answers.
-    pub fn signed_payload(
-        ephemeral: &[u8],
-        sender: &PublicIdentity,
-        recipient: &PublicIdentity,
-        reply: bool,
-        answered: &[u8],
-    ) -> Vec<u8> {
+    pub fn signed_payload(ephemeral: &[u8], sender: &PublicIdentity, recipient: &PublicIdentity, reply: bool, answered: &[u8]) -> Vec<u8> {
         let mut out = HANDSHAKE_DOMAIN.to_vec();
         out.push(if reply { b'R' } else { b'I' });
         out.extend_from_slice(ephemeral);
@@ -657,7 +645,7 @@ mod tests {
         // A failed decrypt does not break the session.
         assert_eq!(sb.decrypt(0, &msgs[0].1, b"ad").unwrap(), b"m0");
         assert!(sb.decrypt(0, &msgs[0].1, b"ad").is_err()); // replay
-        // Lost messages are tolerated, and the counter reveals the gap.
+                                                            // Lost messages are tolerated, and the counter reveals the gap.
         assert_eq!(sb.next_receive_counter(), 1);
         assert_eq!(sb.decrypt(3, &msgs[3].1, b"ad").unwrap(), b"m3");
         assert_eq!(sb.next_receive_counter(), 4);

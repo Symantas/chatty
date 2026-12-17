@@ -108,7 +108,13 @@ pub struct Spy {
 
 impl Spy {
     pub fn ciphers(&self, sender: &str) -> Vec<Message> {
-        self.routed.lock().unwrap().iter().filter(|(s, m)| s == sender && matches!(m, Message::Cipher { .. })).map(|(_, m)| m.clone()).collect()
+        self.routed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, m)| s == sender && matches!(m, Message::Cipher { .. }))
+            .map(|(_, m)| m.clone())
+            .collect()
     }
 
     pub fn set(&self, meddle: impl FnMut(&str, Message) -> Option<Message> + Send + 'static) {

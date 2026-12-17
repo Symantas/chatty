@@ -152,10 +152,18 @@ fn the_client_refuses_a_challenge_for_another_relay() {
         });
         let target = Target::new(HOST, port, Security::Plain);
         let contacts = live_contacts(&[]);
-        let error = Client::connect("alice", Arc::new(Identity::generate()), contacts, Arc::new(Recorder::default()), None, Options::default(), &target)
-            .await
-            .err()
-            .unwrap();
+        let error = Client::connect(
+            "alice",
+            Arc::new(Identity::generate()),
+            contacts,
+            Arc::new(Recorder::default()),
+            None,
+            Options::default(),
+            &target,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.message.contains("victim.example.org"), "{error}");
         sleep(Duration::from_millis(50)).await;
         let received = received.lock().unwrap();
@@ -197,9 +205,17 @@ fn an_honest_client_refuses_offers_meant_for_another_key() {
         let alice_key = *net.identities["alice"].public();
         let wrong_bob = Arc::new(Identity::generate());
         let recorder = Arc::new(Recorder::default());
-        let _wrong = Client::connect("bob", wrong_bob, live_contacts(&[("alice", alice_key)]), recorder.clone(), None, Options::default(), &net.target())
-            .await
-            .unwrap();
+        let _wrong = Client::connect(
+            "bob",
+            wrong_bob,
+            live_contacts(&[("alice", alice_key)]),
+            recorder.clone(),
+            None,
+            Options::default(),
+            &net.target(),
+        )
+        .await
+        .unwrap();
         let (alice, _) = net.join("alice", Options::default()).await;
         alice.send(&direct("bob"), "my secret").await.unwrap();
         recorder.wait_for_notice(&["WARNING", "alice"]).await;
@@ -356,10 +372,18 @@ fn a_relay_that_never_answers_gives_a_readable_error() {
         });
         let mut target = Target::new(HOST, port, Security::Pinned([0; 32]));
         target.timeout = Duration::from_millis(200);
-        let error = Client::connect("alice", Arc::new(Identity::generate()), live_contacts(&[]), Arc::new(Recorder::default()), None, Options::default(), &target)
-            .await
-            .err()
-            .unwrap();
+        let error = Client::connect(
+            "alice",
+            Arc::new(Identity::generate()),
+            live_contacts(&[]),
+            Arc::new(Recorder::default()),
+            None,
+            Options::default(),
+            &target,
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.message, format!("cannot reach {HOST}:{port}: no answer within 0.2 seconds"));
     });
 }
@@ -369,10 +393,18 @@ fn a_relay_without_tls_gives_a_readable_error() {
     run(async {
         let net = Network::new(&["alice"]).await;
         let target = Target::new(HOST, net.server.port(), Security::Pinned([0; 32]));
-        let error = Client::connect("alice", Arc::new(Identity::generate()), live_contacts(&[]), Arc::new(Recorder::default()), None, Options::default(), &target)
-            .await
-            .err()
-            .unwrap();
+        let error = Client::connect(
+            "alice",
+            Arc::new(Identity::generate()),
+            live_contacts(&[]),
+            Arc::new(Recorder::default()),
+            None,
+            Options::default(),
+            &target,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.message.starts_with(&format!("cannot reach {HOST}:{}: ", net.server.port())), "{error}");
         net.close().await;
     });
@@ -441,7 +473,11 @@ fn unsent_messages_dropped_by_a_contact_change_are_reported() {
                 contacts.lock().unwrap().insert("bob".into(), *Identity::generate().public());
                 alice.send(&direct("bob"), "three").await.unwrap(); // queued for the new key
             }
-            assert!(alice_inbox.notices().iter().any(|n| n.contains('2') && n.contains("bob") && n.contains("not sent")), "{:?}", alice_inbox.notices());
+            assert!(
+                alice_inbox.notices().iter().any(|n| n.contains('2') && n.contains("bob") && n.contains("not sent")),
+                "{:?}",
+                alice_inbox.notices()
+            );
             net.close().await;
         });
     }
@@ -732,7 +768,12 @@ fn messages_in_flight_during_a_rekey_are_delivered_without_warnings() {
             assert_eq!(bob_inbox.next_text().await, format!("m{i}"));
         }
         sleep(2 * fast().confirm_timeout).await;
-        assert!(alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty(), "{:?} {:?}", alice_inbox.notices(), bob_inbox.notices());
+        assert!(
+            alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty(),
+            "{:?} {:?}",
+            alice_inbox.notices(),
+            bob_inbox.notices()
+        );
         net.close().await;
     });
 }
@@ -759,7 +800,12 @@ fn many_messages_across_several_rekeys_both_ways() {
             assert_eq!(alice_inbox.next_text().await, format!("b{i}"));
         }
         sleep(2 * fast().confirm_timeout).await;
-        assert!(alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty(), "{:?} {:?}", alice_inbox.notices(), bob_inbox.notices());
+        assert!(
+            alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty(),
+            "{:?} {:?}",
+            alice_inbox.notices(),
+            bob_inbox.notices()
+        );
         assert!(alice_inbox.no_messages() && bob_inbox.no_messages());
         // Both ended on the same session: it still works both ways.
         alice.send(&direct("bob"), "still in sync?").await.unwrap();
@@ -779,12 +825,13 @@ fn the_old_session_is_not_accepted_after_a_rekey_we_started() {
         let slow = Options { ack_delay: Duration::from_secs(2), confirm_timeout: Duration::from_secs(5), ..Options::default() };
         // A raw "alice", so the test holds her session keys (as a thief with a memory snapshot would).
         let (mut conn, mut stolen) = {
-            let (bob, bob_inbox) = net.join("bob", Options { rekey_after_messages: 1, old_session_grace: Duration::from_secs(30), ..slow }).await;
+            let (bob, bob_inbox) =
+                net.join("bob", Options { rekey_after_messages: 1, old_session_grace: Duration::from_secs(30), ..slow }).await;
             let (mut conn, mut session) = raw_session(&net, "alice", "bob").await;
             send_raw(&mut conn, &mut session, "alice", "bob", &pad(&text_body("hello")).unwrap()).await;
             assert_eq!(bob_inbox.next_text().await, "hello");
             bob.send(&direct("alice"), "hi").await.unwrap(); // bob's first message: he re-keys
-            // Answer bob's re-key, as the real alice would.
+                                                             // Answer bob's re-key, as the real alice would.
             let identity = net.identities["alice"].clone();
             loop {
                 match conn.0.receive().await.unwrap() {
@@ -792,7 +839,15 @@ fn the_old_session_is_not_accepted_after_a_rekey_we_started() {
                         let mut answer = Handshake::new(&identity, *net.identities["bob"].public(), true).unwrap();
                         answer.complete(&HandshakeOffer { ephemeral, signature, reply: false }).unwrap();
                         let offer = answer.offer(&identity).unwrap();
-                        conn.1.send(&Message::Offer { peer: "bob".into(), ephemeral: offer.ephemeral, signature: offer.signature, reply: true }).await.unwrap();
+                        conn.1
+                            .send(&Message::Offer {
+                                peer: "bob".into(),
+                                ephemeral: offer.ephemeral,
+                                signature: offer.signature,
+                                reply: true,
+                            })
+                            .await
+                            .unwrap();
                         break;
                     }
                     _ => continue,

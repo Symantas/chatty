@@ -160,7 +160,11 @@ impl Gateway {
 
     pub fn external_address(&self) -> Result<String, UpnpError> {
         let answer = self.call("GetExternalIPAddress", &[])?;
-        answer.into_iter().find(|(name, _)| name == "NewExternalIPAddress").map(|(_, value)| value).ok_or_else(|| UpnpError("the router's answer is not valid".into()))
+        answer
+            .into_iter()
+            .find(|(name, _)| name == "NewExternalIPAddress")
+            .map(|(_, value)| value)
+            .ok_or_else(|| UpnpError("the router's answer is not valid".into()))
     }
 
     /// Forward TCP `port` to `to`; returns how long it lasts (0: for good).
@@ -262,7 +266,8 @@ fn header(response: &[u8], name: &str) -> Option<String> {
 }
 
 fn points_at(url: &str, host: &IpAddr) -> bool {
-    Url::parse(url).is_ok_and(|url| url.scheme() == "http" && url.host_str().map(|h| h.trim_matches(['[', ']'])) == Some(host.to_string().as_str()))
+    Url::parse(url)
+        .is_ok_and(|url| url.scheme() == "http" && url.host_str().map(|h| h.trim_matches(['[', ']'])) == Some(host.to_string().as_str()))
 }
 
 fn fault(answer: &str) -> Option<String> {
@@ -462,7 +467,11 @@ mod tests {
     }
 
     fn respond(stream: &mut std::net::TcpStream, status: u16, body: &str) {
-        let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} X\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
     }
 
     fn soap_response(action: &str, inner: &str) -> String {
@@ -473,7 +482,11 @@ mod tests {
 
     impl Router {
         fn start(external: &str) -> Router {
-            let state = Arc::new(Mutex::new(RouterState { external: external.into(), description: description("/ctl", SERVICE), ..Default::default() }));
+            let state = Arc::new(Mutex::new(RouterState {
+                external: external.into(),
+                description: description("/ctl", SERVICE),
+                ..Default::default()
+            }));
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let http_port = listener.local_addr().unwrap().port();
             let shared = state.clone();
@@ -513,10 +526,17 @@ mod tests {
                         } else if state.refuse.contains(&Some(lease)) {
                             respond(&mut stream, 500, &fault_body(725, "OnlyPermanentLeasesSupported"));
                         } else {
-                            let mapping = ["NewExternalPort", "NewProtocol", "NewInternalPort", "NewInternalClient", "NewLeaseDuration", "NewPortMappingDescription"]
-                                .iter()
-                                .map(|f| (f.to_string(), field(&body, f)))
-                                .collect();
+                            let mapping = [
+                                "NewExternalPort",
+                                "NewProtocol",
+                                "NewInternalPort",
+                                "NewInternalClient",
+                                "NewLeaseDuration",
+                                "NewPortMappingDescription",
+                            ]
+                            .iter()
+                            .map(|f| (f.to_string(), field(&body, f)))
+                            .collect();
                             state.mappings.push(mapping);
                             respond(&mut stream, 200, &soap_response(&action, ""));
                         }
@@ -532,7 +552,9 @@ mod tests {
                 let mut buffer = [0u8; 2048];
                 while let Ok((_, from)) = udp.recv_from(&mut buffer) {
                     let host = host.lock().unwrap().clone();
-                    let answer = format!("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLOCATION: http://{host}:{http_port}/desc.xml\r\nST: x\r\n\r\n");
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLOCATION: http://{host}:{http_port}/desc.xml\r\nST: x\r\n\r\n"
+                    );
                     let _ = udp.send_to(answer.as_bytes(), from);
                 }
             });
@@ -618,9 +640,25 @@ mod tests {
             assert!(is_public(public), "{public}");
         }
         for not_public in [
-            "10.0.0.1", "172.16.5.4", "192.168.1.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "0.0.0.0", "192.0.2.1",
-            "198.51.100.1", "203.0.113.9", "224.0.0.1", "255.255.255.255", "::1", "fe80::1", "fd00::1", "2001:db8::1",
-            "not an address", "", "84.15.1.2 ",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.9",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "2001:db8::1",
+            "not an address",
+            "",
+            "84.15.1.2 ",
         ] {
             assert!(!is_public(not_public), "{not_public}");
         }

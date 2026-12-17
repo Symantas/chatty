@@ -5,7 +5,9 @@ use std::fmt;
 use crate::crypto::TAG_SIZE;
 use crate::files::FilePart;
 use crate::json::{self, Value};
-use crate::protocol::{check_text, check_username, int_value, parse_object, text_value, username_value, Fields, ProtocolError, MAX_CIPHERTEXT};
+use crate::protocol::{
+    check_text, check_username, int_value, parse_object, text_value, username_value, Fields, ProtocolError, MAX_CIPHERTEXT,
+};
 
 pub const MAX_TEXT: usize = 2000;
 
@@ -90,7 +92,14 @@ pub struct ChatBody {
 
 impl ChatBody {
     pub fn text(text: &str, group: Option<&str>) -> Result<ChatBody, ProtocolError> {
-        Self::checked(ChatBody { text: Some(text.to_owned()), group: group.map(str::to_owned), kind: Kind::Text, acked: None, prev_sent: None, file: None })
+        Self::checked(ChatBody {
+            text: Some(text.to_owned()),
+            group: group.map(str::to_owned),
+            kind: Kind::Text,
+            acked: None,
+            prev_sent: None,
+            file: None,
+        })
     }
 
     pub fn ack() -> ChatBody {
@@ -98,7 +107,14 @@ impl ChatBody {
     }
 
     pub fn file(part: FilePart, group: Option<&str>) -> Result<ChatBody, ProtocolError> {
-        Self::checked(ChatBody { text: None, group: group.map(str::to_owned), kind: Kind::File, acked: None, prev_sent: None, file: Some(part) })
+        Self::checked(ChatBody {
+            text: None,
+            group: group.map(str::to_owned),
+            kind: Kind::File,
+            acked: None,
+            prev_sent: None,
+            file: Some(part),
+        })
     }
 
     fn checked(body: ChatBody) -> Result<ChatBody, ProtocolError> {
@@ -178,7 +194,10 @@ pub enum Conversation {
     Direct(String),
     /// A group is fan-out over pairwise sessions: there is no shared group key
     /// that could leak, and each member verifies each sender individually.
-    Group { name: String, members: Vec<String> },
+    Group {
+        name: String,
+        members: Vec<String>,
+    },
 }
 
 impl Conversation {
@@ -279,7 +298,11 @@ mod tests {
 
     #[test]
     fn the_longest_body_fits_the_largest_padding() {
-        let longest = ChatBody { acked: Some(u64::MAX), prev_sent: Some(u64::MAX), ..ChatBody::text(&"😀".repeat(MAX_TEXT), Some(&"g".repeat(32))).unwrap() };
+        let longest = ChatBody {
+            acked: Some(u64::MAX),
+            prev_sent: Some(u64::MAX),
+            ..ChatBody::text(&"😀".repeat(MAX_TEXT), Some(&"g".repeat(32))).unwrap()
+        };
         assert!(pad(&longest.encode().unwrap()).is_ok());
         let escaped = ChatBody::text(&"\"".repeat(MAX_TEXT), None).unwrap();
         assert!(pad(&escaped.encode().unwrap()).is_ok());
