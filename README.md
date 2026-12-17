@@ -1,6 +1,7 @@
 # Chatty
 
-End-to-end encrypted command-line chat for you and your friends.
+End-to-end encrypted command-line chat for you and your friends, written
+in Rust: memory-safe, with secret keys wiped from memory once used.
 
 Messages are encrypted on your computer and can only be decrypted on your
 friends' computers. The relay server that passes them along sees only
@@ -21,8 +22,8 @@ to bob> _
 
 ## Quick start
 
-You need [Python](https://www.python.org/downloads/) 3.10 or newer, and
-one friend whose computer the others can reach to run the relay (Chatty sets
+You need [Rust](https://rustup.rs) 1.89 or newer (to build Chatty; one
+command installs it), and one friend whose computer the others can reach to run the relay (Chatty sets
 that up for them). Chatty works the same on Windows, macOS and Linux.
 
 **1. Install** (everyone):
@@ -37,7 +38,8 @@ that up for them). Chatty works the same on Windows, macOS and Linux.
 On Windows, if Windows asks whether to run `install.bat`, choose to run it
 (if it says "Windows protected your PC": click "More info", then "Run
 anyway").
-Chatty needs the standard (64-bit) Python from python.org there.
+Install Rust there with `rustup-init.exe` from [rustup.rs](https://rustup.rs),
+accepting what it offers (the Visual Studio C++ build tools included).
 
 **2. The host sets up** (one of you). Run `chatty` and answer three
 questions: a username, a passphrase (it locks your keys; nobody can
@@ -194,7 +196,7 @@ relay.example.org`.
 **The relay.** `chatty serve` (or `chatty serve --name HOST`) uses TLS with a certificate of its
 own, made on the first run and kept in `~/.chatty/relay/` (the private key
 file is readable only by you; `--dir` puts it in another directory of its
-own). On Windows, the first time, Windows asks whether Python may accept
+own). On Windows, the first time, Windows asks whether `chatty.exe` may accept
 connections: allow it, or friends cannot reach the relay. Friends' Chatty
 remembers its SHA-256 fingerprint from the invite code. `--name` must be
 the address your friends connect to: logins are signed for that name, so a
@@ -217,57 +219,49 @@ with the `chatty relay ...` line that `serve` prints, or add a fresh invite.
 
 ## Install, in detail
 
-Both installers put Chatty in a Python environment of its own, install its
-dependencies from the hash-pinned `requirements.lock` (pip refuses any
-package whose contents differ from the pinned release: a tampered mirror,
-a hijacked download), build Chatty with the pinned `setuptools`, and make
-the `chatty` command. Run them again to upgrade. Nothing outside your home
-folder is touched, and no administrator rights are needed.
+Both installers build Chatty from the downloaded folder with Rust's
+`cargo build --release --locked`: every dependency is the exact version in
+`Cargo.lock`, whose checksums cargo checks on download, so a tampered
+mirror or a hijacked crate is refused. Then they copy the one `chatty`
+program into place. Run them again to upgrade (only what changed is
+rebuilt). Nothing outside your home folder is touched, and no
+administrator rights are needed.
 
 | | Windows (`install.bat`) | Linux and macOS (`install.sh`) |
 |---|---|---|
-| Python | `py -3`, else `python` (or `%PYTHON%`) | `python3` (or `$PYTHON`) |
-| environment | `%LOCALAPPDATA%\chatty\venv` | `~/.local/share/chatty/venv` |
-| `chatty` command | copied into `%LOCALAPPDATA%\chatty\bin`, which is added to your own PATH | linked into `~/.local/bin` |
+| Rust | `cargo` on PATH, or `%USERPROFILE%\.cargo\bin` (or `%CARGO%`) | `cargo` on PATH, or `~/.cargo/bin` (or `$CARGO`) |
+| build | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
+| `chatty` command | `%LOCALAPPDATA%\chatty\bin\chatty.exe`; that folder is added to your own PATH | `~/.local/bin/chatty` |
 | uninstall | delete `%LOCALAPPDATA%\chatty`, and that folder from your PATH (Settings, "Edit environment variables for your account") | delete `~/.local/share/chatty` and `~/.local/bin/chatty` |
 
 `install.bat` runs `install.ps1` (Windows does not run PowerShell scripts
 by default; it allows this one for that run) and keeps its window open at
 the end; `install.bat /quiet` does not wait, for scripts. Your identity and
 contacts stay in `~/.chatty` (`%USERPROFILE%\.chatty` on Windows) when you
-uninstall.
+uninstall. Upgrading from Chatty 0.1 (written in Python) replaces its
+`chatty` command and deletes its Python environment; your identity,
+contacts and relay are kept and read as they are: the files, invite codes
+and network protocol are unchanged, so friends still on 0.1 can chat with
+you.
 
-Chatty needs three packages: [`cryptography`](https://cryptography.io);
-for the chat screen, [`prompt_toolkit`](https://python-prompt-toolkit.readthedocs.io)
-(with its one dependency, `wcwidth`); and, for rollback protection (see
-[How it works](#how-it-works)), [`keyring`](https://pypi.org/project/keyring/),
-which uses your OS keyring: the Windows Credential Locker, the macOS
-Keychain, or on Linux GNOME Keyring or KWallet. Windows and macOS always
-have one. A Linux computer without one (a server, say) works just the
-same, without rollback protection: Chatty says so at setup, when a chat or
-relay starts, and by `chatty invite`, `contacts` and
-`remove-contact`. By hand, that is:
+Building needs a C compiler besides Rust (for the TLS library's
+cryptography): on Linux `build-essential` or your distribution's `gcc`, on
+macOS `xcode-select --install`, on Windows the Visual Studio C++ build
+tools that `rustup-init.exe` offers. By hand, that is:
 
 ```sh
-python3 -m venv .venv
-.venv/bin/pip install --require-hashes -r requirements.lock
-.venv/bin/pip install --no-deps --no-build-isolation .
-.venv/bin/chatty --help
+cargo build --release --locked
+target/release/chatty --help
 ```
 
-(On Windows: `py -3 -m venv .venv`, then `.venv\Scripts\pip` and
-`.venv\Scripts\chatty`.)
-
-`requirements.lock` holds one list for every platform and Python 3.10 and
-newer, each platform's extra packages marked as such (for example
-`pywin32-ctypes`, which `keyring` needs on Windows). The pinned
-`cryptography` comes ready-made for 64-bit Windows, Apple silicon Macs and
-Linux. To update the pins, review the new versions, then regenerate it
-with [uv](https://docs.astral.sh/uv/):
-
-```sh
-echo "setuptools>=61" | uv pip compile --universal --python-version 3.10 --generate-hashes pyproject.toml - -o requirements.lock
-```
+For rollback protection (see [How it works](#how-it-works)), Chatty uses
+your OS keyring: the Windows Credential Manager, the macOS Keychain, or on
+Linux the Secret Service (GNOME Keyring or KWallet). Windows and macOS
+always have one. A Linux computer without one (a server, say) works just
+the same, without rollback protection: Chatty says so at setup, when a
+chat or relay starts, and by `chatty invite`, `contacts` and
+`remove-contact`. `CHATTY_NO_KEYRING=1` turns the keyring off on purpose
+(for tests, or a headless machine whose keyring would only prompt).
 
 ### Your files
 
@@ -296,7 +290,9 @@ be readable by everyone who uses the computer.
    HKDF-SHA256 turns it into one key per direction. The ephemeral keys are
    thrown away afterwards (**forward secrecy**): stealing your identity key
    later does not unlock old conversations. A session in use is **re-keyed**
-   with a fresh handshake after 100 messages or 10 minutes, so someone who
+   with a fresh handshake after 100 messages or 10 minutes (a routine
+   re-key waits until your friend has picked up the previous one, so quick
+   re-keys in a row never mistake messages in flight for lost ones), so someone who
    copied the session keys (say, from a memory dump) can read along only
    until then (**post-compromise security**). If your friend does not answer
    a re-key within a minute, you are warned and the next message tries
@@ -408,8 +404,27 @@ be readable by everyone who uses the computer.
    the list as empty, or waits for the keyring's unlock prompt, until you
    unlock it.
 
-All cryptography comes from the audited
-[`cryptography`](https://cryptography.io) library. Nothing is hand-rolled.
+All cryptography comes from widely used, audited Rust libraries: the
+[RustCrypto](https://github.com/RustCrypto) and
+[dalek](https://github.com/dalek-cryptography) crates for the end-to-end
+encryption, and [rustls](https://github.com/rustls/rustls) with
+[aws-lc-rs](https://github.com/aws/aws-lc-rs) for TLS, which prefers the
+post-quantum hybrid key exchange X25519MLKEM768 where both ends support
+it. Nothing is hand-rolled.
+
+**Why Rust.** Chatty 0.1 was written in Python; 0.2 is the same program
+rewritten in Rust, with the same files, invite codes and protocol. Rust
+rules out whole classes of bugs at compile time (buffer overflows,
+use-after-free, data races between threads), and the crate forbids
+`unsafe` code everywhere but in the few lines that make two system calls
+to harden the process (see Threat model).
+Integer overflow is checked in release builds too, and a panic aborts
+rather than leave a half-updated state behind. Secret keys, passphrases
+and session keys are overwritten in memory as soon as they are dropped
+([`zeroize`](https://docs.rs/zeroize)), which Python could not do. The JSON
+the relay and your friends send is parsed strictly (no duplicate keys, no
+`NaN`, bounded nesting), and every message type is checked field by field
+before use.
 
 ## Threat model
 
@@ -505,7 +520,8 @@ All cryptography comes from the audited
   and old disk images, but malware running as you can usually rewrite the
   keyring as well, and moving `~/.chatty` to another path starts over. Keep
   `~/.chatty` out of shared or synced folders.
-- **Secrets in memory.** Python cannot reliably wipe keys from memory.
+- **Secrets in memory.** Chatty wipes keys from memory once it no longer
+  needs them, but while a chat runs they are in memory by necessity.
   Before asking for your passphrase (and a relay, before making or loading
   its TLS key), Chatty turns off core dumps and, on Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not
   write keys to disk and other programs running as you cannot attach a
@@ -518,31 +534,37 @@ All cryptography comes from the audited
 ## Development
 
 ```sh
-.venv/bin/pip install -e ".[test]"
-.venv/bin/pytest
+cargo test                       # every test, in a few seconds
+cargo clippy --all-targets       # lints
+cargo fmt                        # formatting (rustfmt.toml)
+cargo build --release --locked   # the program, in target/release/chatty
 ```
 
-(On Windows: `.venv\Scripts\pip install -e ".[test]"`, then `.venv\Scripts\pytest`.)
-
-GitHub Actions runs the tests on Linux, Windows and macOS, and installs
-Chatty with `install.bat` and `install.sh` (`.github/workflows/tests.yml`).
-`tests/test_end_to_end.py` runs the quick start with the real `chatty`
-command in separate processes. The test suite runs the installers without
-installing packages; try a real install into a throwaway home with
-`HOME=$(mktemp -d) sh install.sh`. A few tests need one platform: they say
-so when skipped (`pytest -rs`).
+GitHub Actions runs the tests on Linux, Windows and macOS, with the newest
+stable Rust and the oldest supported (1.89), checks lints and formatting,
+and installs Chatty with `install.bat` and `install.sh`
+(`.github/workflows/tests.yml`). `tests/cli.rs` runs the quick start with
+the real `chatty` program in separate processes, `tests/client.rs` runs
+clients against a real relay (and against malicious ones), and
+`tests/server.rs` the relay's limits. Unit tests sit next to the code they
+test. Try a real install into a throwaway home with
+`HOME=$(mktemp -d) sh install.sh`.
 
 | Module               | Responsibility                                                       |
 |----------------------|----------------------------------------------------------------------|
-| `chatty/crypto.py`   | identities, signed handshake, ratcheting encrypted sessions, key file |
-| `chatty/protocol.py` | strict message types (`Record` / `Message` / `Routed`) and framing    |
-| `chatty/keystore.py` | identity, pinned contacts, groups and relay on disk (signed)          |
-| `chatty/server.py`   | the relay: login, routing, rate and resource limits                   |
-| `chatty/chats.py`    | `Conversation` → `DirectChat` / `GroupChat`, and the encrypted body    |
-| `chatty/files.py`    | file sharing: file parts, safe file names, the inbox that saves files |
-| `chatty/client.py`   | login (with certificate pinning), sessions on demand, outbox, re-keying, delivery accounting |
-| `chatty/invite.py`   | invite codes: encoding, strict parsing                                |
-| `chatty/tls.py`      | the relay's self-signed certificate and its fingerprint               |
-| `chatty/cli.py`      | commands, guided setup, relay allowlist and the interactive `ChatShell` |
-| `chatty/screen.py`   | the chat screen: styled lines, prompt and colours (prompt_toolkit), or plain lines |
-| `chatty/hardening.py`| no core dumps, not ptrace-able (best effort; Linux and macOS)         |
+| `src/crypto.rs`      | identities, signed handshake, ratcheting encrypted sessions, key file |
+| `src/json.rs`        | strict JSON: no duplicate keys, no `NaN`, bounded nesting             |
+| `src/protocol.rs`    | strict message types and framing                                      |
+| `src/keystore.rs`    | identity, pinned contacts, groups and relay on disk (signed), rollback anchor |
+| `src/server.rs`      | the relay: login, routing, rate and resource limits                   |
+| `src/chats.rs`       | `Conversation` (direct or group), and the encrypted, padded body       |
+| `src/files.rs`       | file sharing: file parts, safe file names, the inbox that saves files |
+| `src/client.rs`      | login (with certificate pinning), sessions on demand, outbox, re-keying, delivery accounting |
+| `src/invite.rs`      | invite codes: encoding, strict parsing                                |
+| `src/tls.rs`         | the relay's self-signed certificate, its fingerprint, and pinning     |
+| `src/hosting.rs`     | finding your address and opening the relay's port (UPnP)              |
+| `src/cli.rs`         | commands, guided setup, relay allowlist and the interactive `ChatShell` |
+| `src/app.rs`         | the full-screen chat app (ratatui)                                    |
+| `src/screen.rs`      | styled lines, the simple line-editing screen, and plain lines         |
+| `src/logging.rs`     | the relay's log                                                       |
+| `src/hardening.rs`   | no core dumps, not ptrace-able (best effort; Linux and macOS)         |

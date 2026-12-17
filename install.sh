@@ -2,11 +2,13 @@
 # Install Chatty for the current user, or upgrade it: run this again.
 # (On Windows, double-click install.bat instead.)
 #
-#   ./install.sh             Chatty and its hash-pinned dependencies,
-#                            OS keyring support (rollback protection) included
+#   ./install.sh
 #
-# Everything goes into ~/.local/share/chatty/venv; the `chatty` command is
-# linked into ~/.local/bin. Nothing outside your home directory is touched.
+# Chatty is built from this folder with Rust's cargo, using exactly the
+# dependency versions and checksums in Cargo.lock (--locked), and the `chatty`
+# program is copied into ~/.local/bin. Builds are kept in
+# ~/.local/share/chatty/build, so an upgrade only rebuilds what changed.
+# Nothing outside your home directory is touched.
 set -eu
 
 fail() {
@@ -15,41 +17,29 @@ fail() {
 }
 
 here=$(cd "$(dirname "$0")" && pwd)
-lock="$here/requirements.lock"
-case "${1:-}" in
-    "" | --keyring) ;;  # keyring support used to be optional: --keyring is still accepted
-    *) fail "unknown option '$1' (install.sh has none; --keyring is no longer needed)" ;;
-esac
+[ $# -eq 0 ] || fail "unknown option '$1' (install.sh has none)"
 
-python=${PYTHON:-python3}
-command -v "$python" >/dev/null 2>&1 ||
-    fail "Chatty needs Python 3.10 or newer, and '$python' was not found. Install Python 3 first."
-"$python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
-    fail "Chatty needs Python 3.10 or newer; '$python' is $("$python" -V 2>&1)."
+cargo=${CARGO:-cargo}
+command -v "$cargo" >/dev/null 2>&1 || [ ! -x "$HOME/.cargo/bin/cargo" ] || cargo=$HOME/.cargo/bin/cargo
+command -v "$cargo" >/dev/null 2>&1 ||
+    fail "Chatty is built with Rust, and 'cargo' was not found. Install Rust from https://rustup.rs (one command), open a new terminal, then run install.sh again."
 
 data=${XDG_DATA_HOME:-$HOME/.local/share}/chatty
-venv=$data/venv
 bin=$HOME/.local/bin
 
-echo "Installing Chatty into $venv ..."
-mkdir -p "$data"
-# --clear: an upgrade starts from a fresh environment with exactly the pinned packages.
-"$python" -m venv --clear "$venv" ||
-    fail "could not create a Python virtual environment (on Debian/Ubuntu: sudo apt install python3-venv)"
-pip() {
-    "$venv/bin/python" -m pip --disable-pip-version-check --quiet "$@"
-}
-# Every dependency must match a hash in the lock file, so a tampered download is refused.
-pip install --require-hashes -r "$lock"
-# Build Chatty with the pinned setuptools just installed, not a freshly downloaded one,
-# from a clean copy: nothing is written into (or reused from) this directory.
-src=$(mktemp -d)
-trap 'rm -rf "$src"' EXIT
-cp -R "$here/chatty" "$here/pyproject.toml" "$here/README.md" "$src/"
-pip install --no-deps --no-build-isolation "$src"
+echo "Building Chatty with $("$cargo" --version) (the first time takes a few minutes) ..."
+mkdir -p "$data" "$bin"
+# Cargo.lock pins every dependency and its checksum: a tampered download is refused.
+CARGO_TARGET_DIR=$data/build "$cargo" build --release --locked --manifest-path "$here/Cargo.toml" ||
+    fail "the build failed (see above). Chatty needs Rust 1.89 or newer ('rustup update' upgrades it) and a C compiler (on Debian/Ubuntu: sudo apt install build-essential; on macOS: xcode-select --install)."
 
-mkdir -p "$bin"
-ln -sf "$venv/bin/chatty" "$bin/chatty"
+# Replace the program in one step, never writing through an old link: Chatty
+# 0.1 (in Python) put a link to its environment here.
+tmp=$bin/.chatty.$$
+cp "$data/build/release/chatty" "$tmp"
+chmod 755 "$tmp"
+mv -f "$tmp" "$bin/chatty"
+rm -rf "$data/venv"  # Chatty 0.1's Python environment, if there is one
 echo "Installed: $bin/chatty"
 
 case ":$PATH:" in

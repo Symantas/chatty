@@ -1,6 +1,7 @@
 @echo off
 rem Install Chatty for you on Windows, or upgrade it: double-click this file,
-rem or run it in a terminal. It needs Python 3.10 or newer from python.org.
+rem or run it in a terminal. It needs Rust, from https://rustup.rs (which also
+rem offers the Visual Studio C++ build tools that Rust uses on Windows).
 rem
 rem   install.bat          waits for a key at the end, so the window stays open
 rem   install.bat /quiet   does not wait (for scripts)
