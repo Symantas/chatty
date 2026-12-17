@@ -192,19 +192,12 @@ impl ClientHandle {
         }
         let Ok(bytes) = frame(message) else { return false };
         let size = bytes.len();
-        // Check and reserve in one step: two senders delivering at once must
-        // not both see room for one frame and together go over the budget.
-        let max = self.max_queue_bytes;
-        let reserved =
-            self.queued.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| queued.checked_add(size).filter(|total| *total <= max));
-        if reserved.is_err() {
+        if !reserve(&self.queued, size, self.max_queue_bytes) {
             (self.log)(Level::Warning, &format!("dropping {}: not reading its messages", self.username));
             self.close_now();
             return false;
         }
-        let max_total = self.max_total;
-        if self.total.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |total| total.checked_add(size).filter(|t| *t <= max_total)).is_err()
-        {
+        if !reserve(&self.total, size, self.max_total) {
             // The relay is full: this message bounces (the sender is told), the client stays.
             self.queued.fetch_sub(size, Ordering::SeqCst);
             (self.log)(Level::Warning, &format!("relay memory full: not delivering to {}", self.username));
@@ -244,6 +237,20 @@ impl Drop for ClientHandle {
     /// What was never written no longer takes a share of the relay's budget.
     fn drop(&mut self) {
         self.total.fetch_sub(*self.queued.get_mut(), Ordering::SeqCst);
+    }
+}
+
+/// Adds `size` to `counter` unless that would take it past `max`, in one
+/// step: two senders delivering at once must not both see room for one frame
+/// and together go over the budget.
+fn reserve(counter: &AtomicUsize, size: usize, max: usize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = current.checked_add(size).filter(|next| *next <= max) else { return false };
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
     }
 }
 

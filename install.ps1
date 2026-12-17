@@ -1,74 +1,125 @@
-# Install Chatty for you on Windows, or upgrade it: install.bat runs this.
+# Install Chatty for you on Windows, or upgrade it, in one command. In PowerShell:
 #
-#   install.ps1           the ready-made chatty.exe: the one next to this file
-#                         (in a release archive), else the latest release,
-#                         checked against its SHA-256; if there is none, build
-#                         from source
-#   install.ps1 -Source   always build from source (needs Rust)
+#   irm https://raw.githubusercontent.com/Symantas/chatty/main/install.ps1 | iex
+#
+# or double-click install.bat in a release archive or the source code.
+#
+# It gets the ready-made chatty.exe: the one next to this file (in a release
+# archive), else the latest release, downloaded and checked against the
+# release's SHA-256 checksums. Only without one is Chatty built from source
+# (the source next to this file, or downloaded), which needs Rust. Then it puts
+# chatty.exe on your PATH and, the first time, starts Chatty's setup.
+#
+#   install.ps1 -Source    always build from source
+#   install.ps1 -NoSetup   do not start Chatty afterwards
+#
+# $env:CHATTY_VERSION = 'v0.3.0' installs that release instead of the latest.
+# For a private copy of the repository, log in with GitHub's gh command first
+# (gh auth login): downloads then go through it.
 #
 # Everything goes into %LOCALAPPDATA%\chatty: chatty.exe in bin\, which is
 # added to your own PATH, and a source build in build\ (built with Rust's
 # cargo, using exactly the dependency versions and checksums in Cargo.lock).
 # Nothing outside your user profile is touched; no administrator rights needed.
 # (Plain ASCII on purpose: Windows PowerShell 5.1 reads this file in the ANSI code page.)
-param([switch]$Source)
+param([switch]$Source, [switch]$NoSetup)
 
-$Repo = 'Symantas/chatty'
+$Repo = if ($env:CHATTY_REPO) { $env:CHATTY_REPO } else { 'Symantas/chatty' }
 $Target = 'x86_64-pc-windows-msvc' # Windows on ARM runs it too
+$Version = if ($env:CHATTY_VERSION) { $env:CHATTY_VERSION } else { 'latest' }
+# Piped into iex, this runs in your own PowerShell: 'exit' would close it.
+$Piped = -not $PSCommandPath
 
 function Fail([string]$message) {
     Write-Host "error: $message" -ForegroundColor Red
-    exit 1
+    if ($Piped) { throw "Chatty was not installed" } else { exit 1 }
 }
+
+function Say([string]$message) { Write-Host "chatty: $message" }
+
+if ($Version -eq 'latest') { $ReleaseUrl = "https://github.com/$Repo/releases/latest/download" }
+elseif ($Version -match '^v[0-9]') { $ReleaseUrl = "https://github.com/$Repo/releases/download/$Version" }
+else { Fail 'CHATTY_VERSION must be a release tag such as v0.3.0' }
+if ($env:CHATTY_RELEASE_URL) { $ReleaseUrl = $env:CHATTY_RELEASE_URL } # for a mirror, or for testing
 
 $here = $PSScriptRoot
 $data = Join-Path $env:LOCALAPPDATA 'chatty'
 $build = Join-Path $data 'build'
 $bin = Join-Path $data 'bin'
-New-Item -ItemType Directory -Force -Path $data, $bin | Out-Null
+$work = Join-Path $data ".install-$PID"
+New-Item -ItemType Directory -Force -Path $data, $bin, $work | Out-Null
 $command = Join-Path $bin 'chatty.exe'
-$new = Join-Path $data 'chatty.exe.new'
+$new = Join-Path $work 'chatty.exe'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue' # otherwise Windows PowerShell 5.1 downloads very slowly
 
-# The latest release's chatty.exe, into $new, checked against the release's SHA256SUMS.
+# gh, if it is installed and logged in: it can download from a private repository too.
+function UseGh {
+    if ($env:CHATTY_RELEASE_URL -or -not (Get-Command gh -ErrorAction SilentlyContinue)) { return $false }
+    gh auth token *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# The release's chatty.exe, into $new, checked against the release's SHA256SUMS.
 # Returns $false if there is none (or no network).
 function Download {
     $name = "chatty-$Target"
-    $base = "https://github.com/$Repo/releases/latest/download"
-    $work = Join-Path $data ".download-$PID"
-    New-Item -ItemType Directory -Force -Path $work | Out-Null
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $ProgressPreference = 'SilentlyContinue' # otherwise Windows PowerShell 5.1 downloads very slowly
-        $zip = Join-Path $work "$name.zip"
-        $sums = Join-Path $work 'SHA256SUMS'
+    $zip = Join-Path $work "$name.zip"
+    $sums = Join-Path $work 'SHA256SUMS'
+    if (UseGh) {
+        $tag = @()
+        if ($Version -ne 'latest') { $tag = @($Version) }
+        gh release download @tag --repo $Repo --dir $work --pattern "$name.zip" --pattern SHA256SUMS *> $null
+        if ($LASTEXITCODE -ne 0) { return $false }
+    } else {
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$name.zip" -OutFile $zip
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+            Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/$name.zip" -OutFile $zip
+            Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS" -OutFile $sums
         } catch {
             return $false
         }
-        $expected = $null
-        foreach ($line in Get-Content $sums) {
-            $fields = $line -split '\s+'
-            if ($fields.Count -ge 2 -and $fields[1].TrimStart('*') -eq "$name.zip") { $expected = $fields[0] }
-        }
-        $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash
-        if (-not $expected -or $expected -ne $actual) { # -ne ignores case, as hex digits may differ in it
-            Fail "the download of $name.zip does not match its SHA-256 checksum: not installed. Try again later, or build from source with: install.bat /source"
-        }
-        Expand-Archive -Force -Path $zip -DestinationPath $work
-        Copy-Item -Force -Path (Join-Path $work "$name\chatty.exe") -Destination $new -ErrorAction Stop
-        return $true
-    } finally {
-        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
     }
+    $expected = $null
+    foreach ($line in Get-Content $sums) {
+        $fields = $line -split '\s+'
+        if ($fields.Count -ge 2 -and $fields[1].TrimStart('*') -eq "$name.zip") { $expected = $fields[0] }
+    }
+    $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash
+    if (-not $expected -or $expected -ne $actual) { # -ne ignores case, as hex digits may differ in it
+        Fail "the download of $name.zip does not match its SHA-256 checksum: not installed. Try again later, or build from source with: install.bat /source"
+    }
+    Expand-Archive -Force -Path $zip -DestinationPath $work
+    Copy-Item -Force -Path (Join-Path $work "$name\chatty.exe") -Destination $new -ErrorAction Stop
+    return $true
+}
+
+# The source code: the one next to this file, or downloaded.
+function SourceDir {
+    if ($here -and (Test-Path (Join-Path $here 'Cargo.toml'))) { return $here }
+    $ref = if ($Version -eq 'latest') { 'refs/heads/main' } else { "refs/tags/$Version" }
+    $zip = Join-Path $work 'source.zip'
+    Say 'downloading the source code ...'
+    if (UseGh) {
+        $token = gh auth token
+        try {
+            Invoke-WebRequest -UseBasicParsing -Headers @{ Authorization = "Bearer $token" } -Uri "https://api.github.com/repos/$Repo/zipball/$ref" -OutFile $zip
+        } catch {
+            Fail "could not download the source code of $Repo ($_)"
+        }
+    } else {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/$Repo/zip/$ref" -OutFile $zip
+        } catch {
+            Fail "could not download the source code of $Repo (for a private repository, log in with 'gh auth login' first)"
+        }
+    }
+    $unpacked = Join-Path $work 'source'
+    Expand-Archive -Force -Path $zip -DestinationPath $unpacked
+    return (Get-ChildItem -Directory $unpacked | Select-Object -First 1).FullName
 }
 
 function Build {
-    if (-not $here -or -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
-        Fail ("there is no ready-made Chatty to download, and no source code next to install.ps1. " +
-              "Download the source (https://github.com/$Repo, Code, Download ZIP), unpack it, and run install.bat in it.")
-    }
+    $src = SourceDir
     # cargo: the one in $env:CARGO (as with install.sh), on PATH, or where rustup puts it
     # (a terminal opened before Rust was installed does not have it on PATH yet).
     $cargo = $null
@@ -97,7 +148,7 @@ function Build {
 
     # Cargo.lock pins every dependency and its checksum: a tampered download is refused.
     $env:CARGO_TARGET_DIR = $build
-    & $cargo build --release --locked --manifest-path (Join-Path $here 'Cargo.toml')
+    & $cargo build --release --locked --manifest-path (Join-Path $src 'Cargo.toml')
     if ($LASTEXITCODE -ne 0) {
         Fail ("the build failed (see above). Chatty needs Rust 1.89 or newer ('rustup update' upgrades it) " +
               "and the Visual Studio C++ build tools, which rustup-init.exe offers to install.")
@@ -105,28 +156,35 @@ function Build {
     Copy-Item -Force -Path (Join-Path $build 'release\chatty.exe') -Destination $new
 }
 
-if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
-    Write-Host "Installing the ready-made Chatty from $here ..."
-    Copy-Item -Force -Path (Join-Path $here 'chatty.exe') -Destination $new
-} else {
-    $downloaded = $false
-    if (-not $Source) {
-        Write-Host 'Downloading the latest Chatty ...'
-        $downloaded = Download
-        if ($downloaded) { Write-Host 'Downloaded and checked.' } else { Write-Host 'No ready-made Chatty to download.' }
-    }
-    if (-not $downloaded) { Build }
-}
-
 try {
-    Move-Item -Force -Path $new -Destination $command -ErrorAction Stop
-} catch {
-    Remove-Item -Force $new -ErrorAction SilentlyContinue
-    Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again."
+    if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
+        Say "installing the ready-made Chatty from $here"
+        Copy-Item -Force -Path (Join-Path $here 'chatty.exe') -Destination $new
+    } else {
+        $downloaded = $false
+        if (-not $Source) {
+            Say "downloading Chatty ($Version) ..."
+            $downloaded = Download
+            if ($downloaded) { Say 'downloaded, and its checksum matches' }
+            else { Say 'no ready-made Chatty to download: building it from source' }
+        }
+        if (-not $downloaded) { Build }
+    }
+    $runs = $false
+    try { & $new --version *> $null; $runs = ($LASTEXITCODE -eq 0) } catch { }
+    if (-not $runs) { Fail 'the program does not run on this computer' }
+    try {
+        Move-Item -Force -Path $new -Destination $command -ErrorAction Stop
+    } catch {
+        Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again."
+    }
+} finally {
+    Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
 # Chatty 0.1 (in Python) kept its environment here; chatty.exe replaces it.
 $venv = Join-Path $data 'venv'
 if (Test-Path $venv) { Remove-Item -Recurse -Force $venv -ErrorAction SilentlyContinue }
+Say "installed $(& $command --version) as $command"
 
 # Put that folder on your own PATH, once: in the registry, as Windows' own settings
 # do, keeping the kind of value (%VARIABLES% in it are expanded when used). setx
@@ -148,8 +206,19 @@ try {
     Fail "could not add $bin to your PATH ($_). Chatty is installed: start it with $command"
 }
 
-Write-Host "Installed: $command"
-Write-Host ''
-Write-Host 'Done. Open a new terminal window (Command Prompt or PowerShell) and type: chatty' -ForegroundColor Green
-Write-Host "(Terminal windows that are open already do not know it yet; there it is $command)"
-exit 0
+# This window too: chatty works here at once.
+if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -eq $bin })) { $env:Path = "$env:Path;$bin" }
+
+# The first time, in a terminal: start Chatty's setup right away.
+$chattyHome = if ($env:CHATTY_HOME) { $env:CHATTY_HOME } else { Join-Path $env:USERPROFILE '.chatty' }
+$console = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+if (-not $NoSetup -and $console -and -not (Test-Path (Join-Path $chattyHome 'identity.key'))) {
+    Write-Host ''
+    Say 'starting Chatty''s setup (three questions). From now on, start it with: chatty'
+    Write-Host ''
+    & $command
+} else {
+    Write-Host ''
+    Write-Host 'Done. Type chatty to start (in a terminal window opened before now: close it and open a new one).' -ForegroundColor Green
+}
+if (-not $Piped) { exit 0 }

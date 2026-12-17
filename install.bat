@@ -6,17 +6,17 @@ rem checked); only without one is Chatty built from source, which needs Rust,
 rem from https://rustup.rs (with the Visual Studio C++ build tools it offers).
 rem
 rem   install.bat          waits for a key at the end, so the window stays open
-rem   install.bat /quiet   does not wait (for scripts)
+rem   install.bat /quiet   does not wait, nor start Chatty's setup (for scripts)
 rem   install.bat /source  always builds from source (may be combined with /quiet)
 rem
 rem The work is done by install.ps1, next to this file. Windows does not run
 rem PowerShell scripts by default; -ExecutionPolicy Bypass allows this one run.
 setlocal
 set "wait=yes"
-set "source="
+set "options="
 :options
 if "%~1"=="" goto run
-if /i "%~1"=="/quiet" (set "wait=") else if /i "%~1"=="/source" (set "source=-Source") else (
+if /i "%~1"=="/quiet" (set "wait=" & set "options=%options% -NoSetup") else if /i "%~1"=="/source" (set "options=%options% -Source") else (
     echo error: unknown option %1 ^(the options are /quiet and /source^)
     exit /b 1
 )
@@ -30,7 +30,7 @@ if not exist "%~dp0install.ps1" (
     set "status=1"
     goto end
 )
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %source%
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %options%
 set "status=%errorlevel%"
 :end
 if defined wait pause

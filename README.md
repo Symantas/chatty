@@ -26,30 +26,40 @@ You need one friend whose computer the others can reach to run the relay
 (Chatty sets that up for them). Chatty works the same on Windows, macOS and
 Linux, and installs in seconds: nothing else to install first.
 
-**1. Install** (everyone): from the
-[latest release](https://github.com/Symantas/chatty/releases/latest),
-download the archive for your computer:
+**1. Install** (everyone): one command, which downloads Chatty for your
+computer, checks it, puts it on your PATH and starts its setup (step 2):
 
-| Windows | Linux | macOS |
-|---|---|---|
-| `chatty-x86_64-pc-windows-msvc.zip` | `chatty-x86_64-unknown-linux-musl.tar.gz` (or `aarch64-…` on ARM) | `chatty-aarch64-apple-darwin.tar.gz` (Apple silicon) or `chatty-x86_64-apple-darwin.tar.gz` (Intel) |
-| Unpack it, double-click `install.bat` in it. | Unpack it, run `./install.sh` in it. | Unpack it, run `./install.sh` in it. |
-| Open a new terminal (Command Prompt or PowerShell). | If it says `~/.local/bin` is not on your PATH, run the line it prints. | The same. |
-| Type `chatty` | Type `chatty` | Type `chatty` |
+Linux and macOS, in a terminal:
 
-On Windows, if Windows asks whether to run `install.bat`, choose to run it
-(if it says "Windows protected your PC": click "More info", then "Run
-anyway"). Run the installer of a newer release to upgrade. No release for
-your computer, or rather build Chatty yourself? See [Install, in
-detail](#install-in-detail).
+```sh
+curl -fsSL https://raw.githubusercontent.com/Symantas/chatty/main/install.sh | sh
+```
+
+Windows, in PowerShell (Start menu, type "PowerShell"):
+
+```powershell
+irm https://raw.githubusercontent.com/Symantas/chatty/main/install.ps1 | iex
+```
+
+Run the same command again to upgrade. Rather not pipe a script from the
+internet? Download the archive for your computer from the [latest
+release](https://github.com/Symantas/chatty/releases/latest), unpack it, and
+run `install.sh` in it (Windows: double-click `install.bat`; if Windows says
+"Windows protected your PC", click "More info", then "Run anyway"). More in
+[Install, in detail](#install-in-detail).
+
+> While the repository is private, these downloads need you to be signed in
+> to GitHub: install GitHub's [`gh`](https://cli.github.com) command and run
+> `gh auth login` once, and the installers download through it.
 
 > Upgrading from Chatty 0.2? Upgrade together: 0.3 moves files about a
 > hundred times faster, and a 0.2 Chatty cannot talk to a 0.3 relay (or the
 > other way round). Whoever is on the older one is told to upgrade. Your
 > identity, contacts, invite codes and relay are kept as they are.
 
-**2. The host sets up** (one of you). Run `chatty` and answer three
-questions: a username, a passphrase (it locks your keys; nobody can
+**2. The host sets up** (one of you). The installer starts Chatty's setup
+(later, or on another computer, run `chatty`); answer three
+questions: a username (Enter takes the one suggested), a passphrase (it locks your keys; nobody can
 recover it for you), and an invite code: just press Enter. Then answer
 **yes** to "Will you run the relay on this computer?". Chatty finds your
 address, opens the relay's port on your router, prints **your invite
@@ -227,26 +237,39 @@ with the `chatty relay ...` line that `serve` prints, or add a fresh invite.
 
 ## Install, in detail
 
-The installers copy the one `chatty` program into place. Nothing outside
-your home folder is touched, and no administrator rights are needed. They
-take the program from, in this order:
+The installers (`install.sh`, and `install.ps1`, which `install.bat` runs)
+do everything: get the program, put it on your PATH, and the first time
+start Chatty's setup. Nothing outside your home folder is touched, and no
+administrator rights are needed. They take the program from, in this order:
 
 1. **the release archive they came in**: the `chatty` (`chatty.exe`) next
-   to them. These are built from the tagged source by GitHub Actions
-   (`.github/workflows/release.yml`), with `--locked`, and tested there;
-2. **the latest release, downloaded**: when run from the source code
-   instead, they download the archive for your computer from the latest
-   release and install it only if its SHA-256 matches the release's
-   `SHA256SUMS` (this needs `curl` or `wget` on Linux and macOS);
+   to them. Releases are built and tested by GitHub Actions
+   (`.github/workflows/release.yml`), with `--locked`;
+2. **the latest release, downloaded** (or the one in `CHATTY_VERSION`, say
+   `v0.3.0`): the archive for your computer, installed only if its SHA-256
+   matches the release's `SHA256SUMS`. With GitHub's `gh` command installed
+   and logged in, the download goes through it, so a private repository
+   works too; otherwise `curl` or `wget` (on Windows, PowerShell itself);
 3. **a build from source**, when there is no release for your computer, or
-   always with `./install.sh --source` (`install.bat /source`). This needs
-   [Rust](https://rustup.rs) 1.89 or newer, and builds with
-   `cargo build --release --locked`: every dependency is the exact version
-   in `Cargo.lock`, whose checksums cargo checks on download, so a tampered
-   mirror or a hijacked crate is refused. Run it again to upgrade (only
-   what changed is rebuilt).
+   always with `--source` (`install.bat /source`, `install.ps1 -Source`).
+   The source next to the installer is used, or the latest is downloaded.
+   On Linux and macOS, Rust is installed for you if it is missing (with
+   rustup, into `~/.cargo`, for you only); on Windows, install it yourself
+   (below). It builds with `cargo build --release --locked`: every
+   dependency is the exact version in `Cargo.lock`, whose checksums cargo
+   checks on download, so a tampered mirror or a hijacked crate is
+   refused. Running it again upgrades (only what changed is rebuilt).
 
-To build from source: `git clone https://github.com/Symantas/chatty`, then
+Then, if the folder is not on your PATH yet, `install.sh` adds one line to
+your shell's startup file (`~/.bashrc`, `~/.zshrc`, fish's `conf.d`, or
+`~/.profile`; `--no-modify-path` leaves it alone and prints the line), and
+`install.ps1` adds the folder to your own PATH in Windows' settings, and to
+the PowerShell window it runs in. And the first time, run in a terminal,
+they start `chatty`, whose setup asks three questions (`--no-setup`,
+`-NoSetup` or `install.bat /quiet` skip that). Options go after `sh -s --`
+when piping: `curl -fsSL .../install.sh | sh -s -- --source`.
+
+To build from source by hand: `git clone https://github.com/Symantas/chatty`, then
 `cd chatty && ./install.sh --source` (on Windows: download the
 [ZIP](https://github.com/Symantas/chatty/archive/refs/heads/main.zip),
 unpack it, and run `install.bat /source` in a terminal in it).
@@ -256,11 +279,11 @@ unpack it, and run `install.bat /source` in a terminal in it).
 | Rust (source builds only) | `cargo` on PATH, or `%USERPROFILE%\.cargo\bin` (or `%CARGO%`) | `cargo` on PATH, or `~/.cargo/bin` (or `$CARGO`) |
 | build (source builds only) | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
 | `chatty` command | `%LOCALAPPDATA%\chatty\bin\chatty.exe`; that folder is added to your own PATH | `~/.local/bin/chatty` |
-| uninstall | delete `%LOCALAPPDATA%\chatty`, and that folder from your PATH (Settings, "Edit environment variables for your account") | delete `~/.local/share/chatty` and `~/.local/bin/chatty` |
+| uninstall | delete `%LOCALAPPDATA%\chatty`, and that folder from your PATH (Settings, "Edit environment variables for your account") | delete `~/.local/share/chatty` and `~/.local/bin/chatty`, and the line marked "Chatty" in your shell's startup file |
 
 `install.bat` runs `install.ps1` (Windows does not run PowerShell scripts
 by default; it allows this one for that run) and keeps its window open at
-the end; `install.bat /quiet` does not wait, for scripts. Your identity and
+the end; `install.bat /quiet` does not wait (nor start the setup), for scripts. Your identity and
 contacts stay in `~/.chatty` (`%USERPROFILE%\.chatty` on Windows) when you
 uninstall. Upgrading from Chatty 0.1 (written in Python) replaces its
 `chatty` command and deletes its Python environment; your identity,
@@ -584,10 +607,14 @@ cargo build --release --locked   # the program, in target/release/chatty
 GitHub Actions runs the tests on Linux and Windows, with the newest
 stable Rust and the oldest supported (1.89), checks lints and formatting,
 and installs Chatty with `install.bat` and `install.sh`, from source and
-from a release archive (`.github/workflows/tests.yml`). Pushing a tag like
-`v0.3.0` builds the ready-made programs for Linux (x86-64, ARM64; static),
-macOS (Apple silicon, Intel) and Windows, and publishes them in a release
-with their `SHA256SUMS` (`.github/workflows/release.yml`). `tests/cli.rs` runs the quick start with
+from a release archive (`.github/workflows/tests.yml`).
+
+**Releasing is automatic:** raise `version` in `Cargo.toml` and merge it
+into `main`. `.github/workflows/release.yml` then tags `v<version>`, builds
+the ready-made programs for Linux (x86-64, ARM64; static), macOS (Apple
+silicon, Intel) and Windows, tests them, and publishes them in a release
+with their `SHA256SUMS`; the one-command installers pick it up at once.
+(Pushing a tag `v<version>` by hand does the same.) `tests/cli.rs` runs the quick start with
 the real `chatty` program in separate processes, `tests/client.rs` runs
 clients against a real relay (and against malicious ones), and
 `tests/server.rs` the relay's limits. Unit tests sit next to the code they

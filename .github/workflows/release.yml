@@ -1,9 +1,11 @@
 # Ready-made Chatty for every platform, so that nobody needs Rust to install it.
 #
-# Push a tag such as v0.3.0 (or run this workflow by hand on a tag). A draft
-# release is made, each platform's archive is built and added to it, then
-# SHA256SUMS, and only then is the release published: installers never see a
-# release with an archive or its checksum missing.
+# Automatic: when `version` in Cargo.toml changes on main, release v<version>
+# is made (its tag too). Pushing a tag such as v0.3.0 releases that tag, and
+# the workflow can also be run by hand on main or on a tag. A draft release is
+# made, each platform's archive is built and added to it, then SHA256SUMS, and
+# only then is the release published: installers never see a release with an
+# archive or its checksum missing. A version already released is skipped.
 #
 # Each archive holds the program and the installer: unpack it and run
 # install.sh (Linux, macOS) or install.bat (Windows). The installers also
@@ -12,6 +14,8 @@ name: release
 
 on:
   push:
+    branches: [main]
+    paths: [Cargo.toml]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -21,7 +25,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CHATTY_NO_KEYRING: "1"
-  TAG: ${{ github.ref_name }}
 
 jobs:
   draft:
@@ -29,18 +32,39 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.draft.outputs.tag }}
     steps:
-      - name: Make a draft release for the tag
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Make a draft release (and its tag), unless this version is out already
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          case "$TAG" in v[0-9]*) ;; *) echo "run this on a tag like v0.3.0, not $TAG"; exit 1 ;; esac
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chatty ${TAG#v}" --notes \
-              "Download the archive for your computer, unpack it, and run install.sh (Linux, macOS) or install.bat (Windows). SHA256SUMS lists each archive's checksum."
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+            [ "$tag" = "v$version" ] || { echo "tag $tag, but Cargo.toml says version $version"; exit 1; }
+          else
+            tag=v$version
+          fi
+          case "$tag" in v[0-9]*) ;; *) echo "not a release version: $tag"; exit 1 ;; esac
+          draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$draft" = false ]; then
+            echo "$tag is released already: nothing to do"
+            exit 0
+          fi
+          [ "$draft" = true ] ||
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Chatty $version" --notes \
+              "Install or upgrade with one command. Linux and macOS: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh -- Windows (PowerShell): irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex -- Or download the archive for your computer, unpack it, and run install.sh or install.bat in it. SHA256SUMS lists each archive's checksum."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: draft
+    if: needs.draft.outputs.tag != ''
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -55,11 +79,13 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.draft.outputs.tag }}
     steps:
       # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          persist-credentials: false
+          persist-credentials: false # (the commit that triggered this: the one the draft's tag will point at)
       - name: Install Rust for ${{ matrix.target }}
         shell: bash
         run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
@@ -97,11 +123,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
   publish:
-    needs: build
+    needs: [draft, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.draft.outputs.tag }}
     steps:
       - name: Add SHA256SUMS, then publish the release
         env:
