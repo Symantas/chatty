@@ -1,0 +1,604 @@
+//! Wire protocol: strict message types and length-prefixed framing.
+//!
+//! Every frame is `[4-byte big-endian length][UTF-8 JSON object]`. The length is
+//! checked against [`MAX_FRAME`] *before* the body is read, so a peer can never
+//! make us allocate or wait for an oversized buffer.
+//!
+//! Messages are an enum whose variants are checked field by field when they
+//! are built, encoded and decoded. Anything unexpected - unknown type, missing
+//! or extra field, wrong type, out-of-range value, duplicate key - is rejected.
+
+use std::fmt;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use unicode_general_category::{get_general_category, GeneralCategory};
+
+use crate::json::{self, Value};
+
+pub const MAX_FRAME: usize = 64 * 1024;
+/// base64 grows data by 4/3, so this fits in a frame.
+pub const MAX_CIPHERTEXT: usize = 32 * 1024;
+const HEADER: usize = 4;
+const AUTH_DOMAIN: &[u8] = b"chatty/auth/v2";
+pub const MAX_USERNAME: usize = 32;
+pub const MAX_SERVER_NAME: usize = 253;
+
+/// The peer sent something that violates the protocol, or the connection ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    Invalid(String),
+    /// The connection ended (closed by the peer, or timed out).
+    Closed(String),
+}
+
+impl ProtocolError {
+    pub fn invalid(text: impl Into<String>) -> Self {
+        ProtocolError::Invalid(text.into())
+    }
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProtocolError::Invalid(text) | ProtocolError::Closed(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// The bytes a client signs to prove it owns its identity key at login.
+///
+/// Naming the relay stops a malicious relay from passing another relay's
+/// challenge to its users and replaying their signatures there. The nonce is
+/// fixed-size and the server name length-prefixed, so no two different
+/// (nonce, username, server) triples give the same bytes.
+pub fn auth_payload(nonce: &[u8; 32], username: &str, server: &str) -> Vec<u8> {
+    let name = server.as_bytes();
+    assert!(name.len() <= MAX_SERVER_NAME, "server names are validated before signing");
+    let mut out = AUTH_DOMAIN.to_vec();
+    out.extend_from_slice(nonce);
+    out.push(name.len() as u8);
+    out.extend_from_slice(name);
+    out.extend_from_slice(username.as_bytes());
+    out
+}
+
+// --- text validation ----------------------------------------------------------------
+
+/// Whether a character may be shown: not a control, format, surrogate, private-use,
+/// unassigned or separator character (except the plain space). The same rule as
+/// Python's `str.isprintable`, which earlier versions used.
+///
+/// Control and format characters could inject terminal escape sequences, or hide
+/// the real text (right-to-left overrides, zero-width characters).
+pub fn is_printable_char(c: char) -> bool {
+    if c == ' ' {
+        return true;
+    }
+    !matches!(
+        get_general_category(c),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::Surrogate
+            | GeneralCategory::PrivateUse
+            | GeneralCategory::Unassigned
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+            | GeneralCategory::SpaceSeparator
+    )
+}
+
+pub fn is_printable(text: &str) -> bool {
+    text.chars().all(is_printable_char)
+}
+
+/// Text of 1..=`max_len` characters (Unicode code points), printable, and
+/// optionally made only of `allowed` characters.
+pub fn check_text(name: &str, value: &str, max_len: usize, allowed: Option<fn(char) -> bool>) -> Result<(), ProtocolError> {
+    let len = value.chars().count();
+    if len == 0 || len > max_len {
+        return Err(ProtocolError::invalid(format!("{name}: expected text of 1..{max_len} characters")));
+    }
+    if !is_printable(value) {
+        return Err(ProtocolError::invalid(format!("{name}: contains control characters")));
+    }
+    if let Some(allowed) = allowed {
+        if !value.chars().all(allowed) {
+            return Err(ProtocolError::invalid(format!("{name}: invalid format")));
+        }
+    }
+    Ok(())
+}
+
+fn username_char(c: char) -> bool {
+    matches!(c, 'a'..='z' | '0'..='9' | '_')
+}
+
+fn server_name_char(c: char) -> bool {
+    matches!(c, 'a'..='z' | '0'..='9' | '.' | ':' | '-')
+}
+
+/// A username (and a group name): 1-32 of a-z, 0-9 and _.
+pub fn check_username(name: &str, value: &str) -> Result<(), ProtocolError> {
+    check_text(name, value, MAX_USERNAME, Some(username_char))
+}
+
+/// A relay's name: a lowercase hostname or IP address.
+pub fn check_server_name(name: &str, value: &str) -> Result<(), ProtocolError> {
+    check_text(name, value, MAX_SERVER_NAME, Some(server_name_char))
+}
+
+pub fn valid_username(value: &str) -> bool {
+    check_username("username", value).is_ok()
+}
+
+// --- reading strict JSON objects ------------------------------------------------------
+
+/// A JSON object being decoded: every field must be read, and nothing else may be there.
+pub struct Fields<'a> {
+    members: &'a [(String, Value)],
+}
+
+impl<'a> Fields<'a> {
+    /// `required` must all be present; `optional` may be left out; nothing else is allowed.
+    pub fn new(value: &'a Value, required: &[&str], optional: &[&str]) -> Result<Self, ProtocolError> {
+        let members = value.as_object().ok_or_else(|| ProtocolError::invalid("expected a JSON object"))?;
+        let present = |name: &&str| members.iter().any(|(k, _)| k == name);
+        let known = |key: &str| required.contains(&key) || optional.contains(&key);
+        if !required.iter().all(present) || !members.iter().all(|(k, _)| known(k)) {
+            return Err(ProtocolError::invalid("unexpected or missing fields"));
+        }
+        Ok(Fields { members })
+    }
+
+    pub fn raw(&self, name: &str) -> Option<&'a Value> {
+        self.members.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    fn present(&self, name: &str) -> Result<&'a Value, ProtocolError> {
+        self.raw(name).ok_or_else(|| ProtocolError::invalid(format!("{name}: missing")))
+    }
+
+    pub fn text(&self, name: &str, max_len: usize, allowed: Option<fn(char) -> bool>) -> Result<String, ProtocolError> {
+        let value = self.present(name)?;
+        let text = value.as_str().ok_or_else(|| ProtocolError::invalid(format!("{name}: expected text of 1..{max_len} characters")))?;
+        check_text(name, text, max_len, allowed)?;
+        Ok(text.to_owned())
+    }
+
+    pub fn username(&self, name: &str) -> Result<String, ProtocolError> {
+        self.text(name, MAX_USERNAME, Some(username_char))
+    }
+
+    pub fn server_name(&self, name: &str) -> Result<String, ProtocolError> {
+        self.text(name, MAX_SERVER_NAME, Some(server_name_char))
+    }
+
+    pub fn int(&self, name: &str, low: u64, high: u64) -> Result<u64, ProtocolError> {
+        int_value(name, self.present(name)?, low, high)
+    }
+
+    pub fn bool(&self, name: &str) -> Result<bool, ProtocolError> {
+        match self.present(name)? {
+            Value::Bool(b) => Ok(*b),
+            _ => Err(ProtocolError::invalid(format!("{name}: expected true or false"))),
+        }
+    }
+
+    pub fn blob_exact<const N: usize>(&self, name: &str) -> Result<[u8; N], ProtocolError> {
+        let data = blob_value(name, self.present(name)?)?;
+        data.as_slice().try_into().map_err(|_| ProtocolError::invalid(format!("{name}: expected exactly {N} bytes")))
+    }
+
+    pub fn blob_max(&self, name: &str, max: usize) -> Result<Vec<u8>, ProtocolError> {
+        let data = blob_value(name, self.present(name)?)?;
+        if data.is_empty() || data.len() > max {
+            return Err(ProtocolError::invalid(format!("{name}: expected 1..{max} bytes")));
+        }
+        Ok(data)
+    }
+
+    /// A required field that may be `null`.
+    pub fn nullable(&self, name: &str) -> Result<Option<&'a Value>, ProtocolError> {
+        match self.present(name)? {
+            Value::Null => Ok(None),
+            value => Ok(Some(value)),
+        }
+    }
+
+    /// A field that may be left out, but is never `null`.
+    pub fn omittable(&self, name: &str) -> Result<Option<&'a Value>, ProtocolError> {
+        match self.raw(name) {
+            None => Ok(None),
+            Some(Value::Null) => Err(ProtocolError::invalid(format!("{name}: leave the field out instead"))),
+            Some(value) => Ok(Some(value)),
+        }
+    }
+}
+
+pub fn int_value(name: &str, value: &Value, low: u64, high: u64) -> Result<u64, ProtocolError> {
+    match value {
+        Value::Int(n) if *n >= low as i128 && *n <= high as i128 => Ok(*n as u64),
+        _ => Err(ProtocolError::invalid(format!("{name}: expected integer in {low}..{high}"))),
+    }
+}
+
+pub fn text_value(name: &str, value: &Value, max_len: usize, allowed: Option<fn(char) -> bool>) -> Result<String, ProtocolError> {
+    let text = value.as_str().ok_or_else(|| ProtocolError::invalid(format!("{name}: expected text of 1..{max_len} characters")))?;
+    check_text(name, text, max_len, allowed)?;
+    Ok(text.to_owned())
+}
+
+pub fn username_value(name: &str, value: &Value) -> Result<String, ProtocolError> {
+    text_value(name, value, MAX_USERNAME, Some(username_char))
+}
+
+/// Binary data, as canonical base64: exactly one spelling per value.
+pub fn blob_value(name: &str, value: &Value) -> Result<Vec<u8>, ProtocolError> {
+    let text = value.as_str().ok_or_else(|| ProtocolError::invalid(format!("{name}: expected base64 text")))?;
+    let data = B64.decode(text).map_err(|_| ProtocolError::invalid(format!("{name}: invalid base64")))?;
+    if B64.encode(&data) != text {
+        return Err(ProtocolError::invalid(format!("{name}: non-canonical base64")));
+    }
+    Ok(data)
+}
+
+pub fn blob(data: &[u8]) -> Value {
+    Value::str(B64.encode(data))
+}
+
+pub fn parse_object(raw: &[u8]) -> Result<Value, ProtocolError> {
+    let value = json::parse(raw).map_err(|_| ProtocolError::invalid("malformed JSON"))?;
+    if value.as_object().is_none() {
+        return Err(ProtocolError::invalid("expected a JSON object"));
+    }
+    Ok(value)
+}
+
+// --- messages ----------------------------------------------------------------------
+
+/// Everything that travels between a client and a relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// Client -> server login: Hello, (server) Challenge, Auth, (server) Welcome.
+    Hello { username: String, identity: [u8; 32] },
+    Challenge { nonce: [u8; 32], server: String },
+    Auth { signature: [u8; 64] },
+    Welcome,
+    /// Keep-alive sent by an idle client so the server does not time it out.
+    Ping,
+    Error { reason: String },
+    /// Server -> client: a message to `peer` could not be delivered (offline).
+    Undeliverable { peer: String },
+    /// Routed: signed ephemeral key, starting or answering a handshake.
+    Offer { peer: String, ephemeral: [u8; 32], signature: [u8; 64], reply: bool },
+    /// Routed: an end-to-end encrypted chat message.
+    Cipher { peer: String, counter: u64, ciphertext: Vec<u8> },
+}
+
+impl Message {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Message::Hello { .. } => "hello",
+            Message::Challenge { .. } => "challenge",
+            Message::Auth { .. } => "auth",
+            Message::Welcome => "welcome",
+            Message::Ping => "ping",
+            Message::Error { .. } => "error",
+            Message::Undeliverable { .. } => "undeliverable",
+            Message::Offer { .. } => "offer",
+            Message::Cipher { .. } => "cipher",
+        }
+    }
+
+    /// A message between two users that the server forwards without reading.
+    ///
+    /// `peer` is the *recipient* when a client sends it and is rewritten to the
+    /// authenticated *sender* by the server on delivery.
+    pub fn routed_peer(&self) -> Option<&str> {
+        match self {
+            Message::Offer { peer, .. } | Message::Cipher { peer, .. } => Some(peer),
+            _ => None,
+        }
+    }
+
+    /// The same routed message, with `peer` replaced.
+    pub fn with_peer(&self, new_peer: &str) -> Option<Message> {
+        let mut copy = self.clone();
+        match &mut copy {
+            Message::Offer { peer, .. } | Message::Cipher { peer, .. } => *peer = new_peer.to_owned(),
+            _ => return None,
+        }
+        Some(copy)
+    }
+
+    /// Check every field, as decoding does: an invalid message is never sent.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Message::Hello { username, .. } => check_username("username", username),
+            Message::Challenge { server, .. } => check_server_name("server", server),
+            Message::Error { reason } => check_text("reason", reason, 200, None),
+            Message::Undeliverable { peer } | Message::Offer { peer, .. } => check_username("peer", peer),
+            Message::Cipher { peer, ciphertext, .. } => {
+                check_username("peer", peer)?;
+                if ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT {
+                    return Err(ProtocolError::invalid(format!("ciphertext: expected 1..{MAX_CIPHERTEXT} bytes")));
+                }
+                Ok(())
+            }
+            Message::Auth { .. } | Message::Welcome | Message::Ping => Ok(()),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut members = vec![("type".to_owned(), Value::str(self.type_name()))];
+        let mut add = |k: &str, v: Value| members.push((k.to_owned(), v));
+        match self {
+            Message::Hello { username, identity } => {
+                add("username", Value::str(username));
+                add("identity", blob(identity));
+            }
+            Message::Challenge { nonce, server } => {
+                add("nonce", blob(nonce));
+                add("server", Value::str(server));
+            }
+            Message::Auth { signature } => add("signature", blob(signature)),
+            Message::Welcome | Message::Ping => {}
+            Message::Error { reason } => add("reason", Value::str(reason)),
+            Message::Undeliverable { peer } => add("peer", Value::str(peer)),
+            Message::Offer { peer, ephemeral, signature, reply } => {
+                add("peer", Value::str(peer));
+                add("ephemeral", blob(ephemeral));
+                add("signature", blob(signature));
+                add("reply", Value::Bool(*reply));
+            }
+            Message::Cipher { peer, counter, ciphertext } => {
+                add("peer", Value::str(peer));
+                add("counter", Value::int(*counter));
+                add("ciphertext", blob(ciphertext));
+            }
+        }
+        Value::Object(members)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        self.validate()?;
+        let text = json::dumps(&self.to_value(), false).map_err(|e| ProtocolError::invalid(e.0))?;
+        Ok(text.into_bytes())
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Message, ProtocolError> {
+        let value = parse_object(raw)?;
+        let members = value.as_object().expect("checked by parse_object");
+        let kind = match value.get("type") {
+            Some(Value::Str(kind)) => kind.clone(),
+            _ => return Err(ProtocolError::invalid("unknown message type")),
+        };
+        let rest = Value::Object(members.iter().filter(|(k, _)| k != "type").cloned().collect());
+        let fields = |required: &[&str]| Fields::new(&rest, required, &[]);
+        let message = match kind.as_str() {
+            "hello" => {
+                let f = fields(&["username", "identity"])?;
+                Message::Hello { username: f.username("username")?, identity: f.blob_exact("identity")? }
+            }
+            "challenge" => {
+                let f = fields(&["nonce", "server"])?;
+                Message::Challenge { nonce: f.blob_exact("nonce")?, server: f.server_name("server")? }
+            }
+            "auth" => Message::Auth { signature: fields(&["signature"])?.blob_exact("signature")? },
+            "welcome" => {
+                fields(&[])?;
+                Message::Welcome
+            }
+            "ping" => {
+                fields(&[])?;
+                Message::Ping
+            }
+            "error" => Message::Error { reason: fields(&["reason"])?.text("reason", 200, None)? },
+            "undeliverable" => Message::Undeliverable { peer: fields(&["peer"])?.username("peer")? },
+            "offer" => {
+                let f = fields(&["peer", "ephemeral", "signature", "reply"])?;
+                Message::Offer {
+                    peer: f.username("peer")?,
+                    ephemeral: f.blob_exact("ephemeral")?,
+                    signature: f.blob_exact("signature")?,
+                    reply: f.bool("reply")?,
+                }
+            }
+            "cipher" => {
+                let f = fields(&["peer", "counter", "ciphertext"])?;
+                Message::Cipher {
+                    peer: f.username("peer")?,
+                    counter: f.int("counter", 0, u64::MAX)?,
+                    ciphertext: f.blob_max("ciphertext", MAX_CIPHERTEXT)?,
+                }
+            }
+            _ => return Err(ProtocolError::invalid("unknown message type")),
+        };
+        Ok(message)
+    }
+}
+
+// --- framing --------------------------------------------------------------------------
+
+/// Receives whole, validated messages. After any error the stream may be out of sync: close it.
+pub struct FrameReader<R> {
+    reader: R,
+    pub read_timeout: Option<Duration>,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(reader: R, read_timeout: Option<Duration>) -> Self {
+        FrameReader { reader, read_timeout }
+    }
+
+    pub async fn receive(&mut self) -> Result<Message, ProtocolError> {
+        match self.read_timeout {
+            Some(limit) => match tokio::time::timeout(limit, self.receive_frame()).await {
+                Ok(result) => result,
+                Err(_) => Err(ProtocolError::Closed("read timed out".into())),
+            },
+            None => self.receive_frame().await,
+        }
+    }
+
+    async fn receive_frame(&mut self) -> Result<Message, ProtocolError> {
+        let closed = |_| ProtocolError::Closed("connection closed".into());
+        let mut header = [0u8; HEADER];
+        self.reader.read_exact(&mut header).await.map_err(closed)?;
+        let length = u32::from_be_bytes(header) as usize;
+        if length == 0 || length > MAX_FRAME {
+            return Err(ProtocolError::invalid("invalid frame length"));
+        }
+        let mut body = vec![0u8; length];
+        self.reader.read_exact(&mut body).await.map_err(closed)?;
+        Message::decode(&body)
+    }
+}
+
+/// Sends whole, validated messages.
+pub struct FrameWriter<W> {
+    writer: W,
+}
+
+impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    pub fn new(writer: W) -> Self {
+        FrameWriter { writer }
+    }
+
+    pub async fn send(&mut self, message: &Message) -> Result<(), ProtocolError> {
+        let frame = frame(message)?;
+        self.send_frame(&frame).await
+    }
+
+    /// Send a frame made by [`frame`].
+    pub async fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
+        let closed = |e: std::io::Error| ProtocolError::Closed(format!("connection closed ({e})"));
+        self.writer.write_all(frame).await.map_err(closed)?;
+        self.writer.flush().await.map_err(closed)
+    }
+
+    pub async fn close(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.writer.shutdown()).await;
+    }
+}
+
+/// A message as it goes on the wire: length, then body.
+pub fn frame(message: &Message) -> Result<Vec<u8>, ProtocolError> {
+    let body = message.encode()?;
+    if body.len() > MAX_FRAME {
+        return Err(ProtocolError::invalid("message too large"));
+    }
+    let mut out = (body.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_messages() -> Vec<Message> {
+        vec![
+            Message::Hello { username: "alice".into(), identity: [1; 32] },
+            Message::Challenge { nonce: [2; 32], server: "relay.example.org".into() },
+            Message::Auth { signature: [3; 64] },
+            Message::Welcome,
+            Message::Ping,
+            Message::Error { reason: "nope".into() },
+            Message::Undeliverable { peer: "bob".into() },
+            Message::Offer { peer: "bob".into(), ephemeral: [4; 32], signature: [5; 64], reply: true },
+            Message::Cipher { peer: "bob".into(), counter: u64::MAX, ciphertext: vec![6; 100] },
+        ]
+    }
+
+    #[test]
+    fn roundtrip_every_message_type() {
+        for message in all_messages() {
+            assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn malformed_messages_are_rejected() {
+        let bad: &[&[u8]] = &[
+            b"not json",
+            b"[]",
+            b"{}",
+            br#"{"type":"nope"}"#,
+            br#"{"type":1}"#,
+            br#"{"type":"welcome","extra":1}"#,
+            br#"{"type":"ping","type":"ping"}"#,
+            br#"{"type":"error"}"#,
+            br#"{"type":"error","reason":"x","reason":"y"}"#,
+            br#"{"type":"cipher","peer":"bob","counter":-1,"ciphertext":"AA=="}"#,
+            br#"{"type":"cipher","peer":"bob","counter":1.0,"ciphertext":"AA=="}"#,
+            br#"{"type":"cipher","peer":"bob","counter":true,"ciphertext":"AA=="}"#,
+            br#"{"type":"cipher","peer":"bob","counter":18446744073709551616,"ciphertext":"AA=="}"#,
+            br#"{"type":"cipher","peer":"bob","counter":1,"ciphertext":""}"#,
+            br#"{"type":"cipher","peer":"bob","counter":1,"ciphertext":"AB=="}"#,
+            br#"{"type":"cipher","peer":"bob","counter":1,"ciphertext":"AA"}"#,
+            br#"{"type":"cipher","peer":"Bob","counter":1,"ciphertext":"AA=="}"#,
+            br#"{"type":"offer","peer":"bob","ephemeral":"AA==","signature":"AA==","reply":false}"#,
+            br#"{"type":"hello","username":"","identity":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
+        ];
+        for raw in bad {
+            assert!(Message::decode(raw).is_err(), "{}", String::from_utf8_lossy(raw));
+        }
+        let mut offer = all_messages()[7].to_value();
+        if let Value::Object(members) = &mut offer {
+            members[4].1 = Value::int(1); // reply: not a bool
+        }
+        assert!(Message::decode(json::dumps(&offer, false).unwrap().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn text_rejects_control_and_invisible_characters() {
+        for bad in ["a\x1b[31m", "a\nb", "\u{202e}abc", "a\u{200b}b", "\u{7f}", "a\u{2028}b", "a\u{a0}b"] {
+            assert!(Message::Error { reason: bad.into() }.encode().is_err(), "{bad:?}");
+        }
+        assert!(Message::Error { reason: "ünïcödé 😀 ok".into() }.encode().is_ok());
+        assert!(Message::Error { reason: "x".repeat(201) }.encode().is_err());
+        assert!(Message::Error { reason: "x".repeat(200) }.encode().is_ok());
+    }
+
+    #[test]
+    fn server_names_are_hostnames_or_addresses() {
+        for good in ["relay.example.org", "127.0.0.1", "::1", "a-b"] {
+            assert!(check_server_name("s", good).is_ok());
+        }
+        for bad in ["Relay.org", "relay org", "relay/x", ""] {
+            assert!(check_server_name("s", bad).is_err());
+        }
+    }
+
+    #[test]
+    fn auth_payload_is_unambiguous() {
+        let n = [7u8; 32];
+        assert_ne!(auth_payload(&n, "ab", "c"), auth_payload(&n, "b", "ca"));
+        assert_ne!(auth_payload(&n, "a", "x"), auth_payload(&[8; 32], "a", "x"));
+    }
+
+    #[tokio::test]
+    async fn framing_send_receive_and_limits() {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let mut writer = FrameWriter::new(a);
+        let mut reader = FrameReader::new(b, None);
+        writer.send(&Message::Ping).await.unwrap();
+        assert_eq!(reader.receive().await.unwrap(), Message::Ping);
+        // A frame that claims too much is refused before its body is read.
+        writer.send_frame(&((MAX_FRAME as u32 + 1).to_be_bytes())).await.unwrap();
+        assert_eq!(reader.receive().await, Err(ProtocolError::invalid("invalid frame length")));
+        drop(writer);
+        assert!(matches!(reader.receive().await, Err(ProtocolError::Closed(_))));
+        let (_a, b) = tokio::io::duplex(64);
+        let mut slow = FrameReader::new(b, Some(Duration::from_millis(50)));
+        assert!(matches!(slow.receive().await, Err(ProtocolError::Closed(_))));
+        let huge = Message::Error { reason: "x".into() };
+        assert!(frame(&huge).is_ok());
+    }
+}
