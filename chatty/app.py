@@ -114,7 +114,6 @@ def key_of(conversation: Conversation | None) -> str | None:
 class ChatCompleter(Completer):
     """Tab completes commands, then the names they take, and file paths after /send."""
 
-    NAMED = {"/to", "/msg", "/verify", "/remove", "/group", "/send", "/groupadd"}
     MEMBERS = {"/newgroup", "/groupadd"}  # contacts after the group name
 
     def __init__(self, chats: Callable[[], ChatList | None]):
@@ -142,12 +141,14 @@ class ChatCompleter(Completer):
             return  # a file or a name: offer neither until something is typed
         if command in self.MEMBERS and position >= 2:
             names = contacts
-        elif command in ("/group", "/groupadd") and position == 1:
+        elif command == "/groupadd" and position == 1:
             names = groups
-        elif command in ("/msg", "/verify", "/remove") and position == 1:
+        elif command in ("/verify", "/remove") and position == 1:
             names = contacts
-        elif command in ("/to", "/send") and position == 1:
+        elif command in ("/to", "/msg", "/send") and position == 1:
             names = contacts + groups
+        elif command == "/accept" and position == 1:
+            names = list(getattr(chats, "requests", None) or {})  # who asks to join your relay
         else:
             return
         for name in names:

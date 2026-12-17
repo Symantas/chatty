@@ -278,7 +278,10 @@ def test_tab_completes_commands_and_the_names_they_take(store):
     assert set(completions(shell, "/")) >= {"/to ", "/add ", "/invite ", "/send ", "/quit "}
     assert completions(shell, "/to ") == ["bob ", "carol ", "friends "]
     assert completions(shell, "/msg c") == ["carol "]
-    assert completions(shell, "/group ") == ["friends "]
+    assert completions(shell, "/msg f") == ["friends "]  # a contact or a group
+    assert completions(shell, "/groupadd ") == ["friends "]
+    shell.requests = {"dave": None}  # asking to join the relay in this chat
+    assert completions(shell, "/accept ") == ["dave "]
     assert completions(shell, "/newgroup pals b") == ["bob "]
     assert completions(shell, "hello /t") == []  # a message is not completed
     assert completions(shell, "/add chatty1.") == []

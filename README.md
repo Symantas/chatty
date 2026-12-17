@@ -47,24 +47,22 @@ address, opens the relay's port on your router, prints **your invite
 code** (a line starting with `chatty1.`), and opens the chat. The relay
 runs inside the chat: friends can chat while you have Chatty open.
 
-**3. Friends set up.** The host sends their invite code to each friend
+**3. Friends join.** The host sends their invite code to each friend
 (chat, email, anything; it is not secret). Each friend runs `chatty`,
-answers the same questions, and pastes the host's code at the third.
-Chatty shows the host's **safety number** and asks whether you compared
-it: **call them (or meet) and read the numbers aloud**, and answer yes only
-if they match. Then it prints the friend's own invite code: send it back
-to the host.
+answers the same questions, and pastes the host's code at the third. Then
+the two of you **call (or meet) and read your safety numbers aloud**:
+
+- the friend's Chatty shows the host's safety number and asks whether it
+  matches; then it connects and waits;
+- the host's chat says "bob asks to join your relay"; the host types
+  `/accept`, sees both safety numbers, and answers yes if they match.
+
+The friend is in a few seconds later: nothing more to send or type.
 
 > ⚠️ Comparing safety numbers is the step that protects you. If someone
-> swapped a friend's key on its way to you, the numbers would not match.
+> swapped a key on its way, the numbers would not match: answer no.
 
-**4. The host adds each friend**, in the chat: `/add chatty1....` with the
-friend's code. It shows both safety numbers and asks again whether they
-match. The friend can log in at once: their Chatty, waiting at "Try
-again?", just needs Enter. (Until then the relay turns them away, and the
-host's chat says who knocked.)
-
-**5. Chat.** From now on everyone just runs `chatty` and types their
+**4. Chat.** From now on everyone just runs `chatty` and types their
 passphrase. On the left are your chats: Home (your invite code, and every
 notice), each contact, each group, with the number of messages you have
 not read yet. Your only contact's chat is open at the start.
@@ -82,17 +80,19 @@ not read yet. Your only contact's chat is open at the start.
 | Commands in the chat | Do |
 |---|---|
 | `/to bob` or `/to friends` | open a chat with a contact or group, then just type |
-| `/msg bob hi`, `/group friends hi` | send one message elsewhere, without leaving the chat you are in |
+| `/msg bob hi`, `/msg friends hi` | send one message elsewhere, without leaving the chat you are in |
 | `/send photo.jpg`, `/send bob photo.jpg` | send a file, to this chat or another |
 | `/invite` | your invite code and safety number, to send to friends |
+| `/accept`, `/accept bob` | let in a friend who asks to join your relay (after comparing safety numbers) |
 | `/add chatty1....` | add a friend from their invite code (after comparing safety numbers) |
 | `/verify bob` | show both safety numbers again |
 | `/remove bob` | forget a contact (they can no longer log in to your relay either) |
 | `/newgroup friends bob carol`, `/groupadd friends dave` | make a group, add to it |
 | `/contacts`, `/help`, `/quit` | |
 
-To chat with each other (not only with the host), friends add each other's
-invite codes too, with `/add`. Chatty keeps no history: what you read and
+To chat with each other (not only with the host), two friends send each
+other their invite codes (`/invite`) and add them with `/add`, comparing
+safety numbers as before. Chatty keeps no history: what you read and
 write is in memory only, and gone when you leave.
 
 Like the rest of Chatty, the chat shows what a friend writes as plain text:
@@ -130,15 +130,14 @@ chat with `chatty chat --max-file-size 100` (in MB; both of you need it).
 
 | Command | Does |
 |---|---|
-| `chatty invite` | print your invite code again |
+| `chatty invite` | print your invite code and safety number again |
 | `chatty contacts`, `chatty remove-contact bob` | list or forget contacts (a removed friend can no longer log in to your relay) |
-| `chatty group create friends bob carol`, `chatty group add friends dave` | groups: local lists of verified contacts |
+| `chatty group`, `chatty group create friends bob carol`, `chatty group add friends dave` | groups: local lists of verified contacts |
 | `chatty add CODE` | add a friend from a terminal, as `/add` does in the chat |
 | `chatty host` | make this computer the relay: finds your address, opens the port on your router, puts the relay in your invite |
 | `chatty serve` | run the relay on its own, without chatting (see below) |
 | `chatty relay` | show your saved relay; `chatty relay HOST --port N --fingerprint F` sets one |
-| `chatty chat HOST [--port N] [--fingerprint F \| --no-tls]` | chat on another relay just once (TLS, checked by certificate authorities unless you give the fingerprint) |
-| `chatty whoami`, `chatty init NAME`, `chatty add-contact NAME KEY` | the manual way: raw public keys instead of invite codes |
+| `chatty chat HOST [--port N] [--fingerprint F]` | chat on another relay just once (always TLS, checked by certificate authorities unless you give the fingerprint) |
 | `chatty reanchor` | trust `store.json` again after restoring it from a backup on purpose |
 
 Each member of a group should create the same group on their side. A group
@@ -154,7 +153,9 @@ certificate as friends do. If a relay already runs on its port (say,
 `chatty serve` in another terminal), the chat just uses that one. For a
 relay that runs while you are not chatting, say on a server, use `chatty
 serve`: it also forgets your private key once started, which a chat cannot
-(it needs the key to chat).
+(it needs the key to chat). A relay on its own cannot ask you to let
+friends in, so there each friend sends you their invite code (their
+Chatty prints it while it waits), and you add it with `chatty add CODE`.
 
 To find your address, Chatty asks your router (with UPnP, which most home
 routers have), which also **opens the relay's port** (7878) for your
@@ -179,15 +180,13 @@ signature made for one relay is useless on any other. Other options:
 - `--port N` (default 7878, or your relay's), `--host ADDRESS` to listen on (default all).
 - Without `--name`: your relay on this computer, set up by `chatty host`
   (or setup), or set up then. Needs your identity and the relay's own
-  certificate (not `--members`, `--open`, `--no-tls` or `--tls-cert`).
+  certificate (not `--members` or `--tls-cert`).
 - `--members members.json`: admit exactly the people in
   `{"alice": "<public key>", ...}` instead of your contacts. Needs no
   identity on the relay machine.
-- `--open`: admit anyone. Never the default.
 - `--tls-cert relay.crt --tls-key relay.key`: a certificate from a
   certificate authority (e.g. Let's Encrypt). Friends then set the relay
   without `--fingerprint`, and their system's authorities check it.
-- `--no-tls`: plain TCP; friends connect with `chatty chat HOST --no-tls`.
 
 If the relay's certificate is ever replaced (say `~/.chatty/relay/` was
 lost), every friend's Chatty refuses it until they set the new fingerprint
@@ -223,7 +222,7 @@ which uses your OS keyring: the Windows Credential Locker, the macOS
 Keychain, or on Linux GNOME Keyring or KWallet. Windows and macOS always
 have one. A Linux computer without one (a server, say) works just the
 same, without rollback protection: Chatty says so at setup, when a chat or
-relay starts, and by `chatty invite`, `whoami`, `contacts` and
+relay starts, and by `chatty invite`, `contacts` and
 `remove-contact`. By hand, that is:
 
 ```sh
@@ -266,7 +265,7 @@ be readable by everyone who uses the computer.
    attacker about 128 MiB of RAM.
 2. **Handshake.** For each conversation, both sides make a fresh *ephemeral*
    X25519 key and **sign** it with their identity key. You check the
-   signature against the key you verified in step 4 of the quick start. A
+   signature against the key you verified in step 3 of the quick start. A
    man-in-the-middle cannot produce that signature. The answer also signs
    the ephemeral key it answers, so a late or replayed answer to an earlier
    request cannot complete a newer one.
@@ -330,9 +329,17 @@ be readable by everyone who uses the computer.
    key: it only needs the public key to check the list. (A relay running
    in the host's chat shares its process with the chat, which keeps the key
    to chat; your own chat reaches it on this computer, and checks its pinned
-   certificate before logging in, as friends do. Notices of who it turned
-   away are shown at most a few times a minute, so strangers knocking
-   cannot flood your chat.)
+   certificate before logging in, as friends do.)
+   **Joining.** The relay turns a stranger away only after checking their
+   login signature, so it knows they hold the key they logged in with.
+   A relay in the host's chat keeps that name and key as a request to join,
+   and `/accept` adds exactly that key, once the host has answered that the
+   safety numbers match. This is the same trust as an invite code sent by
+   e-mail: the key is believed only because the numbers matched on a call.
+   Anyone can knock, so only the latest 20 requests are kept, and notices
+   are shown at most a few times a minute: strangers cannot flood your chat.
+   A request never replaces a contact's key (`/accept bob` for a different
+   key than bob's is refused).
 8. **Files** travel inside ordinary messages, in parts of 20 KiB, so they
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
@@ -360,7 +367,7 @@ be readable by everyone who uses the computer.
    Anyone who edits it without your passphrase, for example to swap a
    friend's key for their own, is detected. The signature is only checked
    against your *decrypted* identity, so every command that reads or changes
-   the store (`whoami` and `contacts` included) asks for your passphrase.
+   the store (`invite` and `contacts` included) asks for your passphrase.
    A running chat re-reads the list for every message and command: after
    `chatty remove-contact` in another terminal, nothing more is sent to or
    accepted from that key, and a list tampered with mid-chat counts as empty.
@@ -408,7 +415,7 @@ All cryptography comes from the audited
   (your messages stay "not confirmed delivered");
 - someone who can write your files but does not know your passphrase and
   tries to swap a friend's key or replace your whole contact list (the store
-  refuses to unlock, and `whoami` never shows a key that is not yours), or,
+  refuses to unlock, and `invite` never shows a key that is not yours), or,
   with an OS keyring, puts back an older copy of it;
 - a stolen laptop, as long as your passphrase is strong.
 
@@ -449,9 +456,6 @@ All cryptography comes from the audited
   asked). That relay sees who you talk to and when, and can drop messages,
   but cannot read or forge them. If in doubt, compare `chatty relay` with
   the host.
-- **An open relay.** With `--open`, anyone can claim a free username on
-  the relay. They still cannot read your messages, because you pinned your
-  friends' keys, but they can cause "not online" errors.
 - **The relay machine.** Its TLS private key sits unencrypted (readable only
   by you; see [Your files](#your-files)) in `~/.chatty/relay/`; whoever copies it can pose as the relay,
   which again means metadata and dropped messages, not content. A relay
