@@ -51,6 +51,8 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | `Cargo.toml` | The package: dependencies (with the reason for each group), and build profiles. The release build checks for overflow and aborts on panic. |
 | `Cargo.lock` | The exact version and checksum of every dependency; builds use `--locked`, so a swapped package is refused. |
 | `README.md` | The user guide: quick start, install, how it works, threat model, development. |
+| `LICENSE` | Apache License 2.0 (also `license` in `Cargo.toml`); copied into every release archive. |
+| `SECURITY.md` | How to report a vulnerability privately (GitHub's private reporting), which versions get fixes, where the known gaps are listed. |
 | `install.sh` | The Linux/macOS installer, also run as `curl … \| sh`: the ready-made program next to it, else a release (SHA-256 checked, through `gh` if logged in), else a `--locked` build (installing Rust if needed); replaces `~/.local/bin/chatty` in one step, adds it to PATH and starts setup on a first install. |
 | `install.bat` | The Windows entry point (double-click). Runs `install.ps1`, and keeps the window open at the end. `/source` builds from source; `/quiet` skips setup and the pause. |
 | `install.ps1` | The Windows installer, also run as `irm … \| iex`: as `install.sh`, into `%LOCALAPPDATA%\chatty`, adds `bin\` to the user's PATH (no admin needed) and starts setup on a first install. |

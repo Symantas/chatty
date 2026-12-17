@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.89"
 description = "End-to-end encrypted command-line messenger for a small circle of friends"
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 publish = false
 
 [[bin]]

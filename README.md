@@ -20,6 +20,12 @@ to bob> _
  Enter send · Tab complete · Ctrl-N/Ctrl-P next/previous chat · F1 help · Ctrl-Q quit
 ```
 
+> **Not independently reviewed.** Chatty's cryptography comes from widely
+> used, audited libraries, but the way Chatty combines them (handshake,
+> ratchet, relay protocol) has not been reviewed by outside experts. Fine
+> for chatting with friends; don't rely on it where a mistake could put
+> someone at risk. See the [threat model](#threat-model).
+
 ## Quick start
 
 You need one friend whose computer the others can reach to run the relay
@@ -645,3 +651,12 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 | `src/screen.rs`      | styled lines, the simple line-editing screen, and plain lines         |
 | `src/logging.rs`     | the relay's log                                                       |
 | `src/hardening.rs`   | no core dumps, not ptrace-able (best effort; Linux and macOS)         |
+
+## Security
+
+Found a vulnerability? Please report it privately, as
+[SECURITY.md](SECURITY.md) describes, not in a public issue.
+
+## License
+
+Chatty is licensed under the [Apache License 2.0](LICENSE).

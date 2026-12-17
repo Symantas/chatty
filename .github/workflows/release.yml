@@ -106,7 +106,7 @@ jobs:
         run: |
           name=chatty-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/chatty install.sh README.md "$name/"
+          cp target/${{ matrix.target }}/release/chatty install.sh README.md LICENSE "$name/"
           tar -czf "$name.tar.gz" "$name"
           gh release upload "$TAG" "$name.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber
       - name: Pack and upload (Windows)
@@ -117,7 +117,7 @@ jobs:
         run: |
           $name = "chatty-${{ matrix.target }}"
           New-Item -ItemType Directory -Path $name | Out-Null
-          Copy-Item -Path "target/${{ matrix.target }}/release/chatty.exe", install.bat, install.ps1, README.md -Destination $name
+          Copy-Item -Path "target/${{ matrix.target }}/release/chatty.exe", install.bat, install.ps1, README.md, LICENSE -Destination $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           gh release upload $env:TAG "$name.zip" --repo $env:GITHUB_REPOSITORY --clobber
           if ($LASTEXITCODE -ne 0) { exit 1 }
