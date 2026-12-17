@@ -1,3 +1,4 @@
+#![allow(clippy::type_complexity)]
 //! A real relay server and several clients over localhost.
 #![allow(dead_code)]
 
