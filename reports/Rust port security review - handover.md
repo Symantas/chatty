@@ -1,5 +1,7 @@
 # Handover: security review of the Rust rewrite
 
+> **Status:** every finding below is fixed or mitigated, and the "not covered" areas have been reviewed and fuzzed. See `Rust port security fixes.md`. Line numbers below are for `b7dd17b` and no longer match.
+
 The findings and their reasoning are in `reports/Rust port security review.md`. This file records **what was checked, where, and with what result**, so another session can continue without repeating the work.
 
 ## Context

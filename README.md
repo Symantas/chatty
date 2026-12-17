@@ -258,10 +258,12 @@ For rollback protection (see [How it works](#how-it-works)), Chatty uses
 your OS keyring: the Windows Credential Manager, the macOS Keychain, or on
 Linux the Secret Service (GNOME Keyring or KWallet). Windows and macOS
 always have one. A Linux computer without one (a server, say) works just
-the same, without rollback protection: Chatty says so at setup, when a
-chat or relay starts, and by `chatty invite`, `contacts` and
-`remove-contact`. `CHATTY_NO_KEYRING=1` turns the keyring off on purpose
-(for tests, or a headless machine whose keyring would only prompt).
+the same, without rollback protection: Chatty says so every time it asks
+for your passphrase. A keyring that is there but locked, or whose unlock
+prompt you dismissed, is not the same as none: Chatty then refuses to open
+your contact list rather than skip the check. `CHATTY_NO_KEYRING=1` turns
+the keyring off on purpose (for tests, or a headless machine whose keyring
+would only prompt).
 
 ### Your files
 
@@ -285,7 +287,10 @@ be readable by everyone who uses the computer.
    signature against the key you verified in step 3 of the quick start. A
    man-in-the-middle cannot produce that signature. The answer also signs
    the ephemeral key it answers, so a late or replayed answer to an earlier
-   request cannot complete a newer one.
+   request cannot complete a newer one. A request itself carries no date, so
+   Chatty remembers the ephemeral keys of the requests it accepted and
+   refuses a second one with the same key: a relay cannot replay an old
+   request to restart a session while the chat runs.
 3. **Session keys.** X25519 gives both sides the same shared secret, and
    HKDF-SHA256 turns it into one key per direction. The ephemeral keys are
    thrown away afterwards (**forward secrecy**): stealing your identity key
@@ -439,13 +444,16 @@ before use.
 - someone who takes over your relay's address (DNS, network): with a pinned
   certificate your Chatty refuses to talk to it at all;
 - oversized or malformed data. Frames are capped at 64 KiB before any memory
-  is allocated, every field is strictly validated, and control characters
-  (terminal escape injection) are refused; colours on your screen come only
-  from Chatty, never from what a friend writes;
+  is allocated (4 KiB until a connection has logged in), every field is
+  strictly validated, and control characters (terminal escape injection)
+  are refused, and filtered again as anything is written to your terminal;
+  colours on your screen come only from Chatty, never from what a friend
+  writes. Every parser of outside input is fuzzed in the test suite;
 - files that try to escape their folder, hide, replace your files, fill
   your memory, or arrive damaged or changed (see "Files" above);
 - flooding and resource exhaustion. There are per-connection rate limits, a
-  per-IP and global connection cap, login and idle timeouts, and a slow client
+  per-IP and global connection cap, login (one deadline for the whole login)
+  and idle timeouts, parsing that costs time in proportion to the input, and a slow client
   cannot stall the relay or fill its memory (at most 1 MiB is queued for
   each client);
 - a relay that deletes messages in the middle of a conversation (you get a
