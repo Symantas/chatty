@@ -36,6 +36,14 @@ $bin = Join-Path $data 'bin'
 New-Item -ItemType Directory -Force -Path $data, $bin | Out-Null
 Write-Host "Building Chatty with $version (the first time takes a few minutes) ..."
 
+# NASM, which assembles parts of the TLS library where it is installed, fails on a folder
+# whose name has letters beyond ASCII (as in C:\Users\Sarunas with its Lithuanian letters).
+# There, hide it from this build: the library's ready-made objects, assembled from the same
+# source, are used instead, as on every computer without NASM.
+if ($build -match '[^\x00-\x7F]') {
+    $env:Path = (($env:Path -split ';') | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'nasm.exe')) }) -join ';'
+}
+
 # Cargo.lock pins every dependency and its checksum: a tampered download is refused.
 $env:CARGO_TARGET_DIR = $build
 & $cargo build --release --locked --manifest-path (Join-Path $here 'Cargo.toml')

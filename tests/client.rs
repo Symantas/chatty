@@ -694,8 +694,10 @@ fn offers_from(net: &Network, sender: &str) -> usize {
 fn a_rekey_after_n_messages_stops_using_the_old_session() {
     run(async {
         let mut net = Network::new(&["alice", "bob"]).await;
-        let (alice, alice_inbox) = net.join("alice", Options { rekey_after_messages: 3, ..fast() }).await;
-        let (_, bob_inbox) = net.join("bob", fast()).await;
+        // Patient confirmations: what is tested is the re-key, not a slow machine.
+        let patient = Options { confirm_timeout: Duration::from_secs(10), ..fast() };
+        let (alice, alice_inbox) = net.join("alice", Options { rekey_after_messages: 3, ..patient }).await;
+        let (_, bob_inbox) = net.join("bob", patient).await;
         for i in 0..3 {
             alice.send(&direct("bob"), &format!("m{i}")).await.unwrap();
         }
@@ -719,7 +721,7 @@ fn a_rekey_after_n_messages_stops_using_the_old_session() {
             })
             .collect();
         assert_eq!(&counters[..5], &[0, 1, 2, 0, 1]);
-        assert!(alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty());
+        assert_eq!((alice_inbox.notices(), bob_inbox.notices()), (vec![], vec![]));
         net.close().await;
     });
 }

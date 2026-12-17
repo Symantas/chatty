@@ -471,7 +471,8 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr
         Err(Failure::Refused(refused)) => {
             (shared.log)(Level::Info, &format!("login refused: {}", refused.log_as.as_deref().unwrap_or(&refused.reason)));
             let _ = writer.send(&Message::Error { reason: refused.reason }).await;
-            return writer.close().await;
+            writer.close().await;
+            return reader.drain(LINGER, LINGER_BYTES).await; // so that the reason arrives
         }
         Err(Failure::Ended(e)) => {
             (shared.log)(Level::Debug, &format!("connection ended: {e}"));
@@ -506,7 +507,7 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr
         _ = wait_killed(killed) => None,
         ended = relay(&shared, &handle, &mut reader) => Some(ended),
     };
-    if let Some(Err(e)) = ended {
+    if let Some(Err(e)) = &ended {
         (shared.log)(Level::Debug, &format!("connection ended: {e}"));
     }
     {
@@ -519,7 +520,15 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr
     }
     let flush = if *stopping.borrow() { Duration::ZERO } else { Duration::from_secs(1) };
     handle.stop(&mut writing, flush).await;
+    if matches!(ended, Some(Ok(()))) {
+        reader.drain(LINGER, LINGER_BYTES).await; // the relay ended it: so that the reason arrives
+    }
 }
+
+/// How long, and how much, a connection the relay ends is still read (and
+/// ignored), so that the error saying why is not lost to a connection reset.
+const LINGER: Duration = Duration::from_secs(1);
+const LINGER_BYTES: usize = 1 << 20;
 
 async fn wait_killed(mut killed: watch::Receiver<bool>) {
     until_set(&mut killed).await;

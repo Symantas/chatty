@@ -467,6 +467,25 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
+    /// Read and discard what the peer still sends, until it closes too, for at
+    /// most `limit` and `max_bytes`. Closing a socket with unread data makes
+    /// the system reset the connection (Windows always does), and a reset can
+    /// discard what was sent last, such as the error saying why: draining first
+    /// lets it arrive.
+    pub async fn drain(&mut self, limit: Duration, max_bytes: usize) {
+        let mut buffer = [0u8; 8192];
+        let mut left = max_bytes;
+        let _ = tokio::time::timeout(limit, async {
+            while left > 0 {
+                match self.reader.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => left = left.saturating_sub(n),
+                }
+            }
+        })
+        .await;
+    }
+
     async fn receive_frame(&mut self) -> Result<Message, ProtocolError> {
         let closed = |_| ProtocolError::Closed("connection closed".into());
         let mut header = [0u8; HEADER];
