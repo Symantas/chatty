@@ -1,0 +1,240 @@
+//! The `chatty` program itself, driven through pipes as a script would:
+//! two friends set up, exchange invites, one runs the relay, and they chat.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+const ALICE_PW: &str = "hunter2hunter2";
+const BOB_PW: &str = "correcthorse";
+const WAIT: Duration = Duration::from_secs(30);
+
+fn chatty(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chatty"));
+    command.arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+    command
+}
+
+/// Run `chatty --home home args...` with `input` typed in, to the end.
+fn run(home: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = chatty(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
+}
+
+fn invite_in(text: &str) -> String {
+    let line = text.lines().rev().find(|l| l.trim().starts_with("chatty1.")).unwrap_or_else(|| panic!("no invite in {text}"));
+    line.trim().to_owned()
+}
+
+fn set_up(home: &Path, name: &str, passphrase: &str) -> String {
+    // username, passphrase twice, no invite code, do not host
+    let output = run(home, &["setup"], &format!("{name}\n{passphrase}\n{passphrase}\n\nn\n"));
+    assert!(output.status.success(), "{}", text(&output));
+    invite_in(&text(&output))
+}
+
+/// A program still running, whose output is read line by line as it comes.
+struct Running {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl Running {
+    fn start(mut command: Command) -> Running {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (sender, lines) = channel();
+        for stream in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Running { stdin: child.stdin.take(), child, lines, seen: vec![] }
+    }
+
+    fn type_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Wait for a line containing `text`; returns it.
+    fn expect(&mut self, text: &str) -> String {
+        if let Some(line) = self.seen.iter().find(|l| l.contains(text)) {
+            return line.clone();
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => {
+                    self.seen.push(line.clone());
+                    if line.contains(text) {
+                        return line;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+                    panic!("never saw {text:?}; saw:\n{}", self.seen.join("\n"))
+                }
+            }
+        }
+    }
+
+    /// Close its input and wait for it to end; its status.
+    fn finish(&mut self) -> std::process::ExitStatus {
+        self.stdin = None;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "did not end:\n{}", self.seen.join("\n"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn two_friends_set_up_exchange_invites_and_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let bob_code = set_up(&bob, "bob", BOB_PW);
+
+    // alice runs the relay; it saves itself as her relay and prints her invite with it
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_chatty"));
+    serve.arg("--home").arg(&alice).env("CHATTY_NO_KEYRING", "1");
+    serve.args(["serve", "--name", "127.0.0.1", "--host", "127.0.0.1", "--port", "0"]);
+    let mut relay = Running::start(serve);
+    relay.type_line(ALICE_PW);
+    relay.expect("Chatty relay 127.0.0.1 on 127.0.0.1:");
+    relay.expect("Saved as your relay");
+    let alice_code = invite_in(&relay.expect("chatty1."));
+
+    // they add each other: the relay admits bob at once, without a restart
+    let added = run(&alice, &["add", "--yes", &bob_code], &format!("{ALICE_PW}\n"));
+    assert!(added.status.success(), "{}", text(&added));
+    let added = run(&bob, &["add", "--yes", &alice_code], &format!("{BOB_PW}\n"));
+    assert!(added.status.success() && text(&added).contains("Your relay is now 127.0.0.1"), "{}", text(&added));
+
+    let mut alice_chat = Running::start({
+        let mut c = chatty(&alice);
+        c.arg("chat");
+        c
+    });
+    alice_chat.type_line(ALICE_PW);
+    alice_chat.expect("talking to bob");
+    let mut bob_chat = Running::start({
+        let mut c = chatty(&bob);
+        c.arg("chat");
+        c
+    });
+    bob_chat.type_line(BOB_PW);
+    bob_chat.expect("talking to alice");
+
+    bob_chat.type_line("hello from bob");
+    let got = alice_chat.expect("bob: hello from bob");
+    assert!(got.starts_with('['), "{got}"); // [HH:MM]
+    alice_chat.type_line("/msg bob hi bob, ünïcode ok");
+    bob_chat.expect("alice: hi bob, ünïcode ok");
+
+    bob_chat.type_line("/quit");
+    assert!(bob_chat.finish().success());
+    alice_chat.type_line("/quit");
+    assert!(alice_chat.finish().success());
+    // the relay saw them come and go, and never a message (it cannot read them)
+    assert!(!relay.seen.iter().any(|l| l.contains("hello from bob")));
+}
+
+#[test]
+fn a_relay_with_another_certificate_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = dir.path().join("alice");
+    set_up(&alice, "alice", ALICE_PW);
+    let mut serve = chatty(&alice);
+    serve.args(["serve", "--name", "127.0.0.1", "--host", "127.0.0.1", "--port", "0"]);
+    let mut relay = Running::start(serve);
+    relay.type_line(ALICE_PW);
+    let line = relay.expect("Chatty relay 127.0.0.1 on 127.0.0.1:");
+    let port = line.rsplit(':').next().unwrap().split(',').next().unwrap().trim().to_owned();
+    let wrong = ["00"; 32].join(":");
+    let output = run(&alice, &["chat", "127.0.0.1", "--port", &port, "--fingerprint", &wrong], &format!("{ALICE_PW}\n"));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let said = text(&output);
+    assert!(said.contains("someone may be posing as the relay"), "{said}");
+}
+
+#[test]
+fn commands_without_an_identity_say_to_set_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(&dir.path().join("nobody"), &["contacts"], "");
+    assert_eq!(output.status.code(), Some(1));
+    let said = text(&output);
+    assert!(said.contains("chatty setup") && !said.contains("Caps Lock"), "{said}");
+}
+
+#[test]
+fn a_wrong_passphrase_gets_a_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = dir.path().join("alice");
+    set_up(&alice, "alice", ALICE_PW);
+    let output = run(&alice, &["contacts"], "ąorrect horse battery\n");
+    assert_eq!(output.status.code(), Some(1));
+    let said = text(&output);
+    assert!(said.contains("wrong passphrase") && said.contains("Caps Lock") && said.contains("keyboard layout"), "{said}");
+    assert!(said.contains("cannot be recovered"), "{said}");
+}
+
+#[test]
+fn invite_contacts_and_remove_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    let alice_code = set_up(&alice, "alice", ALICE_PW);
+    let bob_code = set_up(&bob, "bob", BOB_PW);
+    let shown = run(&alice, &["invite"], &format!("{ALICE_PW}\n"));
+    assert!(shown.status.success());
+    assert_eq!(invite_in(&text(&shown)), alice_code);
+
+    assert!(run(&alice, &["add", "--yes", &bob_code], &format!("{ALICE_PW}\n")).status.success());
+    let listed = run(&alice, &["contacts"], &format!("{ALICE_PW}\n"));
+    assert!(text(&listed).contains("bob"), "{}", text(&listed));
+    let removed = run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n"));
+    assert!(removed.status.success(), "{}", text(&removed));
+    let listed = run(&alice, &["contacts"], &format!("{ALICE_PW}\n"));
+    assert!(!text(&listed).contains("bob"), "{}", text(&listed));
+}
+
+#[test]
+fn help_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    for word in ["help", "--help", "-h"] {
+        let output = run(dir.path(), &[word], "");
+        assert!(output.status.success(), "{word}");
+        let said = text(&output);
+        assert!(said.contains("setup") && said.contains("chat") && said.contains("serve"), "{said}");
+    }
+    let output = run(dir.path(), &["--version"], "");
+    assert!(output.status.success() && text(&output).contains(env!("CARGO_PKG_VERSION")));
+    let output = run(dir.path(), &["no-such-command"], "");
+    assert_eq!(output.status.code(), Some(2));
+}

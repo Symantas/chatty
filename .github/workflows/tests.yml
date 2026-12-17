@@ -1,4 +1,5 @@
-# The whole test suite on Linux, Windows and macOS, and a real install with
+# The whole test suite on Linux, Windows and macOS, with the newest stable Rust
+# and the oldest Chatty supports; lints and formatting; and a real install with
 # each installer: install.bat on Windows, install.sh on Linux and macOS.
 name: tests
 
@@ -6,42 +7,51 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CHATTY_NO_KEYRING: "1"  # tests use stores of their own, never your keyring
+
 jobs:
   tests:
-    name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    name: tests (${{ matrix.os }}, Rust ${{ matrix.rust }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.10", "3.12", "3.14"]  # the oldest, a middle one and the newest Chatty supports
+        rust: [stable, "1.89"]  # the newest, and the oldest Chatty supports (rust-version in Cargo.toml)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust ${{ matrix.rust }}
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal && rustup default ${{ matrix.rust }}
+      - name: Build (with exactly the dependencies in Cargo.lock)
+        run: cargo build --locked --all-targets
+      - name: Run the tests
+        run: cargo test --locked
+      - name: Run the tests of the release build (overflow checks on, panics abort)
+        run: cargo test --locked --release
+
+  lints:
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Install Chatty with its hash-pinned dependencies
-        run: |
-          python -m pip install --require-hashes -r requirements.lock
-          python -m pip install --no-deps --no-build-isolation -e .
-          python -m pip install pytest pyte
-      - name: Run the tests (failures, errors and skips are listed at the end, skips with their reason)
-        run: python -m pytest -q -rfEs
-      - name: Rollback protection is on out of the box (an OS keyring is always there)
-        if: runner.os != 'Linux'
-        run: >-
-          python -c "import sys; from chatty.keystore import default_anchor;
-          anchor = default_anchor('.'); print(type(anchor).__name__); sys.exit(not anchor.available)"
+      - name: Install Rust with clippy and rustfmt
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy, warnings as errors
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   install-windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: install.bat, twice (the second time upgrades)
         shell: cmd
         run: |
@@ -64,7 +74,7 @@ jobs:
         run: |
           $source = Join-Path $env:RUNNER_TEMP 'chatty ąčę download'
           New-Item -ItemType Directory -Path $source | Out-Null
-          Copy-Item -Recurse -Path chatty, install.bat, install.ps1, pyproject.toml, README.md, requirements.lock -Destination $source
+          Copy-Item -Recurse -Path src, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
           & (Join-Path $source 'install.bat') /quiet
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -77,12 +87,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: install.sh, twice (the second time upgrades)
         run: sh install.sh && sh install.sh
       - name: chatty runs

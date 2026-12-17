@@ -1,0 +1,277 @@
+//! TLS for relays without a certificate authority: pin the certificate itself.
+//!
+//! `chatty serve` makes a self-signed certificate on first use and keeps
+//! reusing it. Clients remember the SHA-256 of that certificate (its
+//! *fingerprint*, like an SSH host key) and refuse any other one inside the
+//! TLS handshake itself: a relay with any other certificate never sees even
+//! the login hello.
+//!
+//! TLS (rustls: TLS 1.2 and 1.3 only) hides metadata (who talks to whom) from
+//! the network. Messages are end-to-end encrypted either way, so the relay's
+//! certificate only protects that metadata and your login, never message content.
+
+use std::fs;
+use std::io::{self, BufReader};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+
+use crate::crypto::{constant_time_eq, random_bytes, sha256};
+use crate::keystore::{make_private_dir, write_private};
+
+pub const CERT_FILE: &str = "relay.crt";
+pub const KEY_FILE: &str = "relay.key";
+/// A pin does not expire; see the README for renewal.
+const VALIDITY_DAYS: i64 = 3650;
+
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// The SHA-256 of a certificate in DER form.
+pub fn fingerprint(der: &[u8]) -> [u8; 32] {
+    sha256(der)
+}
+
+/// The certificates in a PEM file, in order.
+fn load_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let certs = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("no certificate in {}", path.display())));
+    }
+    Ok(certs)
+}
+
+/// The fingerprint of a PEM certificate file (its first certificate).
+pub fn certificate_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
+    Ok(fingerprint(&load_certs(path)?[0]))
+}
+
+pub fn format_fingerprint(value: &[u8; 32]) -> String {
+    hex::encode(value)
+}
+
+/// 64 hex characters; colons (as `openssl x509 -fingerprint` prints) are allowed.
+pub fn parse_fingerprint(text: &str) -> Result<[u8; 32], String> {
+    let compact = text.replace(':', "").to_lowercase();
+    let message = || "a certificate fingerprint is 64 hex characters (SHA-256)".to_owned();
+    if compact.len() != 64 || !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(message());
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(&compact, &mut out).map_err(|_| message())?;
+    Ok(out)
+}
+
+/// Return `(certificate, private key)` in `directory`, made on first use.
+///
+/// The key file is 0600 and the directory 0700. The certificate is written
+/// after the key, so its presence means both are complete. The directory
+/// must hold nothing else: it is made private, and a mistyped `--dir ~`
+/// must not do that to your home directory.
+pub fn ensure_certificate(directory: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let (cert_path, key_path) = (directory.join(CERT_FILE), directory.join(KEY_FILE));
+    fs::create_dir_all(directory)?;
+    let ours = [CERT_FILE, KEY_FILE, "relay.crt.tmp", "relay.key.tmp"];
+    for entry in fs::read_dir(directory)? {
+        if !ours.contains(&entry?.file_name().to_string_lossy().as_ref()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} holds other files; give the relay's certificate a directory of its own \
+                     (Chatty makes it if it does not exist)",
+                    directory.display()
+                ),
+            ));
+        }
+    }
+    make_private_dir(directory)?;
+    if cert_path.exists() && key_path.exists() {
+        return Ok((cert_path, key_path));
+    }
+    let (cert_pem, key_pem) = self_signed(name).map_err(|e| io::Error::other(format!("cannot make a certificate: {e}")))?;
+    write_private(&key_path, key_pem.as_bytes())?;
+    write_private(&cert_path, cert_pem.as_bytes())?;
+    Ok((cert_path, key_path))
+}
+
+/// A self-signed ECDSA P-256 certificate for `name` (a DNS name or an IP address), and its key, in PEM.
+fn self_signed(name: &str) -> Result<(String, String), rcgen::Error> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let mut params = rcgen::CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, name);
+    params.subject_alt_names = vec![match name.parse::<IpAddr>() {
+        Ok(ip) => rcgen::SanType::IpAddress(ip),
+        Err(_) => rcgen::SanType::DnsName(name.try_into()?),
+    }];
+    // A CA certificate for itself, so it also works where a trusted certificate is expected.
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(VALIDITY_DAYS);
+    let mut serial: [u8; 16] = random_bytes();
+    serial[0] &= 0x7f; // positive
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+    let cert = params.self_signed(&key)?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// The relay's TLS configuration, from a PEM certificate chain and its private key.
+pub fn server_config(cert: &Path, key: &Path) -> io::Result<Arc<ServerConfig>> {
+    let certs = load_certs(cert)?;
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key)?))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("no private key in {}", key.display())))?;
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("the certificate and key do not work together: {e}")))?;
+    Ok(Arc::new(config))
+}
+
+/// A client configuration that trusts the system's certificate authorities.
+pub fn system_config() -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert); // an unusable system certificate is skipped, not fatal
+    }
+    Arc::new(
+        ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .expect("the default versions are supported")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// A client configuration that accepts exactly one certificate: the pinned one.
+/// `mismatch` is set when the relay showed any other.
+pub fn pinned_config(pin: [u8; 32], mismatch: Arc<AtomicBool>) -> Arc<ClientConfig> {
+    let provider = provider();
+    let verifier = PinnedVerifier { pin, mismatch, algorithms: provider.signature_verification_algorithms };
+    Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the default versions are supported")
+            .dangerous() // a custom verifier: the pin replaces certificate authorities
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
+    )
+}
+
+/// The name TLS is told it connects to: an IP address, or a DNS name.
+pub fn server_name(host: &str) -> io::Result<ServerName<'static>> {
+    ServerName::try_from(host.to_owned()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{host:?} is not a valid name")))
+}
+
+/// Accepts the pinned certificate and nothing else. The handshake's signatures
+/// are still verified with the certificate's key, so a copy of the certificate
+/// without its private key gets nowhere.
+#[derive(Debug)]
+struct PinnedVerifier {
+    pin: [u8; 32],
+    mismatch: Arc<AtomicBool>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if constant_time_eq(&fingerprint(end_entity), &self.pin) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.mismatch.store(true, Ordering::SeqCst);
+        Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificate_is_made_once_then_reused_and_kept_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = dir.path().join("relay");
+        let (cert, key) = ensure_certificate(&relay, "relay.example.org").unwrap();
+        let first = certificate_fingerprint(&cert).unwrap();
+        ensure_certificate(&relay, "relay.example.org").unwrap();
+        assert_eq!(certificate_fingerprint(&cert).unwrap(), first);
+        assert_eq!(first, fingerprint(&load_certs(&cert).unwrap()[0]));
+        server_config(&cert, &key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&relay).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // A missing key makes a new certificate.
+        fs::remove_file(&key).unwrap();
+        ensure_certificate(&relay, "relay.example.org").unwrap();
+        assert_ne!(certificate_fingerprint(&cert).unwrap(), first);
+    }
+
+    #[test]
+    fn a_directory_with_other_files_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+        assert!(ensure_certificate(dir.path(), "x.org").unwrap_err().to_string().contains("other files"));
+        assert!(!dir.path().join(CERT_FILE).exists());
+    }
+
+    #[test]
+    fn ip_addresses_get_certificates_too() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_certificate(&dir.path().join("a"), "127.0.0.1").unwrap();
+        ensure_certificate(&dir.path().join("b"), "::1").unwrap();
+    }
+
+    #[test]
+    fn parse_fingerprint_accepts_hex_and_colons_only() {
+        let hex64 = "ab".repeat(32);
+        assert_eq!(parse_fingerprint(&hex64).unwrap(), [0xab; 32]);
+        assert_eq!(parse_fingerprint(&hex64.to_uppercase()).unwrap(), [0xab; 32]);
+        let colons = vec!["AB"; 32].join(":");
+        assert_eq!(parse_fingerprint(&colons).unwrap(), [0xab; 32]);
+        for bad in ["", "ab", &"zz".repeat(32), &"ab".repeat(33)] {
+            assert!(parse_fingerprint(bad).is_err());
+        }
+    }
+}
