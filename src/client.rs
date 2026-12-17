@@ -51,6 +51,8 @@ use crate::tls;
 const MESSAGE_DOMAIN: &[u8] = b"chatty/message/v1";
 /// Messages waiting for a handshake, per peer.
 pub const MAX_OUTBOX: usize = 100;
+/// Handshake offers remembered per peer, to refuse replays (see `Actor::seen_offers`).
+const SEEN_OFFERS: usize = 256;
 
 /// Receives what the client wants to show to the user.
 pub trait Listener: Send + Sync {
@@ -353,6 +355,7 @@ impl Client {
             pending: HashMap::new(),
             outbox: HashMap::new(),
             keys: HashMap::new(),
+            seen_offers: HashMap::new(),
             timers: BinaryHeap::new(),
             next_id: 0,
         };
@@ -599,6 +602,12 @@ struct Actor {
     outbox: HashMap<String, Vec<ChatBody>>,
     /// The key each peer's state above belongs to.
     keys: HashMap<String, PublicIdentity>,
+    /// The ephemeral keys of the offers each peer started handshakes with
+    /// (newest last, at most [`SEEN_OFFERS`]). Every handshake uses a fresh
+    /// one, so a second offer with the same key is a replay: an initiator's
+    /// offer carries nothing that dates it, and a relay that kept an old one
+    /// could otherwise make us install a session again and again.
+    seen_offers: HashMap<String, VecDeque<[u8; 32]>>,
     timers: BinaryHeap<Reverse<(Instant, u64, Timer)>>,
     next_id: u64,
 }
@@ -869,6 +878,7 @@ impl Actor {
         }
         self.pending.remove(peer);
         self.keys.remove(peer);
+        self.seen_offers.remove(peer);
         self.outbox.remove(peer).map_or(0, |queued| queued.len())
     }
 
@@ -879,6 +889,11 @@ impl Actor {
             self.listener.on_notice(&format!("ignored a connection attempt from unknown user '{peer}'"));
             return;
         };
+        let replayed = |seen: &HashMap<String, VecDeque<[u8; 32]>>| seen.get(peer).is_some_and(|keys| keys.contains(&offer.ephemeral));
+        if !offer.reply && replayed(&self.seen_offers) {
+            self.listener.on_notice(&format!("ignored a handshake from '{peer}' that was already used (replayed by the relay?)"));
+            return;
+        }
         let (mut handshake, answering, id) = match self.pending.remove(peer) {
             Some(pending) => (pending.handshake, false, Some(pending.id)),
             None if offer.reply => return, // a reply to a handshake we no longer have: stale or replayed
@@ -901,6 +916,14 @@ impl Actor {
                 return;
             }
         };
+        if !offer.reply {
+            // Remembered only once verified: forged offers cannot crowd out real ones.
+            let seen = self.seen_offers.entry(peer.to_owned()).or_default();
+            if seen.len() >= SEEN_OFFERS {
+                seen.pop_front();
+            }
+            seen.push_back(offer.ephemeral);
+        }
         if answering {
             // Answer only offers that verified.
             let Ok(answer) = handshake.offer(&self.identity) else { return };

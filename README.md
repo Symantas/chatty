@@ -477,9 +477,11 @@ before use.
   (including your passphrase), read keys from memory, read the screen, or
   replace Chatty's own code. No application can defend against that. Keep
   your OS updated, use full-disk encryption, and only install Chatty from a
-  source you trust. The hash-pinned `requirements.lock` stops a package from
-  being swapped on the way to you, but not a malicious release that was
-  pinned on purpose. Nothing can stop a friend from taking a screenshot.
+  source you trust. `Cargo.lock` pins every dependency to an exact version
+  and checksum, and the installers build with `--locked`, so a package
+  cannot be swapped on the way to you; that does not stop a malicious
+  release that was pinned on purpose. CI runs `cargo audit` against
+  `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
   the old session stays in use (messages keep flowing; you are warned after

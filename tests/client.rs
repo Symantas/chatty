@@ -276,6 +276,32 @@ fn replayed_messages_are_shown_only_once() {
 }
 
 #[test]
+fn a_replayed_handshake_offer_is_refused() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob"]).await;
+        let (alice, _) = net.join("alice", Options::default()).await;
+        let (_, bob_inbox) = net.join("bob", Options::default()).await;
+        alice.send(&direct("bob"), "hello").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "hello");
+        let routed = |sender: &str| -> Vec<Message> {
+            let routed = net.spy.routed.lock().unwrap();
+            routed.iter().filter(|(s, m)| s == sender && matches!(m, Message::Offer { .. })).map(|(_, m)| m.clone()).collect()
+        };
+        let first = routed("alice").into_iter().next().expect("alice's offer");
+        assert!(matches!(first, Message::Offer { reply: false, .. }));
+        let answered = routed("bob").len();
+        // The relay sends Alice's old offer to Bob again.
+        net.server.inject("alice", &first);
+        bob_inbox.wait_for_notice(&["already used", "alice"]).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(routed("bob").len(), answered, "Bob answered a replayed offer");
+        alice.send(&direct("bob"), "still the same session").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "still the same session");
+        net.close().await;
+    });
+}
+
+#[test]
 fn withheld_messages_are_detected() {
     run(async {
         let mut net = Network::new(&["alice", "bob"]).await;
