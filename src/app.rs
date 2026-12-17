@@ -58,6 +58,9 @@ pub const KEEP_LINES: usize = 2000;
 pub const REFRESH: Duration = Duration::from_secs(3);
 
 const KEYS: &str = "Enter send · Enter on an empty line: menu · Ctrl-N/Ctrl-P next chat · PgUp/PgDn scroll · Ctrl-Q quit";
+/// The longest line you can type or paste, in characters: well over what a
+/// message or an invite code can be (longer ones are refused when sent).
+pub const MAX_INPUT: usize = 64 * 1024;
 const MENU_KEYS: &str = "↑/↓ choose · Enter pick · Esc close";
 
 /// What the app needs from the chat (`cli::ChatShell`): the chats there are,
@@ -139,11 +142,14 @@ impl Input {
         self.cursor = self.text.len();
     }
 
+    /// Insert at the cursor, up to [`MAX_INPUT`] characters in all (a huge
+    /// paste is cut, rather than freezing the window).
     fn insert(&mut self, text: &str) {
-        for c in text.chars() {
-            self.text.insert(self.cursor, c);
-            self.cursor += 1;
-        }
+        let room = MAX_INPUT.saturating_sub(self.text.len());
+        let added: Vec<char> = text.chars().take(room).collect();
+        let count = added.len();
+        self.text.splice(self.cursor..self.cursor, added);
+        self.cursor += count;
     }
 
     fn take(&mut self) -> String {
@@ -185,8 +191,8 @@ struct State {
     /// The prompt asks a question (yes or no), rather than who you talk to.
     question: bool,
     menu: Option<Menu>,
-    /// The question a yes-or-no prompt asks.
-    last_notice: String,
+    /// The question the next yes-or-no prompt asks (see `Screen::asking`).
+    asking: Option<String>,
     input: Input,
     /// Tab's choices, while there is more than one.
     hint: String,
@@ -219,11 +225,6 @@ impl State {
 
     fn show(&mut self, line: Line) {
         let text = line.text();
-        if line.chat.is_none() {
-            if let Some(rest) = text.strip_prefix("* ") {
-                self.last_notice = rest.to_owned();
-            }
-        }
         let here = self.open_key();
         match line.chat.clone() {
             // notices go where you are looking...
@@ -248,6 +249,12 @@ impl State {
                 }
             }
         }
+    }
+
+    /// The answers to the question being asked, "No" first: Enter alone never agrees to anything.
+    fn yes_or_no(&mut self) -> Menu {
+        let title = self.asking.take().unwrap_or_else(|| "Your answer".to_owned());
+        Menu::new(&title, vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))])
     }
 
     fn entries(&self) -> Vec<Option<Conversation>> {
@@ -462,7 +469,7 @@ impl ChatApp {
             prompt: "> ".into(),
             question: false,
             menu: None,
-            last_notice: String::new(),
+            asking: None,
             input: Input::default(),
             hint: String::new(),
             page: 10,
@@ -509,6 +516,10 @@ impl Screen for ChatApp {
         self.redraw.notify_one();
     }
 
+    fn asking(&self, question: &str) {
+        self.state.lock().unwrap().asking = Some(question.to_owned());
+    }
+
     fn read_line(&self, prompt: String) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move {
             if self.leaving.load(Ordering::SeqCst) {
@@ -521,10 +532,7 @@ impl Screen for ChatApp {
                 // The usual prompt follows the chat you open; a question stays as asked.
                 state.question = state.chats.as_ref().is_none_or(|chats| prompt != chats.prompt());
                 if prompt == YES_OR_NO {
-                    // "No" first: Enter alone never agrees to anything
-                    let title = if state.last_notice.is_empty() { "Your answer".to_owned() } else { state.last_notice.clone() };
-                    state.menu =
-                        Some(Menu::new(&title, vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))]));
+                    state.menu = Some(state.yes_or_no());
                 }
                 state.prompt = prompt;
             }
@@ -759,7 +767,7 @@ fn wrap(line: &Line, width: usize) -> Vec<Row<'static>> {
     let mut used = 0;
     for (style, text) in &line.parts {
         let mut piece = String::new();
-        for c in text.chars() {
+        for c in crate::screen::displayable(text).chars() {
             let w = c.width().unwrap_or(0);
             if used + w > width && used > 0 {
                 row.push(Span::styled(std::mem::take(&mut piece), look(*style)));
@@ -1048,20 +1056,34 @@ mod tests {
     fn a_yes_or_no_question_offers_no_first() {
         let (app, _) = app();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut state = app.state.lock().unwrap();
-        state.show(notice("Remove bob? (yes/no)"));
-        drop(state);
+        app.asking("Remove bob?");
+        app.show(notice("Remove bob?"));
+        // A notice from the network arrives before the answer is asked for:
+        // it must not become the question the answers seem to belong to.
+        app.show(notice("ignored a connection attempt from unknown user 'yes_means_keep'"));
         // As read_line sets it up (without starting the window).
         let mut state = app.state.lock().unwrap();
         state.question = true;
-        state.menu = Some(Menu::new(
-            &state.last_notice.clone(),
-            vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))],
-        ));
+        let menu = state.yes_or_no();
+        assert_eq!(menu.title, "Remove bob?");
+        state.menu = Some(menu);
         let (typed, mut received) = mpsc::unbounded_channel();
         handle(&mut state, key(KeyCode::Enter), &typed);
         assert_eq!(received.try_recv().unwrap(), Some("no".into()));
         drop(runtime);
+    }
+
+    #[test]
+    fn a_huge_paste_is_cut_and_stays_quick() {
+        let (app, _) = app();
+        let (typed, _received) = mpsc::unbounded_channel();
+        let mut state = app.state.lock().unwrap();
+        let start = std::time::Instant::now();
+        handle(&mut state, Event::Paste("x".repeat(10 * MAX_INPUT)), &typed);
+        handle(&mut state, Event::Paste("more".into()), &typed);
+        assert_eq!(state.input.text.len(), MAX_INPUT);
+        assert_eq!(state.input.cursor, MAX_INPUT);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

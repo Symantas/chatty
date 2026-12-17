@@ -19,6 +19,11 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 use crate::json::{self, Value};
 
 pub const MAX_FRAME: usize = 64 * 1024;
+/// Before login only `hello`, `challenge`, `auth`, `welcome` and `error` travel,
+/// and none comes near this (an error's 200 characters, all escaped, are under
+/// 2.5 KiB). Strangers' frames are refused unread above it, so the work a
+/// connection that never logs in can cause stays small.
+pub const MAX_LOGIN_FRAME: usize = 4 * 1024;
 /// base64 grows data by 4/3, so this fits in a frame.
 pub const MAX_CIPHERTEXT: usize = 32 * 1024;
 const HEADER: usize = 4;
@@ -94,6 +99,20 @@ pub fn is_printable_char(c: char) -> bool {
 
 pub fn is_printable(text: &str) -> bool {
     text.chars().all(is_printable_char)
+}
+
+/// Untrusted text made safe to show: every character that is not printable
+/// (escape sequences, line breaks, invisible or right-to-left marks) becomes
+/// U+FFFD, and anything after `max_chars` characters becomes "…". For text
+/// that was never checked by [`check_text`], such as what a device on the
+/// local network sends.
+pub fn printable(text: &str, max_chars: usize) -> String {
+    let mut out: String =
+        text.chars().take(max_chars).map(|c| if is_printable_char(c) { c } else { char::REPLACEMENT_CHARACTER }).collect();
+    if text.chars().nth(max_chars).is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// Text of 1..=`max_len` characters (Unicode code points), printable, and
@@ -450,11 +469,13 @@ impl Message {
 pub struct FrameReader<R> {
     reader: R,
     pub read_timeout: Option<Duration>,
+    /// The largest frame accepted: [`MAX_FRAME`], or less while logging in.
+    pub max_frame: usize,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub fn new(reader: R, read_timeout: Option<Duration>) -> Self {
-        FrameReader { reader, read_timeout }
+        FrameReader { reader, read_timeout, max_frame: MAX_FRAME }
     }
 
     pub async fn receive(&mut self) -> Result<Message, ProtocolError> {
@@ -491,7 +512,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         let mut header = [0u8; HEADER];
         self.reader.read_exact(&mut header).await.map_err(closed)?;
         let length = u32::from_be_bytes(header) as usize;
-        if length == 0 || length > MAX_FRAME {
+        if length == 0 || length > self.max_frame.min(MAX_FRAME) {
             return Err(ProtocolError::invalid("invalid frame length"));
         }
         let mut body = vec![0u8; length];
@@ -640,5 +661,26 @@ mod tests {
         assert!(matches!(slow.receive().await, Err(ProtocolError::Closed(_))));
         let huge = Message::Error { reason: "x".into() };
         assert!(frame(&huge).is_ok());
+    }
+
+    #[tokio::test]
+    async fn every_login_message_fits_the_login_limit() {
+        let longest = [
+            Message::Hello { username: "z".repeat(MAX_USERNAME), identity: [0xff; 32] },
+            Message::Challenge { nonce: [0xff; 32], server: "z".repeat(MAX_SERVER_NAME) },
+            Message::Auth { signature: [0xff; 64] },
+            Message::Welcome,
+            Message::Error { reason: "\u{1f600}".repeat(200) }, // each one escaped as 12 bytes
+        ];
+        for message in longest {
+            assert!(frame(&message).unwrap().len() - HEADER <= MAX_LOGIN_FRAME, "{}", message.type_name());
+        }
+        // A bigger frame is refused before its body is read.
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let mut writer = FrameWriter::new(a);
+        let mut reader = FrameReader::new(b, None);
+        reader.max_frame = MAX_LOGIN_FRAME;
+        writer.send(&Message::Cipher { peer: "bob".into(), counter: 0, ciphertext: vec![0; 4000] }).await.unwrap();
+        assert_eq!(reader.receive().await, Err(ProtocolError::invalid("invalid frame length")));
     }
 }

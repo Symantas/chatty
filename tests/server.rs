@@ -322,3 +322,41 @@ fn stopping_the_relay_closes_every_connection() {
         assert!(TcpStream::connect((HOST, relay.server.port())).await.is_err());
     });
 }
+
+#[test]
+fn strangers_get_small_frames_and_one_deadline_before_login() {
+    run(async {
+        let limits = Limits { login_timeout: Duration::from_millis(600), ..Limits::default() };
+        let relay = running(limits, None).await;
+        // A frame bigger than any login message is refused before it is read
+        // (or parsed): a stranger cannot make the relay parse 64 KiB.
+        let mut conn = connect(&relay).await;
+        let mut big = String::from("{\"type\":\"hello\"");
+        while big.len() < 5000 {
+            big.push_str(&format!(",\"{}\":0", big.len()));
+        }
+        big.push('}');
+        let mut frame = (big.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(big.as_bytes());
+        conn.writer.send_frame(&frame).await.unwrap();
+        conn.assert_closed().await;
+
+        // The whole login has one deadline: answering each step just in time is not enough.
+        let mut slow = connect(&relay).await;
+        let identity = Identity::generate();
+        sleep(Duration::from_millis(400)).await;
+        slow.send(&Message::Hello { username: "slow".into(), identity: *identity.public().raw() }).await;
+        let Message::Challenge { nonce, .. } = slow.receive().await else { panic!("no challenge") };
+        sleep(Duration::from_millis(400)).await; // each step under 600 ms, together over it
+        let _ = slow.writer.send(&Message::Auth { signature: identity.sign(&auth_payload(&nonce, "slow", HOST)) }).await;
+        assert!(!matches!(slow.reader.receive().await, Ok(Message::Welcome)));
+
+        // After login, full-size frames are fine.
+        let (alice, bob) = (Identity::generate(), Identity::generate());
+        let (mut a, _) = login(&relay, "alice", &alice).await;
+        let (mut b, _) = login(&relay, "bob", &bob).await;
+        let large = Message::Cipher { peer: "bob".into(), counter: 0, ciphertext: vec![7; MAX_FRAME / 2] };
+        a.send(&large).await;
+        assert!(matches!(b.receive().await, Message::Cipher { ciphertext, .. } if ciphertext.len() == MAX_FRAME / 2));
+    });
+}

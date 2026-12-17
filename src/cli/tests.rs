@@ -649,3 +649,32 @@ fn login_failures_come_with_advice() {
         assert!(advice.contains(words), "{advice}");
     }
 }
+
+#[test]
+fn passphrases_from_scripts_are_bounded_and_never_reallocated() {
+    let read = |input: &[u8]| read_secret_line(&mut std::io::Cursor::new(input.to_vec()));
+    assert_eq!(read(b"correct horse\n").unwrap().as_str(), "correct horse");
+    assert_eq!(read(b"windows line\r\nnext").unwrap().as_str(), "windows line");
+    assert_eq!(read(b"no newline").unwrap().as_str(), "no newline");
+    assert!(read(b"").is_err());
+    let longest = "p".repeat(MAX_SECRET_BYTES);
+    assert_eq!(read(format!("{longest}\r\n").as_bytes()).unwrap().as_str(), longest);
+    assert_eq!(read(longest.as_bytes()).unwrap().as_str(), longest);
+    for too_long in [format!("{longest}x"), format!("{longest}x\n"), "p".repeat(1 << 20)] {
+        assert!(read(too_long.as_bytes()).is_err(), "{} bytes", too_long.len());
+    }
+    assert!(read(b"\xff\xfe\n").is_err());
+    // The buffer was big enough from the start: it never moved.
+    let secret = read(format!("{longest}\n").as_bytes()).unwrap();
+    assert!(secret.capacity() >= MAX_SECRET_BYTES);
+}
+
+#[test]
+fn typed_and_pasted_secrets_never_grow_their_buffer() {
+    let mut secret = String::with_capacity(MAX_SECRET_BYTES);
+    let start = secret.as_ptr();
+    while push_secret(&mut secret, "é") {}
+    assert!(secret.len() <= MAX_SECRET_BYTES && secret.len() >= MAX_SECRET_BYTES - 1);
+    assert!(!push_secret(&mut secret, &"x".repeat(MAX_SECRET_BYTES)));
+    assert_eq!(secret.as_ptr(), start, "reallocated");
+}

@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
+use crate::protocol::printable;
+
 pub const SSDP_ADDRESS: &str = "239.255.255.250:1900";
 const SEARCH_TARGETS: [&str; 2] =
     ["urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2"];
@@ -207,7 +209,7 @@ impl Gateway {
                 // a SOAP fault comes with status 500
                 return Err(UpnpError(fault(&body).unwrap_or_else(|| format!("the router answered {code}"))));
             }
-            Err(e) => return Err(UpnpError(format!("the router did not answer: {e}"))),
+            Err(e) => return Err(UpnpError(format!("the router did not answer: {}", printable(&e.to_string(), 200)))),
         };
         let invalid = || UpnpError("the router's answer is not valid".into());
         let document = roxmltree::Document::parse(&answer).map_err(|_| invalid())?;
@@ -273,8 +275,9 @@ fn points_at(url: &str, host: &IpAddr) -> bool {
 fn fault(answer: &str) -> Option<String> {
     let document = roxmltree::Document::parse(answer).ok()?;
     let field = |name: &str| document.descendants().find(|n| n.tag_name().name() == name).map(|n| n.text().unwrap_or("").trim().to_owned());
-    let code = field("errorCode")?;
-    let reason = field("errorDescription").filter(|d| !d.is_empty()).unwrap_or_else(|| "no reason given".into());
+    // Whatever answers on the local network wrote this: never show it raw.
+    let code = printable(&field("errorCode")?, 16);
+    let reason = field("errorDescription").filter(|d| !d.is_empty()).map_or_else(|| "no reason given".into(), |d| printable(&d, 120));
     Some(format!("the router refused (UPnP error {code}: {reason})"))
 }
 
@@ -375,10 +378,15 @@ pub fn find_address_with(
             };
             match router {
                 Some(router) if is_public(&router) => address.public = router.parse::<IpAddr>().ok().map(|ip| ip.to_string()),
+                // Shown only as an address we parsed: the router wrote this text.
+                Some(router) if router.trim().parse::<IpAddr>().is_err() => {
+                    address.notes.push("Your router answered with something that is not an internet address.".into())
+                }
                 Some(router) => address.notes.push(format!(
-                    "Your router's own internet address, {router}, is not a public one: your internet provider may share \
+                    "Your router's own internet address, {}, is not a public one: your internet provider may share \
                      one address among many customers, or there is a second router in between. Friends on the internet \
-                     may not reach you then; ask your provider for a public address, or have a friend with one run the relay."
+                     may not reach you then; ask your provider for a public address, or have a friend with one run the relay.",
+                    router.trim().parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or_default()
                 )),
                 None => {}
             }
@@ -598,6 +606,31 @@ mod tests {
         router.state.lock().unwrap().refuse = vec![None];
         let error = router.discover().unwrap().forward(7777, "192.168.1.20").unwrap_err();
         assert_eq!(error.0, "the router refused (UPnP error 718: ConflictInMappingEntry)");
+    }
+
+    #[test]
+    fn a_hostile_router_cannot_write_to_the_terminal() {
+        // XML can carry C1 controls (U+009B is a one-byte CSI on many terminals) and bidi overrides.
+        let nasty = "\u{9b}2J\u{9b}31mOWNED\u{202e}gnp.exe";
+        let router = Router::start(nasty);
+        router.state.lock().unwrap().refuse = vec![None];
+        let error = router.discover().unwrap().forward(7777, "192.168.1.20").unwrap_err();
+        assert!(protocol_printable(&error.0), "{:?}", error.0);
+        router.state.lock().unwrap().description = description("/ctl", SERVICE);
+        let fault = fault(&fault_body(718, &format!("{nasty}{}", "x".repeat(10_000)))).unwrap();
+        assert!(protocol_printable(&fault) && fault.chars().count() < 300, "{fault:?}");
+        let address = find_address_with(7777, || router.discover(), || None, || Some("192.168.1.20".into()));
+        for note in &address.notes {
+            assert!(protocol_printable(note), "{note:?}");
+            assert!(!note.contains("OWNED"), "{note:?}");
+        }
+        let private = Router::start("10.1.2.3");
+        let address = find_address_with(7777, || private.discover(), || None, || None);
+        assert!(address.notes.iter().any(|n| n.contains("10.1.2.3")));
+    }
+
+    fn protocol_printable(text: &str) -> bool {
+        crate::protocol::is_printable(text.trim_end_matches('…'))
     }
 
     #[test]

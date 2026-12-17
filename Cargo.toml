@@ -14,8 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 # Cryptography: audited RustCrypto / dalek implementations; nothing hand-rolled.
-ed25519-dalek = { version = "2.1", features = ["zeroize", "rand_core"] }
-x25519-dalek = { version = "2.0", features = ["zeroize", "reusable_secrets"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+x25519-dalek = { version = "3", features = ["zeroize", "reusable_secrets", "getrandom"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
@@ -34,7 +34,6 @@ unicode-general-category = "1"
 tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
-rustls-pemfile = "2"
 rustls-native-certs = "0.8"
 # Only for a build option: on 64-bit Windows without NASM (rustup does not install it),
 # use the assembly objects aws-lc-sys ships, made from the same source, instead of failing.
@@ -48,8 +47,8 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "async-
 fs4 = { version = "0.13", features = ["sync"] }
 tempfile = "3"
 clap = { version = "4.5", features = ["derive"] }
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
+crossterm = "0.29"
 rustyline = { version = "14", default-features = false }
 unicode-width = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -9,6 +9,7 @@
 //!   data (`store.json`) depends on it byte for byte, so files written by earlier
 //!   versions of Chatty keep verifying.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -136,8 +137,13 @@ impl<'de> Visitor<'de> for StrictVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut members: Vec<(String, Value)> = Vec::new();
+        // Duplicate keys are found with a hash set, not by scanning `members`:
+        // scanning made an object of n keys cost n²/2 comparisons, and a relay
+        // parses a stranger's first frame before login. The standard hasher is
+        // keyed at random, so keys cannot be chosen to collide either.
+        let mut seen: HashSet<String> = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if members.iter().any(|(k, _)| *k == key) {
+            if !seen.insert(key.clone()) {
                 return Err(de::Error::custom("duplicate key"));
             }
             let value = map.next_value::<Value>()?;
@@ -256,6 +262,23 @@ mod tests {
         assert!(parse(br#"{"a":1,"a":2}"#).is_err());
         assert!(parse(br#"{"a":{"b":1,"b":1}}"#).is_err());
         assert!(parse(br#"{"a":1,"b":2}"#).is_ok());
+    }
+
+    #[test]
+    fn many_keys_cost_linear_time() {
+        // Scanning for duplicates made this n²/2 = 2·10^10 comparisons: minutes.
+        let keys = 200_000;
+        let mut text = String::from("{");
+        for i in 0..keys {
+            text.push_str(&format!("\"{i:x}\":0,"));
+        }
+        let unique = format!("{}}}", text.trim_end_matches(','));
+        let start = std::time::Instant::now();
+        assert_eq!(parse(unique.as_bytes()).unwrap().as_object().unwrap().len(), keys);
+        // The last key repeats the first: still found.
+        let repeated = format!("{text}\"0\":1}}");
+        assert!(parse(repeated.as_bytes()).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
     }
 
     #[test]

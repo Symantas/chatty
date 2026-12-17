@@ -3,7 +3,10 @@
 //! Chatty's own formatting (times, names, notices) says how each part of a line
 //! looks; what a friend sent is only ever plain text inside it, and has already
 //! been checked to be printable (see `protocol::check_text`). So a message can
-//! neither colour itself nor move the cursor.
+//! neither colour itself nor move the cursor. As a second line of defence,
+//! every screen also replaces whatever is not printable (except Chatty's own
+//! line breaks) as it writes a line out: a check missed somewhere upstream
+//! still cannot reach the terminal.
 //!
 //! `PlainScreen` prints plain lines and reads plain lines: for pipes, scripts
 //! and tests. `SimpleScreen` is the simple screen for a person at a terminal
@@ -19,6 +22,20 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use tokio::sync::{mpsc, oneshot};
+
+use crate::protocol::is_printable_char;
+
+/// `text` as it may be written to a terminal: escape sequences, other control
+/// and format characters (such as right-to-left overrides) become U+FFFD.
+/// Line breaks stay: only Chatty's own texts have them, as the checks upstream
+/// refuse them in anything a friend, a relay or a router sends.
+pub fn displayable(text: &str) -> std::borrow::Cow<'_, str> {
+    let keep = |c: char| c == '\n' || is_printable_char(c);
+    if text.chars().all(keep) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    text.chars().map(|c| if keep(c) { c } else { char::REPLACEMENT_CHARACTER }).collect::<String>().into()
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -101,10 +118,10 @@ impl Line {
         let mut out = String::new();
         for (style, text) in &self.parts {
             if *style == Style::Plain {
-                out.push_str(text);
+                out.push_str(&displayable(text));
             } else {
                 out.push_str(style.ansi());
-                out.push_str(text);
+                out.push_str(&displayable(text));
                 out.push_str("\x1b[0m");
             }
         }
@@ -119,7 +136,7 @@ impl Line {
 impl fmt::Display for Line {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (_, text) in &self.parts {
-            f.write_str(text)?;
+            f.write_str(&displayable(text))?;
         }
         Ok(())
     }
@@ -150,6 +167,11 @@ pub trait Screen: Send + Sync {
 
     /// The next line typed, or None when the user is done (end of input).
     fn read_line(&self, prompt: String) -> BoxFuture<'_, Option<String>>;
+
+    /// The next yes-or-no prompt answers `question` (a screen that offers
+    /// the answers shows it with them). Told directly, not guessed from the
+    /// last notice: a notice from the network can arrive in between.
+    fn asking(&self, _question: &str) {}
 
     /// The relay hung up: the notice saying so has been shown. A screen that
     /// would hide it when it closes waits here until you have read it.
@@ -270,5 +292,19 @@ mod tests {
         assert!(notice("WARNING: invalid handshake").is_warning());
         assert_eq!(chat_key("bob", false), "bob");
         assert_eq!(chat_key("friends", true), "#friends");
+    }
+
+    #[test]
+    fn nothing_unprintable_reaches_the_terminal_even_if_a_check_was_missed() {
+        let nasty = "hi\x1b]52;c;cm0gLXJmIH4=\x07\u{9b}2J\u{202e}txt.exe\rgone\tx";
+        let line = Line::new(vec![(Style::Sender, "bob".into()), (Style::Plain, format!(": {nasty}"))]);
+        for written in [line.ansi(), line.to_string()] {
+            let text = written.replace(Style::Sender.ansi(), "").replace("\x1b[0m", "");
+            assert!(crate::protocol::is_printable(&text), "{text:?}");
+            assert!(text.contains("hi") && text.contains("txt.exe"));
+        }
+        // Chatty's own line breaks (help) stay.
+        assert_eq!(Line::plain("a\nb").to_string(), "a\nb");
+        assert_eq!(displayable("plain ünïcödé 😀"), "plain ünïcödé 😀");
     }
 }

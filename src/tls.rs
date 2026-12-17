@@ -11,7 +11,7 @@
 //! certificate only protects that metadata and your login, never message content.
 
 use std::fs;
-use std::io::{self, BufReader};
+use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +19,10 @@ use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use zeroize::Zeroizing;
 
 use crate::crypto::{constant_time_eq, random_bytes, sha256};
 use crate::keystore::{make_private_dir, write_private};
@@ -41,8 +43,9 @@ pub fn fingerprint(der: &[u8]) -> [u8; 32] {
 
 /// The certificates in a PEM file, in order.
 fn load_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
-    let mut reader = BufReader::new(fs::File::open(path)?);
-    let certs = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    let pem = fs::read(path)?;
+    let invalid = |e: pem::Error| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()));
+    let certs = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>().map_err(invalid)?;
     if certs.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("no certificate in {}", path.display())));
     }
@@ -127,8 +130,10 @@ fn self_signed(name: &str) -> Result<(String, String), rcgen::Error> {
 /// The relay's TLS configuration, from a PEM certificate chain and its private key.
 pub fn server_config(cert: &Path, key: &Path) -> io::Result<Arc<ServerConfig>> {
     let certs = load_certs(cert)?;
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key)?))?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("no private key in {}", key.display())))?;
+    // Read whole into a buffer that is wiped when dropped: the PEM text is the private key too.
+    let pem = Zeroizing::new(fs::read(key)?);
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&pem)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("no usable private key in {}: {e}", key.display())))?;
     let config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?

@@ -21,6 +21,9 @@ pub type Log = Arc<dyn Fn(Level, &str) + Send + Sync>;
 pub fn stderr(min: Level) -> Log {
     Arc::new(move |level, text| {
         if level >= min {
+            // One record, one line, nothing a terminal would act on: records quote
+            // what strangers' connections did (errors from TLS and the network).
+            let text = crate::protocol::printable(text, 2000);
             eprintln!("{} {text}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S,%3f"));
         }
     })
