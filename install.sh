@@ -35,7 +35,7 @@ CARGO_TARGET_DIR=$data/build "$cargo" build --release --locked --manifest-path "
 
 # Replace the program in one step, never writing through an old link: Chatty
 # 0.1 (in Python) put a link to its environment here.
-tmp=$bin/.chatty.$$
+tmp=$(mktemp "$bin/.chatty.XXXXXX")  # a new file of our own, never one someone put there
 cp "$data/build/release/chatty" "$tmp"
 chmod 755 "$tmp"
 mv -f "$tmp" "$bin/chatty"

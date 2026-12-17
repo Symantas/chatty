@@ -1,0 +1,289 @@
+//! Mutation fuzzing of everything that parses what others send.
+//!
+//! Release builds abort on a panic (and on integer overflow), so one reachable
+//! panic in a decoder would let a relay, a friend, or a stranger before login
+//! crash Chatty. Each target gets valid inputs, mutated many times over: bytes
+//! flipped, inserted, deleted, repeated, spliced from other inputs, and tokens
+//! that parsers often get wrong (huge numbers, lone surrogates, deep nesting).
+//! Nothing may panic, and decoding may only ever refuse or succeed.
+//!
+//! Deterministic (a fixed seed), so a failure can be reproduced; set
+//! CHATTY_FUZZ_ROUNDS for a longer run.
+
+use std::io::Write;
+
+use chatty::chats::{unpad, ChatBody};
+use chatty::crypto::{Handshake, Identity};
+use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
+use chatty::invite::Invite;
+use chatty::json;
+use chatty::keystore::{KeyringAnchor, Relay};
+use chatty::protocol::{FrameReader, Message};
+
+/// xorshift64*: small, fast, and the same everywhere.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+const TOKENS: &[&[u8]] = &[
+    b"\"",
+    b"{",
+    b"}",
+    b"[",
+    b"]",
+    b",",
+    b":",
+    b"null",
+    b"true",
+    b"-1",
+    b"0",
+    b"1.0",
+    b"1e309",
+    b"-0",
+    b"18446744073709551615",
+    b"18446744073709551616",
+    b"340282366920938463463374607431768211456",
+    b"\\u0000",
+    b"\\ud800",
+    b"\\udfff\\ud800",
+    b"\\u001b[2J",
+    b"\xc3\x28",
+    b"\xff",
+    b"\xf0\x9f\x98",
+    b"AAAA",
+    b"====",
+    b"\"type\":\"cipher\"",
+    b"\"counter\":",
+    b"\"index\":",
+    b"\"size\":",
+    b"\"count\":",
+];
+
+fn mutate(rng: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
+    let mut data = seeds[rng.below(seeds.len())].clone();
+    for _ in 0..1 + rng.below(8) {
+        let at = rng.below(data.len() + 1);
+        match rng.below(9) {
+            0 if !data.is_empty() => {
+                let i = rng.below(data.len());
+                data[i] ^= 1 << rng.below(8);
+            }
+            1 => data.insert(at, rng.next() as u8),
+            2 if !data.is_empty() => {
+                let end = (at + 1 + rng.below(16)).min(data.len());
+                data.drain(at.min(data.len() - 1)..end);
+            }
+            3 => {
+                let token = TOKENS[rng.below(TOKENS.len())];
+                data.splice(at..at, token.iter().copied());
+            }
+            4 if !data.is_empty() => {
+                // repeat a piece
+                let start = rng.below(data.len());
+                let end = (start + 1 + rng.below(64)).min(data.len());
+                let piece = data[start..end].to_vec();
+                data.splice(at..at, piece);
+            }
+            5 => {
+                // splice in part of another input
+                let other = &seeds[rng.below(seeds.len())];
+                if !other.is_empty() {
+                    let start = rng.below(other.len());
+                    let end = (start + 1 + rng.below(128)).min(other.len());
+                    data.splice(at..at, other[start..end].iter().copied());
+                }
+            }
+            6 if !data.is_empty() => {
+                let i = rng.below(data.len());
+                data[i] = b"\"{}[],:0123456789-+.eE\\ntfu"[rng.below(27)];
+            }
+            7 => data.truncate(at),
+            _ => {
+                let depth = 1 + rng.below(200);
+                let open = if rng.below(2) == 0 { b"[" } else { b"{" };
+                data.splice(at..at, std::iter::repeat_n(open[0], depth));
+            }
+        }
+    }
+    data
+}
+
+fn rounds() -> usize {
+    std::env::var("CHATTY_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)
+}
+
+fn fuzz(name: &str, seed: u64, seeds: Vec<Vec<u8>>, mut target: impl FnMut(&[u8])) {
+    assert!(!seeds.is_empty(), "{name}: no seeds");
+    for input in &seeds {
+        target(input); // the seeds themselves first
+    }
+    let mut rng = Rng(seed);
+    for _ in 0..rounds() {
+        let input = mutate(&mut rng, &seeds);
+        target(&input);
+    }
+}
+
+fn messages() -> Vec<Vec<u8>> {
+    let peer = || "bob".to_owned();
+    [
+        Message::Hello { username: "alice".into(), identity: [1; 32] },
+        Message::Challenge { nonce: [2; 32], server: "relay.example.org".into() },
+        Message::Auth { signature: [3; 64] },
+        Message::Welcome,
+        Message::Ping,
+        Message::Error { reason: "nope ünï 😀".into() },
+        Message::Undeliverable { peer: peer() },
+        Message::Offer { peer: peer(), ephemeral: [4; 32], signature: [5; 64], reply: true },
+        Message::Cipher { peer: peer(), counter: u64::MAX, ciphertext: vec![6; 100] },
+    ]
+    .iter()
+    .map(|m| m.encode().unwrap())
+    .collect()
+}
+
+fn chat_bodies() -> Vec<Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a file.txt");
+    std::fs::File::create(&path).unwrap().write_all(&vec![7u8; 50_000]).unwrap();
+    let mut bodies = vec![
+        ChatBody::text("hello", None).unwrap(),
+        ChatBody::text("to the group", Some("friends")).unwrap(),
+        ChatBody { acked: Some(5), prev_sent: Some(3), ..ChatBody::ack() },
+    ];
+    for part in OutgoingFile::open(&path, MAX_FILE_SIZE).unwrap().parts().unwrap() {
+        bodies.push(ChatBody::file(part.unwrap(), Some("friends")).unwrap());
+    }
+    bodies.iter().map(|b| b.encode().unwrap()).collect()
+}
+
+#[test]
+fn wire_messages() {
+    fuzz("Message::decode", 0x5eed_0001, messages(), |input| {
+        if let Ok(message) = Message::decode(input) {
+            // Anything accepted is valid, and encodes back to something accepted.
+            let again = message.encode().expect("a decoded message encodes");
+            assert_eq!(Message::decode(&again).unwrap(), message);
+        }
+    });
+}
+
+#[test]
+fn chat_bodies_and_padding() {
+    let seeds = chat_bodies();
+    fuzz("ChatBody::decode", 0x5eed_0002, seeds.clone(), |input| {
+        if let Ok(body) = ChatBody::decode(input) {
+            assert!(body.validate().is_ok());
+        }
+    });
+    let padded: Vec<Vec<u8>> = seeds.iter().map(|s| chatty::chats::pad(s).unwrap()).collect();
+    fuzz("unpad", 0x5eed_0003, padded, |input| {
+        let _ = unpad(input);
+    });
+}
+
+#[test]
+fn strict_json() {
+    let mut seeds = messages();
+    seeds.extend(chat_bodies());
+    seeds.push(br#"{"a":[1,2.5,-3e7,null,true,false,"x\u00e9\n"],"b":{"c":{}}}"#.to_vec());
+    fuzz("json::parse", 0x5eed_0004, seeds, |input| {
+        if let Ok(value) = json::parse(input) {
+            // Whatever parses, the canonical writer handles (or refuses floats), without panicking.
+            let _ = json::dumps(&value, true);
+        }
+    });
+}
+
+#[test]
+fn invites() {
+    let key = *Identity::generate().public();
+    let seeds: Vec<Vec<u8>> = [
+        Invite::new("alice", key, None),
+        Invite::new("bob_2", key, Some(Relay::new("relay.example.org", 7878, Some([9; 32])).unwrap())),
+        Invite::new("c", key, Some(Relay::new("::1", 1, None).unwrap())),
+    ]
+    .iter()
+    .map(|i| i.encode().into_bytes())
+    .collect();
+    fuzz("Invite::decode", 0x5eed_0005, seeds, |input| {
+        if let Ok(text) = std::str::from_utf8(input) {
+            if let Ok(invite) = Invite::decode(text) {
+                assert_eq!(Invite::decode(&invite.encode()).unwrap(), invite);
+            }
+        }
+    });
+}
+
+#[test]
+fn keyring_anchor_values() {
+    let seeds = vec![format!("0:{}", "a".repeat(64)).into_bytes(), format!("18446744073709551615:{}", "0f".repeat(32)).into_bytes()];
+    fuzz("KeyringAnchor::parse_value", 0x5eed_0006, seeds, |input| {
+        if let Ok(text) = std::str::from_utf8(input) {
+            let _ = KeyringAnchor::parse_value(text);
+        }
+    });
+}
+
+#[test]
+fn sessions_refuse_forged_ciphertexts() {
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let mut a = Handshake::new(&alice, *bob.public(), false).unwrap();
+    let mut b = Handshake::new(&bob, *alice.public(), false).unwrap();
+    let (offer_a, offer_b) = (a.offer(&alice).unwrap(), b.offer(&bob).unwrap());
+    let mut to_bob = a.complete(&offer_b).unwrap();
+    let mut at_bob = b.complete(&offer_a).unwrap();
+    let ad = b"alice->bob";
+    let sent: Vec<(u64, Vec<u8>)> = (0..4).map(|i| to_bob.encrypt(format!("message {i}").as_bytes(), ad).unwrap()).collect();
+    let seeds: Vec<Vec<u8>> = sent.iter().map(|(_, c)| c.clone()).collect();
+    let mut rng = Rng(0x5eed_0007);
+    fuzz("Session::decrypt", 0x5eed_0008, seeds, |input| {
+        let counter = match rng.below(4) {
+            0 => rng.below(8) as u64,
+            1 => u64::MAX - rng.below(3) as u64,
+            2 => 1000 + rng.below(5) as u64,
+            _ => rng.next(),
+        };
+        // Only a message Alice really sent, at its own counter, is ever accepted
+        // (and then only once); anything forged or damaged is refused, never a panic.
+        if at_bob.decrypt(counter, input, ad).is_ok() {
+            assert!(sent.iter().any(|(c, bytes)| *c == counter && bytes.as_slice() == input), "accepted a forgery");
+        }
+    });
+}
+
+#[test]
+fn frames_from_a_stream() {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for body in messages() {
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        frames.push(frame);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rounds = rounds() / 4;
+    let mut rng = Rng(0x5eed_0009);
+    runtime.block_on(async {
+        for _ in 0..rounds {
+            let stream = mutate(&mut rng, &frames);
+            let mut reader = FrameReader::new(&stream[..], None);
+            // Read until the stream breaks or ends: every result is a message or an error.
+            for _ in 0..16 {
+                if reader.receive().await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}

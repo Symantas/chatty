@@ -1424,6 +1424,7 @@ impl ChatShell {
 
     /// Ask a yes/no question; None when you left the chat instead of answering.
     async fn yes(&self, question: &str) -> Option<bool> {
+        self.screen.asking(question);
         self.say(question);
         let answer = self.screen.read_line(YES_OR_NO.into()).await?;
         Some(["y", "yes"].contains(&answer.trim().to_lowercase().as_str()))

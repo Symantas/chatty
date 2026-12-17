@@ -45,9 +45,12 @@ const MAX_SAVED_NAME: usize = 120;
 const MAX_SAVED_BYTES: usize = 200;
 /// Windows refuses these in names.
 const NOT_IN_NAMES: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
+/// Names Windows takes for devices, whatever the extension (Microsoft's
+/// "Naming Files, Paths, and Namespaces"): writing to one would write to the
+/// device. The superscript digits count too, and so do the console's own.
 const DEVICES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
-    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
 /// A file cannot be sent or saved; the message says why.
@@ -183,7 +186,8 @@ pub fn safe_name(name: &str) -> String {
     if stem.is_empty() {
         stem = "file".into();
     }
-    let first = stem.split('.').next().unwrap_or("").to_uppercase();
+    // Windows ignores spaces at the end of a device's name: "CON .txt" is CON too.
+    let first = stem.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
     if DEVICES.contains(&first.as_str()) {
         stem.insert(0, '_');
     }
@@ -621,6 +625,13 @@ pub(crate) mod tests {
             ("what?<>.txt", "what.txt"),
             ("CON.txt", "_CON.txt"),
             ("nul", "_nul"),
+            ("CON .txt", "_CON.txt"),
+            ("aux  .tar.gz", "_aux  .tar.gz"),
+            ("conin$.log", "_conin$.log"),
+            ("COM¹.txt", "_COM¹.txt"),
+            ("lpt0", "_lpt0"),
+            ("COM10.txt", "COM10.txt"),
+            ("console.txt", "console.txt"),
             ("trailing. . ", "trailing"),
             ("photo.jpg", "photo.jpg"),
         ];
