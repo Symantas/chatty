@@ -540,7 +540,7 @@ cargo fmt                        # formatting (rustfmt.toml)
 cargo build --release --locked   # the program, in target/release/chatty
 ```
 
-GitHub Actions runs the tests on Linux, Windows and macOS, with the newest
+GitHub Actions runs the tests on Linux and Windows, with the newest
 stable Rust and the oldest supported (1.89), checks lints and formatting,
 and installs Chatty with `install.bat` and `install.sh`
 (`.github/workflows/tests.yml`). `tests/cli.rs` runs the quick start with

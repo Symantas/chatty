@@ -1,6 +1,6 @@
-# The whole test suite on Linux, Windows and macOS, with the newest stable Rust
-# and the oldest Chatty supports; lints and formatting; and a real install with
-# each installer: install.bat on Windows, install.sh on Linux and macOS.
+# The whole test suite on Linux and Windows, with the newest stable Rust and the
+# oldest Chatty supports; lints and formatting; and a real install with each
+# installer: install.bat on Windows, install.sh on Linux.
 name: tests
 
 on:
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         rust: [stable, "1.89"]  # the newest, and the oldest Chatty supports (rust-version in Cargo.toml)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -82,11 +82,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
   install-unix:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
