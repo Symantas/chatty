@@ -115,12 +115,15 @@ class Tty(io.StringIO):
     (True, False, "xterm", False),  # output to a file or pipe
     (True, True, "dumb", False),  # a terminal that cannot move the cursor
 ])
-def test_the_rich_screen_is_only_for_a_person_at_a_terminal(monkeypatch, stdin, stdout, term, rich):
+def test_the_app_and_the_rich_screen_are_only_for_a_person_at_a_terminal(monkeypatch, stdin, stdout, term, rich):
     monkeypatch.setattr(cli.sys, "stdin", Tty(stdin))
     monkeypatch.setattr(cli.sys, "stdout", Tty(stdout))
     monkeypatch.setenv("TERM", term)
     monkeypatch.setattr(cli, "RichScreen", lambda: "rich")
+    monkeypatch.setattr(cli, "ChatApp", lambda title: "app")
     screen = cli.open_screen()
+    assert screen == "app" if rich else isinstance(screen, PlainScreen)
+    screen = cli.open_screen(simple=True)  # chatty chat --simple
     assert screen == "rich" if rich else isinstance(screen, PlainScreen)
 
 

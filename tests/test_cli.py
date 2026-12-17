@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -1291,9 +1292,12 @@ def test_greeting_selects_the_only_contact_even_with_groups(alice_home):
     assert isinstance(sh.current, DirectChat) and sh.current.recipients() == ["bob"]
 
 
-def test_greeting_without_contacts_says_how_to_add_them(alice_home):
+def test_greeting_without_contacts_says_how_to_add_them_and_shows_your_invite(alice_home):
     sh, out = greeted(alice_home)
-    assert sh.current is None and any("chatty add" in line for line in out)
+    assert sh.current is None and any("/add" in line for line in out)
+    store = opened(alice_home)
+    assert code_in("\n".join(out)) == Invite("alice", store.public_key, None)
+    assert any(store.public_key.fingerprint in line for line in out)
 
 
 def test_greeting_fails_closed_on_a_tampered_store(alice_home):
@@ -1696,3 +1700,106 @@ def test_the_largest_file_must_be_a_positive_number_of_mb(value, capsys):
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["chat", "--max-file-size", value])
     assert "--max-file-size" in capsys.readouterr().err
+
+
+# --- straight into the chat, at a terminal ----------------------------------------------
+
+@pytest.fixture
+def at_a_terminal(monkeypatch):
+    monkeypatch.setattr(cli, "interactive", lambda: True)
+
+
+@pytest.fixture
+def chats(monkeypatch):
+    """Record the chats started (with the identity they were given), instead of connecting."""
+    started = []
+
+    def chat(args, store, identity=None):
+        started.append((args.host, store.username, identity))
+
+    monkeypatch.setattr(cli, "cmd_chat", chat)
+    return started
+
+
+def test_setup_at_a_terminal_opens_the_chat_without_asking_the_passphrase_again(
+        home, monkeypatch, capsys, at_a_terminal, chats):
+    _, code = friend_invite(relay=RELAY)
+    asked = answers(monkeypatch, "alice", code, "yes", "")  # Enter: open the chat
+    passphrases = []
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": passphrases.append(prompt) or PW)
+    assert chatty(home, "setup") == 0
+    assert "Open the chat now?" in asked[-1] and len(passphrases) == 2  # chosen and repeated, no more
+    [(host, user, identity)] = chats
+    assert (host, user) == (None, "alice") and identity.public == opened(home).public_key
+    assert "must add your invite code" in capsys.readouterr().out
+
+
+def test_setup_at_a_terminal_can_stop_before_the_chat(home, monkeypatch, capsys, at_a_terminal, chats):
+    _, code = friend_invite(relay=RELAY)
+    answers(monkeypatch, "alice", code, "yes", "n")
+    assert chatty(home, "setup") == 0
+    assert chats == [] and "chatty" in capsys.readouterr().out.splitlines()[-1]
+
+
+def test_setup_without_a_relay_does_not_offer_the_chat(home, monkeypatch, at_a_terminal, chats):
+    asked = answers(monkeypatch, "alice", "", "n")
+    assert chatty(home, "setup") == 0
+    assert chats == [] and not any("Open the chat" in prompt for prompt in asked)
+
+
+def test_setup_hosting_says_the_chat_runs_the_relay(home, monkeypatch, capsys, found):
+    answers(monkeypatch, "alice", "", "yes")
+    assert chatty(home, "setup") == 0
+    out = capsys.readouterr().out
+    assert "runs your relay itself while it is open" in out and "chatty serve" in out
+
+
+def test_chat_without_a_relay_at_a_terminal_offers_to_get_one(alice_home, monkeypatch, dialed, at_a_terminal):
+    _, code = friend_invite(relay=RELAY)
+    answers(monkeypatch, code, "yes", "n")  # add bob; not trying again after the test stops it
+    assert chatty(alice_home) == 1  # the test stops it at connect: on the relay just learned
+    assert opened(alice_home).contact("bob") and dialed == [("relay.example.org", 7878, None, RELAY.fingerprint)]
+
+
+def test_a_failed_login_at_a_terminal_can_be_tried_again(alice_home, monkeypatch, capsys, at_a_terminal):
+    opened(alice_home).set_relay(RELAY)
+    tries = []
+
+    async def connect(self, host, port, *, ssl=None, pin=None, timeout=10.0):
+        tries.append(host)
+        raise LoginError("server refused login: not a member of this relay: ask the relay's host to add you")
+
+    monkeypatch.setattr(cli.ChattyClient, "connect", connect)
+    asked = answers(monkeypatch, "", "", "n")  # try again, again, then stop
+    assert chatty(alice_home) == 1
+    assert len(tries) == 3 and all("Try again?" in prompt for prompt in asked)
+    err = capsys.readouterr().err
+    assert "Send them your invite code" in err and "not connected" in err
+    codes = {line for line in err.splitlines() if line.startswith("chatty1.")}  # to send to the host
+    assert [Invite.decode(code) for code in codes] == [Invite("alice", opened(alice_home).public_key, RELAY)]
+
+
+def test_a_failed_login_in_a_script_is_not_retried(alice_home, dialed, capsys):
+    opened(alice_home).set_relay(RELAY)
+    assert chatty(alice_home) == 1 and len(dialed) == 1
+
+
+def relay_record(message, level=logging.INFO):
+    return logging.LogRecord("chatty.server", level, __file__, 1, message, None, None)
+
+
+def test_the_relay_in_the_chat_tells_you_who_it_turned_away_without_flooding_you():
+    shown, now = [], [0.0]
+    notices = cli._RelayNotices(shown.append, clock=lambda: now[0])
+    notices.emit(relay_record("dave is online"))  # comings and goings: not shown
+    for _ in range(50):
+        notices.emit(relay_record("login refused: dave is not a member of this relay"))
+    assert shown == ["* your relay turned away dave: not one of your contacts. "
+                     "To let them in: /add <their invite code>"]
+    for number in range(50):  # a different stranger each time
+        notices.emit(relay_record(f"login refused: x{number} is not a member of this relay"))
+    assert len(shown) == cli._RelayNotices.MOST_PER_MINUTE
+    now[0] = 61
+    notices.emit(relay_record("login refused: dave is not a member of this relay"))
+    notices.emit(relay_record("admitting nobody: your contact list cannot be trusted", logging.ERROR))
+    assert "dave" in shown[-2] and shown[-1].startswith("* WARNING: your relay: admitting nobody")

@@ -29,6 +29,16 @@ def test_surrounding_whitespace_from_copy_and_paste_is_ignored():
     assert Invite.decode(f"  {code}\n") == Invite("bob", KEY, RELAY)
 
 
+def test_a_code_broken_over_lines_still_works_and_is_still_checked():
+    # Copied from a narrow terminal or an e-mail, a long code comes in pieces.
+    code = Invite("bob", KEY, RELAY).encode()
+    assert Invite.decode(f"{code[:40]}\n{code[40:80]}\r\n  {code[80:]}") == Invite("bob", KEY, RELAY)
+    assert Invite.decode(code[:12] + " " + code[12:]) == Invite("bob", KEY, RELAY)
+    typo = code[:40] + "\n" + ("A" if code[40] != "A" else "B") + code[41:]
+    with pytest.raises(InviteError):
+        Invite.decode(typo)
+
+
 def test_every_single_character_typo_is_caught():
     code = Invite("bob", KEY, RELAY).encode()
     alphabet = string.ascii_letters + string.digits + "-_"
@@ -46,7 +56,6 @@ def test_every_single_character_typo_is_caught():
     lambda c: c.replace("chatty1.", "chatty2."),
     lambda c: c.replace("chatty1.", ""),
     lambda c: c.replace("chatty1.", "CHATTY1."),
-    lambda c: c[:12] + " " + c[12:],
     lambda c: c[:12] + "=" + c[12:],
     lambda c: c + "==",
     lambda c: "",

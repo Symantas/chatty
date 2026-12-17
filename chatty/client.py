@@ -221,9 +221,17 @@ class ChattyClient:
     # --- connection -------------------------------------------------------------
 
     async def connect(self, host: str, port: int, *, ssl=None, pin: bytes | None = None,
-                      timeout: float = 10.0) -> None:
+                      timeout: float = 10.0, name: str | None = None) -> None:
         """Log in. With ``pin`` (a certificate fingerprint) the relay must speak
-        TLS with exactly that certificate, checked before anything is sent."""
+        TLS with exactly that certificate, checked before anything is sent.
+
+        ``name`` is the relay's name, if it is not ``host``: for your own relay,
+        dialed on this computer but known to friends by its public address. The
+        login is signed for that name, so only with a pin (proving it is your
+        relay) is another name allowed.
+        """
+        if name is not None and pin is None:
+            raise ValueError("a relay's name other than the address dialed needs its certificate pinned")
         if pin is not None and ssl is None:
             ssl = tls.pinned_context()
         try:
@@ -245,8 +253,8 @@ class ChattyClient:
             challenge = self._expect(await conn.receive(), Challenge)
             # Sign only for the relay we dialed: otherwise that relay could pass
             # us another relay's challenge and log in there as us.
-            if challenge.server != host.lower():
-                raise LoginError(f"the relay at {host} calls itself {challenge.server!r}; refusing to log in")
+            if challenge.server != (name or host).lower():
+                raise LoginError(f"the relay at {name or host} calls itself {challenge.server!r}; refusing to log in")
             signature = self._identity.sign(auth_payload(challenge.nonce, self.username, challenge.server))
             await conn.send(Auth(signature=signature))
             self._expect(await conn.receive(), Welcome)

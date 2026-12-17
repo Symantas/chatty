@@ -6,9 +6,11 @@ been checked to be printable (see ``protocol.Text``). So a message can
 neither colour itself nor move the cursor.
 
 ``PlainScreen`` prints plain lines and reads plain lines: for pipes, scripts
-and tests. ``RichScreen`` is for a person at a terminal: prompt_toolkit keeps
-the line being typed at the bottom, draws incoming lines above it (so they
-never break into what you type), and shows them in colour.
+and tests. ``RichScreen`` is the simple screen for a person at a terminal
+(``chatty chat --simple``): prompt_toolkit keeps the line being typed at the
+bottom, draws incoming lines above it (so they never break into what you
+type), and shows them in colour. The full-screen app, with a list of chats,
+is in ``app.py``.
 """
 
 from __future__ import annotations
@@ -34,15 +36,30 @@ STYLES = {
 }
 
 
+def chat_key(name: str, *, group: bool) -> str:
+    """Which chat a line belongs to: a contact's name, or ``#`` and a group's
+    (usernames have no ``#``, so a group never takes a contact's place)."""
+    return f"#{name}" if group else name
+
+
 class Line(str):
     """A line of output: its text, which is what plain screens print, plus the
-    style of each part, as ``(style name, text)`` pairs ("" is unstyled)."""
+    style of each part, as ``(style name, text)`` pairs ("" is unstyled).
+
+    ``chat`` is the chat it belongs to (see ``chat_key``; None: wherever you
+    are looking), and ``incoming`` says that someone else wrote it, so the
+    app counts it as unread until you open that chat.
+    """
 
     parts: tuple[tuple[str, str], ...]
+    chat: str | None
+    incoming: bool
 
-    def __new__(cls, *parts: tuple[str, str]) -> Line:
+    def __new__(cls, *parts: tuple[str, str], chat: str | None = None, incoming: bool = False) -> Line:
         line = super().__new__(cls, "".join(text for _, text in parts))
         line.parts = parts
+        line.chat = chat
+        line.incoming = incoming
         return line
 
 
@@ -62,6 +79,13 @@ class Screen(ABC):
     async def read_line(self, prompt: str) -> str | None:
         """The next line typed, or None when the user is done (end of input)."""
 
+    async def connection_lost(self) -> None:
+        """The relay hung up: the notice saying so has been shown. A screen
+        that would hide it when it closes waits here until you have read it."""
+
+    async def close(self) -> None:
+        """The chat is over: give the terminal back."""
+
 
 class PlainScreen(Screen):
     """Plain lines in and out, exactly as typed and printed: no prompt, no colours."""
@@ -76,7 +100,10 @@ class PlainScreen(Screen):
     async def read_line(self, prompt: str) -> str | None:
         if self._lines is None:
             self._lines = self._open_input()
-        return await self._lines.get()
+        line = await self._lines.get()
+        if line is None:  # the end stays the end: every later read is told so too
+            self._lines.put_nowait(None)
+        return line
 
 
 class RichScreen(Screen):

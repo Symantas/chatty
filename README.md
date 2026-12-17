@@ -8,17 +8,22 @@ scrambled bytes. It cannot read, change or forge a message without being
 detected.
 
 ```
-[20:14] bob: pizza at 8?
-[20:15] [friends] carol: I'm in
-to bob> see you there
+ Chatty · alice · relay 84.15.1.2:7878 (on this computer) · connected
+ Chats        │[20:14] bob: pizza at 8?
+   Home       │[20:15] you: see you there
+ ▸ bob        │
+   carol  2   │
+   #friends   │
+──────────────┴──────────────────────────────────────────────────────
+to bob> _
+ Enter send · Tab complete · Ctrl-N/Ctrl-P next/previous chat · F1 help · Ctrl-Q quit
 ```
 
 ## Quick start
 
 You need [Python](https://www.python.org/downloads/) 3.10 or newer, and
-one friend with a computer the others can reach (a small server, or a home
-computer with port 7878 forwarded) to run the relay. Chatty works the same
-on Windows, macOS and Linux.
+one friend whose computer the others can reach to run the relay (Chatty sets
+that up for them). Chatty works the same on Windows, macOS and Linux.
 
 **1. Install** (everyone):
 
@@ -34,71 +39,72 @@ On Windows, if Windows asks whether to run `install.bat`, choose to run it
 anyway").
 Chatty needs the standard (64-bit) Python from python.org there.
 
-**2. Set up** (everyone): run `chatty` and answer three questions: a
-username (lowercase letters, digits and `_`), a passphrase (it locks your keys; nobody can recover it for you),
-and a friend's invite code if you already have one (just press Enter if
-not). Without one, Chatty asks whether you will **run the relay** on this
-computer; the host answers yes (see step 3). At the end Chatty prints
-**your invite code**, a line starting with `chatty1.`.
+**2. The host sets up** (one of you). Run `chatty` and answer three
+questions: a username, a passphrase (it locks your keys; nobody can
+recover it for you), and an invite code: just press Enter. Then answer
+**yes** to "Will you run the relay on this computer?". Chatty finds your
+address, opens the relay's port on your router, prints **your invite
+code** (a line starting with `chatty1.`), and opens the chat. The relay
+runs inside the chat: friends can chat while you have Chatty open.
 
-**3. Start the relay** (one person, the host). If you said yes in step 2
-(or ran `chatty host` later), Chatty has already found your address and
-put it in your invite code. Start it, and leave it running:
-
-```sh
-chatty serve
-```
-
-It asks for your passphrase and prints your invite code: send friends this
-one. Only you and the friends you add can log in. Chat in another terminal
-with `chatty`.
-
-To find your address, Chatty asks your router (with UPnP, which most home
-routers have), which also **opens the relay's port** (7878) for your
-friends; nothing leaves your network for this. If the router does not
-answer, Chatty asks a "what is my IP" service (api.ipify.org, which sees
-your address as any website does) and tells you to forward TCP port 7878 on
-your router to this computer yourself. `chatty serve` asks the router again
-each time it starts (routers forget), and if your public address changed
-it saves the new one and prints the `chatty relay ...` line your friends
-need. To use a name of your own instead (a domain name, or `127.0.0.1` to
-try Chatty on one computer): `chatty serve --name relay.example.org`.
-
-**4. Swap invite codes and compare safety numbers.** Send your invite code
-to each friend (chat, email, anything; it is not secret), and add theirs:
-
-```sh
-chatty add chatty1.BWJvYm...
-```
-
-It shows your friend's safety number and asks whether you compared it:
-**call them (or meet) and read the numbers aloud** (yours is printed with
-your invite code, and by `chatty invite`). Answer yes only if they match.
-Friends learn the relay from the host's invite code; the host adds each
-friend's code the same way, while the relay runs.
+**3. Friends set up.** The host sends their invite code to each friend
+(chat, email, anything; it is not secret). Each friend runs `chatty`,
+answers the same questions, and pastes the host's code at the third.
+Chatty shows the host's **safety number** and asks whether you compared
+it: **call them (or meet) and read the numbers aloud**, and answer yes only
+if they match. Then it prints the friend's own invite code: send it back
+to the host.
 
 > ⚠️ Comparing safety numbers is the step that protects you. If someone
 > swapped a friend's key on its way to you, the numbers would not match.
 
-**5. Chat:** run `chatty`. With one contact you can just type; otherwise
-pick someone with `/to bob`.
+**4. The host adds each friend**, in the chat: `/add chatty1....` with the
+friend's code. It shows both safety numbers and asks again whether they
+match. The friend can log in at once: their Chatty, waiting at "Try
+again?", just needs Enter. (Until then the relay turns them away, and the
+host's chat says who knocked.)
 
-| In the chat                   | Does                                     |
-|-------------------------------|------------------------------------------|
-| `/to bob` or `/to friends`    | pick a contact or group, then just type  |
-| `/msg bob hi`                 | one direct message                       |
-| `/group friends hi`           | one group message                        |
-| `/send photo.jpg`             | send a file to whoever you talk to       |
-| `/send bob photo.jpg`         | send a file to a contact or group        |
-| `/verify bob`                 | show both safety numbers again           |
-| `/contacts`, `/help`, `/quit` |                                          |
+**5. Chat.** From now on everyone just runs `chatty` and types their
+passphrase. On the left are your chats: Home (your invite code, and every
+notice), each contact, each group, with the number of messages you have
+not read yet. Your only contact's chat is open at the start.
 
-The prompt shows who you are talking to. New messages appear above the
-line you are typing, never in the middle of it, with names, notices and
-warnings in colour. Up and down recall what you typed; Ctrl-D, Ctrl-C or
-`/quit` leave. (When Chatty's input or output is not a terminal, say in a
-script or Git Bash's terminal on Windows, it reads and prints plain lines
-instead.) `chatty help` lists the commands.
+| Keys | Do |
+|---|---|
+| Enter | send to the chat that is open |
+| Ctrl-N, Ctrl-P (or Alt-Down, Alt-Up) | open the next or previous chat |
+| Tab | complete a command, a name, or a file after `/send` |
+| Page Up, Page Down | read back, and return |
+| Up, Down | what you typed before |
+| F1 | help |
+| Ctrl-Q (or Ctrl-D, Ctrl-C on an empty line) | leave |
+
+| Commands in the chat | Do |
+|---|---|
+| `/to bob` or `/to friends` | open a chat with a contact or group, then just type |
+| `/msg bob hi`, `/group friends hi` | send one message elsewhere, without leaving the chat you are in |
+| `/send photo.jpg`, `/send bob photo.jpg` | send a file, to this chat or another |
+| `/invite` | your invite code and safety number, to send to friends |
+| `/add chatty1....` | add a friend from their invite code (after comparing safety numbers) |
+| `/verify bob` | show both safety numbers again |
+| `/remove bob` | forget a contact (they can no longer log in to your relay either) |
+| `/newgroup friends bob carol`, `/groupadd friends dave` | make a group, add to it |
+| `/contacts`, `/help`, `/quit` | |
+
+To chat with each other (not only with the host), friends add each other's
+invite codes too, with `/add`. Chatty keeps no history: what you read and
+write is in memory only, and gone when you leave.
+
+Like the rest of Chatty, the chat shows what a friend writes as plain text:
+it cannot colour itself, move the cursor or change your screen. Your
+terminal's own selection works in it, for copying an invite code or a
+safety number (a code broken over two lines still works when pasted).
+
+**Prefer a plain prompt?** `chatty chat --simple` keeps one line at the
+bottom and prints messages above it, like a shell (better with screen
+readers). When Chatty's input or output is not a terminal, say in a
+script or Git Bash's terminal on Windows, it reads and prints plain lines.
+`chatty help` lists the commands.
 
 On Windows, use Command Prompt, PowerShell or Windows Terminal. Git Bash's
 terminal may not let Chatty hide your passphrase as you type it (Chatty
@@ -120,9 +126,6 @@ second `photo.jpg` becomes `photo (1).jpg`). Open a file only if you
 expected it, as with e-mail. To send or accept larger files, start the
 chat with `chatty chat --max-file-size 100` (in MB; both of you need it).
 
-To chat with each other, friends must also add each other's invite codes,
-and the host must have added all of them.
-
 ## More
 
 | Command | Does |
@@ -130,7 +133,9 @@ and the host must have added all of them.
 | `chatty invite` | print your invite code again |
 | `chatty contacts`, `chatty remove-contact bob` | list or forget contacts (a removed friend can no longer log in to your relay) |
 | `chatty group create friends bob carol`, `chatty group add friends dave` | groups: local lists of verified contacts |
+| `chatty add CODE` | add a friend from a terminal, as `/add` does in the chat |
 | `chatty host` | make this computer the relay: finds your address, opens the port on your router, puts the relay in your invite |
+| `chatty serve` | run the relay on its own, without chatting (see below) |
 | `chatty relay` | show your saved relay; `chatty relay HOST --port N --fingerprint F` sets one |
 | `chatty chat HOST [--port N] [--fingerprint F \| --no-tls]` | chat on another relay just once (TLS, checked by certificate authorities unless you give the fingerprint) |
 | `chatty whoami`, `chatty init NAME`, `chatty add-contact NAME KEY` | the manual way: raw public keys instead of invite codes |
@@ -139,6 +144,28 @@ and the host must have added all of them.
 Each member of a group should create the same group on their side. A group
 label from someone who is not in *your* group of that name is shown as
 `(unconfirmed)`.
+
+**Your relay, in the chat or on its own.** If your relay is on this
+computer (set up by `chatty host`, or at setup), `chatty` starts it when the
+chat starts, and stops it when you leave. Each time, it asks your router
+again (routers forget) and follows a changed address, as `chatty serve`
+does. Your own chat connects to it on this computer, checking its pinned
+certificate as friends do. If a relay already runs on its port (say,
+`chatty serve` in another terminal), the chat just uses that one. For a
+relay that runs while you are not chatting, say on a server, use `chatty
+serve`: it also forgets your private key once started, which a chat cannot
+(it needs the key to chat).
+
+To find your address, Chatty asks your router (with UPnP, which most home
+routers have), which also **opens the relay's port** (7878) for your
+friends; nothing leaves your network for this. If the router does not
+answer, Chatty asks a "what is my IP" service (api.ipify.org, which sees
+your address as any website does) and tells you to forward TCP port 7878 on
+your router to this computer yourself. If your public address changed,
+Chatty saves the new one and prints the `chatty relay ...` line your
+friends need. To use a name of your own instead (a domain name, or
+`127.0.0.1` to try Chatty on one computer): `chatty serve --name
+relay.example.org`.
 
 **The relay.** `chatty serve` (or `chatty serve --name HOST`) uses TLS with a certificate of its
 own, made on the first run and kept in `~/.chatty/relay/` (the private key
@@ -299,8 +326,13 @@ be readable by everyone who uses the computer.
    at their next login (a connection already open stays until it ends).
    While that list cannot be trusted (edited, rolled back), the relay
    admits nobody and logs why; it keeps running, so fixing the list brings
-   it back. Once started, the relay forgets the operator's private key: it
-   only needs the public key to check the list.
+   it back. Once started, `chatty serve` forgets the operator's private
+   key: it only needs the public key to check the list. (A relay running
+   in the host's chat shares its process with the chat, which keeps the key
+   to chat; your own chat reaches it on this computer, and checks its pinned
+   certificate before logging in, as friends do. Notices of who it turned
+   away are shown at most a few times a minute, so strangers knocking
+   cannot flood your chat.)
 8. **Files** travel inside ordinary messages, in parts of 20 KiB, so they
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
