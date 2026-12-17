@@ -268,9 +268,10 @@ def friends(tmp_path, processes, monkeypatch):
     stores["alice"].add_contact("bob", stores["bob"].public_key)
     stores["bob"].add_contact("alice", stores["alice"].public_key)
     relay = processes(tmp_path / "alice", "serve", "--name", "127.0.0.1", "--host", "127.0.0.1",
-                      "--port", "0", "--no-tls", stdin=f"{PW}\n")
+                      "--port", "0", stdin=f"{PW}\n")
     port = relay.expect(r"^Chatty relay 127\.0\.0\.1 on 127\.0\.0\.1:(\d+)")[1]
-    return relay, ["chat", "127.0.0.1", "--port", port, "--no-tls"]
+    fingerprint = relay.expect(r"Certificate fingerprint: ([0-9a-f]{64})")[1]
+    return relay, ["chat", "127.0.0.1", "--port", port, "--fingerprint", fingerprint]
 
 
 @pytest.fixture
@@ -457,15 +458,15 @@ def test_the_host_s_chat_runs_the_relay_and_lets_friends_in_as_they_are_added(tm
     bob.write("hi from bob\n")
     alice.expect(r"\] bob: hi from bob$")
 
-    # dave is not alice's contact yet: her relay turns him away, and tells her.
+    # dave is not alice's contact yet: her relay turns him away, and asks her to let him in.
     code, out = processes(tmp_path / "dave", stdin=f"{PW}\n").finish()
     assert code == 1 and "not a member" in out
     assert Invite.decode(re.search(r"^chatty1\.\S+$", out, re.MULTILINE).group()).username == "dave"
-    alice.expect(r"your relay turned away dave: not one of your contacts")
+    alice.expect(r"dave asks to join your relay.*/accept dave")
 
-    # She adds him in the chat (after comparing safety numbers): he gets in at once.
-    dave_code = Invite("dave", stores["dave"].public_key, relay).encode()
-    alice.write(f"/add {dave_code}\n")
+    # She lets him in (after comparing safety numbers), without his invite code: he gets in at once.
+    alice.write("/accept dave\n")
+    alice.expect(stores["dave"].public_key.fingerprint)
     alice.expect(r"Do they match what dave reads to you")
     alice.write("yes\n")
     alice.expect(r"added dave")
@@ -478,3 +479,39 @@ def test_the_host_s_chat_runs_the_relay_and_lets_friends_in_as_they_are_added(tm
         chat.write("/quit\n")
         code, out = chat.finish()
         assert code == 0, out
+
+
+@posix_terminal
+def test_a_friend_at_a_terminal_waits_until_the_host_lets_them_in(tmp_path, processes, terminals):
+    """The quick start's join, as people do it: the friend's Chatty waits, the host types /accept."""
+    from chatty.keystore import Relay
+    from chatty.tls import certificate_fingerprint, ensure_certificate
+
+    stores = {name: KeyStore(tmp_path / name) for name in ("alice", "bob")}
+    for name, store in stores.items():
+        store.create(name, PW.encode())
+    cert, _ = ensure_certificate(tmp_path / "alice" / "relay", "127.0.0.1")
+    relay = Relay("127.0.0.1", free_port(), certificate_fingerprint(cert))
+    for store in stores.values():
+        store.set_relay(relay)
+    stores["bob"].add_contact("alice", stores["alice"].public_key)  # bob added alice's invite
+
+    alice = processes(tmp_path / "alice", stdin=f"{PW}\n")
+    alice.expect(r"your relay runs in this chat")
+    bob = terminals(tmp_path / "bob")
+    bob.expect("Passphrase:")
+    bob.write(f"{PW}\r")
+    bob.expect("has not let you in yet")
+    assert "Try again?" not in bob.drawn  # nothing to answer: it waits
+
+    alice.expect(r"bob asks to join your relay")
+    alice.write("/accept\n")  # the only one waiting
+    alice.expect(r"Do they match what bob reads to you")
+    alice.write("yes\n")
+    alice.expect(r"added bob")
+    until_shown(bob, "to alice>")  # bob is in, talking to his only contact
+
+    bob.write("\x11")  # Ctrl-Q
+    assert bob.finish()[0] == 0
+    alice.write("/quit\n")
+    assert alice.finish()[0] == 0

@@ -564,7 +564,7 @@ class KeyStore:
         try:
             return (self.home / name).read_bytes()
         except FileNotFoundError as exc:
-            hint = "run 'chatty setup' (or 'chatty init') first" if not self.exists() else "restore it from a backup"
+            hint = "run 'chatty setup' first" if not self.exists() else "restore it from a backup"
             raise KeyStoreError(f"{name} is missing from {self.home}; {hint}") from exc
         except OSError as exc:  # e.g. permissions: callers handle one error type
             raise KeyStoreError(f"cannot read {name}: {exc}") from exc

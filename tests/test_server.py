@@ -273,6 +273,21 @@ def test_a_refused_member_is_told_what_to_do_and_the_log_says_who(caplog):
     assert refusal == "login refused: bob is not a member of this relay"
 
 
+def test_the_operator_is_told_who_was_turned_away_with_the_key_they_proved():
+    knocks = []
+
+    async def scenario():
+        async with running(members={"alice": ALICE.public}, on_refused=lambda *knock: knocks.append(knock)) as server:
+            for identity, sign_with in ((BOB, None), (BOB, ALICE)):  # the second one cannot sign as bob's key
+                conn, _ = await login(server, "bob", identity, sign_with=sign_with)
+                await assert_closed(conn)
+            conn, _ = await login(server, "alice", ALICE)  # a member: nothing to tell
+            await conn.close()
+
+    run(scenario())
+    assert knocks == [("bob", BOB.public)]
+
+
 def test_sending_to_yourself_is_refused():
     async def scenario():
         async with running() as server:

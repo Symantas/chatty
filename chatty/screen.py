@@ -36,6 +36,9 @@ STYLES = {
 }
 
 
+YES_OR_NO = "yes or no> "  # the prompt of a yes-or-no question (the app offers the two answers)
+
+
 def chat_key(name: str, *, group: bool) -> str:
     """Which chat a line belongs to: a contact's name, or ``#`` and a group's
     (usernames have no ``#``, so a group never takes a contact's place)."""
