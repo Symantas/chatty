@@ -31,6 +31,7 @@ use x25519_dalek::{PublicKey as XPublic, ReusableSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::json::{self, Value};
+use crate::locked::Locked;
 
 pub const KEY_SIZE: usize = 32;
 /// The ChaCha20-Poly1305 authentication tag on every ciphertext.
@@ -72,6 +73,11 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     OsRng.fill_bytes(&mut out);
     out
+}
+
+/// Fill `out` with random bytes from the OS, in place.
+pub fn fill_random(out: &mut [u8]) {
+    OsRng.fill_bytes(out);
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -161,15 +167,21 @@ impl fmt::Debug for PublicIdentity {
 
 /// Your own long-term identity. The private half never leaves this object
 /// except in passphrase-encrypted form, and is wiped from memory when dropped.
+///
+/// Its 32-byte seed lives in guarded memory (`Locked`): on a page of its own,
+/// locked in RAM, unreadable except while signing, and checked for tampering
+/// on every use. The signing key is rebuilt from it for each signature and
+/// wiped straight after; Chatty signs only a few times a session.
 pub struct Identity {
-    key: SigningKey,
+    seed: Locked<32>,
     public: PublicIdentity,
 }
 
 impl Identity {
     fn from_signing_key(key: SigningKey) -> Result<Self, CryptoError> {
         let public = PublicIdentity::from_raw(key.verifying_key().as_bytes())?;
-        Ok(Identity { key, public })
+        let seed = Locked::new(|slot| slot.copy_from_slice(key.as_bytes()));
+        Ok(Identity { seed, public })
     }
 
     pub fn generate() -> Self {
@@ -188,7 +200,7 @@ impl Identity {
     }
 
     pub fn sign(&self, data: &[u8]) -> [u8; SIGNATURE_SIZE] {
-        self.key.sign(data).to_bytes()
+        self.seed.with(|seed| SigningKey::from_bytes(seed).sign(data).to_bytes())
     }
 
     /// Seal the private key under a passphrase.
@@ -207,7 +219,7 @@ impl Identity {
         let nonce: [u8; 12] = random_bytes();
         let n: u64 = 1 << log_n;
         let key = passphrase_key(passphrase, &salt, log_n)?;
-        let seed = Zeroizing::new(self.key.to_bytes());
+        let seed = Zeroizing::new(self.seed.with(|seed| *seed));
         let header = keyfile_header(n);
         let sealed = ChaCha20Poly1305::new(key.as_ref().into())
             .encrypt((&nonce).into(), Payload { msg: seed.as_ref(), aad: &header })
@@ -556,7 +568,7 @@ mod tests {
         assert!(Identity::import_encrypted(&blob, b"wrong").is_err());
         assert!(Identity::import_encrypted(b"garbage", b"x").is_err());
         assert!(a.export_encrypted(b"", FAST).is_err());
-        assert!(!String::from_utf8_lossy(&blob).contains(&hex::encode(a.key.to_bytes())));
+        assert!(!String::from_utf8_lossy(&blob).contains(&hex::encode(a.seed.with(|s| *s))));
     }
 
     #[test]

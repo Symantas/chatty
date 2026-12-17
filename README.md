@@ -188,6 +188,7 @@ chat with `chatty chat --max-file-size 4000` (in MB; both of you need it).
 | `chatty relay` | show your saved relay; `chatty relay HOST --port N --fingerprint F` sets one |
 | `chatty chat HOST [--port N] [--fingerprint F]` | chat on another relay just once (always TLS, checked by certificate authorities unless you give the fingerprint) |
 | `chatty reanchor` | trust `store.json` again after restoring it from a backup on purpose |
+| `chatty guard` | how Chatty's memory is protected; `chatty guard install` turns on the kernel guard (Linux; asks first, then asks for administrator rights with sudo), `chatty guard remove` turns it off |
 
 Each member of a group should create the same group on their side. A group
 label from someone who is not in *your* group of that name is shown as
@@ -591,15 +592,52 @@ before use.
   keyring as well, and moving `~/.chatty` to another path starts over. Keep
   `~/.chatty` out of shared or synced folders.
 - **Secrets in memory.** Chatty wipes keys from memory once it no longer
-  needs them, but while a chat runs they are in memory by necessity.
-  Before asking for your passphrase (and a relay, before making or loading
-  its TLS key), Chatty turns off core dumps and, on Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not
-  write keys to disk and other programs running as you cannot attach a
-  debugger or read its memory. This is best effort and does nothing against
-  root, or malware that replaces Chatty or logs your keystrokes. Windows
-  offers neither: there other programs running as you can read Chatty's
-  memory, and a crash writes a memory dump only where crash dumps were
-  turned on (Windows Error Reporting's LocalDumps).
+  needs them, but while a chat runs they are in memory by necessity. Three
+  layers protect them there (`chatty guard` shows which are on):
+  1. **Out of reach of your other programs.** Before asking for your
+     passphrase (and a relay, before making or loading its TLS key), Chatty
+     turns off core dumps and, on Linux, marks itself non-dumpable (like
+     `ssh-agent`), so other programs running as you cannot attach a debugger
+     or read its memory. On Windows it narrows its own access list instead
+     (other programs of yours may only see, wait for and end it, as KeePassXC
+     does), forbids code generated at run time (Arbitrary Code Guard) and
+     refuses hook and AppInit DLLs and DLLs from network shares. Your identity
+     key sits on a page of its own between two guard pages, locked in RAM (never
+     swapped), left out of dumps and child processes, and unreadable except for
+     the moment Chatty signs with it.
+  2. **Tampering noticed.** A watchdog checks every two seconds for a
+     debugger, for changes to Chatty's code in memory (inline hooks, patched
+     checks), for executable memory no file backs (injected code; Linux), and
+     for changes to the identity key (it carries a keyed hash). On any of
+     these, Chatty wipes its keys and stops with status 70. Before unlocking
+     your keys it also names code preloaded into it (`LD_PRELOAD`,
+     `/etc/ld.so.preload`) and asks whether to go on. To debug Chatty on
+     purpose, set `CHATTY_ALLOW_DEBUGGING=1`.
+  3. **The kernel guard (ring 0, Linux, optional).** Layers 1 and 2 run as
+     you, so an administrator (root), or malware that became one, can still
+     read Chatty's memory. `chatty guard install` loads a small eBPF program
+     into the kernel itself, as anti-cheat drivers like Riot Vanguard do, but
+     checked by the kernel before it runs, so it cannot crash the system.
+     While it is on, the kernel refuses every other process, root included,
+     that tries to debug Chatty or read or write its memory (ptrace,
+     `/proc/<pid>/mem`, `process_vm_readv`/`writev`, and the rest). Chatty
+     says what the guard does and asks before loading it; it then asks for
+     administrator rights through `sudo`, so you type your password into sudo,
+     not Chatty. It changes no files and is gone at the next restart
+     (`--boot` keeps it, with a systemd service, and only for a Chatty that only
+     root can change), or with `chatty guard remove`. It needs a kernel with
+     BPF LSM on (`bpf` in `/sys/kernel/security/lsm`; many distributions
+     need `lsm=...,bpf` added to the kernel command line). Windows would need
+     a kernel driver signed by Microsoft, which Chatty does not have; macOS
+     allows no third-party kernel code.
+
+  What none of this stops: malware that logs your keystrokes, reads your
+  screen, or replaces the Chatty program before you start it; an administrator
+  who unloads the guard first (`chatty guard status`, as root, lists the
+  attempts it refused), or who loads their own kernel code (a kernel module,
+  or eBPF tracing that reads process memory). On Windows and macOS, an
+  administrator can read Chatty's memory. And a crash on Windows writes a memory
+  dump only where crash dumps were turned on (Windows Error Reporting's LocalDumps).
 
 ## Development
 
@@ -608,6 +646,9 @@ cargo test                       # every test, in a few seconds
 cargo clippy --all-targets       # lints
 cargo fmt                        # formatting (rustfmt.toml)
 cargo build --release --locked   # the program, in target/release/chatty
+sudo cargo test guard            # the kernel guard's test loads it for real: needs root and BPF LSM
+bpf/build.sh                     # after changing bpf/chatty_guard.bpf.c (needs clang)
+sudo bpf/check.sh                # tests the guard's code where the kernel refuses LSM programs (needs libbpf-dev)
 ```
 
 GitHub Actions runs the tests on Linux and Windows, with the newest
@@ -650,7 +691,11 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 | `src/app.rs`         | the full-screen chat app (ratatui)                                    |
 | `src/screen.rs`      | styled lines, the simple line-editing screen, and plain lines         |
 | `src/logging.rs`     | the relay's log                                                       |
-| `src/hardening.rs`   | no core dumps, not ptrace-able (best effort; Linux and macOS)         |
+| `src/hardening.rs`   | no core dumps, not ptrace-able; on Windows a narrowed access list and mitigation policies |
+| `src/locked.rs`      | secrets in guarded memory: guard pages, locked, unreadable between uses, tamper tag |
+| `src/integrity.rs`   | the tamper watchdog: debuggers, code hashes, injected code, key tags; wipe and stop |
+| `src/guard.rs`       | the kernel guard: loads, pins and removes the eBPF LSM program (Linux)  |
+| `bpf/`               | the kernel guard's source (`chatty_guard.bpf.c`), `build.sh` to rebuild `src/guard/chatty_guard.bpf.o`, and `check.sh` to test it with libbpf on kernels that refuse LSM programs |
 
 ## Security
 

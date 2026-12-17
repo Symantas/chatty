@@ -57,6 +57,10 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The kernel guard (src/guard.rs): loads Chatty's eBPF LSM program. Pure Rust, no libbpf.
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { version = "0.14", default-features = false }
+
 [dev-dependencies]
 
 [profile.release]

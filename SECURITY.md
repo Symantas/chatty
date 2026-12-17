@@ -31,6 +31,8 @@ installer again.
 ## Known limitations
 
 Gaps that are already known, with what would close them, are listed in
-the README's threat model and in
-[`reports/Chatty remaining security gaps.md`](reports/Chatty%20remaining%20security%20gaps.md).
+the README's threat model, in
+[`reports/Chatty remaining security gaps.md`](reports/Chatty%20remaining%20security%20gaps.md),
+and, for memory protection and the kernel guard, in
+[`reports/Kernel guard and memory protection.md`](reports/Kernel%20guard%20and%20memory%20protection.md).
 They don't need reporting again, but new ways to exploit them do.
