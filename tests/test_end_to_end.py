@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+import pyte
 import pytest
 
 if sys.platform != "win32":  # pseudo-terminals: POSIX only
@@ -293,10 +294,67 @@ def chatting_in_a_terminal(terminals, home, chat):
     return terminal, terminal.expect(">", terminal.expect("talking to "))
 
 
+def on_screen(drawn, rows=24, columns=100):
+    """What the terminal shows now: its lines, without trailing spaces."""
+    screen = pyte.Screen(columns, rows)
+    pyte.Stream(screen).feed(drawn)
+    return [line.rstrip() for line in screen.display]
+
+
+def until_shown(terminal, text):
+    """Wait until ``text`` is on the terminal's screen now; returns its lines."""
+    deadline = time.monotonic() + WAIT
+    while True:
+        shown = on_screen(terminal.drawn)
+        if any(text in line for line in shown):
+            return shown
+        if time.monotonic() > deadline or terminal.proc.poll() is not None:
+            pytest.fail(f"{text!r} not shown within {WAIT}s; the screen shows:\n" + "\n".join(shown))
+        time.sleep(0.02)
+
+
+@posix_terminal
+def test_the_chat_app_in_a_terminal(tmp_path, friends, processes, terminals):
+    _, chat = friends
+    alice = processes(tmp_path / "alice", *chat, stdin=f"{PW}\n")
+    alice.expect(r"talking to bob")
+    bob = terminals(tmp_path / "bob", *chat)
+    bob.expect("Passphrase:")
+    bob.write(f"{PW}\r")
+    shown = until_shown(bob, "to alice>")
+    assert "Chatty · bob" in shown[0] and "connected" in shown[0]
+    assert any("▸ alice" in line for line in shown)  # the only contact is open
+
+    bob.write("hello wor")
+    until_shown(bob, "to alice> hello wor")
+    alice.write("incoming!\n")
+    shown = until_shown(bob, "alice: incoming!")
+    assert shown[-2].startswith("to alice> hello wor")  # what bob was typing is untouched
+    bob.write("ld\r")
+    alice.expect(r"\] bob: hello world$")
+    until_shown(bob, "you: hello world")  # what you sent, in the chat
+
+    bob.write("\x0e")  # Ctrl-N: from alice to the next chat, Home
+    until_shown(bob, "▸ Home")
+    alice.write("are you there?\n")
+    shown = until_shown(bob, "new: alice (1)")
+    assert any(line.strip().startswith("alice  1") for line in shown)  # unread, in the list
+    bob.write("\x10")  # Ctrl-P: back to alice
+    until_shown(bob, "alice: are you there?")
+
+    bob.write("\x11")  # Ctrl-Q
+    code, drawn = bob.finish()
+    assert code == 0 and "Traceback" not in drawn
+    assert drawn.rindex("\x1b[?1049l") > drawn.rindex("\x1b[?1049h")  # the terminal was given back
+    alice.write("/quit\n")
+    assert alice.finish()[0] == 0
+
+
 @posix_terminal
 @pytest.mark.parametrize("key", ["\x04", "\x03"])  # leave with Ctrl-D or Ctrl-C
 def test_what_you_type_in_a_terminal_survives_incoming_messages(tmp_path, friends, processes, terminals, key):
     _, chat = friends
+    chat = [*chat, "--simple"]  # the plain prompt, that draws messages above it
     alice = processes(tmp_path / "alice", *chat, stdin=f"{PW}\n")
     alice.expect(r"talking to bob")
     bob, prompt = chatting_in_a_terminal(terminals, tmp_path / "bob", chat)
@@ -319,13 +377,29 @@ def test_what_you_type_in_a_terminal_survives_incoming_messages(tmp_path, friend
 @posix_terminal
 def test_a_chat_in_a_terminal_ends_cleanly_when_the_relay_goes_away(tmp_path, friends, terminals):
     relay, chat = friends
-    bob, prompt = chatting_in_a_terminal(terminals, tmp_path / "bob", chat)
+    bob, prompt = chatting_in_a_terminal(terminals, tmp_path / "bob", [*chat, "--simple"])
     bob.write("half-typed")
     bob.expect("half-typed", prompt)
     relay.stop()
     code, drawn = bob.finish()
     assert code == 0 and "disconnected from the server" in drawn and "Traceback" not in drawn
     assert drawn.rindex("\x1b[?2004l") > drawn.rindex("\x1b[?2004h")  # the terminal was given back
+
+
+@posix_terminal
+def test_the_chat_app_says_when_the_relay_goes_away_and_waits_for_you(tmp_path, friends, terminals):
+    relay, chat = friends
+    bob = terminals(tmp_path / "bob", *chat)
+    bob.expect("Passphrase:")
+    bob.write(f"{PW}\r")
+    until_shown(bob, "to alice>")
+    relay.stop()
+    shown = until_shown(bob, "press Enter to leave")  # not gone before you could read why
+    assert any("disconnected from the server" in line for line in shown)
+    assert "disconnected" in shown[0]
+    bob.write("\r")
+    code, drawn = bob.finish()
+    assert code == 0 and "Traceback" not in drawn
 
 
 def test_friends_send_a_file_in_the_chat(tmp_path, friends, processes, private):
@@ -346,4 +420,61 @@ def test_friends_send_a_file_in_the_chat(tmp_path, friends, processes, private):
     for process in (alice, bob):
         process.write("/quit\n")
         code, out = process.finish()
+        assert code == 0, out
+
+
+# --- the host just runs `chatty`: the relay runs in the chat ----------------------------
+
+def free_port():
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_the_host_s_chat_runs_the_relay_and_lets_friends_in_as_they_are_added(tmp_path, processes):
+    from chatty.keystore import Relay
+    from chatty.tls import certificate_fingerprint, ensure_certificate
+
+    names = ("alice", "bob", "dave")
+    stores = {name: KeyStore(tmp_path / name) for name in names}
+    for name, store in stores.items():
+        store.create(name, PW.encode())  # with the tests' fast passphrase hashing
+    # alice's relay, as 'chatty host' makes it: its certificate in her Chatty home.
+    cert, _ = ensure_certificate(tmp_path / "alice" / "relay", "127.0.0.1")
+    relay = Relay("127.0.0.1", free_port(), certificate_fingerprint(cert))
+    for store in stores.values():
+        store.set_relay(relay)  # what each friend's invite from alice brought
+    stores["alice"].add_contact("bob", stores["bob"].public_key)
+    for name in ("bob", "dave"):
+        stores[name].add_contact("alice", stores["alice"].public_key)
+
+    alice = processes(tmp_path / "alice", stdin=f"{PW}\n")  # just `chatty`
+    alice.expect(r"^\* connected to 127\.0\.0\.1:\d+ as alice")
+    alice.expect(r"your relay runs in this chat")
+    bob = processes(tmp_path / "bob", stdin=f"{PW}\n")
+    bob.expect(r"talking to alice")
+    bob.write("hi from bob\n")
+    alice.expect(r"\] bob: hi from bob$")
+
+    # dave is not alice's contact yet: her relay turns him away, and tells her.
+    code, out = processes(tmp_path / "dave", stdin=f"{PW}\n").finish()
+    assert code == 1 and "not a member" in out
+    assert Invite.decode(re.search(r"^chatty1\.\S+$", out, re.MULTILINE).group()).username == "dave"
+    alice.expect(r"your relay turned away dave: not one of your contacts")
+
+    # She adds him in the chat (after comparing safety numbers): he gets in at once.
+    dave_code = Invite("dave", stores["dave"].public_key, relay).encode()
+    alice.write(f"/add {dave_code}\n")
+    alice.expect(r"Do they match what dave reads to you")
+    alice.write("yes\n")
+    alice.expect(r"added dave")
+    dave = processes(tmp_path / "dave", stdin=f"{PW}\n")
+    dave.expect(r"talking to alice")
+    dave.write("thanks!\n")
+    alice.expect(r"\] dave: thanks!$")
+
+    for chat in (bob, dave, alice):
+        chat.write("/quit\n")
+        code, out = chat.finish()
         assert code == 0, out
