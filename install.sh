@@ -1,60 +1,230 @@
 #!/bin/sh
-# Install Chatty for the current user, or upgrade it: run this again.
-# (On Windows, double-click install.bat instead.)
+# Install Chatty for the current user, or upgrade it, in one command. (On
+# Windows, see install.ps1.) From anywhere:
 #
-#   ./install.sh
+#   curl -fsSL https://raw.githubusercontent.com/Symantas/chatty/main/install.sh | sh
 #
-# Chatty is built from this folder with Rust's cargo, using exactly the
-# dependency versions and checksums in Cargo.lock (--locked), and the `chatty`
-# program is copied into ~/.local/bin. Builds are kept in
-# ~/.local/share/chatty/build, so an upgrade only rebuilds what changed.
-# Nothing outside your home directory is touched.
+# or in a release archive or the source code: ./install.sh
+#
+# It gets the ready-made program for this computer: the one next to this file
+# (in a release archive), else the latest release, downloaded and checked
+# against the release's SHA-256 checksums. Only if there is none for this
+# computer is Chatty built from source: the source next to this file, or
+# downloaded; Rust is installed for you if it is missing (in ~/.cargo, with
+# rustup). Then it puts ~/.local/bin on your PATH and, the first time, starts
+# Chatty's setup. Nothing outside your home directory is touched.
+#
+#   --source           always build from source
+#   --no-modify-path   leave your shell's startup file alone
+#   --no-setup         do not start Chatty afterwards
+#
+# Environment: CHATTY_VERSION=v0.3.0 installs that release instead of the
+# latest. For a private copy of the repository, log in with GitHub's `gh`
+# command first (gh auth login): downloads then go through it.
 set -eu
+
+REPO=${CHATTY_REPO:-Symantas/chatty}
 
 fail() {
     echo "error: $*" >&2
     exit 1
 }
+say() { echo "chatty: $*"; }
 
-here=$(cd "$(dirname "$0")" && pwd)
-[ $# -eq 0 ] || fail "unknown option '$1' (install.sh has none)"
+source_only= modify_path=yes setup=yes
+for option in "$@"; do
+    case "$option" in
+        --source) source_only=yes ;;
+        --no-modify-path) modify_path= ;;
+        --no-setup) setup= ;;
+        *) fail "unknown option '$option' (the options are --source, --no-modify-path and --no-setup)" ;;
+    esac
+done
 
-cargo=${CARGO:-cargo}
-command -v "$cargo" >/dev/null 2>&1 || [ ! -x "$HOME/.cargo/bin/cargo" ] || cargo=$HOME/.cargo/bin/cargo
-command -v "$cargo" >/dev/null 2>&1 ||
-    fail "Chatty is built with Rust, and 'cargo' was not found. Install Rust from https://rustup.rs (one command), open a new terminal, then run install.sh again."
+# Run from a file (an archive or the source), or piped into sh (then there is no folder of its own).
+case "$0" in
+    *install.sh) here=$(cd "$(dirname "$0")" && pwd) ;;
+    *) here= ;;
+esac
 
 data=${XDG_DATA_HOME:-$HOME/.local/share}/chatty
 bin=$HOME/.local/bin
-
-echo "Building Chatty with $("$cargo" --version) (the first time takes a few minutes) ..."
 mkdir -p "$data" "$bin"
-# Cargo.lock pins every dependency and its checksum: a tampered download is refused.
-CARGO_TARGET_DIR=$data/build "$cargo" build --release --locked --manifest-path "$here/Cargo.toml" ||
-    fail "the build failed (see above). Chatty needs Rust 1.89 or newer ('rustup update' upgrades it) and a C compiler (on Debian/Ubuntu: sudo apt install build-essential; on macOS: xcode-select --install)."
+work=$(mktemp -d "$data/.install.XXXXXX")
+trap 'rm -rf "$work"' EXIT
 
-# Replace the program in one step, never writing through an old link: Chatty
-# 0.1 (in Python) put a link to its environment here.
-tmp=$(mktemp "$bin/.chatty.XXXXXX")  # a new file of our own, never one someone put there
-cp "$data/build/release/chatty" "$tmp"
+version=${CHATTY_VERSION:-latest}
+case "$version" in
+    latest) release_url=https://github.com/$REPO/releases/latest/download ;;
+    v[0-9]*) release_url=https://github.com/$REPO/releases/download/$version ;;
+    *) fail "CHATTY_VERSION must be a release tag such as v0.3.0" ;;
+esac
+release_url=${CHATTY_RELEASE_URL:-$release_url} # for a mirror, or for testing
+
+# gh, if it is installed and logged in: it can download from a private repository too.
+use_gh() { [ -z "${CHATTY_RELEASE_URL:-}" ] && command -v gh >/dev/null 2>&1 && gh auth token >/dev/null 2>&1; }
+
+fetch() { # url file
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsL --proto '=https' --tlsv1.2 --retry 2 -o "$2" "$1"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --https-only -O "$2" "$1"
+    else
+        fail "neither curl nor wget is installed: install one of them, then run this again"
+    fi
+}
+
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        fail "cannot check the download: neither sha256sum nor shasum is installed"
+    fi
+}
+
+# The release target for this computer, if releases are built for it.
+target() {
+    case "$(uname -s)/$(uname -m)" in
+        Linux/x86_64 | Linux/amd64) echo x86_64-unknown-linux-musl ;;
+        Linux/aarch64 | Linux/arm64) echo aarch64-unknown-linux-musl ;;
+        Darwin/x86_64) echo x86_64-apple-darwin ;;
+        Darwin/arm64) echo aarch64-apple-darwin ;;
+        *) return 1 ;;
+    esac
+}
+
+# The release's program for this computer, into $1, checked against the
+# release's SHA256SUMS. Fails (quietly) if there is none to download.
+download() {
+    name=chatty-$(target) || return 1
+    if use_gh; then
+        tag=$version
+        [ "$tag" != latest ] || tag=
+        # shellcheck disable=SC2086 # no tag: the latest release
+        gh release download $tag --repo "$REPO" --dir "$work" --pattern "$name.tar.gz" --pattern SHA256SUMS 2>/dev/null || return 1
+    else
+        fetch "$release_url/$name.tar.gz" "$work/$name.tar.gz" && fetch "$release_url/SHA256SUMS" "$work/SHA256SUMS" || return 1
+    fi
+    expected=$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")
+    if [ -z "$expected" ] || [ "$expected" != "$(sha256 "$work/$name.tar.gz")" ]; then
+        fail "the download of $name.tar.gz does not match its SHA-256 checksum: not installed. Try again later, or build from source: add --source"
+    fi
+    # (set -e does not apply inside a function called as a condition: check each step.)
+    tar -xzf "$work/$name.tar.gz" -C "$work" && cp "$work/$name/chatty" "$1"
+}
+
+# The source code: the one next to this file, or downloaded.
+source_dir() {
+    if [ -n "$here" ] && [ -f "$here/Cargo.toml" ]; then
+        echo "$here"
+        return
+    fi
+    ref=refs/heads/main
+    [ "$version" = latest ] || ref=refs/tags/$version
+    say "downloading the source code ..." >&2
+    if use_gh; then
+        gh api "repos/$REPO/tarball/$ref" >"$work/source.tar.gz" || fail "could not download the source code of $REPO"
+    else
+        fetch "https://codeload.github.com/$REPO/tar.gz/$ref" "$work/source.tar.gz" ||
+            fail "could not download the source code of $REPO (for a private repository, log in with 'gh auth login' first)"
+    fi
+    mkdir "$work/source"
+    tar -xzf "$work/source.tar.gz" -C "$work/source" --strip-components 1 || fail "the downloaded source code is damaged"
+    echo "$work/source"
+}
+
+# cargo, installing Rust (for you only, in ~/.cargo) if it is missing.
+find_cargo() {
+    for cargo in "${CARGO:-}" cargo "$HOME/.cargo/bin/cargo"; do
+        if [ -n "$cargo" ] && command -v "$cargo" >/dev/null 2>&1; then
+            echo "$cargo"
+            return
+        fi
+    done
+    say "installing Rust, which builds Chatty (for you only, into ~/.cargo; 'rustup self uninstall' removes it) ..." >&2
+    fetch https://static.rust-lang.org/rustup/rustup-init.sh "$work/rustup.sh" || fail "could not download Rust's installer (rustup, from static.rust-lang.org)"
+    sh "$work/rustup.sh" -y --profile minimal --no-modify-path >&2 || fail "Rust's installer failed (see above)"
+    echo "$HOME/.cargo/bin/cargo"
+}
+
+build() { # into $1
+    src=$(source_dir)
+    cargo=$(find_cargo)
+    say "building Chatty with $("$cargo" --version) (the first time takes a few minutes) ..."
+    # Cargo.lock pins every dependency and its checksum: a tampered download is refused.
+    CARGO_TARGET_DIR=$data/build "$cargo" build --release --locked --manifest-path "$src/Cargo.toml" ||
+        fail "the build failed (see above). Chatty needs Rust 1.89 or newer ('rustup update' upgrades it) and a C compiler (on Debian/Ubuntu: sudo apt install build-essential; on Fedora: sudo dnf install gcc; on macOS: xcode-select --install)."
+    cp "$data/build/release/chatty" "$1"
+}
+
+# --- get the program -------------------------------------------------------------------
+
+new=$work/chatty
+if [ -z "$source_only" ] && [ -n "$here" ] && [ -f "$here/chatty" ] && [ ! -f "$here/Cargo.toml" ]; then
+    say "installing the ready-made Chatty from $here"
+    cp "$here/chatty" "$new"
+elif [ -z "$source_only" ] && say "downloading Chatty ($version) for this computer ..." && download "$new"; then
+    say "downloaded, and its checksum matches"
+else
+    [ -n "$source_only" ] || say "no ready-made Chatty to download for this computer: building it from source"
+    build "$new"
+fi
+chmod 755 "$new"
+"$new" --version >/dev/null 2>&1 || fail "the program does not run on this computer"
+
+# Replace the program in one step, never writing through an old link (Chatty
+# 0.1, in Python, put a link to its environment here).
+tmp=$(mktemp "$bin/.chatty.XXXXXX")
+cp "$new" "$tmp"
 chmod 755 "$tmp"
 mv -f "$tmp" "$bin/chatty"
-rm -rf "$data/venv"  # Chatty 0.1's Python environment, if there is one
-echo "Installed: $bin/chatty"
+rm -rf "$data/venv" # Chatty 0.1's Python environment, if there is one
+say "installed $("$bin/chatty" --version) as $bin/chatty"
 
+# --- PATH ------------------------------------------------------------------------------
+
+restart=
 case ":$PATH:" in
-    *":$bin:"*)
-        echo "Done. Start with: chatty"
-        ;;
+    *":$bin:"*) ;;
     *)
-        case "${SHELL:-}" in  # the file a new terminal of your shell reads
-            */zsh) rc="~/.zshrc" ;;
-            */bash) rc="~/.bashrc" ;;
-            *) rc="~/.profile" ;;
+        case "${SHELL:-}" in # the file a new terminal of your shell reads
+            */zsh) rc=$HOME/.zshrc ;;
+            */bash) [ "$(uname -s)" = Darwin ] && rc=$HOME/.bash_profile || rc=$HOME/.bashrc ;;
+            */fish) rc=$HOME/.config/fish/conf.d/chatty.fish ;;
+            *) rc=$HOME/.profile ;;
         esac
-        echo
-        echo "$bin is not on your PATH yet. Add it, then open a new terminal:"
-        echo "    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> $rc"
-        echo "Or start Chatty right away with: $bin/chatty"
+        case "$rc" in
+            *.fish) line='fish_add_path -g "$HOME/.local/bin"' ;;
+            *) line='export PATH="$HOME/.local/bin:$PATH"' ;;
+        esac
+        if [ -z "$modify_path" ]; then
+            say "$bin is not on your PATH. Add it with this line in $rc:"
+            echo "    $line"
+        elif [ -f "$rc" ] && grep -qF "$line" "$rc"; then
+            restart=yes # added before: this terminal was opened before that
+        else
+            mkdir -p "$(dirname "$rc")"
+            printf '\n# Chatty (added by its installer)\n%s\n' "$line" >>"$rc"
+            say "added $bin to your PATH in $rc"
+            restart=yes
+        fi
         ;;
 esac
+
+# --- first start -----------------------------------------------------------------------
+
+# A terminal to talk to: when piped into sh, the standard input is the script itself.
+if [ -n "$setup" ] && [ ! -e "${CHATTY_HOME:-$HOME/.chatty}/identity.key" ] && (: </dev/tty) 2>/dev/null; then
+    echo
+    say "starting Chatty's setup (three questions). From now on, start it with: chatty"
+    [ -z "$restart" ] || say "(in a new terminal; in this one: $bin/chatty)"
+    echo
+    exec "$bin/chatty" </dev/tty
+fi
+if [ -n "$restart" ]; then
+    say "done. Open a new terminal and type: chatty (or right now: $bin/chatty)"
+else
+    say "done. Start with: chatty"
+fi

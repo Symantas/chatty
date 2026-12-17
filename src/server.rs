@@ -37,11 +37,15 @@ use crate::client::Contacts;
 use crate::crypto::{random_bytes, PublicIdentity};
 use crate::logging::{Level, Log};
 use crate::protocol::{
-    auth_payload, check_server_name, frame, FrameReader, FrameWriter, Message, ProtocolError, MAX_FRAME, MAX_LOGIN_FRAME,
+    auth_payload, check_server_name, frame, FrameReader, FrameWriter, Message, ProtocolError, MAX_FRAME, MAX_LOGIN_FRAME, PROTOCOL_VERSION,
 };
 
-/// Per client; with 100 connections at most ~100 MiB.
-pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
+/// Per client: room for the file parts a sender may have in flight to it
+/// (see `client::Options::file_window`), several senders at once, and chat.
+pub const MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// All clients' queues together: what the relay may hold in memory, however
+/// many clients stop reading.
+pub const MAX_TOTAL_QUEUE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Told who was turned away for not being a member, with the key they proved
 /// they hold: the operator can let them in (after comparing safety numbers)
@@ -94,6 +98,7 @@ pub struct Limits {
     pub rate: f64,
     pub burst: u32,
     pub max_queue_bytes: usize,
+    pub max_total_queue_bytes: usize,
 }
 
 impl Default for Limits {
@@ -104,9 +109,11 @@ impl Default for Limits {
             max_users: 1000,
             login_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(600),
-            rate: 10.0,
-            burst: 30,
+            // Clients pace their files to stay under this (client::Options::file_rate).
+            rate: 200.0,
+            burst: 400,
             max_queue_bytes: MAX_QUEUE_BYTES,
+            max_total_queue_bytes: MAX_TOTAL_QUEUE_BYTES,
         }
     }
 }
@@ -160,13 +167,17 @@ enum Out {
 /// All messages to the client go through `deliver`, so writes never interleave,
 /// and a client that cannot keep up is dropped rather than slowing the server.
 /// The queue is bounded by the encoded size of what it holds, not by a message
-/// count: frames vary from a few bytes to 64 KiB, so only a byte budget really
-/// caps the memory each client (and so the whole relay) can pin.
+/// count: frames vary from a few bytes to 512 KiB, so only a byte budget really
+/// caps the memory each client can pin. A budget shared by all clients caps the
+/// relay's.
 struct ClientHandle {
     username: String,
     queue: mpsc::UnboundedSender<Out>,
     queued: AtomicUsize,
     max_queue_bytes: usize,
+    /// Bytes queued for all clients, and the most allowed.
+    total: Arc<AtomicUsize>,
+    max_total: usize,
     dropped: AtomicBool,
     /// Ends the connection at once: its writer and its reader.
     kill: watch::Sender<bool>,
@@ -181,14 +192,15 @@ impl ClientHandle {
         }
         let Ok(bytes) = frame(message) else { return false };
         let size = bytes.len();
-        // Check and reserve in one step: two senders delivering at once must
-        // not both see room for one frame and together go over the budget.
-        let max = self.max_queue_bytes;
-        let reserved =
-            self.queued.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| queued.checked_add(size).filter(|total| *total <= max));
-        if reserved.is_err() {
+        if !reserve(&self.queued, size, self.max_queue_bytes) {
             (self.log)(Level::Warning, &format!("dropping {}: not reading its messages", self.username));
             self.close_now();
+            return false;
+        }
+        if !reserve(&self.total, size, self.max_total) {
+            // The relay is full: this message bounces (the sender is told), the client stays.
+            self.queued.fetch_sub(size, Ordering::SeqCst);
+            (self.log)(Level::Warning, &format!("relay memory full: not delivering to {}", self.username));
             return false;
         }
         if self.queue.send(Out::Frame(bytes)).is_err() {
@@ -221,6 +233,27 @@ impl ClientHandle {
     }
 }
 
+impl Drop for ClientHandle {
+    /// What was never written no longer takes a share of the relay's budget.
+    fn drop(&mut self) {
+        self.total.fetch_sub(*self.queued.get_mut(), Ordering::SeqCst);
+    }
+}
+
+/// Adds `size` to `counter` unless that would take it past `max`, in one
+/// step: two senders delivering at once must not both see room for one frame
+/// and together go over the budget.
+fn reserve(counter: &AtomicUsize, size: usize, max: usize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = current.checked_add(size).filter(|next| *next <= max) else { return false };
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: FrameWriter<W>,
     mut queue: mpsc::UnboundedReceiver<Out>,
@@ -235,6 +268,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
         };
         let Some(Out::Frame(bytes)) = item else { break };
         handle.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+        handle.total.fetch_sub(bytes.len(), Ordering::SeqCst);
         let sent = tokio::select! {
             biased;
             _ = until_set(&mut kill) => break,
@@ -261,6 +295,8 @@ struct State {
 }
 
 struct Shared {
+    /// Bytes queued for all clients (see `ClientHandle`).
+    queued: Arc<AtomicUsize>,
     name: String,
     /// None: anyone. May change while the relay runs.
     members: Option<Arc<dyn Contacts>>,
@@ -329,6 +365,7 @@ impl RelayServer {
         let listener = TcpListener::bind((host, port)).await.map_err(StartError::Io)?;
         let port = listener.local_addr().map_err(StartError::Io)?.port();
         let shared = Arc::new(Shared {
+            queued: Arc::new(AtomicUsize::new(0)),
             name: config.name.clone(),
             members: config.members,
             on_refused: config.on_refused,
@@ -499,6 +536,8 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr
         queue,
         queued: AtomicUsize::new(0),
         max_queue_bytes: shared.limits.max_queue_bytes,
+        total: shared.queued.clone(),
+        max_total: shared.limits.max_total_queue_bytes,
         dropped: AtomicBool::new(false),
         kill,
         log: shared.log.clone(),
@@ -555,9 +594,20 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut FrameReader<R>,
     writer: &mut FrameWriter<W>,
 ) -> Result<String, Failure> {
-    let Message::Hello { username, identity } = reader.receive().await? else {
+    let Message::Hello { username, identity, version } = reader.receive().await? else {
         return Err(Failure::Refused(LoginRefused::new("expected hello")));
     };
+    if version != PROTOCOL_VERSION {
+        let reason = if version < PROTOCOL_VERSION {
+            "your Chatty is older than this relay's: upgrade it (run its installer again, see github.com/symantas/chatty)"
+        } else {
+            "this relay runs an older Chatty than yours: ask its host to upgrade"
+        };
+        return Err(Failure::Refused(LoginRefused {
+            reason: reason.into(),
+            log_as: Some(format!("{username} speaks protocol {version}, this relay {PROTOCOL_VERSION}")),
+        }));
+    }
     let Ok(identity) = PublicIdentity::from_raw(&identity) else {
         return Err(Failure::Refused(LoginRefused::new("invalid identity key")));
     };
@@ -678,6 +728,15 @@ mod tests {
 
     /// A client handle writing into `stream`, its writer task started.
     fn handle_on<W: AsyncWrite + Unpin + Send + 'static>(stream: W, budget: usize) -> (Arc<ClientHandle>, Option<JoinHandle<()>>) {
+        handle_sharing(stream, budget, Arc::new(AtomicUsize::new(0)), usize::MAX)
+    }
+
+    fn handle_sharing<W: AsyncWrite + Unpin + Send + 'static>(
+        stream: W,
+        budget: usize,
+        total: Arc<AtomicUsize>,
+        max_total: usize,
+    ) -> (Arc<ClientHandle>, Option<JoinHandle<()>>) {
         let (queue, queue_rx) = mpsc::unbounded_channel();
         let (kill, killed) = watch::channel(false);
         let handle = Arc::new(ClientHandle {
@@ -685,6 +744,8 @@ mod tests {
             queue,
             queued: AtomicUsize::new(0),
             max_queue_bytes: budget,
+            total,
+            max_total,
             dropped: AtomicBool::new(false),
             kill,
             log: crate::logging::silent(),
@@ -775,6 +836,29 @@ mod tests {
             let mut received = Vec::new();
             tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received).await.unwrap();
             assert_eq!(received.len(), 10 * size(&cipher()));
+        });
+    }
+
+    #[test]
+    fn the_relay_wide_budget_bounces_messages_and_is_given_back() {
+        runtime().block_on(async {
+            let total = Arc::new(AtomicUsize::new(0));
+            let max_total = 3 * size(&cipher());
+            // Neither client ever reads: their writers are stuck on a full pipe.
+            let (stream, _a_peer) = tokio::io::duplex(1);
+            let (a, mut a_writer) = handle_sharing(stream, MAX_QUEUE_BYTES, total.clone(), max_total);
+            let (stream, _b_peer) = tokio::io::duplex(1);
+            let (b, _b_writer) = handle_sharing(stream, MAX_QUEUE_BYTES, total.clone(), max_total);
+            assert!(a.deliver(&cipher()) && a.deliver(&cipher()) && b.deliver(&cipher()));
+            assert!(!b.deliver(&cipher())); // the relay is full: bounced...
+            assert!(!b.dropped.load(Ordering::SeqCst)); // ...but b is not dropped for it
+            assert!(total.load(Ordering::SeqCst) <= max_total);
+            let writer = a_writer.take().unwrap();
+            writer.abort();
+            let _ = writer.await; // the writer let go of a
+            drop(a); // a's unsent frames are given back
+            assert!(total.load(Ordering::SeqCst) <= size(&cipher()));
+            assert!(b.deliver(&cipher()));
         });
     }
 

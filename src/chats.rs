@@ -15,6 +15,8 @@ pub const MAX_TEXT: usize = 2000;
 /// is enough for `MAX_TEXT` characters even when every one is JSON-escaped.
 pub const PADDED_SIZES: [usize; 5] = [256, 1024, 4096, 16384, MAX_CIPHERTEXT - TAG_SIZE];
 const MARKER: u8 = 0x80;
+/// Between a body's JSON and a file part's data.
+const DATA_SEPARATOR: u8 = 0;
 
 /// Pad to the smallest size in [`PADDED_SIZES`] (ISO/IEC 7816-4: 0x80, then zeros).
 ///
@@ -160,12 +162,24 @@ impl ChatBody {
         Value::Object(members)
     }
 
+    /// The JSON fields; a file part's data follows them raw, after a zero
+    /// byte (which JSON text never contains), so it is not inflated by base64.
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         self.validate()?;
-        Ok(json::dumps(&self.to_value(), false).map_err(|e| ProtocolError::invalid(e.0))?.into_bytes())
+        let mut out = json::dumps(&self.to_value(), false).map_err(|e| ProtocolError::invalid(e.0))?.into_bytes();
+        if let Some(file) = &self.file {
+            out.reserve_exact(1 + file.data.len());
+            out.push(DATA_SEPARATOR);
+            out.extend_from_slice(&file.data);
+        }
+        Ok(out)
     }
 
     pub fn decode(raw: &[u8]) -> Result<ChatBody, ProtocolError> {
+        let (raw, data) = match raw.iter().position(|&b| b == DATA_SEPARATOR) {
+            Some(at) => (&raw[..at], Some(&raw[at + 1..])),
+            None => (raw, None),
+        };
         let value = parse_object(raw)?;
         let f = Fields::new(&value, &["text", "group", "kind", "acked", "prev_sent"], &["file"])?;
         let kind = match f.text("kind", 4, None)?.as_str() {
@@ -180,7 +194,11 @@ impl ChatBody {
             kind,
             acked: f.nullable("acked")?.map(|v| int_value("acked", v, 0, u64::MAX)).transpose()?,
             prev_sent: f.nullable("prev_sent")?.map(|v| int_value("prev_sent", v, 0, u64::MAX)).transpose()?,
-            file: f.omittable("file")?.map(FilePart::from_value).transpose()?,
+            file: match (f.omittable("file")?, data) {
+                (Some(file), Some(data)) => Some(FilePart::from_value(file, data)?),
+                (None, None) => None,
+                _ => return Err(ProtocolError::invalid("file data, and only it, follows the fields")),
+            },
         };
         body.validate()?;
         Ok(body)
@@ -279,12 +297,13 @@ mod tests {
 
     #[test]
     fn padding_buckets() {
-        for (len, size) in [(0, 256), (255, 256), (256, 1024), (1023, 1024), (16383, 16384), (16384, 32752)] {
+        let largest = MAX_CIPHERTEXT - TAG_SIZE;
+        for (len, size) in [(0, 256), (255, 256), (256, 1024), (1023, 1024), (16383, 16384), (16384, largest), (largest - 1, largest)] {
             let padded = pad(&vec![7; len]).unwrap();
             assert_eq!(padded.len(), size, "{len}");
             assert_eq!(unpad(&padded).unwrap(), vec![7; len]);
         }
-        assert!(pad(&vec![0; 32752]).is_err());
+        assert!(pad(&vec![0; largest]).is_err());
         assert_eq!(pad(b"ok").unwrap().len(), pad(&[b'x'; 200]).unwrap().len());
         // A needlessly large bucket, no marker, a wrong size, trailing junk: all refused.
         let mut big = b"x".to_vec();

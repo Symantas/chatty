@@ -618,6 +618,26 @@ fn usernames_are_lowercased_and_checked() {
 }
 
 #[test]
+fn the_suggested_username_comes_from_the_login_name() {
+    for (login, suggested) in [
+        (Some("alice"), Some("alice")),
+        (Some("Bob Smith"), Some("bob_smith")),
+        (Some("Šarūnas"), Some("sarunas")),
+        (Some("Žygimantas Ąžuolas"), Some("zygimantas_azuolas")),
+        (Some("Jürgen Groß"), Some("jurgen_gros")),
+        (Some("s\u{30c}aru\u{304}nas"), Some("sarunas")), // decomposed accents
+        (Some("Иван"), None),
+        (Some("j.doe-2"), Some("j_doe_2")),
+        (Some("root"), None),
+        (Some("___"), None),
+        (None, None),
+    ] {
+        assert_eq!(suggested_username(login).as_deref(), suggested, "{login:?}");
+    }
+    assert_eq!(suggested_username(Some(&"x".repeat(40))).unwrap().len(), 32);
+}
+
+#[test]
 fn typed_paths_as_terminals_paste_them() {
     let home = user_home();
     assert_eq!(typed_path("  /tmp/a b.txt "), PathBuf::from("/tmp/a b.txt"));

@@ -1,17 +1,26 @@
 # Handoff: Chatty, where things stand and what each file does
 
-Chatty is an end-to-end encrypted command-line messenger for a small circle of friends, written in Rust (0.2; 0.1 was Python). Friends chat through a relay that one of them runs. The relay passes along sealed messages and never sees what they say.
+Chatty is an end-to-end encrypted command-line messenger for a small circle of friends, written in Rust (0.3; 0.1 was Python). Friends chat through a relay that one of them runs. The relay passes along sealed messages and never sees what they say.
 
 ## Where things stand
 
+- **0.3 (branch `claude/gracious-gates-geehif`): faster files, ready-made installs.** Measured with `tests/throughput.rs` on one machine, through a real relay with the default limits: a file went at 0.12 MiB/s in 0.2; in 0.3 at 24 MiB/s (no added latency), 14.6 MiB/s with 50 ms round trips between each client and the relay, 8 MiB/s with 100 ms. How:
+  - Protocol version 3: frames up to 512 KiB (were 64 KiB), ciphertexts up to 256 KiB, file parts of 252 KiB (were 20 KiB) whose data follows the body's JSON raw, after a zero byte, instead of as base64 inside base64.
+  - Flow control instead of a fixed pace: a sender keeps at most 8 parts per recipient unconfirmed (`Options::file_window`), and the recipient acks every other part at once. The pace cap rose from 6 to 100 parts a second; the relay's rate limit from 10 to 200 messages a second (bursts of 400).
+  - The relay queues up to 8 MiB per client (was 1 MiB) and at most 256 MiB for all clients together (new): past that a message bounces instead of the relay growing.
+  - `hello` carries `version: 3`. A 0.3 relay tells an older client to upgrade, and a newer one that the relay must; a 0.2 relay hangs up on a hello with a version, which a 0.3 client explains. **0.2 and 0.3 cannot talk to each other**: friends upgrade together. Files, invite codes and keys are unchanged.
+  - The default file size limit is 1 GB (was 25 MB).
+  - **Setup is one command.** `curl -fsSL https://raw.githubusercontent.com/Symantas/chatty/main/install.sh | sh` (or `irm .../install.ps1 | iex` on Windows) installs the program, puts it on PATH and starts `chatty` setup, which suggests a username from the login name (accents transliterated: "Šarūnas" → `sarunas`). The installers take the program next to them (a release archive), else download a release (through `gh` when it is logged in, which also works while the repository is private) and check its SHA-256, else build from source: the local checkout, or the source downloaded the same way; `install.sh` installs Rust with rustup if it is missing (`install.ps1` asks for it). PATH: `install.sh` adds one line to the shell's startup file (zsh, bash, fish or `~/.profile`; `--no-modify-path` skips it), `install.ps1` the user's PATH in the registry. Setup starts only on a first install with a terminal (`--no-setup`, `-NoSetup`, `install.bat /quiet` skip it). `CHATTY_VERSION` picks a release, `CHATTY_RELEASE_URL` a mirror.
+  - **Releasing is automatic.** `release.yml` runs when `version` in `Cargo.toml` changes on `main` (or on a `v*` tag, or by hand): a draft release `v<version>` on that commit, static Linux (x86-64, ARM64), macOS (ARM, Intel) and Windows programs built, tested and added to it, then `SHA256SUMS`, then the release is published as the latest. A version already released is skipped. **Not run yet**: CI is blocked (below), so the first merge of 0.3 into `main` will be its first run.
+  - Tested here: all tests, clippy and rustfmt on Linux; a static musl build; `install.sh` piped from a local HTTPS server (download, upgrade, tampered checksum refused, PATH line added once, setup started under a pseudo-terminal), from an archive, and with no release (source fetched through `gh` and built); `install.ps1` run as `irm | iex` under PowerShell 7 on Linux (download and checksum; the registry PATH part needs Windows). Not on Windows or macOS.
 - **`main` is at `faa27c9`**, the merge of PR #10 (the security fixes). Every finding from the Rust port review is fixed or mitigated; see `reports/Rust port security fixes.md`.
-- **Tests:** 209, all passing on Linux in debug and release builds (`cargo test --locked`, `cargo test --locked --release`). `cargo clippy --locked --all-targets -- -D warnings` and `cargo fmt --check` are clean. `cargo audit` finds no vulnerabilities, but flags 4 crates as unmaintained.
+- **Tests:** 214 (and the throughput benchmark, ignored by default), all passing on Linux in debug and release builds (`cargo test --locked`, `cargo test --locked --release`). `cargo clippy --locked --all-targets -- -D warnings` and `cargo fmt --check` are clean. `cargo audit` finds no vulnerabilities, but flags 4 crates as unmaintained.
 - **CI has not run on these changes.** GitHub refuses to start any job until the account's Actions billing or spending limit is fixed (Settings → Billing & plans). The first run will also confirm the `actions/checkout` commit pin, which was set from memory.
 - **Not tested on Windows or macOS** since the fixes. CI covers Windows once it runs.
 
 ### Open items, most important first
 
-1. **Handshake requests carry no date.** Replays are refused while a chat runs, but after a restart a malicious relay can replay each old request once. Closing this needs a timestamp or nonce inside the signed request: a protocol change that breaks compatibility with 0.2 clients, so it is the owner's decision.
+1. **Handshake requests carry no date.** Replays are refused while a chat runs, but after a restart a malicious relay can replay each old request once. Closing this needs a timestamp or nonce inside the signed request. 0.3 already breaks compatibility with 0.2 (above), so doing it before 0.3 is released would cost no second break; it is still the owner's decision.
 2. **Unmaintained dependencies** (informational): `zvariant`, `zvariant_derive` and `zbus_names` (through `keyring` 3) and `chrono`. Moving to `keyring` 4 (a rewrite) must keep the keyring entry names existing installs use.
 3. **Remaining design limits**, from `reports/Chatty remaining security gaps.md`: the relay learns who talks to whom and when; malware running as the user defeats any client.
 
@@ -42,13 +51,16 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | `Cargo.toml` | The package: dependencies (with the reason for each group), and build profiles. The release build checks for overflow and aborts on panic. |
 | `Cargo.lock` | The exact version and checksum of every dependency; builds use `--locked`, so a swapped package is refused. |
 | `README.md` | The user guide: quick start, install, how it works, threat model, development. |
-| `install.sh` | The Linux/macOS installer: builds with `--locked` and replaces `~/.local/bin/chatty` in one step. |
-| `install.bat` | The Windows entry point (double-click). Runs `install.ps1`, and keeps the window open at the end. |
-| `install.ps1` | The Windows installer: builds into `%LOCALAPPDATA%\chatty` and adds `bin\` to the user's PATH (no admin needed). |
+| `LICENSE` | Apache License 2.0 (also `license` in `Cargo.toml`); copied into every release archive. |
+| `SECURITY.md` | How to report a vulnerability privately (GitHub's private reporting), which versions get fixes, where the known gaps are listed. |
+| `install.sh` | The Linux/macOS installer, also run as `curl … \| sh`: the ready-made program next to it, else a release (SHA-256 checked, through `gh` if logged in), else a `--locked` build (installing Rust if needed); replaces `~/.local/bin/chatty` in one step, adds it to PATH and starts setup on a first install. |
+| `install.bat` | The Windows entry point (double-click). Runs `install.ps1`, and keeps the window open at the end. `/source` builds from source; `/quiet` skips setup and the pause. |
+| `install.ps1` | The Windows installer, also run as `irm … \| iex`: as `install.sh`, into `%LOCALAPPDATA%\chatty`, adds `bin\` to the user's PATH (no admin needed) and starts setup on a first install. |
 | `rustfmt.toml` | Formatting rules (lines up to 140 characters). |
 | `.gitattributes` | Keeps Windows line endings in `.bat` and `.ps1` files, which `cmd.exe` needs. |
 | `.gitignore` | Ignores the `target/` build folder. |
-| `.github/workflows/tests.yml` | CI on Linux and Windows: tests on Rust 1.89 and the newest stable, lints, `cargo audit`, and real installs with each installer. Actions are pinned by commit. |
+| `.github/workflows/tests.yml` | CI on Linux and Windows: tests on Rust 1.89 and the newest stable, lints, `cargo audit`, and real installs with each installer, from source and from a release archive. Actions are pinned by commit. |
+| `.github/workflows/release.yml` | When `Cargo.toml`'s version changes on `main` (or on a `v*` tag): a draft release, the program built and tested for five targets and added to it, then `SHA256SUMS`, then the release is published. |
 
 ### `src/`: the program
 
@@ -79,6 +91,7 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | File | What it tests |
 |---|---|
 | `tests/common/mod.rs` | Shared test harness: a real relay and clients on localhost, plus a "spy" that sees and can tamper with routed messages, to play a malicious relay. |
+| `tests/throughput.rs` | Ignored by default: how fast a file travels through a real relay, optionally with round-trip time added (`CHATTY_BENCH_MB`, `CHATTY_BENCH_RTT_MS`). |
 | `tests/server.rs` | The relay against hand-made, sometimes malicious, clients: login, caps, limits, rate limits, slow readers, and the pre-login frame cap and deadline. |
 | `tests/client.rs` | End to end: clients chatting through a real relay, including impostors, misrouted, replayed or withheld messages, re-keys and file transfers. |
 | `tests/cli.rs` | The real `chatty` program driven through pipes: two friends set up, exchange invites, run a relay and chat. |

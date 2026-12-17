@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chatty::crypto::{Identity, PublicIdentity};
 use chatty::logging::{Level, Log};
-use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, MAX_FRAME};
+use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, MAX_FRAME, PROTOCOL_VERSION};
 use chatty::server::{Limits, RelayConfig, RelayServer};
 use common::{run, HOST};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -68,7 +68,7 @@ async fn connect(relay: &Relay) -> Conn {
 
 async fn login_signed(relay: &Relay, username: &str, identity: &Identity, signer: &Identity, server: &str) -> (Conn, Message) {
     let mut conn = connect(relay).await;
-    conn.send(&Message::Hello { username: username.into(), identity: *identity.public().raw() }).await;
+    conn.send(&Message::Hello { username: username.into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION }).await;
     let Message::Challenge { nonce, server: name } = conn.receive().await else { panic!("no challenge") };
     assert_eq!(name, HOST); // as an honest client checks
     conn.send(&Message::Auth { signature: signer.sign(&auth_payload(&nonce, username, server)) }).await;
@@ -105,7 +105,7 @@ fn login_succeeds_and_wrong_signatures_are_rejected() {
         // A signature made for another username, or for another relay, is worthless here.
         let (conn, reply) = {
             let mut conn = connect(&relay).await;
-            conn.send(&Message::Hello { username: "carol".into(), identity: *mallory.public().raw() }).await;
+            conn.send(&Message::Hello { username: "carol".into(), identity: *mallory.public().raw(), version: PROTOCOL_VERSION }).await;
             let Message::Challenge { nonce, .. } = conn.receive().await else { panic!() };
             conn.send(&Message::Auth { signature: mallory.sign(&auth_payload(&nonce, "dave", HOST)) }).await;
             let reply = conn.receive().await;
@@ -127,6 +127,22 @@ fn a_connection_must_start_with_hello() {
         conn.send(&Message::Ping).await;
         assert_eq!(conn.receive().await, Message::Error { reason: "expected hello".into() });
         conn.assert_closed().await;
+    });
+}
+
+#[test]
+fn another_protocol_version_is_told_who_should_upgrade() {
+    run(async {
+        let relay = running(Limits::default(), None).await;
+        let identity = Identity::generate();
+        for (version, words) in [(2, "your Chatty is older"), (PROTOCOL_VERSION + 1, "ask its host to upgrade")] {
+            let mut conn = connect(&relay).await;
+            conn.send(&Message::Hello { username: "alice".into(), identity: *identity.public().raw(), version }).await;
+            let Message::Error { reason } = conn.receive().await else { panic!("no error") };
+            assert!(reason.contains(words), "{reason}");
+            conn.assert_closed().await;
+        }
+        assert!(!relay.server.is_online("alice"));
     });
 }
 
@@ -345,7 +361,7 @@ fn strangers_get_small_frames_and_one_deadline_before_login() {
         let mut slow = connect(&relay).await;
         let identity = Identity::generate();
         sleep(Duration::from_millis(400)).await;
-        slow.send(&Message::Hello { username: "slow".into(), identity: *identity.public().raw() }).await;
+        slow.send(&Message::Hello { username: "slow".into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION }).await;
         let Message::Challenge { nonce, .. } = slow.receive().await else { panic!("no challenge") };
         sleep(Duration::from_millis(400)).await; // each step under 600 ms, together over it
         let _ = slow.writer.send(&Message::Auth { signature: identity.sign(&auth_payload(&nonce, "slow", HOST)) }).await;

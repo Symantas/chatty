@@ -10,7 +10,7 @@ use std::time::Duration;
 use chatty::chats::{pad, ChatBody, PADDED_SIZES};
 use chatty::client::{Client, LoginFailure, Options, Security, Target};
 use chatty::crypto::{Handshake, HandshakeOffer, Identity, PublicIdentity, Session, TAG_SIZE};
-use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message};
+use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, PROTOCOL_VERSION};
 use chatty::server::Limits;
 use common::*;
 use tokio::net::TcpStream;
@@ -22,7 +22,10 @@ type Conn = (FrameReader<tokio::net::tcp::OwnedReadHalf>, FrameWriter<tokio::net
 async fn raw_login(net: &Network, username: &str, identity: &Identity) -> Conn {
     let (read, write) = TcpStream::connect((HOST, net.server.port())).await.unwrap().into_split();
     let (mut reader, mut writer) = (FrameReader::new(read, Some(TIMEOUT)), FrameWriter::new(write));
-    writer.send(&Message::Hello { username: username.into(), identity: *identity.public().raw() }).await.unwrap();
+    writer
+        .send(&Message::Hello { username: username.into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION })
+        .await
+        .unwrap();
     let Message::Challenge { nonce, .. } = reader.receive().await.unwrap() else { panic!("no challenge") };
     writer.send(&Message::Auth { signature: identity.sign(&auth_payload(&nonce, username, HOST)) }).await.unwrap();
     assert_eq!(reader.receive().await.unwrap(), Message::Welcome);
@@ -437,6 +440,34 @@ fn a_relay_without_tls_gives_a_readable_error() {
 }
 
 #[test]
+fn a_relay_that_hangs_up_on_hello_may_need_an_upgrade() {
+    // A relay of Chatty 0.2 refuses a hello with a version by closing the connection.
+    run(async {
+        let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = FrameReader::new(stream, None);
+            let _ = reader.receive().await; // the hello, then hang up
+        });
+        let target = Target::new(HOST, port, Security::Plain);
+        let error = Client::connect(
+            "alice",
+            Arc::new(Identity::generate()),
+            live_contacts(&[]),
+            Arc::new(Recorder::default()),
+            None,
+            Options::default(),
+            &target,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.message.contains("ask its host to upgrade"), "{error}");
+    });
+}
+
+#[test]
 fn removing_a_contact_mid_chat_stops_sending_and_receiving() {
     run(async {
         let mut net = Network::new(&["alice", "bob"]).await;
@@ -781,6 +812,7 @@ const UNLIMITED: Limits = Limits {
     login_timeout: Duration::from_secs(10),
     idle_timeout: Duration::from_secs(600),
     max_queue_bytes: 1 << 20,
+    max_total_queue_bytes: 1 << 30,
 };
 
 #[test]
@@ -951,7 +983,9 @@ fn a_file_travels_whole_and_is_checked() {
         let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> =
             Box::new(move |recorder| FileInbox::new(downloads, recorder, InboxLimits { keep_free: 0, ..InboxLimits::default() }));
         let (_, bob_inbox) = net.join_with("bob", fast(), contacts, Some(make)).await.unwrap();
-        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        // More parts than the window: the last ones wait for confirmations.
+        let size = 4 * chatty::files::CHUNK_SIZE + 1000;
+        let data: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
         let source = folder.path().join("holiday.jpg");
         std::fs::write(&source, &data).unwrap();
         let file = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap();
@@ -960,7 +994,7 @@ fn a_file_travels_whole_and_is_checked() {
         assert_eq!(progress, 5);
         assert!(until(|| !bob_inbox.files.lock().unwrap().is_empty()).await, "{:?}", bob_inbox.notices());
         let (sender, name, size, path, group) = bob_inbox.files.lock().unwrap()[0].clone();
-        assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", 100_000, None));
+        assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", size, None));
         assert_eq!(std::fs::read(path).unwrap(), data);
         net.close().await;
     });

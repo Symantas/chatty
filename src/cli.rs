@@ -500,13 +500,60 @@ fn ask_invite() -> Option<Invite> {
 }
 
 fn ask_username() -> Result<String> {
+    let suggested = suggested_username(std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok().as_deref());
     loop {
-        let typed = ask("Pick a username (1-32 of a-z, 0-9, _): ")?;
+        let typed = match &suggested {
+            Some(name) => match ask(&format!("Pick a username (1-32 of a-z, 0-9, _), or press Enter for {name}: "))? {
+                typed if typed.is_empty() => name.clone(),
+                typed => typed,
+            },
+            None => ask("Pick a username (1-32 of a-z, 0-9, _): ")?,
+        };
         match username_from(&typed) {
             Ok(name) => return Ok(name),
             Err(e) => println!("{e}."),
         }
     }
+}
+
+/// A username made from your login name on this computer, if one can be:
+/// lowercase, accented Latin letters as their plain letter (š as s), anything
+/// else but a-z, 0-9 and _ as _. None for a name with nothing usable in it.
+/// Only a suggestion: you see it, and can type another.
+pub fn suggested_username(login: Option<&str>) -> Option<String> {
+    let name: String = login?
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter_map(plain_letter)
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '_' })
+        .take(protocol::MAX_USERNAME)
+        .collect();
+    let name = name.trim_matches('_').to_owned();
+    (valid_username(&name) && name != "root").then_some(name)
+}
+
+/// The plain letter of a common accented Latin letter; other characters as they are, except combining marks (dropped).
+fn plain_letter(c: char) -> Option<char> {
+    const ACCENTED: [(&str, char); 14] = [
+        ("àáâãäåāăą", 'a'),
+        ("çćĉċč", 'c'),
+        ("ďđ", 'd'),
+        ("èéêëēĕėęě", 'e'),
+        ("ĝğġģ", 'g'),
+        ("ìíîïĩīĭįı", 'i'),
+        ("ķ", 'k'),
+        ("ĺļľŀł", 'l'),
+        ("ñńņňŉ", 'n'),
+        ("òóôõöøōŏő", 'o'),
+        ("ŕŗřśŝşšß", 's'),
+        ("ţťŧ", 't'),
+        ("ùúûüũūŭůűų", 'u'),
+        ("ýÿźżž", 'z'),
+    ];
+    if ('\u{300}'..='\u{36f}').contains(&c) {
+        return None; // a combining accent, as in a decomposed "s" + "ˇ"
+    }
+    Some(ACCENTED.iter().find(|(letters, _)| letters.contains(c)).map_or(c, |(_, plain)| *plain))
 }
 
 /// Your username as you typed it at setup, in lowercase (and you are told so).

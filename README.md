@@ -20,29 +20,52 @@ to bob> _
  Enter send · Tab complete · Ctrl-N/Ctrl-P next/previous chat · F1 help · Ctrl-Q quit
 ```
 
+> **Not independently reviewed.** Chatty's cryptography comes from widely
+> used, audited libraries, but the way Chatty combines them (handshake,
+> ratchet, relay protocol) has not been reviewed by outside experts. Fine
+> for chatting with friends; don't rely on it where a mistake could put
+> someone at risk. See the [threat model](#threat-model).
+
 ## Quick start
 
-You need [Rust](https://rustup.rs) 1.89 or newer (to build Chatty; one
-command installs it), and one friend whose computer the others can reach to run the relay (Chatty sets
-that up for them). Chatty works the same on Windows, macOS and Linux.
+You need one friend whose computer the others can reach to run the relay
+(Chatty sets that up for them). Chatty works the same on Windows, macOS and
+Linux, and installs in seconds: nothing else to install first.
 
-**1. Install** (everyone):
+**1. Install** (everyone): one command, which downloads Chatty for your
+computer, checks it, puts it on your PATH and starts its setup (step 2):
 
-| Windows | Linux and macOS |
-|---|---|
-| Download Chatty ([ZIP](https://github.com/Symantas/chatty/archive/refs/heads/main.zip)) and unpack it. | `git clone https://github.com/Symantas/chatty` |
-| Double-click `install.bat` in the unpacked folder. | `cd chatty && ./install.sh` |
-| Open a new terminal (Command Prompt or PowerShell). | If it says `~/.local/bin` is not on your PATH, run the line it prints. |
-| Type `chatty` | Type `chatty` |
+Linux and macOS, in a terminal:
 
-On Windows, if Windows asks whether to run `install.bat`, choose to run it
-(if it says "Windows protected your PC": click "More info", then "Run
-anyway").
-Install Rust there with `rustup-init.exe` from [rustup.rs](https://rustup.rs),
-accepting what it offers (the Visual Studio C++ build tools included).
+```sh
+curl -fsSL https://raw.githubusercontent.com/Symantas/chatty/main/install.sh | sh
+```
 
-**2. The host sets up** (one of you). Run `chatty` and answer three
-questions: a username, a passphrase (it locks your keys; nobody can
+Windows, in PowerShell (Start menu, type "PowerShell"):
+
+```powershell
+irm https://raw.githubusercontent.com/Symantas/chatty/main/install.ps1 | iex
+```
+
+Run the same command again to upgrade. Rather not pipe a script from the
+internet? Download the archive for your computer from the [latest
+release](https://github.com/Symantas/chatty/releases/latest), unpack it, and
+run `install.sh` in it (Windows: double-click `install.bat`; if Windows says
+"Windows protected your PC", click "More info", then "Run anyway"). More in
+[Install, in detail](#install-in-detail).
+
+> While the repository is private, these downloads need you to be signed in
+> to GitHub: install GitHub's [`gh`](https://cli.github.com) command and run
+> `gh auth login` once, and the installers download through it.
+
+> Upgrading from Chatty 0.2? Upgrade together: 0.3 moves files about a
+> hundred times faster, and a 0.2 Chatty cannot talk to a 0.3 relay (or the
+> other way round). Whoever is on the older one is told to upgrade. Your
+> identity, contacts, invite codes and relay are kept as they are.
+
+**2. The host sets up** (one of you). The installer starts Chatty's setup
+(later, or on another computer, run `chatty`); answer three
+questions: a username (Enter takes the one suggested), a passphrase (it locks your keys; nobody can
 recover it for you), and an invite code: just press Enter. Then answer
 **yes** to "Will you run the relay on this computer?". Chatty finds your
 address, opens the relay's port on your router, prints **your invite
@@ -135,10 +158,11 @@ On Windows, use Command Prompt, PowerShell or Windows Terminal. Git Bash's
 terminal may not let Chatty hide your passphrase as you type it (Chatty
 then warns that it "may be echoed"); there, start it with `winpty chatty`.
 
-**Files** of up to 25 MB are sent in the background while you keep
+**Files** of up to 1 GB are sent in the background while you keep
 chatting (you can also drop a file onto the terminal after `/send `). A
-file takes a while, to stay within what the relay allows: about 9 seconds
-per MB (times the number of members for a group). Files your friends send you are saved into `Downloads/chatty` in
+file goes as fast as your and your friend's connections to the relay allow,
+up to about 24 MB a second (a 25 MB photo album in a few seconds on a fast
+line). Files your friends send you are saved into `Downloads/chatty` in
 your home folder (or `~/.chatty/received` if you have no `Downloads`),
 readable only by you (see [Your files](#your-files) for Windows):
 
@@ -148,8 +172,8 @@ readable only by you (see [Your files](#your-files) for Windows):
 
 Chatty never opens or runs what it saves, and never replaces a file (a
 second `photo.jpg` becomes `photo (1).jpg`). Open a file only if you
-expected it, as with e-mail. To send or accept larger files, start the
-chat with `chatty chat --max-file-size 100` (in MB; both of you need it).
+expected it, as with e-mail. To send or accept larger (or only smaller) files, start the
+chat with `chatty chat --max-file-size 4000` (in MB; both of you need it).
 
 ## More
 
@@ -219,32 +243,60 @@ with the `chatty relay ...` line that `serve` prints, or add a fresh invite.
 
 ## Install, in detail
 
-Both installers build Chatty from the downloaded folder with Rust's
-`cargo build --release --locked`: every dependency is the exact version in
-`Cargo.lock`, whose checksums cargo checks on download, so a tampered
-mirror or a hijacked crate is refused. Then they copy the one `chatty`
-program into place. Run them again to upgrade (only what changed is
-rebuilt). Nothing outside your home folder is touched, and no
-administrator rights are needed.
+The installers (`install.sh`, and `install.ps1`, which `install.bat` runs)
+do everything: get the program, put it on your PATH, and the first time
+start Chatty's setup. Nothing outside your home folder is touched, and no
+administrator rights are needed. They take the program from, in this order:
+
+1. **the release archive they came in**: the `chatty` (`chatty.exe`) next
+   to them. Releases are built and tested by GitHub Actions
+   (`.github/workflows/release.yml`), with `--locked`;
+2. **the latest release, downloaded** (or the one in `CHATTY_VERSION`, say
+   `v0.3.0`): the archive for your computer, installed only if its SHA-256
+   matches the release's `SHA256SUMS`. With GitHub's `gh` command installed
+   and logged in, the download goes through it, so a private repository
+   works too; otherwise `curl` or `wget` (on Windows, PowerShell itself);
+3. **a build from source**, when there is no release for your computer, or
+   always with `--source` (`install.bat /source`, `install.ps1 -Source`).
+   The source next to the installer is used, or the latest is downloaded.
+   On Linux and macOS, Rust is installed for you if it is missing (with
+   rustup, into `~/.cargo`, for you only); on Windows, install it yourself
+   (below). It builds with `cargo build --release --locked`: every
+   dependency is the exact version in `Cargo.lock`, whose checksums cargo
+   checks on download, so a tampered mirror or a hijacked crate is
+   refused. Running it again upgrades (only what changed is rebuilt).
+
+Then, if the folder is not on your PATH yet, `install.sh` adds one line to
+your shell's startup file (`~/.bashrc`, `~/.zshrc`, fish's `conf.d`, or
+`~/.profile`; `--no-modify-path` leaves it alone and prints the line), and
+`install.ps1` adds the folder to your own PATH in Windows' settings, and to
+the PowerShell window it runs in. And the first time, run in a terminal,
+they start `chatty`, whose setup asks three questions (`--no-setup`,
+`-NoSetup` or `install.bat /quiet` skip that). Options go after `sh -s --`
+when piping: `curl -fsSL .../install.sh | sh -s -- --source`.
+
+To build from source by hand: `git clone https://github.com/Symantas/chatty`, then
+`cd chatty && ./install.sh --source` (on Windows: download the
+[ZIP](https://github.com/Symantas/chatty/archive/refs/heads/main.zip),
+unpack it, and run `install.bat /source` in a terminal in it).
 
 | | Windows (`install.bat`) | Linux and macOS (`install.sh`) |
 |---|---|---|
-| Rust | `cargo` on PATH, or `%USERPROFILE%\.cargo\bin` (or `%CARGO%`) | `cargo` on PATH, or `~/.cargo/bin` (or `$CARGO`) |
-| build | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
+| Rust (source builds only) | `cargo` on PATH, or `%USERPROFILE%\.cargo\bin` (or `%CARGO%`) | `cargo` on PATH, or `~/.cargo/bin` (or `$CARGO`) |
+| build (source builds only) | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
 | `chatty` command | `%LOCALAPPDATA%\chatty\bin\chatty.exe`; that folder is added to your own PATH | `~/.local/bin/chatty` |
-| uninstall | delete `%LOCALAPPDATA%\chatty`, and that folder from your PATH (Settings, "Edit environment variables for your account") | delete `~/.local/share/chatty` and `~/.local/bin/chatty` |
+| uninstall | delete `%LOCALAPPDATA%\chatty`, and that folder from your PATH (Settings, "Edit environment variables for your account") | delete `~/.local/share/chatty` and `~/.local/bin/chatty`, and the line marked "Chatty" in your shell's startup file |
 
 `install.bat` runs `install.ps1` (Windows does not run PowerShell scripts
 by default; it allows this one for that run) and keeps its window open at
-the end; `install.bat /quiet` does not wait, for scripts. Your identity and
+the end; `install.bat /quiet` does not wait (nor start the setup), for scripts. Your identity and
 contacts stay in `~/.chatty` (`%USERPROFILE%\.chatty` on Windows) when you
 uninstall. Upgrading from Chatty 0.1 (written in Python) replaces its
 `chatty` command and deletes its Python environment; your identity,
-contacts and relay are kept and read as they are: the files, invite codes
-and network protocol are unchanged, so friends still on 0.1 can chat with
-you.
+contacts and relay are kept and read as they are. (The network protocol
+of 0.3 is new: see the note in the [Quick start](#quick-start).)
 
-Building needs a C compiler besides Rust (for the TLS library's
+Building from source needs a C compiler besides Rust (for the TLS library's
 cryptography): on Linux `build-essential` or your distribution's `gcc`, on
 macOS `xcode-select --install`, on Windows the Visual Studio C++ build
 tools that `rustup-init.exe` offers. By hand, that is:
@@ -311,7 +363,7 @@ be readable by everyone who uses the computer.
 4. **Messages.** Each message gets its own key from a one-way **hash
    ratchet** and is encrypted with ChaCha20-Poly1305. Before encryption it is
    **padded** to one of a few fixed sizes (256 bytes for anything short, up to
-   32 KiB), so the relay cannot tell a quick "ok" from a long story by its
+   256 KiB), so the relay cannot tell a quick "ok" from a long story by its
    length. The authentication tag covers the sender, recipient and a
    counter, so tampering, redirection and **replays** are all rejected. A jump in the counter means the relay
    withheld messages, and you are warned. If the relay instead forces a
@@ -364,11 +416,11 @@ be readable by everyone who uses the computer.
    are shown at most a few times a minute: strangers cannot flood your chat.
    A request never replaces a contact's key (`/accept bob` for a different
    key than bob's is refused).
-8. **Files** travel inside ordinary messages, in parts of 20 KiB, so they
+8. **Files** travel inside ordinary messages, in parts of 252 KiB, so they
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
    verified contacts are accepted, at most 3 at once from each, none larger
-   than 25 MB (or `--max-file-size`), and none that would leave less than
+   than 1 GB (or `--max-file-size`), and none that would leave less than
    1 GB free on your disk. The parts must add up to the size the
    first one announced and arrive in order; they are written to a private
    temporary file, not kept in memory, and the file only gets its name
@@ -377,9 +429,13 @@ be readable by everyone who uses the computer.
    files), no control or invisible characters (which could hide the real
    extension), not too long. An unfinished file is deleted after a minute
    without a new part, when its sender goes offline or is removed from
-   your contacts, and when you leave the chat. At most 6 parts a second
-   are sent (to all recipients together), so a big file never runs into the
-   relay's rate limit and your messages keep flowing.
+   your contacts, and when you leave the chat. A sender keeps at most 8
+   parts to each recipient on their way without confirmation, and the
+   recipient confirms every other part as it arrives: so a file goes as
+   fast as the slower of the two connections allows, yet never piles up in
+   the relay (which would drop a recipient that falls too far behind). At
+   most 100 parts a second are sent, so a big file never runs into the
+   relay's rate limit, and your messages keep flowing meanwhile.
 9. **Invite codes** are `chatty1.` plus, in base64, your username, public
    key and relay (name, port, certificate fingerprint), with a 4-byte
    checksum so a mistyped or truncated code is refused. They are public,
@@ -443,7 +499,7 @@ before use.
   your login to another relay;
 - someone who takes over your relay's address (DNS, network): with a pinned
   certificate your Chatty refuses to talk to it at all;
-- oversized or malformed data. Frames are capped at 64 KiB before any memory
+- oversized or malformed data. Frames are capped at 512 KiB before any memory
   is allocated (4 KiB until a connection has logged in), every field is
   strictly validated, and control characters (terminal escape injection)
   are refused, and filtered again as anything is written to your terminal;
@@ -454,8 +510,9 @@ before use.
 - flooding and resource exhaustion. There are per-connection rate limits, a
   per-IP and global connection cap, login (one deadline for the whole login)
   and idle timeouts, parsing that costs time in proportion to the input, and a slow client
-  cannot stall the relay or fill its memory (at most 1 MiB is queued for
-  each client);
+  cannot stall the relay or fill its memory (at most 8 MiB is queued for
+  each client, and 256 MiB for all of them together: past that, messages
+  bounce and their senders are told);
 - a relay that deletes messages in the middle of a conversation (you get a
   warning, even if it also forces a re-key), or holds back the last ones
   (your messages stay "not confirmed delivered");
@@ -476,7 +533,7 @@ before use.
   TLS (on by default) hides this from the network, but not from the relay
   itself. A file shows as a run of full-size messages, so the relay sees
   that a large transfer happens and roughly how large it is (to within
-  20 KiB), though not the file's name, type or content.
+  252 KiB), though not the file's name, type or content.
 - **What a friend sends you.** Chatty checks that a file comes from your
   friend and arrived exactly as sent, not that it is harmless: a friend
   whose computer is infected can send you malware. Chatty never opens it;
@@ -486,9 +543,12 @@ before use.
   replace Chatty's own code. No application can defend against that. Keep
   your OS updated, use full-disk encryption, and only install Chatty from a
   source you trust. `Cargo.lock` pins every dependency to an exact version
-  and checksum, and the installers build with `--locked`, so a package
+  and checksum, and every build uses `--locked`, so a package
   cannot be swapped on the way to you; that does not stop a malicious
-  release that was pinned on purpose. CI runs `cargo audit` against
+  release that was pinned on purpose. A downloaded release is checked
+  against the release's own `SHA256SUMS`: that catches a damaged download,
+  not a compromised GitHub account; if that worries you, build from source
+  (`./install.sh --source`) from a commit you checked. CI runs `cargo audit` against
   `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
@@ -552,13 +612,26 @@ cargo build --release --locked   # the program, in target/release/chatty
 
 GitHub Actions runs the tests on Linux and Windows, with the newest
 stable Rust and the oldest supported (1.89), checks lints and formatting,
-and installs Chatty with `install.bat` and `install.sh`
-(`.github/workflows/tests.yml`). `tests/cli.rs` runs the quick start with
+and installs Chatty with `install.bat` and `install.sh`, from source and
+from a release archive (`.github/workflows/tests.yml`).
+
+**Releasing is automatic:** raise `version` in `Cargo.toml` and merge it
+into `main`. `.github/workflows/release.yml` then tags `v<version>`, builds
+the ready-made programs for Linux (x86-64, ARM64; static), macOS (Apple
+silicon, Intel) and Windows, tests them, and publishes them in a release
+with their `SHA256SUMS`; the one-command installers pick it up at once.
+(Pushing a tag `v<version>` by hand does the same.) `tests/cli.rs` runs the quick start with
 the real `chatty` program in separate processes, `tests/client.rs` runs
 clients against a real relay (and against malicious ones), and
 `tests/server.rs` the relay's limits. Unit tests sit next to the code they
 test. Try a real install into a throwaway home with
-`HOME=$(mktemp -d) sh install.sh`.
+`HOME=$(mktemp -d) sh install.sh --source`. How fast a file travels
+through a real relay, optionally with a round-trip time added between each
+client and the relay:
+
+```sh
+CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput -- --ignored --nocapture
+```
 
 | Module               | Responsibility                                                       |
 |----------------------|----------------------------------------------------------------------|
@@ -578,3 +651,12 @@ test. Try a real install into a throwaway home with
 | `src/screen.rs`      | styled lines, the simple line-editing screen, and plain lines         |
 | `src/logging.rs`     | the relay's log                                                       |
 | `src/hardening.rs`   | no core dumps, not ptrace-able (best effort; Linux and macOS)         |
+
+## Security
+
+Found a vulnerability? Please report it privately, as
+[SECURITY.md](SECURITY.md) describes, not in a public issue.
+
+## License
+
+Chatty is licensed under the [Apache License 2.0](LICENSE).
