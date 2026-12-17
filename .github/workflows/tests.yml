@@ -25,7 +25,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
       - name: Install Rust ${{ matrix.rust }}
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal && rustup default ${{ matrix.rust }}
       - name: Build (with exactly the dependencies in Cargo.lock)
@@ -39,7 +42,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
       - name: Install Rust with clippy and rustfmt
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - name: Formatting
@@ -47,11 +53,28 @@ jobs:
       - name: Clippy, warnings as errors
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  audit:
+    # Known vulnerabilities in the exact dependency versions of Cargo.lock (RustSec).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit Cargo.lock
+        run: cargo audit
+
   install-windows:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
       - name: install.bat, twice (the second time upgrades)
         shell: cmd
         run: |
@@ -85,7 +108,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
       - name: install.sh, twice (the second time upgrades)
         run: sh install.sh && sh install.sh
       - name: chatty runs
