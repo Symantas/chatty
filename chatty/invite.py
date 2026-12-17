@@ -51,8 +51,14 @@ class Invite:
 
     @classmethod
     def decode(cls, text: str) -> Invite:
-        """Parse a code strictly: anything malformed or mistyped raises InviteError."""
-        payload = _unarmor(text.strip())
+        """Parse a code strictly: anything malformed or mistyped raises InviteError.
+
+        Spaces and line breaks are left out first: a long code is often broken
+        over lines when it is copied from a terminal or an e-mail. They carry
+        nothing (they are not in the alphabet), and the checksum still has to
+        match the rest exactly.
+        """
+        payload = _unarmor("".join(text.split()))
         reader = _Reader(payload)
         try:
             username = reader.field().decode("ascii")
