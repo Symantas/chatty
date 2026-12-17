@@ -288,7 +288,10 @@ impl RollbackAnchor for KeyringAnchor {
             Ok(value) => Self::parse_value(&value).map(Some),
             Err(keyring::Error::NoEntry) => Ok(None),
             // Fail closed, with a readable message.
-            Err(e) => err(format!("cannot read the rollback anchor from your OS keyring: {e}")),
+            Err(e) => err(format!(
+                "cannot read the rollback anchor from your OS keyring: {e}. Unlock your keyring and try again \
+                 (to go on without rollback protection, at your own risk, set CHATTY_NO_KEYRING=1)"
+            )),
         }
     }
 
@@ -307,24 +310,58 @@ fn anchor_name(home: &Path) -> String {
     text.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(text)
 }
 
-/// The OS keyring if there is one that answers, else none.
+/// The OS keyring if this computer has one, else none.
 ///
 /// Windows (Credential Locker) and macOS (Keychain) always have one; Linux
 /// one where a Secret Service runs (GNOME Keyring, KWallet), so a server
 /// without a desktop has none. `CHATTY_NO_KEYRING=1` turns it off (tests,
 /// or a machine whose keyring is broken); Chatty then warns that rollback
 /// protection is off.
+///
+/// Only a keyring that is *missing* means no anchor. One that is there but
+/// fails (locked, its unlock prompt dismissed, a D-Bus timeout) is still the
+/// anchor, so reading the store fails closed, as it did in earlier versions:
+/// otherwise a passing error would quietly switch rollback protection off,
+/// and an old store.json put back in that moment would be accepted.
 pub fn default_anchor(home: &Path) -> Box<dyn RollbackAnchor> {
     if std::env::var_os("CHATTY_NO_KEYRING").is_some_and(|v| !v.is_empty()) {
         return Box::new(NullAnchor);
     }
-    let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &anchor_name(home)) else {
+    // keyring's stand-in for platforms without a store keeps nothing: never an anchor.
+    use keyring::credential::CredentialPersistence;
+    if !matches!(keyring::default::default_credential_builder().persistence(), CredentialPersistence::UntilDelete) {
         return Box::new(NullAnchor);
+    }
+    let entry = match keyring::Entry::new(KEYRING_SERVICE, &anchor_name(home)) {
+        Ok(entry) => entry,
+        // The home's path is too long or not valid as a keyring name: nothing to fail closed on.
+        Err(_) => return Box::new(NullAnchor),
     };
     match entry.get_password() {
-        Ok(_) | Err(keyring::Error::NoEntry) => Box::new(KeyringAnchor { entry }),
-        Err(_) => Box::new(NullAnchor), // no keyring service: no protection, and the user is told
+        Err(e) if keyring_missing(&e) => Box::new(NullAnchor), // and the user is told
+        _ => Box::new(KeyringAnchor { entry }),
     }
+}
+
+/// Whether `error` means that no keyring service exists at all (as opposed to
+/// one that exists but refused or failed). On Linux that is: no D-Bus session,
+/// or nothing on it provides org.freedesktop.secrets.
+pub fn keyring_missing(error: &keyring::Error) -> bool {
+    let keyring::Error::PlatformFailure(inner) = error else { return false };
+    const MISSING: [&str; 3] = [
+        "no secret service provider or dbus session found", // secret-service's Error::Unavailable
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+    ];
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(inner.as_ref());
+    while let Some(e) = cause {
+        let text = e.to_string();
+        if MISSING.iter().any(|m| text.contains(m)) {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
 }
 
 // --- the store ---------------------------------------------------------------------------
@@ -771,6 +808,35 @@ pub(crate) mod tests {
 
     fn key() -> PublicIdentity {
         *Identity::generate().public()
+    }
+
+    #[derive(Debug)]
+    struct Cause(&'static str, Option<Box<Cause>>);
+    impl std::fmt::Display for Cause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Cause {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|c| c as _)
+        }
+    }
+
+    #[test]
+    fn only_a_missing_keyring_switches_rollback_protection_off() {
+        let failure = |cause: Cause| keyring::Error::PlatformFailure(Box::new(cause));
+        // No keyring here at all: no anchor (and the user is warned).
+        assert!(keyring_missing(&failure(Cause("no secret service provider or dbus session found", None))));
+        assert!(keyring_missing(&failure(Cause(
+            "zbus error",
+            Some(Box::new(Cause("org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable", None)))
+        ))));
+        // A keyring that is there but fails must fail closed, not turn protection off.
+        assert!(!keyring_missing(&keyring::Error::NoStorageAccess(Box::new(Cause("SS Error: object locked", None)))));
+        assert!(!keyring_missing(&keyring::Error::NoStorageAccess(Box::new(Cause("SS error: prompt dismissed", None)))));
+        assert!(!keyring_missing(&failure(Cause("zbus error: org.freedesktop.DBus.Error.NoReply: timed out", None))));
+        assert!(!keyring_missing(&keyring::Error::NoEntry));
     }
 
     #[test]

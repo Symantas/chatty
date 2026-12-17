@@ -45,7 +45,7 @@ use tokio_rustls::TlsConnector;
 use crate::chats::{pad, unpad, ChatBody, Conversation, Kind};
 use crate::crypto::{Handshake, HandshakeOffer, Identity, PublicIdentity, Session};
 use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
-use crate::protocol::{auth_payload, FrameReader, FrameWriter, Message, ProtocolError};
+use crate::protocol::{self, auth_payload, FrameReader, FrameWriter, Message, ProtocolError};
 use crate::tls;
 
 const MESSAGE_DOMAIN: &[u8] = b"chatty/message/v1";
@@ -256,6 +256,7 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     };
     let (read, write) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read, Some(target.timeout));
+    reader.max_frame = protocol::MAX_LOGIN_FRAME; // nothing bigger is part of a login
     let mut writer = FrameWriter::new(write);
     let result = handshake_login(username, identity, target, &mut reader, &mut writer).await;
     if let Err(e) = result {
@@ -263,6 +264,7 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
         return Err(e);
     }
     reader.read_timeout = None;
+    reader.max_frame = protocol::MAX_FRAME;
     Ok((reader, writer))
 }
 

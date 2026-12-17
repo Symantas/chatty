@@ -21,7 +21,7 @@ use crate::hosting::{self, Address};
 use crate::invite::Invite;
 use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay};
 use crate::logging::{self, Level, Log};
-use crate::protocol::{check_server_name, valid_username};
+use crate::protocol::{self, check_server_name, valid_username};
 use crate::screen::{chat_key, notice, BoxFuture, Line, PlainScreen, Screen, SimpleScreen, Style, YES_OR_NO};
 use crate::server::{OnRefused, RelayConfig, RelayServer};
 use crate::tls::{certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, server_config, CERT_FILE};
@@ -115,26 +115,65 @@ fn confirm_default_yes(question: &str) -> bool {
     }
 }
 
+/// The longest passphrase accepted, in bytes. Its buffer is this big from the
+/// start and never grows: a `String` that grows moves its text to a bigger
+/// allocation and frees the old one *without* wiping it, which would leave
+/// pieces of the passphrase in freed memory.
+pub const MAX_SECRET_BYTES: usize = 1024;
+
+/// Add `text` to a secret without reallocating it; false (and nothing added) if it does not fit.
+pub fn push_secret(secret: &mut String, text: &str) -> bool {
+    debug_assert!(secret.capacity() >= MAX_SECRET_BYTES);
+    if secret.len() + text.len() > MAX_SECRET_BYTES {
+        return false;
+    }
+    secret.push_str(text);
+    true
+}
+
+/// A passphrase read from `input`, one line, at most [`MAX_SECRET_BYTES`]: for scripts.
+pub fn read_secret_line<R: BufRead>(input: &mut R) -> Result<Zeroizing<String>> {
+    // +2 for the line ending; the buffer is never reallocated, so never left unwiped.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES + 2));
+    let read = <&mut R as std::io::Read>::take(input, MAX_SECRET_BYTES as u64 + 2).read_until(b'\n', &mut bytes);
+    match read {
+        Ok(0) | Err(_) => return fail("stopped: no passphrase"),
+        Ok(_) => {}
+    }
+    let cut_off = bytes.last() != Some(&b'\n') && bytes.len() == MAX_SECRET_BYTES + 2;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if cut_off || bytes.len() > MAX_SECRET_BYTES {
+        return fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
+    }
+    let mut secret = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES + 2));
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => secret.push_str(text),
+        Err(_) => return fail("the passphrase is not valid UTF-8 text"),
+    }
+    Ok(secret)
+}
+
 /// Read a passphrase without showing it, at a terminal; from standard input otherwise (scripts).
 fn read_secret(prompt: &str) -> Result<Zeroizing<String>> {
     if !std::io::stdin().is_terminal() {
         eprint!("{prompt}");
-        let mut line = Zeroizing::new(String::new());
-        return match std::io::stdin().lock().read_line(&mut line) {
-            Ok(0) | Err(_) => fail("stopped: no passphrase"),
-            Ok(_) => {
-                eprintln!();
-                let end = line.trim_end_matches(['\n', '\r']).len();
-                line.truncate(end);
-                Ok(line)
-            }
-        };
+        let secret = read_secret_line(&mut std::io::stdin().lock());
+        if secret.is_ok() {
+            eprintln!();
+        }
+        return secret;
     }
     use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     crossterm::terminal::enable_raw_mode()?;
-    let mut secret = Zeroizing::new(String::new());
+    let mut secret = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES));
+    let too_long = || fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
     let result = loop {
         match read() {
             Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
@@ -144,13 +183,22 @@ fn read_secret(prompt: &str) -> Result<Zeroizing<String>> {
                     break fail("stopped: no passphrase")
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => secret.clear(),
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => secret.push(c),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if !push_secret(&mut secret, c.encode_utf8(&mut [0; 4])) {
+                        break too_long();
+                    }
+                }
                 KeyCode::Backspace => {
                     secret.pop();
                 }
                 _ => {}
             },
-            Ok(Event::Paste(text)) => secret.push_str(&text),
+            Ok(Event::Paste(text)) => {
+                let text = Zeroizing::new(text); // the pasted copy is wiped too
+                if !push_secret(&mut secret, &text) {
+                    break too_long();
+                }
+            }
             Ok(_) => {}
             Err(e) => break Err(e.into()),
         }
@@ -188,6 +236,9 @@ fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
     let identity = store.unlock(&ask_passphrase(false)?)?;
     if !quiet {
         warn_if_unanchored(store);
+    } else if !store.rollback_protected() {
+        // Short, but never silent: these commands change who you trust.
+        eprintln!("warning: rollback protection is off (no OS keyring found)");
     }
     Ok(identity)
 }
@@ -394,7 +445,9 @@ fn show_address(address: &Address, port: u16) {
         println!("Your router now forwards port {port} to this computer ({}).", address.local.as_deref().unwrap_or("?"));
     }
     for note in &address.notes {
-        println!("{note}");
+        // Notes can quote what a device on the local network answered:
+        // filtered where they are made, and again here, before the terminal.
+        println!("{}", protocol::printable(note, 1000));
     }
     if let Some(public) = &address.public {
         println!("Friends reach you at {public}, port {port}.");

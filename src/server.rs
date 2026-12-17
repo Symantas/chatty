@@ -36,7 +36,9 @@ use tokio_rustls::TlsAcceptor;
 use crate::client::Contacts;
 use crate::crypto::{random_bytes, PublicIdentity};
 use crate::logging::{Level, Log};
-use crate::protocol::{auth_payload, check_server_name, frame, FrameReader, FrameWriter, Message, ProtocolError};
+use crate::protocol::{
+    auth_payload, check_server_name, frame, FrameReader, FrameWriter, Message, ProtocolError, MAX_FRAME, MAX_LOGIN_FRAME,
+};
 
 /// Per client; with 100 connections at most ~100 MiB.
 pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
@@ -179,12 +181,16 @@ impl ClientHandle {
         }
         let Ok(bytes) = frame(message) else { return false };
         let size = bytes.len();
-        if self.queued.load(Ordering::SeqCst) + size > self.max_queue_bytes {
+        // Check and reserve in one step: two senders delivering at once must
+        // not both see room for one frame and together go over the budget.
+        let max = self.max_queue_bytes;
+        let reserved =
+            self.queued.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| queued.checked_add(size).filter(|total| *total <= max));
+        if reserved.is_err() {
             (self.log)(Level::Warning, &format!("dropping {}: not reading its messages", self.username));
             self.close_now();
             return false;
         }
-        self.queued.fetch_add(size, Ordering::SeqCst);
         if self.queue.send(Out::Frame(bytes)).is_err() {
             self.close_now();
             return false;
@@ -460,11 +466,16 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr
     };
     let (read, write) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read, Some(shared.limits.login_timeout));
+    // Until it logs in, a connection may be anyone's: only frames the size of
+    // a login are read, and the whole login must finish in time, not each step.
+    reader.max_frame = MAX_LOGIN_FRAME;
     let mut writer = FrameWriter::new(write);
 
     let login = tokio::select! {
         _ = until_set(&mut stopping) => return writer.close().await,
-        login = login(&shared, &mut reader, &mut writer) => login,
+        login = tokio::time::timeout(shared.limits.login_timeout, login(&shared, &mut reader, &mut writer)) => {
+            login.unwrap_or_else(|_| Err(Failure::Ended(ProtocolError::Closed("login timed out".into()))))
+        }
     };
     let username = match login {
         Ok(username) => username,
@@ -591,6 +602,7 @@ fn check_membership(shared: &Shared, username: &str, identity: PublicIdentity) -
 /// Pass the client's messages on until it leaves (Ok) or breaks the rules.
 async fn relay<R: AsyncRead + Unpin>(shared: &Shared, handle: &ClientHandle, reader: &mut FrameReader<R>) -> Result<(), ProtocolError> {
     reader.read_timeout = Some(shared.limits.idle_timeout);
+    reader.max_frame = MAX_FRAME;
     let mut bucket = TokenBucket::new(shared.limits.rate, shared.limits.burst);
     loop {
         let message = reader.receive().await?;
@@ -732,6 +744,21 @@ mod tests {
             assert!((0..budget / size(&small)).all(|_| many.deliver(&small)));
             assert!(!many.deliver(&small));
         });
+    }
+
+    #[test]
+    fn concurrent_senders_never_overshoot_the_budget() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let budget = 7 * size(&cipher());
+        let (stream, _peer) = tokio::io::duplex(1);
+        let (handle, mut writer) = runtime.block_on(async { handle_on(stream, budget) });
+        writer.take().unwrap().abort(); // nothing is ever written: the queue only fills
+        let delivered: usize = std::thread::scope(|scope| {
+            let senders: Vec<_> = (0..8).map(|_| scope.spawn(|| (0..50).filter(|_| handle.deliver(&cipher())).count())).collect();
+            senders.into_iter().map(|s| s.join().unwrap()).sum()
+        });
+        assert!(handle.queued.load(Ordering::SeqCst) <= budget);
+        assert!(delivered <= 7, "{delivered} frames queued, budget 7");
     }
 
     #[test]
