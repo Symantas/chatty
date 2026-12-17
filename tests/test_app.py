@@ -278,7 +278,10 @@ def test_tab_completes_commands_and_the_names_they_take(store):
     assert set(completions(shell, "/")) >= {"/to ", "/add ", "/invite ", "/send ", "/quit "}
     assert completions(shell, "/to ") == ["bob ", "carol ", "friends "]
     assert completions(shell, "/msg c") == ["carol "]
-    assert completions(shell, "/group ") == ["friends "]
+    assert completions(shell, "/msg f") == ["friends "]  # a contact or a group
+    assert completions(shell, "/groupadd ") == ["friends "]
+    shell.requests = {"dave": None}  # asking to join the relay in this chat
+    assert completions(shell, "/accept ") == ["dave "]
     assert completions(shell, "/newgroup pals b") == ["bob "]
     assert completions(shell, "hello /t") == []  # a message is not completed
     assert completions(shell, "/add chatty1.") == []
@@ -467,3 +470,154 @@ def test_another_name_for_the_relay_needs_its_certificate_pinned(store):
 ])
 def test_only_an_address_chatty_found_is_looked_for_again(host, found):
     assert cli.found_by_itself(Relay(host, 7878, bytes(32))) is found
+
+
+# --- the menu: Enter on an empty line, then arrows and Enter ---------------------------
+
+DOWN, UP, ESC = "\x1b[B", "\x1b[A", "\x1b"
+
+
+async def menu_open(app, title):
+    """Wait for the menu called ``title``; returns its labels."""
+    async def poll():
+        while app._menu is None or app._menu.title != title:
+            await asyncio.sleep(0.01)
+        return [label for label, _ in app._menu.choices]
+
+    try:
+        return await asyncio.wait_for(poll(), WAIT)
+    except asyncio.TimeoutError:
+        pytest.fail(f"no menu {title!r}; open: {app._menu}")
+
+
+async def pick(app, keyboard, title, label):
+    """In the menu ``title``, go down to ``label`` and press Enter, as a person would."""
+    labels = await menu_open(app, title)
+    keyboard.send_text(DOWN * labels.index(label) + "\r")
+    while app._menu is not None and app._menu.title == title:
+        await asyncio.sleep(0.01)
+
+
+def test_enter_on_an_empty_line_opens_a_menu_of_everything(running):
+    app, shell, keyboard, screen = running
+
+    async def scenario():
+        chat = chatting(app, shell)
+        await shown(screen, "Enter on an empty line: menu")  # said where you look for keys
+        keyboard.send_text("\r")
+        labels = await menu_open(app, "Chatty")
+        lines = await shown(screen, "▸ Talk to...")  # drawn, the first one chosen
+        assert any("↑/↓ choose · Enter pick · Esc close" in line for line in lines)
+        assert labels[-1] == "Quit Chatty" and "Add a friend (paste their invite code)" in labels
+        keyboard.send_text(UP)  # around the end: Quit
+        await shown(screen, "▸ Quit Chatty")
+        keyboard.send_text(ESC)
+        while app._menu is not None:
+            await asyncio.sleep(0.01)
+
+        keyboard.send_text("\r")
+        await pick(app, keyboard, "Chatty", "Show my invite code and safety number")
+        await shown(screen, "chatty1.")
+        assert shell.client.sent == []  # Enter on an empty line never sends anything
+
+        keyboard.send_text("\r")
+        await pick(app, keyboard, "Chatty", "Talk to...")
+        await pick(app, keyboard, "Talk to", "carol")
+        await shown(screen, "to carol>")
+        keyboard.send_text("hi\r")
+        await shown(screen, "you: hi")
+        assert shell.client.sent == [(["carol"], None, "hi")]
+
+        keyboard.send_text("\r")
+        await menu_open(app, "Chatty")
+        keyboard.send_text("x")  # typing a message instead closes the menu
+        while app._menu is not None:
+            await asyncio.sleep(0.01)
+        keyboard.send_text("\x11")
+        await asyncio.wait_for(chat, WAIT)
+        await app.close()
+
+    asyncio.run(scenario())
+
+
+def test_adding_a_friend_from_the_menu_and_enter_alone_never_agrees(running):
+    app, shell, keyboard, screen = running
+    dave = Identity.generate().public
+    code = Invite("dave", dave, None).encode()
+
+    async def scenario():
+        chat = chatting(app, shell)
+        for answer in ("No", "Yes"):
+            keyboard.send_text("\r")
+            await pick(app, keyboard, "Chatty", "Add a friend (paste their invite code)")
+            await shown(screen, "paste your friend's invite code")
+            assert app.buffer.text == "/add "  # started for you: just paste
+            keyboard.send_text(code + "\r")
+            labels = await menu_open(app, "Do they match what dave reads to you? (yes/no)")
+            assert labels == ["No", "Yes"]  # "No" chosen at first
+            if answer == "No":
+                keyboard.send_text("\r")  # Enter alone
+                await shown(screen, "dave not added")
+                assert shell.store.contact("dave") is None
+            else:
+                await pick(app, keyboard, "Do they match what dave reads to you? (yes/no)", "Yes")
+                await shown(screen, "added dave")
+        keyboard.send_text("\x11")
+        await asyncio.wait_for(chat, WAIT)
+        await app.close()
+
+    asyncio.run(scenario())
+    assert shell.store.contact("dave") == dave
+
+
+def test_letting_a_friend_in_and_removing_one_from_the_menu(running):
+    app, shell, keyboard, screen = running
+    dave = Identity.generate().public
+    shell.requests = {"dave": dave}  # dave asked to join the relay in this chat
+
+    async def scenario():
+        chat = chatting(app, shell)
+        keyboard.send_text("\r")
+        labels = await menu_open(app, "Chatty")
+        assert labels[0] == "Let dave in (asks to join your relay)"  # first: someone is waiting
+        await pick(app, keyboard, "Chatty", labels[0])
+        lines = await shown(screen, dave.fingerprint)  # the numbers to compare, under the question
+        assert any("Do they match what dave reads to you?" in line for line in lines)
+        await pick(app, keyboard, "Do they match what dave reads to you? (yes/no)", "Yes")
+        await shown(screen, "added dave")
+        assert shell.store.contact("dave") == dave and shell.requests == {}
+
+        keyboard.send_text("\r")
+        await pick(app, keyboard, "Chatty", "Remove a contact...")
+        await pick(app, keyboard, "Remove which contact?", "carol")
+        question = await menu_open(app, "Remove carol? Nothing more is sent to or accepted from them, and "
+                                        "they can no longer log in to a relay you run. (yes/no)")
+        assert question == ["No", "Yes"]
+        await pick(app, keyboard, app._menu.title, "Yes")
+        await shown(screen, "removed carol")
+        assert shell.store.contact("carol") is None
+        keyboard.send_text("\x11")
+        await asyncio.wait_for(chat, WAIT)
+        await app.close()
+
+    asyncio.run(scenario())
+
+
+def test_adding_to_a_group_from_the_menu_offers_only_who_is_not_in_it(running, store):
+    app, shell, keyboard, screen = running
+    store.add_contact("dave", Identity.generate().public)
+
+    async def scenario():
+        chat = chatting(app, shell)
+        keyboard.send_text("\r")
+        await pick(app, keyboard, "Chatty", "Add someone to a group...")
+        await pick(app, keyboard, "Add to which group?", "#friends")
+        assert await menu_open(app, "Add who to #friends?") == ["dave"]
+        keyboard.send_text("\r")
+        await shown(screen, "added dave to friends")
+        keyboard.send_text("\x11")
+        await asyncio.wait_for(chat, WAIT)
+        await app.close()
+
+    asyncio.run(scenario())
+    assert store.group("friends") == ["bob", "carol", "dave"]

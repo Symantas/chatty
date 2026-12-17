@@ -156,6 +156,7 @@ class RelayServer:
         *,
         name: str,
         members: Mapping[str, PublicIdentity] | None = None,  # None: anyone; may change live
+        on_refused: Callable[[str, PublicIdentity], None] | None = None,
         max_connections: int = 100,
         max_per_ip: int = 10,
         max_users: int = 1000,
@@ -171,6 +172,10 @@ class RelayServer:
             raise ValueError(f"invalid relay name {name!r}: use its lowercase hostname or IP") from exc
         self.name = name  # the address clients dial; they sign logins for it
         self._members = members
+        # Told who was turned away for not being a member, with the key they
+        # proved they hold: the operator can let them in (after comparing
+        # safety numbers) without asking for their invite code.
+        self._on_refused = on_refused
         self._max_connections = max_connections
         self._max_per_ip = max_per_ip
         self._max_users = max_users
@@ -261,6 +266,8 @@ class RelayServer:
     def _check_membership(self, username: str, identity: PublicIdentity) -> None:
         if self._members is not None:
             if self._members.get(username) != identity:
+                if self._on_refused is not None:
+                    self._on_refused(username, identity)
                 raise LoginRefused("not a member of this relay: ask the relay's host to add you",
                                    log_as=f"{username} is not a member of this relay")
             return
