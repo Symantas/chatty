@@ -54,8 +54,9 @@ the two of you **call (or meet) and read your safety numbers aloud**:
 
 - the friend's Chatty shows the host's safety number and asks whether it
   matches; then it connects and waits;
-- the host's chat says "bob asks to join your relay"; the host types
-  `/accept`, sees both safety numbers, and answers yes if they match.
+- the host's chat says "bob asks to join your relay"; the host presses
+  Enter, picks "Let bob in", sees both safety numbers, and picks Yes if
+  they match.
 
 The friend is in a few seconds later: nothing more to send or type.
 
@@ -67,15 +68,37 @@ passphrase. On the left are your chats: Home (your invite code, and every
 notice), each contact, each group, with the number of messages you have
 not read yet. Your only contact's chat is open at the start.
 
+**No commands to remember: press Enter on an empty line** for the menu.
+Pick with the arrow keys and Enter: talk to someone, send a file, add a
+friend, let a friend in, show your invite code, compare safety numbers,
+make a group, remove a contact. A yes-or-no question offers its answers
+the same way, with "No" chosen at first, so Enter alone never agrees to
+anything.
+
+```
+┌──────────────────────────────────────────┐
+│ Chatty                                   │
+│                                          │
+│ ▸ Let dave in (asks to join your relay)  │
+│   Talk to...                             │
+│   Add a friend (paste their invite code) │
+│   Show my invite code and safety number  │
+│   ...                                    │
+│   Quit Chatty                            │
+└──────────────────────────────────────────┘
+```
+
 | Keys | Do |
 |---|---|
-| Enter | send to the chat that is open |
+| Enter | send to the chat that is open; on an empty line: the menu |
 | Ctrl-N, Ctrl-P (or Alt-Down, Alt-Up) | open the next or previous chat |
 | Tab | complete a command, a name, or a file after `/send` |
 | Page Up, Page Down | read back, and return |
 | Up, Down | what you typed before |
 | F1 | help |
 | Ctrl-Q (or Ctrl-D, Ctrl-C on an empty line) | leave |
+
+Everything in the menu is also a command, if you prefer typing:
 
 | Commands in the chat | Do |
 |---|---|

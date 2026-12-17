@@ -28,7 +28,7 @@ from .hardening import harden_process
 from .invite import Invite, InviteError
 from .keystore import KeyStore, KeyStoreError, Relay
 from .protocol import SERVER_NAME, USERNAME, ProtocolError
-from .screen import Line, PlainScreen, RichScreen, Screen, chat_key, notice
+from .screen import YES_OR_NO, Line, PlainScreen, RichScreen, Screen, chat_key, notice
 from .server import RelayServer
 from .tls import CERT_FILE, certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint
 
@@ -700,7 +700,7 @@ async def chat_until_done(screen: Screen, client: ChattyClient, store: KeyStore,
                           host: str, port: int, *, notices: RelayNotices | None = None) -> None:
     app = screen if isinstance(screen, ChatApp) else None
     shell = ChatShell(client, store, screen.show, max_file_size=max_file_size,
-                      ask=screen.read_line, echo=app is not None,
+                      ask=screen.read_line, echo=app is not None, menu=app is not None,
                       requests=notices.requests if notices is not None else None)
     if app is not None:
         app.attach(shell)
@@ -1035,7 +1035,7 @@ class ChatShell:
                  max_file_size: int = MAX_FILE_SIZE, *,
                  ask: Callable[[str], Awaitable[str | None]] | None = None, echo: bool = False,
                  clock: Callable[[], str] = lambda: time.strftime("%H:%M"),
-                 requests: dict[str, PublicIdentity] | None = None):
+                 requests: dict[str, PublicIdentity] | None = None, menu: bool = False):
         self.client = client
         self.store = store
         self.out = out
@@ -1044,6 +1044,7 @@ class ChatShell:
         self.echo = echo
         self.clock = clock
         self.requests = requests
+        self.menu = menu  # the app: Enter on an empty line opens a menu of all you can do
         self.current: Conversation | None = None
         self.transfers: set[asyncio.Task] = set()  # files being sent, in the background
         self._commands = {
@@ -1077,20 +1078,29 @@ class ChatShell:
             return
         if not contacts and self.requests is not None:
             self.out(notice("no contacts yet. Send your invite code to friends: when they connect, "
-                            "you are asked here to let them in. /help for commands"))
+                            f"you are asked here to let them in. {self._more()}"))
             self._show_invite()
             return
         if not contacts:
-            self.out(notice("no contacts yet. Send your invite code to a friend, and add theirs here "
-                            "with /add <code>. /help for commands"))
+            how = "from the menu" if self.menu else "with /add <code>"
+            self.out(notice(f"no contacts yet. Send your invite code to a friend, and add theirs here "
+                            f"{how}. {self._more()}"))
             self._show_invite()
             return
         self.out(notice(f"contacts: {', '.join(contacts)}" + "".join(f", [{g}]" for g in groups)))
         if len(contacts) == 1:
             self.current = DirectChat(contacts[0])
-            self.out(notice(f"talking to {contacts[0]}: just type. /to <name> to switch, /help for commands"))
+            self.out(notice(f"talking to {contacts[0]}: just type. {self._more()}"))
+        elif self.menu:
+            self.out(notice(f"pick who to talk to on the left (Ctrl-N/Ctrl-P), then just type. {self._more()}"))
         else:
-            self.out(notice("pick who to talk to with /to <name>, then just type. /help for commands"))
+            self.out(notice(f"pick who to talk to with /to <name>, then just type. {self._more()}"))
+
+    def _more(self) -> str:
+        """Where to find everything else."""
+        if self.menu:
+            return "Press Enter on an empty line for the menu: everything else is there"
+        return "/help for commands"
 
     # --- for the app: the list of chats --------------------------------------------
 
@@ -1274,7 +1284,7 @@ class ChatShell:
     async def _yes(self, question: str) -> bool | None:
         """Ask a yes/no question; None when you left the chat instead of answering."""
         self.out(notice(question))
-        answer = await self.ask("yes or no> ")
+        answer = await self.ask(YES_OR_NO)
         if answer is None:
             return None
         return answer.strip().lower() in ("y", "yes")
@@ -1420,6 +1430,8 @@ class ChatShell:
         self.out(notice(f"added {member.strip()} to {name}"))
 
     async def _help(self, rest: str) -> None:
+        if self.menu:
+            self.out("  No need to remember these: press Enter on an empty line for the menu.")
         self.out(self.HELP)
 
     async def _quit(self, rest: str) -> bool:

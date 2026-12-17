@@ -14,7 +14,10 @@
 
 On the left, the chats: Home (your invite code, and every notice), each
 contact and each group, with the number of messages you have not seen. On the
-right, the chat you have open. Each chat keeps its own lines, in memory only:
+right, the chat you have open. Enter on an empty line opens the menu: all
+Chatty does, picked with the arrow keys, so there are no commands to remember
+(each choice runs a chat command, so it is checked exactly as typed ones are).
+A yes-or-no question offers its two answers the same way, "No" first. Each chat keeps its own lines, in memory only:
 like the rest of Chatty, nothing you read or write is saved to disk.
 
 It is a ``Screen``, so the chat itself (``cli.ChatShell``) is the same as on
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 from collections import Counter
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
@@ -41,10 +45,12 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion, PathCompleter
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import (
+    ConditionalContainer,
     Float,
     FloatContainer,
     FormattedTextControl,
@@ -58,8 +64,9 @@ from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.lexers import SimpleLexer
 from prompt_toolkit.styles import Style
+from prompt_toolkit.widgets import Frame
 
-from .screen import STYLES, Line, Screen, chat_key
+from .screen import STYLES, YES_OR_NO, Line, Screen, chat_key, notice
 
 if TYPE_CHECKING:
     from .chats import Conversation
@@ -79,9 +86,22 @@ APP_STYLES = {
     "chats.open": "reverse bold",
     "chats.unread": "bold ansiyellow",
     "rule": "ansibrightblack",
+    "menu": "",
+    "menu.title": "bold",
+    "menu.chosen": "reverse bold",
 }
 
-KEYS = "Enter send · Tab complete · Ctrl-N/Ctrl-P next/previous chat · PgUp/PgDn scroll · F1 help · Ctrl-Q quit"
+KEYS = "Enter send · Enter on an empty line: menu · Ctrl-N/Ctrl-P next chat · PgUp/PgDn scroll · Ctrl-Q quit"
+MENU_KEYS = "↑/↓ choose · Enter pick · Esc close"
+
+
+@dataclasses.dataclass
+class Menu:
+    """A list to pick from: each choice is a label, and what picking it does."""
+
+    title: str
+    choices: list[tuple[str, Callable[[], None]]]
+    chosen: int = 0
 
 
 class ChatList:
@@ -173,6 +193,8 @@ class ChatApp(Screen):
         self._warning = ""  # the latest security warning, in the status bar until you open another chat
         self._prompt = "> "
         self._question = False  # the prompt asks a question (yes or no), rather than who you talk to
+        self._menu: Menu | None = None  # open over the chat, while you pick
+        self._last_notice = ""  # the question a yes-or-no prompt asks
         self._typed: asyncio.Queue[str | None] = asyncio.Queue()
         self._leaving = False
         self._refresh_seconds = refresh_seconds
@@ -184,6 +206,7 @@ class ChatApp(Screen):
             completer=ChatCompleter(lambda: self._chats), complete_while_typing=False,
             accept_handler=self._accept,
         )
+        self.buffer.on_text_changed += lambda _: self.close_menu()  # typing instead of picking
         self.app: Application = Application(
             layout=Layout(self._layout(), focused_element=self.buffer),
             key_bindings=self._keys(), style=Style.from_dict(APP_STYLES),
@@ -199,6 +222,8 @@ class ChatApp(Screen):
     def show(self, line: str) -> None:
         if not isinstance(line, Line):
             line = Line(("", line))
+        if line.chat is None and line.startswith("* "):
+            self._last_notice = line[2:]
         here = self._open_key()
         chat = line.chat
         if chat is None or chat == here:  # notices go where you are looking...
@@ -228,6 +253,11 @@ class ChatApp(Screen):
         self._prompt = prompt
         # The usual prompt follows the chat you open; a question stays as asked.
         self._question = self._chats is None or prompt != self._chats.prompt()
+        if prompt == YES_OR_NO:  # "No" first: Enter alone never agrees to anything
+            self._open(Menu(self._last_notice or "Your answer", [
+                ("No", lambda: self._typed.put_nowait("no")),
+                ("Yes", lambda: self._typed.put_nowait("yes")),
+            ]))
         self.app.invalidate()
         line = await self._typed.get()
         if line is None:
@@ -238,6 +268,7 @@ class ChatApp(Screen):
         if self._running is None or self._leaving:
             return
         self.connection = "disconnected"
+        self._menu = None
         self._warning = "Disconnected from the relay: press Enter to leave"
         self._prompt, self._question = "press Enter to leave> ", True
         self.app.invalidate()
@@ -315,6 +346,101 @@ class ChatApp(Screen):
     def _quit(self) -> None:
         self._typed.put_nowait(None)
 
+    # --- the menu ------------------------------------------------------------------
+
+    def open_menu(self) -> None:
+        """Everything Chatty does, to pick from: no commands to remember."""
+        if self._chats is None:
+            return
+        self.refresh()
+        directs = [c for c in self._list if c.group is None]
+        groups = [c for c in self._list if c.group is not None]
+        current = self._chats.current
+        choices: list[tuple[str, Callable[[], None]]] = [
+            (f"Let {name} in (asks to join your relay)", self._run(f"/accept {name}"))
+            for name in getattr(self._chats, "requests", None) or {}
+        ]
+        if self._list:
+            choices.append(("Talk to...", lambda: self._open(Menu("Talk to", [
+                (self._label(c), lambda c=c: self.select(c)) for c in self._list]))))
+        if current is not None:
+            choices.append((f"Send a file to {self._label(current)}", self._fill(
+                "/send ", "type or drop the file here (Tab completes its name), then press Enter")))
+        choices += [
+            ("Add a friend (paste their invite code)", self._fill(
+                "/add ", "paste your friend's invite code (chatty1....) here, then press Enter")),
+            ("Show my invite code and safety number", self._run("/invite")),
+        ]
+        if directs:
+            choices.append(("Compare safety numbers with...", self._pick_contact(
+                "Compare safety numbers with", directs, "/verify")))
+            choices.append(("Make a group", self._fill(
+                "/newgroup ", "type the group's name, then the contacts in it, separated by spaces "
+                              "(Tab completes names), then press Enter")))
+        if groups and directs:
+            choices.append(("Add someone to a group...", lambda: self._open(Menu("Add to which group?", [
+                (self._label(g), lambda g=g: self._pick_contact(
+                    f"Add who to {self._label(g)}?",
+                    [c for c in directs if c.name not in g.recipients()], f"/groupadd {g.name}")())
+                for g in groups]))))
+        if directs:
+            choices.append(("Remove a contact...", self._pick_contact("Remove which contact?", directs, "/remove")))
+        choices += [
+            ("All commands (help)", self._run("/help")),
+            ("Quit Chatty", self._quit),
+        ]
+        self._open(Menu("Chatty", choices))
+
+    def _run(self, command: str) -> Callable[[], None]:
+        """A choice that runs a chat command, as if typed (and so checked as typed ones are)."""
+        return lambda: self._typed.put_nowait(command)
+
+    def _fill(self, start: str, hint: str) -> Callable[[], None]:
+        """A choice that needs one thing typed or pasted: the command is started for you."""
+        def fill() -> None:
+            self.buffer.text = start
+            self.buffer.cursor_position = len(start)
+            self.show(notice(hint))
+        return fill
+
+    def _pick_contact(self, title: str, contacts: list[Conversation], command: str) -> Callable[[], None]:
+        def pick() -> None:
+            if not contacts:
+                self.show(notice("nobody to choose: they are all in it already"))
+                return
+            self._open(Menu(title, [(c.name, self._run(f"{command} {c.name}")) for c in contacts]))
+        return pick
+
+    def _open(self, menu: Menu) -> None:
+        self._menu = menu
+        self.app.invalidate()
+
+    def close_menu(self) -> None:
+        if self._menu is not None:
+            self._menu = None
+            self.app.invalidate()
+
+    def move_in_menu(self, step: int) -> None:
+        if self._menu is not None:
+            self._menu.chosen = (self._menu.chosen + step) % len(self._menu.choices)
+            self.app.invalidate()
+
+    def choose(self) -> None:
+        """Do what the chosen line says (it may open another list)."""
+        menu, self._menu = self._menu, None
+        if menu is not None:
+            menu.choices[menu.chosen][1]()
+        self.app.invalidate()
+
+    def _menu_text(self) -> StyleAndTextTuples:
+        if self._menu is None:
+            return []
+        text: StyleAndTextTuples = [("class:menu.title", f" {self._menu.title} \n\n")]
+        for number, (label, _) in enumerate(self._menu.choices):
+            style = "class:menu.chosen" if number == self._menu.chosen else "class:menu"
+            text += [(style, f" {'▸' if number == self._menu.chosen else ' '} {label} "), ("", "\n")]
+        return text[:-1]
+
     # --- drawing -------------------------------------------------------------------
 
     def _layout(self):
@@ -337,10 +463,15 @@ class ChatApp(Screen):
             VSplit([prompt, typing]),
             status,
         ])
-        return FloatContainer(body, floats=[Float(
-            xcursor=True, ycursor=True,
-            content=CompletionsMenu(max_height=8),
-        )])
+        menu = ConditionalContainer(
+            Frame(Window(FormattedTextControl(self._menu_text), width=Dimension(max=72), wrap_lines=True,
+                         dont_extend_height=True), style="class:menu"),
+            filter=Condition(lambda: self._menu is not None),
+        )
+        return FloatContainer(body, floats=[
+            Float(content=menu),
+            Float(xcursor=True, ycursor=True, content=CompletionsMenu(max_height=8)),
+        ])
 
     def _prompt_text(self) -> str:
         if self._question or self._chats is None:
@@ -394,6 +525,8 @@ class ChatApp(Screen):
         return Point(x=0, y=len(self._visible()))
 
     def _status(self) -> StyleAndTextTuples:
+        if self._menu is not None:
+            return [("class:status", f" {MENU_KEYS} ")]
         if self._scrolled:
             return [("class:status.alert", f" reading back ({self._scrolled} newer below): PgDn to return ")]
         if self._warning:
@@ -405,6 +538,29 @@ class ChatApp(Screen):
 
     def _keys(self) -> KeyBindings:
         keys = KeyBindings()
+        in_menu = Condition(lambda: self._menu is not None)
+        typed_nothing = Condition(lambda: not self.buffer.text)
+        can_open = Condition(lambda: self._chats is not None and not self._question)
+
+        @keys.add("enter", filter=in_menu & typed_nothing, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            self.choose()
+
+        @keys.add("enter", filter=~in_menu & typed_nothing & can_open, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            self.open_menu()
+
+        @keys.add("up", filter=in_menu, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            self.move_in_menu(-1)
+
+        @keys.add("down", filter=in_menu, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            self.move_in_menu(1)
+
+        @keys.add("escape", filter=in_menu, eager=True)
+        def _(event: KeyPressEvent) -> None:
+            self.close_menu()
 
         @keys.add("c-n")
         @keys.add("escape", "down")
