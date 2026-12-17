@@ -27,13 +27,14 @@ use crate::json::Value;
 use crate::keystore::make_private_dir;
 use crate::protocol::{blob, check_text, is_printable_char, Fields, ProtocolError};
 
-/// File bytes per message: with base64 and the longest name, fits the largest padding.
-pub const CHUNK_SIZE: u64 = 20 * 1024;
+/// File bytes per message: with the other fields (the longest name, every
+/// character escaped, is 1.2 KB), fits the largest padding.
+pub const CHUNK_SIZE: u64 = (crate::protocol::MAX_CIPHERTEXT - 4 * 1024) as u64;
 pub const MAX_NAME: usize = 200;
 /// What a part may claim; receivers have limits of their own ([`MAX_FILE_SIZE`]).
 pub const MAX_WIRE_SIZE: u64 = 1 << 32;
 /// The default limit for files sent and received.
-pub const MAX_FILE_SIZE: u64 = 25 << 20;
+pub const MAX_FILE_SIZE: u64 = 1 << 30;
 /// Files each friend may be sending you at once.
 pub const MAX_TRANSFERS: usize = 3;
 /// Without a part for this long, an unfinished file is discarded.
@@ -129,13 +130,13 @@ impl FilePart {
             ("size", Value::int(self.size)),
             ("index", Value::int(self.index)),
             ("count", Value::int(self.count)),
-            ("data", blob(&self.data)),
             ("digest", self.digest.map(|d| blob(&d)).unwrap_or(Value::Null)),
         ])
     }
 
-    pub fn from_value(value: &Value) -> Result<FilePart, ProtocolError> {
-        let f = Fields::new(value, &["transfer", "name", "size", "index", "count", "data", "digest"], &[])?;
+    /// `data` travels after the fields, not among them (see `ChatBody::encode`).
+    pub fn from_value(value: &Value, data: &[u8]) -> Result<FilePart, ProtocolError> {
+        let f = Fields::new(value, &["transfer", "name", "size", "index", "count", "digest"], &[])?;
         let digest = match f.nullable("digest")? {
             None => None,
             Some(_) => Some(f.blob_exact::<32>("digest")?),
@@ -146,7 +147,7 @@ impl FilePart {
             size: f.int("size", 1, MAX_WIRE_SIZE)?,
             index: f.int("index", 0, MAX_WIRE_SIZE)?,
             count: f.int("count", 1, MAX_WIRE_SIZE)?,
-            data: f.blob_max("data", CHUNK_SIZE as usize)?,
+            data: data.to_vec(),
             digest,
         };
         part.validate()?;
@@ -557,6 +558,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// File sizes that make this many parts.
+    const TWO_PARTS: usize = CHUNK_SIZE as usize + 10_000;
+    const THREE_PARTS: usize = 2 * CHUNK_SIZE as usize + 10_000;
+
     fn parts_of(data: &[u8], name: &str) -> Vec<FilePart> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
@@ -593,7 +598,7 @@ pub(crate) mod tests {
 
     #[test]
     fn file_parts_that_lie_about_their_shape_are_refused() {
-        let parts = parts_of(&vec![1u8; 50_000], "x.bin");
+        let parts = parts_of(&vec![1u8; THREE_PARTS], "x.bin");
         assert_eq!(parts.len(), 3);
         for change in [
             |p: &mut FilePart| p.count += 1,
@@ -703,7 +708,7 @@ pub(crate) mod tests {
         assert!(folder_names(&dir).is_empty());
 
         let (dir, recorder, mut inbox) = make_inbox(InboxLimits::default());
-        let mut parts = parts_of(&vec![2; 50_000], "a.bin");
+        let mut parts = parts_of(&vec![2; THREE_PARTS], "a.bin");
         parts[2].digest = Some([0; 32]);
         for part in &parts {
             inbox.receive("bob", part, None);
@@ -712,7 +717,7 @@ pub(crate) mod tests {
         assert!(folder_names(&dir).is_empty());
 
         let (dir, recorder, mut inbox) = make_inbox(InboxLimits::default());
-        let parts = parts_of(&vec![3; 50_000], "b.bin");
+        let parts = parts_of(&vec![3; THREE_PARTS], "b.bin");
         inbox.receive("bob", &parts[0], None);
         inbox.receive("bob", &parts[2], None); // one missing
         inbox.receive("bob", &parts[1], None); // after the refusal: ignored
@@ -721,7 +726,7 @@ pub(crate) mod tests {
         assert!(folder_names(&dir).is_empty());
 
         let (_dir, recorder, mut inbox) = make_inbox(InboxLimits::default());
-        let mut parts = parts_of(&vec![3; 50_000], "c.bin");
+        let mut parts = parts_of(&vec![3; THREE_PARTS], "c.bin");
         parts[1].name = "other.bin".into();
         for part in &parts {
             inbox.receive("bob", part, None);
@@ -738,9 +743,9 @@ pub(crate) mod tests {
 
         let (_dir, recorder, mut inbox) = make_inbox(InboxLimits::default());
         for i in 0..4 {
-            inbox.receive("bob", &parts_of(&vec![1; 30_000], &format!("{i}.bin"))[0], None);
+            inbox.receive("bob", &parts_of(&vec![1; TWO_PARTS], &format!("{i}.bin"))[0], None);
         }
-        inbox.receive("carol", &parts_of(&vec![1; 30_000], "c.bin")[0], None);
+        inbox.receive("carol", &parts_of(&vec![1; TWO_PARTS], "c.bin")[0], None);
         let notices = recorder.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("already sending you 3 files"));
@@ -749,9 +754,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unfinished_files_are_discarded_after_a_while_or_when_asked() {
         let (dir, recorder, mut inbox) = make_inbox(InboxLimits { timeout: Duration::from_millis(100), ..InboxLimits::default() });
-        let parts = parts_of(&vec![1; 30_000], "a.bin");
+        let parts = parts_of(&vec![1; TWO_PARTS], "a.bin");
         inbox.receive("bob", &parts[0], None);
-        inbox.receive("carol", &parts_of(&vec![1; 30_000], "b.bin")[0], None);
+        inbox.receive("carol", &parts_of(&vec![1; TWO_PARTS], "b.bin")[0], None);
         assert_eq!(folder_names(&dir).len(), 2); // the private temporary files
         inbox.expire(Instant::now());
         assert!(recorder.notices.lock().unwrap().is_empty());
@@ -772,7 +777,7 @@ pub(crate) mod tests {
         assert!(OutgoingFile::open(&path, 99).unwrap_err().0.contains("you can send files up to"));
         assert!(OutgoingFile::open(dir.path(), 99).unwrap_err().0.contains("not a file"));
         assert!(OutgoingFile::open(&dir.path().join("nope"), 99).unwrap_err().0.contains("cannot read"));
-        fs::write(&path, vec![1; 50_000]).unwrap();
+        fs::write(&path, vec![1; THREE_PARTS]).unwrap();
         let outgoing = OutgoingFile::open(&path, MAX_FILE_SIZE).unwrap();
         let mut parts = outgoing.parts().unwrap();
         assert!(parts.next().unwrap().is_ok());

@@ -68,6 +68,8 @@ const TOKENS: &[&[u8]] = &[
     b"\"index\":",
     b"\"size\":",
     b"\"count\":",
+    b"\"version\":",
+    b"\x00",
 ];
 
 fn mutate(rng: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
@@ -138,7 +140,7 @@ fn fuzz(name: &str, seed: u64, seeds: Vec<Vec<u8>>, mut target: impl FnMut(&[u8]
 fn messages() -> Vec<Vec<u8>> {
     let peer = || "bob".to_owned();
     [
-        Message::Hello { username: "alice".into(), identity: [1; 32] },
+        Message::Hello { username: "alice".into(), identity: [1; 32], version: chatty::protocol::PROTOCOL_VERSION },
         Message::Challenge { nonce: [2; 32], server: "relay.example.org".into() },
         Message::Auth { signature: [3; 64] },
         Message::Welcome,
@@ -156,7 +158,7 @@ fn messages() -> Vec<Vec<u8>> {
 fn chat_bodies() -> Vec<Vec<u8>> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a file.txt");
-    std::fs::File::create(&path).unwrap().write_all(&vec![7u8; 50_000]).unwrap();
+    std::fs::File::create(&path).unwrap().write_all(&vec![7u8; 3_000]).unwrap();
     let mut bodies = vec![
         ChatBody::text("hello", None).unwrap(),
         ChatBody::text("to the group", Some("friends")).unwrap(),

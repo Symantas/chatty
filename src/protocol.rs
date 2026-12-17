@@ -18,14 +18,20 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 
 use crate::json::{self, Value};
 
-pub const MAX_FRAME: usize = 64 * 1024;
+/// The version of this protocol, sent in `hello`. Chatty 0.2 sent none (version 2).
+pub const PROTOCOL_VERSION: u64 = 3;
+/// What a `hello` without a version speaks.
+const OLDEST_VERSION: u64 = 2;
+pub const MAX_FRAME: usize = 512 * 1024;
 /// Before login only `hello`, `challenge`, `auth`, `welcome` and `error` travel,
 /// and none comes near this (an error's 200 characters, all escaped, are under
 /// 2.5 KiB). Strangers' frames are refused unread above it, so the work a
 /// connection that never logs in can cause stays small.
 pub const MAX_LOGIN_FRAME: usize = 4 * 1024;
-/// base64 grows data by 4/3, so this fits in a frame.
-pub const MAX_CIPHERTEXT: usize = 32 * 1024;
+/// base64 grows data by 4/3, so this fits in a frame. Large enough that a file
+/// travels in few messages: each costs a relay round of work, an
+/// acknowledgement and a share of the re-key budget.
+pub const MAX_CIPHERTEXT: usize = 256 * 1024;
 const HEADER: usize = 4;
 const AUTH_DOMAIN: &[u8] = b"chatty/auth/v2";
 pub const MAX_USERNAME: usize = 32;
@@ -287,6 +293,8 @@ pub enum Message {
     Hello {
         username: String,
         identity: [u8; 32],
+        /// [`PROTOCOL_VERSION`] for this Chatty; the relay refuses any other.
+        version: u64,
     },
     Challenge {
         nonce: [u8; 32],
@@ -378,9 +386,10 @@ impl Message {
         let mut members = vec![("type".to_owned(), Value::str(self.type_name()))];
         let mut add = |k: &str, v: Value| members.push((k.to_owned(), v));
         match self {
-            Message::Hello { username, identity } => {
+            Message::Hello { username, identity, version } => {
                 add("username", Value::str(username));
                 add("identity", blob(identity));
+                add("version", Value::int(*version));
             }
             Message::Challenge { nonce, server } => {
                 add("nonce", blob(nonce));
@@ -422,8 +431,13 @@ impl Message {
         let fields = |required: &[&str]| Fields::new(&rest, required, &[]);
         let message = match kind.as_str() {
             "hello" => {
-                let f = fields(&["username", "identity"])?;
-                Message::Hello { username: f.username("username")?, identity: f.blob_exact("identity")? }
+                // Optional, so that the relay can tell an older Chatty to upgrade.
+                let f = Fields::new(&rest, &["username", "identity"], &["version"])?;
+                let version = match f.raw("version") {
+                    None => OLDEST_VERSION,
+                    Some(_) => f.int("version", 1, u32::MAX as u64)?,
+                };
+                Message::Hello { username: f.username("username")?, identity: f.blob_exact("identity")?, version }
             }
             "challenge" => {
                 let f = fields(&["nonce", "server"])?;
@@ -565,7 +579,7 @@ mod tests {
 
     fn all_messages() -> Vec<Message> {
         vec![
-            Message::Hello { username: "alice".into(), identity: [1; 32] },
+            Message::Hello { username: "alice".into(), identity: [1; 32], version: PROTOCOL_VERSION },
             Message::Challenge { nonce: [2; 32], server: "relay.example.org".into() },
             Message::Auth { signature: [3; 64] },
             Message::Welcome,
@@ -581,6 +595,17 @@ mod tests {
     fn roundtrip_every_message_type() {
         for message in all_messages() {
             assert_eq!(Message::decode(&message.encode().unwrap()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn a_hello_without_a_version_is_from_chatty_0_2() {
+        let old = br#"{"type":"hello","username":"alice","identity":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
+        assert_eq!(Message::decode(old).unwrap(), Message::Hello { username: "alice".into(), identity: [0; 32], version: 2 });
+        for bad in ["0", "-1", "\"3\"", "null", "4294967296"] {
+            let raw =
+                format!(r#"{{"type":"hello","username":"a","identity":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","version":{bad}}}"#);
+            assert!(Message::decode(raw.as_bytes()).is_err(), "{bad}");
         }
     }
 
@@ -666,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn every_login_message_fits_the_login_limit() {
         let longest = [
-            Message::Hello { username: "z".repeat(MAX_USERNAME), identity: [0xff; 32] },
+            Message::Hello { username: "z".repeat(MAX_USERNAME), identity: [0xff; 32], version: u32::MAX as u64 },
             Message::Challenge { nonce: [0xff; 32], server: "z".repeat(MAX_SERVER_NAME) },
             Message::Auth { signature: [0xff; 64] },
             Message::Welcome,

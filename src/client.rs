@@ -24,8 +24,12 @@
 //! withheld just before a (forced) re-key are noticed too.
 //!
 //! Files travel as parts in ordinary encrypted messages, accounted for like
-//! chat messages. They are sent at a steady pace, well under the relay's rate
-//! limit, one part per turn of the actor, so the chat goes on meanwhile.
+//! chat messages, one part per turn of the actor, so the chat goes on
+//! meanwhile. A sender keeps at most a few parts per recipient unconfirmed
+//! (a window), and the recipient confirms parts as they arrive, so a file
+//! goes as fast as the slower of the two connections allows, without ever
+//! piling up in the relay (which drops a recipient whose queue overflows).
+//! A pace well under the relay's rate limit bounds it on fast links.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -53,6 +57,8 @@ const MESSAGE_DOMAIN: &[u8] = b"chatty/message/v1";
 pub const MAX_OUTBOX: usize = 100;
 /// Handshake offers remembered per peer, to refuse replays (see `Actor::seen_offers`).
 const SEEN_OFFERS: usize = 256;
+/// File parts received before they are confirmed at once (see `Options::file_window`).
+const FILE_ACK_EVERY: usize = 2;
 
 /// Receives what the client wants to show to the user.
 pub trait Listener: Send + Sync {
@@ -168,8 +174,12 @@ pub struct Options {
     pub rekey_after_messages: u64,
     pub rekey_after: Duration,
     pub old_session_grace: Duration,
-    /// File parts sent per second (one per recipient); relays allow 10, in bursts of 30.
+    /// File parts sent per second at most (one per recipient), with chat messages
+    /// and acks well under the relay's limit of 200 (in bursts of 400).
     pub file_rate: f64,
+    /// File parts per recipient sent but not yet confirmed, at most. The relay
+    /// queues up to `server::MAX_QUEUE_BYTES` for each recipient.
+    pub file_window: usize,
     /// For sending owed acks when closing.
     pub close_timeout: Duration,
 }
@@ -183,7 +193,8 @@ impl Default for Options {
             rekey_after_messages: 100,
             rekey_after: Duration::from_secs(600),
             old_session_grace: Duration::from_secs(30),
-            file_rate: 6.0,
+            file_rate: 100.0,
+            file_window: 8,
             close_timeout: Duration::from_secs(1),
         }
     }
@@ -278,8 +289,17 @@ async fn handshake_login(
     writer: &mut Writer,
 ) -> Result<(), LoginError> {
     let failed = |e: ProtocolError| LoginError::new(LoginFailure::Other, format!("login failed: {e}"));
-    writer.send(&Message::Hello { username: username.to_owned(), identity: *identity.public().raw() }).await.map_err(failed)?;
-    let (nonce, server) = match expect(reader.receive().await.map_err(failed)?)? {
+    let hello = Message::Hello { username: username.to_owned(), identity: *identity.public().raw(), version: protocol::PROTOCOL_VERSION };
+    writer.send(&hello).await.map_err(failed)?;
+    let challenge = reader.receive().await.map_err(|e| match e {
+        // A relay of Chatty 0.2 hangs up on a hello with a version.
+        ProtocolError::Closed(_) => LoginError::new(
+            LoginFailure::Other,
+            "login failed: the relay hung up (if it runs an older Chatty than yours, ask its host to upgrade)",
+        ),
+        e => failed(e),
+    })?;
+    let (nonce, server) = match expect(challenge)? {
         Message::Challenge { nonce, server } => (nonce, server),
         _ => return Err(LoginError::new(LoginFailure::Other, "server did not follow the protocol")),
     };
@@ -358,6 +378,7 @@ impl Client {
             seen_offers: HashMap::new(),
             timers: BinaryHeap::new(),
             next_id: 0,
+            parked: VecDeque::new(),
         };
         actor.schedule(options.ping_interval, Timer::Ping);
         tokio::spawn(async move {
@@ -472,6 +493,8 @@ struct Link {
     unconfirmed: VecDeque<Sent>,
     /// We owe the peer a message that carries `acked`.
     ack_due: bool,
+    /// File parts received since we last sent `acked`.
+    files_unacked: usize,
     ack_timer: bool,
     confirm_generation: u64,
     /// Announced in our first message.
@@ -497,6 +520,7 @@ impl Link {
             received: 0,
             unconfirmed: VecDeque::new(),
             ack_due: false,
+            files_unacked: 0,
             ack_timer: false,
             confirm_generation: 0,
             prev_sent: None,
@@ -610,6 +634,16 @@ struct Actor {
     seen_offers: HashMap<String, VecDeque<[u8; 32]>>,
     timers: BinaryHeap<Reverse<(Instant, u64, Timer)>>,
     next_id: u64,
+    /// File parts waiting for room in a recipient's window, oldest first.
+    parked: VecDeque<Parked>,
+}
+
+/// A file part waiting to be sent (see `Options::file_window`).
+struct Parked {
+    recipients: Vec<String>,
+    body: ChatBody,
+    index: u64,
+    reply: oneshot::Sender<Result<(), ClientError>>,
 }
 
 impl Actor {
@@ -637,8 +671,7 @@ impl Actor {
                         let _ = reply.send(result);
                     }
                     Some(Command::FilePart { recipients, body, index, reply }) => {
-                        let result = self.file_part(&recipients, body, index).await;
-                        let _ = reply.send(result);
+                        self.parked.push_back(Parked { recipients, body, index, reply });
                     }
                     Some(Command::Close { done }) => {
                         self.closing = true;
@@ -650,6 +683,10 @@ impl Actor {
                 },
                 _ = sleep_until(wake.unwrap_or_else(far_future)), if wake.is_some() => self.fire_timers().await,
             }
+            self.send_parked().await;
+        }
+        for parked in self.parked.drain(..) {
+            let _ = parked.reply.send(Err(ClientError("not connected".into())));
         }
         if self.broken {
             self.listener.on_notice("disconnected from the server");
@@ -739,6 +776,25 @@ impl Actor {
         }
     }
 
+    /// Send the parked file parts whose recipients all have room, in order:
+    /// a part waits behind an earlier one, so each file's parts stay in order.
+    async fn send_parked(&mut self) {
+        while let Some(parked) = self.parked.front() {
+            if !self.broken && parked.recipients.iter().any(|peer| self.in_flight(peer) >= self.options.file_window) {
+                return;
+            }
+            let Parked { recipients, body, index, reply } = self.parked.pop_front().expect("peeked");
+            let result = self.file_part(&recipients, body, index).await;
+            let _ = reply.send(result);
+        }
+    }
+
+    /// Messages to `peer` that are queued or not yet confirmed.
+    fn in_flight(&self, peer: &str) -> usize {
+        let queued = self.outbox.get(peer).map_or(0, Vec::len);
+        queued + self.links.get(peer).map_or(0, |link| link.unconfirmed.len())
+    }
+
     async fn file_part(&mut self, recipients: &[String], body: ChatBody, index: u64) -> Result<(), ClientError> {
         let gone: Vec<&str> = recipients
             .iter()
@@ -792,6 +848,7 @@ impl Actor {
         let plaintext = pad(&body.encode().map_err(|e| ClientError(e.to_string()))?).map_err(|e| ClientError(e.to_string()))?;
         let (counter, ciphertext) = link.session.encrypt(&plaintext, &ad).map_err(|e| ClientError(e.0))?;
         link.ack_due = false; // this message carries the ack
+        link.files_unacked = 0;
         let due =
             link.session.next_send_counter() >= self.options.rekey_after_messages || link.started.elapsed() >= self.options.rekey_after;
         // Texts carried over from the replaced session are confirmed only once
@@ -976,6 +1033,16 @@ impl Actor {
             Kind::File => {
                 if let (Some(inbox), Some(part)) = (self.inbox.as_mut(), body.file.as_ref()) {
                     inbox.receive(peer, part, body.group.as_deref());
+                }
+                // The sender waits for room in its window: confirm parts as they
+                // come (every other one, and the last), not after `ack_delay`.
+                let last = body.file.as_ref().is_some_and(FilePart::last);
+                let due = self.links.get_mut(peer).is_some_and(|link| {
+                    link.files_unacked += 1;
+                    current && (link.files_unacked >= FILE_ACK_EVERY || last)
+                });
+                if due {
+                    self.send_ack(peer).await;
                 }
             }
             Kind::Ack => {}

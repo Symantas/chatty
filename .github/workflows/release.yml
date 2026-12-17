@@ -1,0 +1,115 @@
+# Ready-made Chatty for every platform, so that nobody needs Rust to install it.
+#
+# Push a tag such as v0.3.0 (or run this workflow by hand on a tag). A draft
+# release is made, each platform's archive is built and added to it, then
+# SHA256SUMS, and only then is the release published: installers never see a
+# release with an archive or its checksum missing.
+#
+# Each archive holds the program and the installer: unpack it and run
+# install.sh (Linux, macOS) or install.bat (Windows). The installers also
+# download the latest release themselves and check it against SHA256SUMS.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CHATTY_NO_KEYRING: "1"
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Make a draft release for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$TAG" in v[0-9]*) ;; *) echo "run this on a tag like v0.3.0, not $TAG"; exit 1 ;; esac
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chatty ${TAG#v}" --notes \
+              "Download the archive for your computer, unpack it, and run install.sh (Linux, macOS) or install.bat (Windows). SHA256SUMS lists each archive's checksum."
+
+  build:
+    needs: draft
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Rust for ${{ matrix.target }}
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - name: Install the musl C library (a static program that runs on every Linux)
+        if: contains(matrix.target, 'linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build (with exactly the dependencies in Cargo.lock)
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Test the build
+        if: matrix.target != 'x86_64-apple-darwin' # built on an ARM Mac: cannot run there
+        shell: bash
+        run: cargo test --release --locked --target ${{ matrix.target }}
+      - name: Pack and upload (Linux, macOS)
+        if: runner.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=chatty-${{ matrix.target }}
+          mkdir "$name"
+          cp target/${{ matrix.target }}/release/chatty install.sh README.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          gh release upload "$TAG" "$name.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Pack and upload (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "chatty-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path $name | Out-Null
+          Copy-Item -Path "target/${{ matrix.target }}/release/chatty.exe", install.bat, install.ps1, README.md -Destination $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          gh release upload $env:TAG "$name.zip" --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Add SHA256SUMS, then publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir assets && cd assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'chatty-*'
+          sha256sum chatty-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
