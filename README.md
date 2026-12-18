@@ -29,13 +29,17 @@ to bob> _
 ## Quick start
 
 You need one friend whose computer the others can reach to run the relay
-(Chatty sets that up for them). Chatty works the same on Windows, macOS and
+(Chatty sets that up for them). Chatty works the same on Windows and
 Linux, and installs in seconds: nothing else to install first.
+
+**macOS is deprecated.** There is no ready-made Chatty for it, it is not
+tested, and nothing is fixed for it any more. `install.sh` still builds it
+from source on a Mac, as it stands, and says so.
 
 **1. Install** (everyone): one command, which downloads Chatty for your
 computer, checks it, puts it on your PATH and starts its setup (step 2):
 
-Linux and macOS, in a terminal:
+Linux, in a terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Symantas/chatty/main/install.sh | sh
@@ -268,7 +272,7 @@ administrator rights are needed. They take the program from, in this order:
 3. **a build from source**, when there is no release for your computer, or
    always with `--source` (`install.bat /source`, `install.ps1 -Source`).
    The source next to the installer is used, or the latest is downloaded.
-   On Linux and macOS, Rust is installed for you if it is missing (with
+   On Linux (and deprecated macOS), Rust is installed for you if it is missing (with
    rustup, into `~/.cargo`, for you only); on Windows, install it yourself
    (below). It builds with `cargo build --release --locked`: every
    dependency is the exact version in `Cargo.lock`, whose checksums cargo
@@ -289,7 +293,7 @@ To build from source by hand: `git clone https://github.com/Symantas/chatty`, th
 [ZIP](https://github.com/Symantas/chatty/archive/refs/heads/main.zip),
 unpack it, and run `install.bat /source` in a terminal in it).
 
-| | Windows (`install.bat`) | Linux and macOS (`install.sh`) |
+| | Windows (`install.bat`) | Linux (`install.sh`) |
 |---|---|---|
 | Rust (source builds only) | `cargo` on PATH, or `%USERPROFILE%\.cargo\bin` (or `%CARGO%`) | `cargo` on PATH, or `~/.cargo/bin` (or `$CARGO`) |
 | build (source builds only) | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
@@ -307,7 +311,7 @@ of 0.3 is new: see the note in the [Quick start](#quick-start).)
 
 Building from source needs a C compiler besides Rust (for the TLS library's
 cryptography): on Linux `build-essential` or your distribution's `gcc`, on
-macOS `xcode-select --install`, on Windows the Visual Studio C++ build
+(deprecated) macOS `xcode-select --install`, on Windows the Visual Studio C++ build
 tools that `rustup-init.exe` offers. By hand, that is:
 
 ```sh
@@ -777,8 +781,8 @@ from a release archive (`.github/workflows/tests.yml`).
 
 **Releasing is automatic:** raise `version` in `Cargo.toml` and merge it
 into `main`. `.github/workflows/release.yml` then tags `v<version>`, builds
-the ready-made programs for Linux (x86-64, ARM64; static), macOS (Apple
-silicon, Intel) and Windows, tests them, and publishes them in a release
+the ready-made programs for Linux (x86-64, ARM64; static) and Windows
+(macOS is deprecated: none is built), tests them, and publishes them in a release
 with their `SHA256SUMS`; the one-command installers pick it up at once.
 (Pushing a tag `v<version>` by hand does the same.) `tests/cli.rs` runs the quick start with
 the real `chatty` program in separate processes, `tests/client.rs` runs

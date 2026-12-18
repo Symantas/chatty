@@ -89,8 +89,6 @@ target() {
     case "$(uname -s)/$(uname -m)" in
         Linux/x86_64 | Linux/amd64) echo x86_64-unknown-linux-musl ;;
         Linux/aarch64 | Linux/arm64) echo aarch64-unknown-linux-musl ;;
-        Darwin/x86_64) echo x86_64-apple-darwin ;;
-        Darwin/arm64) echo aarch64-apple-darwin ;;
         *) return 1 ;;
     esac
 }
@@ -160,6 +158,11 @@ build() { # into $1
 }
 
 # --- get the program -------------------------------------------------------------------
+
+if [ "$(uname -s)" = Darwin ]; then
+    say "warning: macOS is deprecated. There is no ready-made Chatty for it, and it is"
+    say "not tested; this installer builds it from source, as it stands, without fixes for macOS."
+fi
 
 new=$work/chatty
 if [ -z "$source_only" ] && [ -n "$here" ] && [ -f "$here/chatty" ] && [ ! -f "$here/Cargo.toml" ]; then

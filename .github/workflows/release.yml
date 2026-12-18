@@ -8,7 +8,7 @@
 # archive or its checksum missing. A version already released is skipped.
 #
 # Each archive holds the program and the installer: unpack it and run
-# install.sh (Linux, macOS) or install.bat (Windows). The installers also
+# install.sh (Linux) or install.bat (Windows). The installers also
 # download the latest release themselves and check it against SHA256SUMS.
 name: release
 
@@ -59,7 +59,7 @@ jobs:
           fi
           [ "$draft" = true ] ||
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Chatty $version" --notes \
-              "Install or upgrade with one command. Linux and macOS: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh -- Windows (PowerShell): irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex -- Or download the archive for your computer, unpack it, and run install.sh or install.bat in it. SHA256SUMS lists each archive's checksum."
+              "Install or upgrade with one command. Linux: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh -- Windows (PowerShell): irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex -- Or download the archive for your computer, unpack it, and run install.sh or install.bat in it. SHA256SUMS lists each archive's checksum."
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
@@ -72,8 +72,6 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -96,10 +94,9 @@ jobs:
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Test the build
-        if: matrix.target != 'x86_64-apple-darwin' # built on an ARM Mac: cannot run there
         shell: bash
         run: cargo test --release --locked --target ${{ matrix.target }}
-      - name: Pack and upload (Linux, macOS)
+      - name: Pack and upload (Linux)
         if: runner.os != 'Windows'
         env:
           GH_TOKEN: ${{ github.token }}
