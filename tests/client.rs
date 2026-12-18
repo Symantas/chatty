@@ -806,13 +806,10 @@ fn a_rekey_after_some_time_in_use() {
 const UNLIMITED: Limits = Limits {
     rate: 1000.0,
     burst: 1000,
-    max_connections: 100,
-    max_per_ip: 10,
-    max_users: 1000,
-    login_timeout: Duration::from_secs(10),
-    idle_timeout: Duration::from_secs(600),
     max_queue_bytes: 1 << 20,
+    max_queue_bytes_per_sender: 1 << 20,
     max_total_queue_bytes: 1 << 30,
+    ..Limits::DEFAULT
 };
 
 #[test]

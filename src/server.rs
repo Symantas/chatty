@@ -10,12 +10,22 @@
 //!   nobody can use your username without your private key, and a signature
 //!   made for one relay is useless on another. An optional allowlist restricts
 //!   the relay to known friends' keys.
-//! * Every connection has login and idle timeouts, a message rate limit, and
-//!   the server caps the number of simultaneous connections. The caps are
-//!   checked before the TLS handshake, which must finish within the login timeout.
+//! * Strangers cannot crowd friends out. Connections that have not logged in
+//!   have a small pool of their own, apart from logged-in clients: per network
+//!   (an IPv4 /24, an IPv6 /64) new connections are rate-limited before the
+//!   TLS handshake, and few may wait at once. When the pool is full, its oldest
+//!   connection is closed to make room, so holding connections open gains
+//!   nothing. The TLS handshake and the login share one short deadline.
+//! * The member list is consulted off the async workers (it may be slow: a
+//!   keyring, a file), one lookup at a time, and again every few seconds for
+//!   everyone the relay remembers: a removed contact is disconnected.
+//! * Each user has a message rate limit and a login rate limit, which last
+//!   across reconnects; every connection has an idle timeout.
 //! * Each client has an outbound queue with its own writer task, bounded in
-//!   bytes. A client that stops reading is disconnected instead of blocking
-//!   everyone else or filling the relay's memory.
+//!   bytes, in all and per sender. A message that does not fit bounces to its
+//!   sender (as if the recipient were offline); a client whose socket stops
+//!   taking data altogether is disconnected instead of blocking everyone else
+//!   or filling the relay's memory.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -26,9 +36,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::ServerConfig;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -46,6 +56,16 @@ pub const MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// All clients' queues together: what the relay may hold in memory, however
 /// many clients stop reading.
 pub const MAX_TOTAL_QUEUE_BYTES: usize = 256 * 1024 * 1024;
+
+/// What a removed member is told as they are disconnected.
+pub const REMOVED: &str = "you were removed from this relay's members";
+
+/// Networks whose connection rate is remembered at once, at most.
+const MAX_TRACKED_NETWORKS: usize = 4096;
+/// Refusals logged one by one in each window; the rest are only counted.
+const DETAILED_REFUSALS: usize = 5;
+/// How long a kicked client has to take the reason before it is cut off.
+const KICK_GRACE: Duration = Duration::from_secs(1);
 
 /// Told who was turned away for not being a member, with the key they proved
 /// they hold: the operator can let them in (after comparing safety numbers)
@@ -75,9 +95,7 @@ impl TokenBucket {
     }
 
     pub fn allow_at(&mut self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.tokens = self.burst.min(self.tokens + elapsed * self.rate);
-        self.last = now;
+        self.refill(now);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -85,36 +103,87 @@ impl TokenBucket {
             false
         }
     }
+
+    /// Whether it would be full again at `now`: then forgetting it changes nothing.
+    fn is_full_at(&self, now: Instant) -> bool {
+        self.tokens + now.saturating_duration_since(self.last).as_secs_f64() * self.rate >= self.burst
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = self.burst.min(self.tokens + elapsed * self.rate);
+        self.last = now;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// Logged-in clients, at most.
     pub max_connections: usize,
-    pub max_per_ip: usize,
+    /// Connections not logged in yet, at most. A newcomer past that closes the oldest.
+    pub max_pending: usize,
+    /// Of those, from one network (an IPv4 /24 or IPv6 /64). A newcomer past that closes its network's oldest.
+    pub max_pending_per_network: usize,
+    /// New connections from one network: per second on average, and in a burst.
+    pub connect_rate: f64,
+    pub connect_burst: u32,
     /// Usernames remembered without an allowlist.
     pub max_users: usize,
+    /// The TLS handshake and the login together, from the moment the connection is accepted.
     pub login_timeout: Duration,
     pub idle_timeout: Duration,
+    /// Messages from one user (all their connections, across reconnects): per second, and in a burst.
     pub rate: f64,
     pub burst: u32,
+    /// Logins of one user: per second, and in a burst.
+    pub login_rate: f64,
+    pub login_burst: u32,
     pub max_queue_bytes: usize,
+    /// Of one client's queue, what messages from one sender may fill.
+    pub max_queue_bytes_per_sender: usize,
     pub max_total_queue_bytes: usize,
+    /// A client whose socket takes no frame for this long is disconnected.
+    pub write_stall: Duration,
+    /// How often the member list is asked again about everyone the relay remembers.
+    pub member_recheck: Duration,
+    /// How often the relay pings each client (so dead connections are noticed, and NATs keep them).
+    pub ping_interval: Duration,
+    /// How long a user's rate limits are remembered after they leave.
+    pub remember_users: Duration,
+    /// Refusals are logged one by one only a few times per window, then counted.
+    pub log_window: Duration,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits {
+        max_connections: 100,
+        max_pending: 32,
+        max_pending_per_network: 4,
+        connect_rate: 5.0,
+        connect_burst: 10,
+        max_users: 1000,
+        login_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(600),
+        // Clients pace their files to stay under this (client::Options::file_rate).
+        rate: 200.0,
+        burst: 400,
+        // One login every 2 seconds, after a few at once (a flaky network).
+        login_rate: 0.5,
+        login_burst: 3,
+        max_queue_bytes: MAX_QUEUE_BYTES,
+        max_queue_bytes_per_sender: MAX_QUEUE_BYTES / 2,
+        max_total_queue_bytes: MAX_TOTAL_QUEUE_BYTES,
+        write_stall: Duration::from_secs(30),
+        member_recheck: Duration::from_secs(10),
+        ping_interval: Duration::from_secs(60),
+        remember_users: Duration::from_secs(600),
+        log_window: Duration::from_secs(10),
+    };
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits {
-            max_connections: 100,
-            max_per_ip: 10,
-            max_users: 1000,
-            login_timeout: Duration::from_secs(10),
-            idle_timeout: Duration::from_secs(600),
-            // Clients pace their files to stay under this (client::Options::file_rate).
-            rate: 200.0,
-            burst: 400,
-            max_queue_bytes: MAX_QUEUE_BYTES,
-            max_total_queue_bytes: MAX_TOTAL_QUEUE_BYTES,
-        }
+        Limits::DEFAULT
     }
 }
 
@@ -141,6 +210,10 @@ impl LoginRefused {
     fn new(reason: &str) -> LoginRefused {
         LoginRefused { reason: reason.to_owned(), log_as: None }
     }
+
+    fn log_text(&self) -> String {
+        format!("login refused: {}", self.log_as.as_deref().unwrap_or(&self.reason))
+    }
 }
 
 enum Failure {
@@ -157,63 +230,163 @@ impl From<ProtocolError> for Failure {
 // --- one client ---------------------------------------------------------------------------
 
 enum Out {
-    Frame(Vec<u8>),
+    /// A frame, and who sent it (None: the relay itself).
+    Frame(Vec<u8>, Option<String>),
     /// Flush what is queued, then close.
     Close,
 }
 
 /// An authenticated client: an outbound queue drained by one writer task.
 ///
-/// All messages to the client go through `deliver`, so writes never interleave,
-/// and a client that cannot keep up is dropped rather than slowing the server.
+/// All messages to the client go through `deliver`, so writes never interleave.
 /// The queue is bounded by the encoded size of what it holds, not by a message
 /// count: frames vary from a few bytes to 512 KiB, so only a byte budget really
 /// caps the memory each client can pin. A budget shared by all clients caps the
-/// relay's.
+/// relay's, and a share per sender keeps one friend from filling another's
+/// queue for everyone. A message that does not fit bounces to its sender; the
+/// recipient stays (a sender must not be able to get a friend disconnected).
+/// A client that takes nothing at all is found by its writer: a write that
+/// stalls for `Limits::write_stall` disconnects it.
 struct ClientHandle {
     username: String,
+    /// The key they logged in with: the member list is asked about it again while they stay.
+    identity: PublicIdentity,
     queue: mpsc::UnboundedSender<Out>,
     queued: AtomicUsize,
     max_queue_bytes: usize,
+    /// Bytes queued from each sender, and the most allowed.
+    per_sender: Mutex<HashMap<String, usize>>,
+    max_per_sender: usize,
     /// Bytes queued for all clients, and the most allowed.
     total: Arc<AtomicUsize>,
     max_total: usize,
+    write_stall: Duration,
     dropped: AtomicBool,
     /// Ends the connection at once: its writer and its reader.
     kill: watch::Sender<bool>,
+    /// The user's message rate, shared by all their connections.
+    rate: Arc<Mutex<TokenBucket>>,
     log: Log,
 }
 
 impl ClientHandle {
-    /// Queue a message. Returns false if the client is gone or too slow.
+    /// A handle, with the receiving ends of its queue and kill switch (for its writer).
+    fn new(
+        username: &str,
+        identity: PublicIdentity,
+        limits: &Limits,
+        total: Arc<AtomicUsize>,
+        rate: Arc<Mutex<TokenBucket>>,
+        log: Log,
+    ) -> (Arc<ClientHandle>, mpsc::UnboundedReceiver<Out>, watch::Receiver<bool>) {
+        let (queue, queue_rx) = mpsc::unbounded_channel();
+        let (kill, killed) = watch::channel(false);
+        let handle = Arc::new(ClientHandle {
+            username: username.to_owned(),
+            identity,
+            queue,
+            queued: AtomicUsize::new(0),
+            max_queue_bytes: limits.max_queue_bytes,
+            per_sender: Mutex::new(HashMap::new()),
+            max_per_sender: limits.max_queue_bytes_per_sender,
+            total,
+            max_total: limits.max_total_queue_bytes,
+            write_stall: limits.write_stall,
+            dropped: AtomicBool::new(false),
+            kill,
+            rate,
+            log,
+        });
+        (handle, queue_rx, killed)
+    }
+
+    /// Queue a message from the relay itself. Returns false if the client is gone or has no room.
     fn deliver(&self, message: &Message) -> bool {
+        self.enqueue(message, None)
+    }
+
+    /// Queue a message `sender` sent. Returns false (it bounces) if the client is gone or has no room for it.
+    fn deliver_from(&self, sender: &str, message: &Message) -> bool {
+        self.enqueue(message, Some(sender))
+    }
+
+    fn enqueue(&self, message: &Message, sender: Option<&str>) -> bool {
         if self.dropped.load(Ordering::SeqCst) {
             return false;
         }
         let Ok(bytes) = frame(message) else { return false };
         let size = bytes.len();
         if !reserve(&self.queued, size, self.max_queue_bytes) {
-            (self.log)(Level::Warning, &format!("dropping {}: not reading its messages", self.username));
-            self.close_now();
+            (self.log)(Level::Debug, &format!("{} is behind on its messages: bouncing one", self.username));
             return false;
+        }
+        if let Some(sender) = sender {
+            if !self.reserve_for(sender, size) {
+                self.queued.fetch_sub(size, Ordering::SeqCst);
+                (self.log)(Level::Debug, &format!("{sender} has filled its share of {}'s queue: bouncing", self.username));
+                return false;
+            }
         }
         if !reserve(&self.total, size, self.max_total) {
             // The relay is full: this message bounces (the sender is told), the client stays.
-            self.queued.fetch_sub(size, Ordering::SeqCst);
-            (self.log)(Level::Warning, &format!("relay memory full: not delivering to {}", self.username));
+            self.release(size, sender, false);
+            (self.log)(Level::Debug, &format!("relay memory full: not delivering to {}", self.username));
             return false;
         }
-        if self.queue.send(Out::Frame(bytes)).is_err() {
+        if self.queue.send(Out::Frame(bytes, sender.map(str::to_owned))).is_err() {
             self.close_now();
             return false;
         }
         true
     }
 
+    /// Count `size` more bytes from `sender`, unless that is past its share.
+    fn reserve_for(&self, sender: &str, size: usize) -> bool {
+        let mut shares = self.per_sender.lock().unwrap();
+        let share = shares.get(sender).copied().unwrap_or(0);
+        if share.saturating_add(size) > self.max_per_sender {
+            return false;
+        }
+        shares.insert(sender.to_owned(), share + size);
+        true
+    }
+
+    /// A frame of `size` bytes left the queue (written, or given up): its budgets are free again.
+    fn release(&self, size: usize, sender: Option<&str>, total: bool) {
+        self.queued.fetch_sub(size, Ordering::SeqCst);
+        if total {
+            self.total.fetch_sub(size, Ordering::SeqCst);
+        }
+        if let Some(sender) = sender {
+            let mut shares = self.per_sender.lock().unwrap();
+            if let Some(share) = shares.get_mut(sender) {
+                *share = share.saturating_sub(size);
+                if *share == 0 {
+                    shares.remove(sender);
+                }
+            }
+        }
+    }
+
     /// Close immediately, discarding anything still queued.
     fn close_now(&self) {
         self.dropped.store(true, Ordering::SeqCst);
         let _ = self.kill.send(true);
+    }
+
+    /// Tell the client why, then close: what is queued is sent first, but a
+    /// client that does not take it within `KICK_GRACE` is cut off.
+    fn kick(self: &Arc<Self>, reason: &str) {
+        self.deliver(&Message::Error { reason: reason.into() });
+        if self.dropped.swap(true, Ordering::SeqCst) {
+            return; // already going
+        }
+        let _ = self.queue.send(Out::Close);
+        let handle = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(KICK_GRACE).await;
+            handle.close_now();
+        });
     }
 
     /// Send whatever is queued (bounded by a timeout), then close.
@@ -266,32 +439,134 @@ async fn write_loop<W: AsyncWrite + Unpin>(
             _ = until_set(&mut kill) => break,
             item = queue.recv() => item,
         };
-        let Some(Out::Frame(bytes)) = item else { break };
-        handle.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
-        handle.total.fetch_sub(bytes.len(), Ordering::SeqCst);
+        let Some(Out::Frame(bytes, sender)) = item else { break };
+        handle.release(bytes.len(), sender.as_deref(), true);
         let sent = tokio::select! {
             biased;
             _ = until_set(&mut kill) => break,
-            sent = writer.send_frame(&bytes) => sent,
+            sent = tokio::time::timeout(handle.write_stall, writer.send_frame(&bytes)) => sent,
         };
-        if sent.is_err() {
-            // A dead writer must not leave the client looking reachable, or
-            // later messages would vanish without senders being told.
-            handle.close_now();
-            break;
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                // A dead writer must not leave the client looking reachable, or
+                // later messages would vanish without senders being told.
+                handle.close_now();
+                break;
+            }
+            Err(_) => {
+                (handle.log)(Level::Warning, &format!("dropping {}: not reading its messages", handle.username));
+                handle.close_now();
+                break;
+            }
         }
     }
     writer.close().await;
 }
 
+/// Ping the client now and then, forever: a dead connection then fails a
+/// write and ends, and a router between keeps the connection open.
+async fn ping_loop(handle: &ClientHandle, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        handle.deliver(&Message::Ping);
+    }
+}
+
+// --- networks ---------------------------------------------------------------------------
+
+/// The network an address belongs to, for limits: one person can easily
+/// have many addresses in it (an IPv6 /64 is theirs alone; a /24 is close).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Network {
+    V4([u8; 3]),
+    V6([u16; 4]),
+}
+
+impl Network {
+    fn of(ip: IpAddr) -> Network {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => {
+                let [a, b, c, _] = ip.octets();
+                Network::V4([a, b, c])
+            }
+            IpAddr::V6(ip) => {
+                let s = ip.segments();
+                Network::V6([s[0], s[1], s[2], s[3]])
+            }
+        }
+    }
+}
+
+impl fmt::Display for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Network::V4([a, b, c]) => write!(f, "{a}.{b}.{c}.0/24"),
+            Network::V6([a, b, c, d]) => write!(f, "{a:x}:{b:x}:{c:x}:{d:x}::/64"),
+        }
+    }
+}
+
 // --- the server -----------------------------------------------------------------------
+
+/// What the relay keeps about a user between connections.
+struct User {
+    /// The key they logged in with (a member's, when there is an allowlist: checked again regularly).
+    key: PublicIdentity,
+    messages: Arc<Mutex<TokenBucket>>,
+    logins: TokenBucket,
+    /// None while online.
+    offline_since: Option<Instant>,
+}
+
+/// A connection that has not logged in yet.
+struct Pending {
+    id: u64,
+    network: Network,
+    /// Set to close it, for a newer one.
+    evict: watch::Sender<bool>,
+}
 
 struct State {
     /// username -> key (no allowlist)
     known: HashMap<String, PublicIdentity>,
     online: HashMap<String, Arc<ClientHandle>>,
+    /// Users who logged in recently (online, or gone for less than `Limits::remember_users`).
+    users: HashMap<String, User>,
+    /// Oldest first.
+    pending: Vec<Pending>,
+    next_pending: u64,
+    connect_rates: HashMap<Network, TokenBucket>,
+    /// Every connection task, logged in or not.
     connections: usize,
-    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl State {
+    /// Whether `network` may open another connection now.
+    fn allow_connect(&mut self, network: Network, now: Instant, limits: &Limits) -> bool {
+        if !self.connect_rates.contains_key(&network) && self.connect_rates.len() >= MAX_TRACKED_NETWORKS {
+            self.connect_rates.retain(|_, bucket| !bucket.is_full_at(now));
+            if self.connect_rates.len() >= MAX_TRACKED_NETWORKS {
+                return false; // that many networks at once: an attack; turn newcomers away
+            }
+        }
+        let bucket = self.connect_rates.entry(network).or_insert_with(|| TokenBucket::new(limits.connect_rate, limits.connect_burst));
+        bucket.allow_at(now)
+    }
+
+    /// Close the oldest pending connection `which` picks; false if there is none.
+    fn evict_oldest(&mut self, which: impl Fn(&Pending) -> bool) -> bool {
+        let Some(at) = self.pending.iter().position(which) else { return false };
+        let _ = self.pending.remove(at).evict.send(true);
+        true
+    }
+}
+
+/// Logs refusals one by one only a few times per window, and counts the rest.
+#[derive(Default)]
+struct Throttle {
+    logged: usize,
+    suppressed: usize,
 }
 
 struct Shared {
@@ -306,8 +581,43 @@ struct Shared {
     log: Log,
     meddle: Option<Meddler>,
     state: Mutex<State>,
+    /// One member lookup at a time: each may be slow, and a stranger can ask for one.
+    lookups: Arc<Semaphore>,
+    refusals: Mutex<Throttle>,
     /// Signalled when the last connection has ended.
     idle: Notify,
+}
+
+impl Shared {
+    /// Log a refusal, unless this window has seen enough of them: a flood of
+    /// strangers must not flood the log (or the chat, for a relay in a chat).
+    fn refused(&self, level: Level, text: &str) {
+        let detailed = {
+            let mut throttle = self.refusals.lock().unwrap();
+            if throttle.logged < DETAILED_REFUSALS {
+                throttle.logged += 1;
+                true
+            } else {
+                throttle.suppressed += 1;
+                false
+            }
+        };
+        if detailed {
+            (self.log)(level, text);
+        }
+    }
+
+    /// End the window: how many refusals were not logged one by one.
+    fn report_refusals(&self) {
+        let suppressed = std::mem::take(&mut *self.refusals.lock().unwrap()).suppressed;
+        if suppressed > 0 {
+            let seconds = self.limits.log_window.as_secs_f64();
+            (self.log)(
+                Level::Warning,
+                &format!("{suppressed} more connection(s) refused or closed in the last {seconds} s (not logged one by one)"),
+            );
+        }
+    }
 }
 
 /// A running relay. It stops when `stop` is called.
@@ -322,6 +632,10 @@ pub struct RelayServer {
 pub struct RelayConfig {
     /// The address clients dial; they sign logins for it.
     pub name: String,
+    /// Who may log in. `Contacts::get` may be slow (it runs off the async
+    /// workers, one call at a time): it is called for logins of users the
+    /// relay does not remember, and every `Limits::member_recheck` for each
+    /// user it remembers.
     pub members: Option<Arc<dyn Contacts>>,
     pub on_refused: Option<OnRefused>,
     pub limits: Limits,
@@ -364,6 +678,15 @@ impl RelayServer {
         }
         let listener = TcpListener::bind((host, port)).await.map_err(StartError::Io)?;
         let port = listener.local_addr().map_err(StartError::Io)?.port();
+        let state = State {
+            known: HashMap::new(),
+            online: HashMap::new(),
+            users: HashMap::new(),
+            pending: Vec::new(),
+            next_pending: 0,
+            connect_rates: HashMap::new(),
+            connections: 0,
+        };
         let shared = Arc::new(Shared {
             queued: Arc::new(AtomicUsize::new(0)),
             name: config.name.clone(),
@@ -373,11 +696,14 @@ impl RelayServer {
             tls: config.tls.map(TlsAcceptor::from),
             log: config.log,
             meddle: config.meddle,
-            state: Mutex::new(State { known: HashMap::new(), online: HashMap::new(), connections: 0, per_ip: HashMap::new() }),
+            state: Mutex::new(state),
+            lookups: Arc::new(Semaphore::new(1)),
+            refusals: Mutex::new(Throttle::default()),
             idle: Notify::new(),
         });
         (shared.log)(Level::Info, &format!("relay listening on {host}:{port}"));
         let (shutdown, stopping) = watch::channel(false);
+        tokio::spawn(housekeeping(shared.clone(), stopping.clone()));
         let accepting = tokio::spawn(accept_loop(listener, shared.clone(), stopping));
         Ok(RelayServer { name: config.name, port, shared, shutdown, accepting: Some(accepting) })
     }
@@ -449,113 +775,244 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: w
     }
 }
 
+/// Now and then: forget users long gone, ask the member list again, and say
+/// how many refusals were not logged.
+async fn housekeeping(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    let limits = shared.limits;
+    let mut recheck = tokio::time::interval_at(Instant::now() + limits.member_recheck, limits.member_recheck);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut report = tokio::time::interval_at(Instant::now() + limits.log_window, limits.log_window);
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = until_set(&mut stopping) => return,
+            _ = recheck.tick() => {
+                forget_old(&shared);
+                recheck_members(&shared).await;
+            }
+            _ = report.tick() => shared.report_refusals(),
+        }
+    }
+}
+
+/// Forget users gone longer than `remember_users`, and networks that have not connected lately.
+fn forget_old(shared: &Shared) {
+    let now = Instant::now();
+    let keep = shared.limits.remember_users;
+    let mut state = shared.state.lock().unwrap();
+    state.users.retain(|_, user| user.offline_since.is_none_or(|since| now.saturating_duration_since(since) < keep));
+    state.connect_rates.retain(|_, bucket| !bucket.is_full_at(now));
+}
+
+/// Ask the member list about everyone the relay remembers; forget those no
+/// longer on it, and disconnect them if they are online.
+async fn recheck_members(shared: &Shared) {
+    let Some(members) = shared.members.clone() else { return };
+    let mut remembered: Vec<(String, PublicIdentity)> = {
+        let state = shared.state.lock().unwrap();
+        let users = state.users.iter().map(|(name, user)| (name.clone(), user.key));
+        users.chain(state.online.values().map(|h| (h.username.clone(), h.identity))).collect()
+    };
+    remembered.sort_by(|a, b| a.0.cmp(&b.0));
+    remembered.dedup();
+    let mut gone = Vec::new();
+    for (name, key) in remembered {
+        if lookup(shared, &members, &name).await.is_some_and(|found| found != Some(key)) {
+            gone.push((name, key));
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    let kicked: Vec<Arc<ClientHandle>> = {
+        let mut state = shared.state.lock().unwrap();
+        for (name, key) in &gone {
+            if state.users.get(name).is_some_and(|user| user.key == *key) {
+                state.users.remove(name);
+            }
+        }
+        state.online.values().filter(|h| gone.iter().any(|(name, key)| *name == h.username && *key == h.identity)).cloned().collect()
+    };
+    for handle in kicked {
+        (shared.log)(Level::Info, &format!("{} is no longer a member: disconnecting", handle.username));
+        handle.kick(REMOVED);
+    }
+}
+
+/// What the member list says of `name`, asked off the async workers, one
+/// lookup at a time. None if it could not be asked (the relay is stopping).
+async fn lookup(shared: &Shared, members: &Arc<dyn Contacts>, name: &str) -> Option<Option<PublicIdentity>> {
+    let permit = shared.lookups.clone().acquire_owned().await.ok()?;
+    let (members, name) = (members.clone(), name.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let _one_at_a_time = permit;
+        members.get(&name)
+    })
+    .await
+    .ok()
+}
+
 /// Counts a connection while it lives.
 struct Slot {
     shared: Arc<Shared>,
-    ip: IpAddr,
+}
+
+impl Slot {
+    fn new(shared: &Arc<Shared>) -> Slot {
+        shared.state.lock().unwrap().connections += 1;
+        Slot { shared: shared.clone() }
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
         state.connections -= 1;
-        if let Some(count) = state.per_ip.get_mut(&self.ip) {
-            *count -= 1;
-            if *count == 0 {
-                state.per_ip.remove(&self.ip);
-            }
-        }
         if state.connections == 0 {
             self.shared.idle.notify_waiters();
         }
     }
 }
 
+/// A place in the pool of connections not logged in yet, while it lasts.
+struct PendingSlot {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.shared.state.lock().unwrap().pending.retain(|p| p.id != self.id);
+    }
+}
+
+/// Let a new connection from `ip` wait to log in, making room if needed; None
+/// if its network connects too often. The receiver is set if it is evicted.
+fn admit(shared: &Arc<Shared>, ip: IpAddr) -> Option<(PendingSlot, watch::Receiver<bool>)> {
+    let limits = &shared.limits;
+    let network = Network::of(ip);
+    let mut state = shared.state.lock().unwrap();
+    if limits.max_pending == 0 || limits.max_pending_per_network == 0 || !state.allow_connect(network, Instant::now(), limits) {
+        drop(state);
+        shared.refused(Level::Warning, &format!("refusing a connection from {network}: it connects too often"));
+        return None;
+    }
+    // A network's oldest connection makes room for its newest; then the pool's oldest.
+    let from_network = state.pending.iter().filter(|p| p.network == network).count();
+    let evicted = if from_network >= limits.max_pending_per_network {
+        state.evict_oldest(|p| p.network == network)
+    } else {
+        state.pending.len() >= limits.max_pending && state.evict_oldest(|_| true)
+    };
+    let (evict, on_evicted) = watch::channel(false);
+    let id = state.next_pending;
+    state.next_pending += 1;
+    state.pending.push(Pending { id, network, evict });
+    drop(state);
+    if evicted {
+        shared.refused(Level::Info, "closing the oldest connection not logged in yet, to make room for a new one");
+    }
+    Some((PendingSlot { shared: shared.clone(), id }, on_evicted))
+}
+
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
+type Reader = FrameReader<ReadHalf<Box<dyn Stream>>>;
+type Writer = FrameWriter<WriteHalf<Box<dyn Stream>>>;
+
+/// A connection that has logged in, not yet registered.
+struct Entered {
+    username: String,
+    identity: PublicIdentity,
+    reader: Reader,
+    writer: Writer,
+}
+
 async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr, mut stopping: watch::Receiver<bool>) {
-    let ip = peer.ip().to_canonical();
-    // Caps stop one host from holding every slot with idle, never-logged-in sockets.
-    let _slot = {
-        let mut state = shared.state.lock().unwrap();
-        let from_ip = state.per_ip.get(&ip).copied().unwrap_or(0);
-        if state.connections >= shared.limits.max_connections || from_ip >= shared.limits.max_per_ip {
-            drop(state);
-            (shared.log)(Level::Warning, &format!("refusing connection from {ip}: too many connections"));
-            return;
-        }
-        state.connections += 1;
-        state.per_ip.insert(ip, from_ip + 1);
-        Slot { shared: shared.clone(), ip }
+    let _slot = Slot::new(&shared);
+    let Some((pending, mut evicted)) = admit(&shared, peer.ip()) else { return };
+    // One deadline for the TLS handshake and the whole login: answering each step just in time is not enough.
+    let deadline = Instant::now() + shared.limits.login_timeout;
+    let entered = tokio::select! {
+        _ = until_set(&mut stopping) => None,
+        _ = until_set(&mut evicted) => None,
+        entered = tokio::time::timeout_at(deadline, enter(&shared, tcp)) => entered.unwrap_or_else(|_| {
+            (shared.log)(Level::Debug, "connection ended: login timed out");
+            None
+        }),
     };
+    drop(pending);
+    if let Some(entered) = entered {
+        serve(&shared, entered, stopping).await;
+    }
+}
+
+/// The TLS handshake and the login. None if the connection ended, or was
+/// refused (and told why).
+async fn enter(shared: &Shared, tcp: TcpStream) -> Option<Entered> {
     let _ = tcp.set_nodelay(true);
     let stream: Box<dyn Stream> = match &shared.tls {
         None => Box::new(tcp),
-        Some(acceptor) => {
-            let handshake = tokio::time::timeout(shared.limits.login_timeout, acceptor.accept(tcp));
-            match tokio::select! { _ = until_set(&mut stopping) => return, result = handshake => result } {
-                Ok(Ok(stream)) => Box::new(stream),
-                Ok(Err(e)) => return (shared.log)(Level::Debug, &format!("connection ended: TLS handshake failed: {e}")),
-                Err(_) => return (shared.log)(Level::Debug, "connection ended: TLS handshake timed out"),
+        Some(acceptor) => match acceptor.accept(tcp).await {
+            Ok(stream) => Box::new(stream),
+            Err(e) => {
+                (shared.log)(Level::Debug, &format!("connection ended: TLS handshake failed: {e}"));
+                return None;
             }
-        }
+        },
     };
     let (read, write) = tokio::io::split(stream);
-    let mut reader = FrameReader::new(read, Some(shared.limits.login_timeout));
-    // Until it logs in, a connection may be anyone's: only frames the size of
-    // a login are read, and the whole login must finish in time, not each step.
+    // The caller's deadline bounds every read until login.
+    let mut reader = FrameReader::new(read, None);
+    // Until it logs in, a connection may be anyone's: only frames the size of a login are read.
     reader.max_frame = MAX_LOGIN_FRAME;
     let mut writer = FrameWriter::new(write);
-
-    let login = tokio::select! {
-        _ = until_set(&mut stopping) => return writer.close().await,
-        login = tokio::time::timeout(shared.limits.login_timeout, login(&shared, &mut reader, &mut writer)) => {
-            login.unwrap_or_else(|_| Err(Failure::Ended(ProtocolError::Closed("login timed out".into()))))
-        }
-    };
-    let username = match login {
-        Ok(username) => username,
+    match login(shared, &mut reader, &mut writer).await {
+        Ok((username, identity)) => Some(Entered { username, identity, reader, writer }),
         Err(Failure::Refused(refused)) => {
-            (shared.log)(Level::Info, &format!("login refused: {}", refused.log_as.as_deref().unwrap_or(&refused.reason)));
-            let _ = writer.send(&Message::Error { reason: refused.reason }).await;
-            writer.close().await;
-            return reader.drain(LINGER, LINGER_BYTES).await; // so that the reason arrives
+            shared.refused(Level::Info, &refused.log_text());
+            refuse(&mut reader, &mut writer, refused.reason).await;
+            None
         }
         Err(Failure::Ended(e)) => {
             (shared.log)(Level::Debug, &format!("connection ended: {e}"));
-            return writer.close().await;
+            writer.close().await;
+            None
+        }
+    }
+}
+
+/// Say why, close, and linger so that the reason arrives.
+async fn refuse(reader: &mut Reader, writer: &mut Writer, reason: String) {
+    let _ = writer.send(&Message::Error { reason }).await;
+    writer.close().await;
+    reader.drain(LINGER, LINGER_BYTES).await;
+}
+
+/// A logged-in connection, from registering it until it ends.
+async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<bool>) {
+    let Entered { username, identity, mut reader, mut writer } = entered;
+    let (handle, queue_rx, killed, old) = match register(shared, &username, identity) {
+        Ok(registered) => registered,
+        Err(refused) => {
+            shared.refused(Level::Info, &refused.log_text());
+            return refuse(&mut reader, &mut writer, refused.reason).await;
         }
     };
-
-    // Registered: from now on everything to this client goes through its queue.
-    let (queue, queue_rx) = mpsc::unbounded_channel();
-    let (kill, killed) = watch::channel(false);
-    let handle = Arc::new(ClientHandle {
-        username: username.clone(),
-        queue,
-        queued: AtomicUsize::new(0),
-        max_queue_bytes: shared.limits.max_queue_bytes,
-        total: shared.queued.clone(),
-        max_total: shared.limits.max_total_queue_bytes,
-        dropped: AtomicBool::new(false),
-        kill,
-        log: shared.log.clone(),
-    });
     let mut writing = Some(tokio::spawn(write_loop(writer, queue_rx, handle.clone(), killed.clone())));
-    let old = shared.state.lock().unwrap().online.insert(username.clone(), handle.clone());
     if let Some(old) = old {
         // Same user reconnecting: the newest connection wins.
         (shared.log)(Level::Info, &format!("{username} reconnected; closing the old connection"));
         old.close_now();
     }
-    handle.deliver(&Message::Welcome);
     (shared.log)(Level::Info, &format!("{username} is online"));
 
     let ended = tokio::select! {
         _ = until_set(&mut stopping) => None,
         _ = wait_killed(killed) => None,
-        ended = relay(&shared, &handle, &mut reader) => Some(ended),
+        _ = ping_loop(&handle, shared.limits.ping_interval) => None,
+        ended = relay(shared, &handle, &mut reader) => Some(ended),
     };
     if let Some(Err(e)) = &ended {
         (shared.log)(Level::Debug, &format!("connection ended: {e}"));
@@ -564,6 +1021,9 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr
         let mut state = shared.state.lock().unwrap();
         if state.online.get(&username).is_some_and(|current| Arc::ptr_eq(current, &handle)) {
             state.online.remove(&username);
+            if let Some(user) = state.users.get_mut(&username) {
+                user.offline_since = Some(Instant::now());
+            }
             drop(state);
             (shared.log)(Level::Info, &format!("{username} is offline"));
         }
@@ -572,6 +1032,44 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr
     handle.stop(&mut writing, flush).await;
     if matches!(ended, Some(Ok(()))) {
         reader.drain(LINGER, LINGER_BYTES).await; // the relay ended it: so that the reason arrives
+    }
+}
+
+type Registered = (Arc<ClientHandle>, mpsc::UnboundedReceiver<Out>, watch::Receiver<bool>, Option<Arc<ClientHandle>>);
+
+/// Make `username` (a member, logged in with `identity`) the online client of
+/// that name, with Welcome queued first. Returns their handle, its queue and
+/// kill switch, and the connection it replaces, if any.
+fn register(shared: &Shared, username: &str, identity: PublicIdentity) -> Result<Registered, LoginRefused> {
+    let limits = &shared.limits;
+    let mut state = shared.state.lock().unwrap();
+    if state.online.len() >= limits.max_connections && !state.online.contains_key(username) {
+        return Err(LoginRefused::new("relay is full"));
+    }
+    let user = state.users.entry(username.to_owned()).or_insert_with(|| new_user(identity, limits));
+    if user.key != identity {
+        *user = new_user(identity, limits); // a member's key was replaced: their old limits are not theirs
+    }
+    if !user.logins.allow() {
+        return Err(LoginRefused {
+            reason: "logging in too often: wait a few seconds".into(),
+            log_as: Some(format!("{username} logs in too often")),
+        });
+    }
+    user.offline_since = None;
+    let rate = user.messages.clone();
+    let (handle, queue_rx, killed) = ClientHandle::new(username, identity, limits, shared.queued.clone(), rate, shared.log.clone());
+    handle.deliver(&Message::Welcome); // before anyone can route a message to it
+    let old = state.online.insert(username.to_owned(), handle.clone());
+    Ok((handle, queue_rx, killed, old))
+}
+
+fn new_user(key: PublicIdentity, limits: &Limits) -> User {
+    User {
+        key,
+        messages: Arc::new(Mutex::new(TokenBucket::new(limits.rate, limits.burst))),
+        logins: TokenBucket::new(limits.login_rate, limits.login_burst),
+        offline_since: Some(Instant::now()),
     }
 }
 
@@ -593,7 +1091,7 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     shared: &Shared,
     reader: &mut FrameReader<R>,
     writer: &mut FrameWriter<W>,
-) -> Result<String, Failure> {
+) -> Result<(String, PublicIdentity), Failure> {
     let Message::Hello { username, identity, version } = reader.receive().await? else {
         return Err(Failure::Refused(LoginRefused::new("expected hello")));
     };
@@ -619,23 +1117,36 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if identity.verify(&signature, &auth_payload(&nonce, &username, &shared.name)).is_err() {
         return Err(Failure::Refused(LoginRefused::new("authentication failed")));
     }
-    check_membership(shared, &username, identity).map_err(Failure::Refused)?;
-    Ok(username)
+    check_membership(shared, &username, identity).await.map_err(Failure::Refused)?;
+    Ok((username, identity))
 }
 
-fn check_membership(shared: &Shared, username: &str, identity: PublicIdentity) -> Result<(), LoginRefused> {
-    if let Some(members) = &shared.members {
-        if members.get(username) != Some(identity) {
-            if let Some(on_refused) = &shared.on_refused {
-                on_refused(username, identity);
-            }
-            return Err(LoginRefused {
-                reason: "not a member of this relay: ask the relay's host to add you".into(),
-                log_as: Some(format!("{username} is not a member of this relay")),
-            });
-        }
+async fn check_membership(shared: &Shared, username: &str, identity: PublicIdentity) -> Result<(), LoginRefused> {
+    let Some(members) = &shared.members else { return check_known(shared, username, identity) };
+    // A user the relay remembers was a member at the last recheck (a few seconds
+    // ago at most): no lookup, so strangers' lookups never delay them.
+    if shared.state.lock().unwrap().users.get(username).is_some_and(|user| user.key == identity) {
         return Ok(());
     }
+    if lookup(shared, members, username).await.flatten() != Some(identity) {
+        if let Some(on_refused) = &shared.on_refused {
+            on_refused(username, identity);
+        }
+        return Err(LoginRefused {
+            reason: "not a member of this relay: ask the relay's host to add you".into(),
+            log_as: Some(format!("{username} is not a member of this relay")),
+        });
+    }
+    let mut state = shared.state.lock().unwrap();
+    let user = state.users.entry(username.to_owned()).or_insert_with(|| new_user(identity, &shared.limits));
+    if user.key != identity {
+        *user = new_user(identity, &shared.limits);
+    }
+    Ok(())
+}
+
+/// Without an allowlist: a username belongs to the first key that uses it.
+fn check_known(shared: &Shared, username: &str, identity: PublicIdentity) -> Result<(), LoginRefused> {
     let mut state = shared.state.lock().unwrap();
     let full = state.known.len() >= shared.limits.max_users;
     match state.known.get(username) {
@@ -653,13 +1164,12 @@ fn check_membership(shared: &Shared, username: &str, identity: PublicIdentity) -
 async fn relay<R: AsyncRead + Unpin>(shared: &Shared, handle: &ClientHandle, reader: &mut FrameReader<R>) -> Result<(), ProtocolError> {
     reader.read_timeout = Some(shared.limits.idle_timeout);
     reader.max_frame = MAX_FRAME;
-    let mut bucket = TokenBucket::new(shared.limits.rate, shared.limits.burst);
     loop {
         let message = reader.receive().await?;
         if message.routed_peer().is_none() && message != Message::Ping {
             return Err(ProtocolError::invalid("only routed messages and pings are allowed after login"));
         }
-        if !bucket.allow() {
+        if !handle.rate.lock().unwrap().allow() {
             handle.deliver(&Message::Error { reason: "rate limit exceeded".into() });
             return Ok(());
         }
@@ -680,6 +1190,9 @@ fn route(shared: &Shared, sender: &ClientHandle, message: Message) {
     deliver_routed(shared, sender, &message);
 }
 
+/// Deliver a routed message, or bounce it. A bounce says the same whether the
+/// recipient is offline, not a member at all, or has no room: a member cannot
+/// tell those apart (it learns only who is online, which chatting needs).
 fn deliver_routed(shared: &Shared, sender: &ClientHandle, message: &Message) {
     let peer = message.routed_peer().expect("a routed message");
     if peer == sender.username {
@@ -690,7 +1203,7 @@ fn deliver_routed(shared: &Shared, sender: &ClientHandle, message: &Message) {
     // The server stamps the authenticated sender, so it cannot be forged.
     let stamped = message.with_peer(&sender.username).expect("a routed message");
     match target {
-        Some(target) if target.deliver(&stamped) => {
+        Some(target) if target.deliver_from(&sender.username, &stamped) => {
             (shared.log)(Level::Debug, &format!("{} -> {peer}: {}", sender.username, message.type_name()));
         }
         _ => {
@@ -710,12 +1223,26 @@ mod tests {
         bucket.last = start;
         assert!((0..3).all(|_| bucket.allow_at(start)));
         assert!(!bucket.allow_at(start));
+        assert!(!bucket.is_full_at(start));
         assert!(bucket.allow_at(start + Duration::from_millis(100)));
         assert!(!bucket.allow_at(start + Duration::from_millis(100)));
         // never more than the burst, however long it was idle
         let later = start + Duration::from_secs(100);
+        assert!(bucket.is_full_at(later));
         assert!((0..3).all(|_| bucket.allow_at(later)));
         assert!(!bucket.allow_at(later));
+    }
+
+    #[test]
+    fn networks_group_addresses_by_ipv4_24_and_ipv6_64() {
+        let of = |ip: &str| Network::of(ip.parse().unwrap());
+        assert_eq!(of("192.0.2.1"), of("192.0.2.254"));
+        assert_ne!(of("192.0.2.1"), of("192.0.3.1"));
+        assert_eq!(of("::ffff:192.0.2.9"), of("192.0.2.1")); // IPv4 seen through IPv6
+        assert_eq!(of("2001:db8:1:2::1"), of("2001:db8:1:2:ffff::9"));
+        assert_ne!(of("2001:db8:1:2::1"), of("2001:db8:1:3::1"));
+        assert_eq!(of("192.0.2.1").to_string(), "192.0.2.0/24");
+        assert_eq!(of("2001:db8:1:2::1").to_string(), "2001:db8:1:2::/64");
     }
 
     fn cipher() -> Message {
@@ -726,30 +1253,23 @@ mod tests {
         frame(message).unwrap().len()
     }
 
+    fn limits(budget: usize) -> Limits {
+        Limits { max_queue_bytes: budget, max_queue_bytes_per_sender: budget, max_total_queue_bytes: usize::MAX, ..Limits::DEFAULT }
+    }
+
     /// A client handle writing into `stream`, its writer task started.
-    fn handle_on<W: AsyncWrite + Unpin + Send + 'static>(stream: W, budget: usize) -> (Arc<ClientHandle>, Option<JoinHandle<()>>) {
-        handle_sharing(stream, budget, Arc::new(AtomicUsize::new(0)), usize::MAX)
+    fn handle_on<W: AsyncWrite + Unpin + Send + 'static>(stream: W, limits: Limits) -> (Arc<ClientHandle>, Option<JoinHandle<()>>) {
+        handle_sharing(stream, limits, Arc::new(AtomicUsize::new(0)))
     }
 
     fn handle_sharing<W: AsyncWrite + Unpin + Send + 'static>(
         stream: W,
-        budget: usize,
+        limits: Limits,
         total: Arc<AtomicUsize>,
-        max_total: usize,
     ) -> (Arc<ClientHandle>, Option<JoinHandle<()>>) {
-        let (queue, queue_rx) = mpsc::unbounded_channel();
-        let (kill, killed) = watch::channel(false);
-        let handle = Arc::new(ClientHandle {
-            username: "bob".into(),
-            queue,
-            queued: AtomicUsize::new(0),
-            max_queue_bytes: budget,
-            total,
-            max_total,
-            dropped: AtomicBool::new(false),
-            kill,
-            log: crate::logging::silent(),
-        });
+        let identity = *crate::crypto::Identity::generate().public();
+        let rate = Arc::new(Mutex::new(TokenBucket::new(limits.rate, limits.burst)));
+        let (handle, queue_rx, killed) = ClientHandle::new("bob", identity, &limits, total, rate, crate::logging::silent());
         let writer = tokio::spawn(write_loop(FrameWriter::new(stream), queue_rx, handle.clone(), killed));
         (handle, Some(writer))
     }
@@ -759,17 +1279,43 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_reader_is_dropped_instead_of_blocking_others() {
+    fn a_full_queue_bounces_messages_and_keeps_the_client() {
         runtime().block_on(async {
             // The client stopped reading: once the tiny pipe is full, writes never complete.
             let (stream, _peer) = tokio::io::duplex(8);
-            let (handle, mut writer) = handle_on(stream, 3 * size(&cipher()));
-            assert!(handle.deliver(&cipher()));
+            let (handle, _writer) = handle_on(stream, limits(3 * size(&cipher())));
+            assert!(handle.deliver_from("alice", &cipher()));
             tokio::time::sleep(Duration::from_millis(10)).await; // the writer takes it, and gets stuck
-            assert!((0..3).all(|_| handle.deliver(&cipher()))); // the budget is used up now
-            assert!(!handle.deliver(&cipher())); // over budget: bob is dropped
-            assert!(!handle.deliver(&cipher())); // and stays dropped
+            assert!((0..3).all(|_| handle.deliver_from("alice", &cipher()))); // the budget is used up now
+            assert!(!handle.deliver_from("alice", &cipher())); // over budget: it bounces...
+            assert!(!handle.dropped.load(Ordering::SeqCst)); // ...and bob stays
+        });
+    }
+
+    #[test]
+    fn a_client_whose_writes_stall_is_dropped() {
+        runtime().block_on(async {
+            let (stream, _peer) = tokio::io::duplex(8);
+            let stalling = Limits { write_stall: Duration::from_millis(50), ..limits(MAX_QUEUE_BYTES) };
+            let (handle, mut writer) = handle_on(stream, stalling);
+            assert!(handle.deliver(&cipher()));
             tokio::time::timeout(Duration::from_secs(1), writer.take().unwrap()).await.unwrap().unwrap();
+            assert!(handle.dropped.load(Ordering::SeqCst));
+            assert!(!handle.deliver(&cipher())); // and stays dropped
+        });
+    }
+
+    #[test]
+    fn one_sender_cannot_fill_a_queue_for_everyone() {
+        runtime().block_on(async {
+            let (stream, _peer) = tokio::io::duplex(1);
+            let shared = Limits { max_queue_bytes_per_sender: 2 * size(&cipher()), ..limits(10 * size(&cipher())) };
+            let (handle, mut writer) = handle_on(stream, shared);
+            writer.take().unwrap().abort(); // nothing is ever written
+            assert!(handle.deliver_from("mallory", &cipher()) && handle.deliver_from("mallory", &cipher()));
+            assert!(!handle.deliver_from("mallory", &cipher()));
+            assert!(handle.deliver_from("alice", &cipher()));
+            assert!(handle.deliver(&cipher())); // the relay's own messages count only in the whole
         });
     }
 
@@ -779,7 +1325,7 @@ mod tests {
         runtime().block_on(async {
             let (stream, peer) = tokio::io::duplex(8);
             drop(peer);
-            let (handle, mut writer) = handle_on(stream, MAX_QUEUE_BYTES);
+            let (handle, mut writer) = handle_on(stream, limits(MAX_QUEUE_BYTES));
             assert!(handle.deliver(&cipher()));
             tokio::time::sleep(Duration::from_millis(10)).await; // the writer hits the error
             assert!(!handle.deliver(&cipher()));
@@ -794,13 +1340,13 @@ mod tests {
             let big = Message::Cipher { peer: "bob".into(), counter: 0, ciphertext: vec![0x99; 30_000] };
             let budget = size(&big) + size(&small);
             let (stream, _peer) = tokio::io::duplex(1);
-            let (handle, mut writer) = handle_on(stream, budget);
+            let (handle, mut writer) = handle_on(stream, limits(budget));
             writer.take().unwrap().abort(); // nothing is ever written
             assert!(handle.deliver(&big) && handle.deliver(&small));
             assert!(!handle.deliver(&small)); // one more than the budget allows
 
             let (stream, _peer) = tokio::io::duplex(1);
-            let (many, mut writer) = handle_on(stream, budget);
+            let (many, mut writer) = handle_on(stream, limits(budget));
             writer.take().unwrap().abort();
             assert!((0..budget / size(&small)).all(|_| many.deliver(&small)));
             assert!(!many.deliver(&small));
@@ -812,10 +1358,11 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let budget = 7 * size(&cipher());
         let (stream, _peer) = tokio::io::duplex(1);
-        let (handle, mut writer) = runtime.block_on(async { handle_on(stream, budget) });
+        let (handle, mut writer) = runtime.block_on(async { handle_on(stream, limits(budget)) });
         writer.take().unwrap().abort(); // nothing is ever written: the queue only fills
         let delivered: usize = std::thread::scope(|scope| {
-            let senders: Vec<_> = (0..8).map(|_| scope.spawn(|| (0..50).filter(|_| handle.deliver(&cipher())).count())).collect();
+            let senders: Vec<_> =
+                (0..8).map(|_| scope.spawn(|| (0..50).filter(|_| handle.deliver_from("alice", &cipher())).count())).collect();
             senders.into_iter().map(|s| s.join().unwrap()).sum()
         });
         assert!(handle.queued.load(Ordering::SeqCst) <= budget);
@@ -826,16 +1373,18 @@ mod tests {
     fn sent_messages_free_their_share_of_the_budget() {
         runtime().block_on(async {
             let (stream, mut peer) = tokio::io::duplex(1 << 20);
-            let (handle, mut writer) = handle_on(stream, 2 * size(&cipher()));
+            let (handle, mut writer) = handle_on(stream, limits(2 * size(&cipher())));
             for _ in 0..10 {
                 // far more than fits at once, but the writer keeps up
-                assert!(handle.deliver(&cipher()));
+                assert!(handle.deliver_from("alice", &cipher()));
                 tokio::task::yield_now().await;
             }
+            assert!(handle.per_sender.lock().unwrap().is_empty() || handle.queued.load(Ordering::SeqCst) > 0);
             handle.stop(&mut writer, Duration::from_secs(1)).await;
             let mut received = Vec::new();
             tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received).await.unwrap();
             assert_eq!(received.len(), 10 * size(&cipher()));
+            assert!(handle.per_sender.lock().unwrap().is_empty());
         });
     }
 
@@ -843,16 +1392,16 @@ mod tests {
     fn the_relay_wide_budget_bounces_messages_and_is_given_back() {
         runtime().block_on(async {
             let total = Arc::new(AtomicUsize::new(0));
-            let max_total = 3 * size(&cipher());
+            let shared = Limits { max_total_queue_bytes: 3 * size(&cipher()), ..limits(MAX_QUEUE_BYTES) };
             // Neither client ever reads: their writers are stuck on a full pipe.
             let (stream, _a_peer) = tokio::io::duplex(1);
-            let (a, mut a_writer) = handle_sharing(stream, MAX_QUEUE_BYTES, total.clone(), max_total);
+            let (a, mut a_writer) = handle_sharing(stream, shared, total.clone());
             let (stream, _b_peer) = tokio::io::duplex(1);
-            let (b, _b_writer) = handle_sharing(stream, MAX_QUEUE_BYTES, total.clone(), max_total);
+            let (b, _b_writer) = handle_sharing(stream, shared, total.clone());
             assert!(a.deliver(&cipher()) && a.deliver(&cipher()) && b.deliver(&cipher()));
             assert!(!b.deliver(&cipher())); // the relay is full: bounced...
             assert!(!b.dropped.load(Ordering::SeqCst)); // ...but b is not dropped for it
-            assert!(total.load(Ordering::SeqCst) <= max_total);
+            assert!(total.load(Ordering::SeqCst) <= shared.max_total_queue_bytes);
             let writer = a_writer.take().unwrap();
             writer.abort();
             let _ = writer.await; // the writer let go of a
