@@ -477,7 +477,7 @@ fn host_onion_relay(store: &KeyStore, port: u16, directory: Option<&Path>) -> Re
     let directory = directory.map(Path::to_owned).unwrap_or_else(|| store.home.join("relay"));
     prepare_relay_directory(&directory)?; // before Tor writes anything there
     println!("Setting up your relay as a Tor onion service (Tor runs for a moment to make its address)...");
-    let service = tor::OnionService::start(&directory, port, port, logging::silent()).map_err(CliError::Message)?;
+    let service = tor::OnionService::start(&directory, port, port, false, logging::silent()).map_err(CliError::Message)?;
     let address = service.address.clone();
     drop(service);
     let (cert, _) = ensure_certificate(&directory, &address)?;
@@ -932,7 +932,7 @@ fn announce(relay: &Relay, operator: Option<&KeyStore>) -> Result<()> {
 async fn start_onion_service(server: &mut RelayServer, directory: &Path, name: &str, port: u16, log: Log) -> Result<tor::OnionService> {
     let tor_port = server.accept_from_tor().await?;
     let directory = directory.to_owned();
-    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&directory, port, tor_port, log))
+    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&directory, port, tor_port, false, log))
         .await
         .map_err(|e| CliError::Message(e.to_string()))?
         .map_err(CliError::Message)?;

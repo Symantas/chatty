@@ -267,10 +267,29 @@ fn a_real_tor_runs_the_onion_service_and_keeps_its_address() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let first = chatty::tor::OnionService::start(dir.path(), 7878, 1, logging::silent()).unwrap();
+    let first = chatty::tor::OnionService::start(dir.path(), 7878, 1, false, logging::silent()).unwrap();
     let address = first.address.clone();
     assert_eq!(chatty::tor::check_onion(&address), Ok(()));
     drop(first);
-    let again = chatty::tor::OnionService::start(dir.path(), 7878, 1, logging::silent()).unwrap();
+    let again = chatty::tor::OnionService::start(dir.path(), 7878, 1, false, logging::silent()).unwrap();
     assert_eq!(again.address, address, "the same keys, so the same address");
+}
+
+/// With a real `tor` (skipped where none is installed): the onion service's
+/// Tor also gives a SOCKS port on this computer, which answers as Tor's does.
+#[test]
+fn a_real_tor_gives_its_own_socks_port_too() {
+    if std::process::Command::new("tor").arg("--version").output().is_err() {
+        eprintln!("tor is not installed: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let service = chatty::tor::OnionService::start(dir.path(), 7878, 1, true, logging::silent()).unwrap();
+    let socks = service.socks.expect("a SOCKS port");
+    assert!(socks.ip().is_loopback(), "{socks}");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(chatty::tor::probe(socks)).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let without = chatty::tor::OnionService::start(other.path(), 7878, 1, false, logging::silent()).unwrap();
+    assert_eq!(without.socks, None);
 }

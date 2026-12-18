@@ -253,15 +253,20 @@ pub struct OnionService {
     stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// `….onion`: friends reach the relay there.
     pub address: String,
+    /// This Tor's SOCKS5 port, if asked for: for reaching other onion services
+    /// with the same Tor (relay-free mode needs no other).
+    pub socks: Option<SocketAddr>,
 }
 
 impl OnionService {
     /// Start Tor and wait (blocking, up to 30 seconds) until the service is set up.
     /// Friends can reach it once Tor is connected and has published it (a minute or so).
+    /// With `socks`, this Tor also opens a SOCKS5 port, on 127.0.0.1, on a port it picks.
     pub fn start(
         relay_dir: &std::path::Path,
         virtual_port: u16,
         local_port: u16,
+        socks: bool,
         log: crate::logging::Log,
     ) -> Result<OnionService, String> {
         let (onion_dir, data_dir) = (relay_dir.join("onion"), relay_dir.join("tor"));
@@ -270,8 +275,8 @@ impl OnionService {
         }
         // Proof of work against floods of introductions needs Tor 0.4.8 (built with
         // it); without it, Tor's older defence alone.
-        match Self::try_start(&onion_dir, &data_dir, virtual_port, local_port, true, log.clone()) {
-            Err(why) if why.contains("PoW") => Self::try_start(&onion_dir, &data_dir, virtual_port, local_port, false, log),
+        match Self::try_start(&onion_dir, &data_dir, virtual_port, local_port, socks, true, log.clone()) {
+            Err(why) if why.contains("PoW") => Self::try_start(&onion_dir, &data_dir, virtual_port, local_port, socks, false, log),
             result => result,
         }
     }
@@ -281,6 +286,7 @@ impl OnionService {
         data_dir: &std::path::Path,
         virtual_port: u16,
         local_port: u16,
+        socks: bool,
         proof_of_work: bool,
         log: crate::logging::Log,
     ) -> Result<OnionService, String> {
@@ -294,7 +300,10 @@ impl OnionService {
         // the system's Tor already uses).
         command.arg("--ignore-missing-torrc").arg("-f").arg(data_dir.join("torrc"));
         command.arg("--defaults-torrc").arg(data_dir.join("torrc-defaults"));
-        command.args(["--SocksPort", "0", "--Log", "notice stdout"]);
+        // A port Tor picks itself (no race with other programs for a free one), and
+        // says in its log. Connections with different SOCKS credentials get
+        // circuits of their own (IsolateSOCKSAuth, on by default).
+        command.args(["--SocksPort", if socks { "127.0.0.1:auto" } else { "0" }, "--Log", "notice stdout"]);
         command.arg("--DataDirectory").arg(data_dir);
         command.arg("--HiddenServiceDir").arg(onion_dir);
         command.arg("--HiddenServicePort").arg(format!("{virtual_port} 127.0.0.1:{local_port}"));
@@ -318,15 +327,20 @@ impl OnionService {
         let output = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let started = Arc::new(AtomicBool::new(false));
         let stopping = Arc::new(AtomicBool::new(false));
+        let socks_port = Arc::new(Mutex::new(None));
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as _)]
             .into_iter()
             .flatten()
         {
             let (output, started, stopping, log) = (output.clone(), started.clone(), stopping.clone(), log.clone());
+            let socks_port = socks_port.clone();
             std::thread::spawn(move || {
                 for line in io::BufReader::new(stream).lines() {
                     let Ok(line) = line else { break };
                     let line = crate::protocol::printable(&line, 300);
+                    if let Some(address) = socks_listener(&line) {
+                        socks_port.lock().unwrap().get_or_insert(address);
+                    }
                     if line.contains("Bootstrapped") {
                         started.store(true, Ordering::SeqCst);
                     }
@@ -354,12 +368,14 @@ impl OnionService {
         let hostname = onion_dir.join("hostname");
         let deadline = std::time::Instant::now() + ONION_START_TIMEOUT;
         loop {
-            // The keys are loaded and Tor took its settings (it started bootstrapping).
-            if started.load(Ordering::SeqCst) {
+            // The keys are loaded and Tor took its settings (it started bootstrapping),
+            // and opened its SOCKS port, if asked to.
+            let socks_address = *socks_port.lock().unwrap();
+            if started.load(Ordering::SeqCst) && (!socks || socks_address.is_some()) {
                 if let Ok(text) = std::fs::read_to_string(&hostname) {
                     let address = text.trim().to_owned();
                     check_onion(&address).map_err(|e| format!("Tor wrote an unexpected onion address: {e}"))?;
-                    return Ok(OnionService { child, stopping, address });
+                    return Ok(OnionService { child, stopping, address, socks: socks_address });
                 }
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -379,6 +395,15 @@ impl OnionService {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// The SOCKS port in Tor's line `... Opened Socks listener connection (ready) on 127.0.0.1:PORT`.
+/// Only one on this computer counts.
+fn socks_listener(line: &str) -> Option<SocketAddr> {
+    const OPENED: &str = "Opened Socks listener connection (ready) on ";
+    let (_, address) = line.split_once(OPENED)?;
+    let address: SocketAddr = address.trim().parse().ok()?;
+    (address.ip().is_loopback() && address.port() != 0).then_some(address)
 }
 
 impl Drop for OnionService {
@@ -406,6 +431,17 @@ mod tests {
         assert!(check_onion(&ONION_EXAMPLE.replace('2', "1")).is_err());
         assert!(check_onion(&ONION_EXAMPLE.replacen('2', "", 1)).is_err());
         assert!(check_onion(&ONION_EXAMPLE.replace("53wid", "53wia")).is_err());
+    }
+
+    #[test]
+    fn the_socks_port_is_read_from_tors_log() {
+        let line = "Dec 18 12:11:10.107 [notice] Opened Socks listener connection (ready) on 127.0.0.1:40473";
+        assert_eq!(socks_listener(line), Some("127.0.0.1:40473".parse().unwrap()));
+        assert_eq!(socks_listener("[notice] Opening Socks listener on 127.0.0.1:0"), None);
+        assert_eq!(socks_listener("[notice] Opened Socks listener connection (ready) on 0.0.0.0:9050"), None);
+        assert_eq!(socks_listener("[notice] Opened Socks listener connection (ready) on 10.0.0.1:9050"), None);
+        assert_eq!(socks_listener("[notice] Opened Socks listener connection (ready) on 127.0.0.1:0"), None);
+        assert_eq!(socks_listener("[notice] Socks listener listening on port 40473."), None);
     }
 
     #[test]

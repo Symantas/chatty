@@ -131,7 +131,9 @@ also less code. The cost: a group moves over together, as it did from 0.2 to 0.3
 
 - [x] 1. `RelayConfig::owner` (an inbox carries messages only to and from its owner; to a visitor every
   other name looks offline, as a name nobody has). Test: `an_inbox_carries_messages_only_to_and_from_its_owner`.
-- [ ] 2. Chatty's own Tor as the SOCKS port too.
+- [x] 2. Chatty's own Tor as the SOCKS port too (`OnionService::start(.., socks: true, ..)`: Tor picks a free
+  port on 127.0.0.1 and names it in its log). Tests: `the_socks_port_is_read_from_tors_log`;
+  `a_real_tor_gives_its_own_socks_port_too`.
 - [ ] 3. Store and invite.
 - [ ] 4. The mesh.
 - [ ] 5. The chat and commands.
