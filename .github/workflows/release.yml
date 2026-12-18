@@ -5,7 +5,8 @@
 # the workflow can also be run by hand on main or on a tag. A draft release is
 # made, each platform's archive is built and added to it, then SHA256SUMS, and
 # only then is the release published: installers never see a release with an
-# archive or its checksum missing. A version already released is skipped.
+# archive or its checksum missing. A version already released is skipped;
+# a draft left by a failed run is replaced.
 #
 # Each archive holds the program and the installer: unpack it and run
 # install.sh (Linux) or install.bat (Windows). The installers also
@@ -57,8 +58,12 @@ jobs:
             echo "$tag is released already: nothing to do"
             exit 0
           fi
-          [ "$draft" = true ] ||
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Chatty $version" --notes \
+          # A draft left by a run that failed may point at older code, or hold
+          # archives for platforms no longer built: start again from this commit.
+          if [ "$draft" = true ]; then
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Chatty $version" --notes \
               "Install or upgrade with one command. Linux: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh -- Windows (PowerShell): irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex -- Or download the archive for your computer, unpack it, and run install.sh or install.bat in it. SHA256SUMS lists each archive's checksum."
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
