@@ -77,9 +77,20 @@ pub fn scrub_stack() {
     std::hint::black_box(&mut area);
 }
 
+/// The user this process acts as (its effective user id).
+#[cfg(unix)]
+pub fn euid() -> u32 {
+    unix::euid()
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod unix {
+    pub fn euid() -> u32 {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
     pub fn harden(debugger_allowed: bool) {
         let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         // SAFETY: setrlimit reads a valid, initialised rlimit; failure is ignored.

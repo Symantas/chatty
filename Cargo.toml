@@ -30,6 +30,7 @@ serde_json = "1"
 base64 = "0.22"
 hex = "0.4"
 unicode-general-category = "1"
+unicode-normalization = "0.1"
 # Networking and TLS (rustls: memory-safe TLS; aws-lc-rs adds post-quantum key exchange)
 tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
