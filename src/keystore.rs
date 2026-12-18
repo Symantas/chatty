@@ -1784,7 +1784,8 @@ pub(crate) mod tests {
         let fresh = reopen(&store, &anchor);
         assert_eq!(fresh.contact("bob").unwrap(), Some(bob));
         let raw = fs::read_to_string(store.home.join(STORE)).unwrap();
-        assert!(raw.contains("\"sealed\"") && !raw.contains("bob"), "{raw}");
+        // Quoted: base64 has no quotes, but may spell "bob" by chance.
+        assert!(raw.contains("\"sealed\"") && !raw.contains("\"bob\""), "{raw}");
         assert_eq!(anchor.load().unwrap().unwrap().0, 3);
         // The plain copy put back is an old copy now.
         fs::write(store.home.join(STORE), &plain).unwrap();

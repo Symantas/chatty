@@ -812,6 +812,8 @@ struct FlakyMembers {
 impl Contacts for FlakyMembers {
     fn get(&self, name: &str) -> Option<PublicIdentity> {
         use std::sync::atomic::Ordering::SeqCst;
+        // fetch_update is renamed try_update in newer Rust, which 1.89 (our oldest) lacks.
+        #[allow(deprecated)]
         let failing = self.failures.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
         if failing {
             None
