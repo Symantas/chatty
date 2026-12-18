@@ -71,6 +71,8 @@ const INCOMING_BACKLOG: usize = 64;
 /// At most one warning (and one re-key) per peer this often for messages that
 /// do not decrypt, and one notice for strangers: a relay can forge any number.
 const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
+/// How long `Client::close` waits beyond `Options::close_timeout` (to hang up) before stopping by force.
+const CLOSE_MARGIN: Duration = Duration::from_secs(2);
 
 /// Receives what the client wants to show to the user.
 pub trait Listener: Send + Sync {
@@ -194,6 +196,12 @@ pub struct Options {
     pub file_window: usize,
     /// For sending owed acks when closing.
     pub close_timeout: Duration,
+    /// A relay that takes longer than this to accept a message has stopped
+    /// reading: the connection is given up instead of freezing the client.
+    pub write_timeout: Duration,
+    /// A relay that keeps the connection alive (it sends a ping every minute)
+    /// but says nothing for this long is gone: the connection is given up.
+    pub read_timeout: Duration,
 }
 
 impl Default for Options {
@@ -208,6 +216,8 @@ impl Default for Options {
             file_rate: 100.0,
             file_window: 8,
             close_timeout: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(180),
         }
     }
 }
@@ -356,6 +366,9 @@ pub struct Client {
     pub username: String,
     commands: mpsc::UnboundedSender<Command>,
     finished: watch::Receiver<bool>,
+    /// The actor and the reader, stopped by force if closing takes too long.
+    tasks: Arc<[tokio::task::AbortHandle; 2]>,
+    close_limit: Duration,
     next_file_part: Arc<tokio::sync::Mutex<Instant>>,
     file_rate: f64,
 }
@@ -375,7 +388,7 @@ impl Client {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (finished_tx, finished) = watch::channel(false);
         let (incoming_tx, incoming) = mpsc::channel(INCOMING_BACKLOG);
-        let reading = tokio::spawn(read_loop(reader, incoming_tx));
+        let reading = tokio::spawn(read_loop(reader, incoming_tx, options.read_timeout));
         let mut actor = Actor {
             username: username.to_owned(),
             relay,
@@ -399,7 +412,8 @@ impl Client {
             parked: VecDeque::new(),
         };
         actor.schedule(options.ping_interval, Timer::Ping);
-        tokio::spawn(async move {
+        let stop_reading = reading.abort_handle();
+        let running = tokio::spawn(async move {
             actor.run(incoming, command_rx).await;
             reading.abort();
             let _ = finished_tx.send(true);
@@ -408,6 +422,8 @@ impl Client {
             username: username.to_owned(),
             commands,
             finished,
+            tasks: Arc::new([running.abort_handle(), stop_reading]),
+            close_limit: options.close_timeout + CLOSE_MARGIN,
             next_file_part: Arc::new(tokio::sync::Mutex::new(Instant::now())),
             file_rate: options.file_rate,
         })
@@ -463,27 +479,50 @@ impl Client {
     /// Wait until the connection has ended (the relay went away, or `close`).
     pub async fn closed(&self) {
         let mut finished = self.finished.clone();
-        let _ = finished.wait_for(|done| *done).await;
+        let _ = finished.wait_for(|done| *done).await; // an error: the actor was stopped by force
     }
 
     pub fn is_closed(&self) -> bool {
-        *self.finished.borrow()
+        *self.finished.borrow() || self.finished.has_changed().is_err()
     }
 
     /// Confirm what arrived (or the peers' last messages would look withheld), then hang up.
+    ///
+    /// Always returns within `close_timeout` and a few seconds: if the actor
+    /// is stuck (say, writing to a relay that stopped reading), it is stopped.
     pub async fn close(&self) {
         let (done, wait) = oneshot::channel();
-        if self.commands.send(Command::Close { done }).is_ok() {
-            let _ = wait.await;
+        let orderly = async {
+            if self.commands.send(Command::Close { done }).is_ok() {
+                let _ = wait.await;
+            }
+            self.closed().await;
+        };
+        if tokio::time::timeout(self.close_limit, orderly).await.is_err() {
+            for task in self.tasks.iter() {
+                task.abort();
+            }
+            self.closed().await;
         }
-        self.closed().await;
     }
 }
 
 /// Read messages and hand them to the actor, waiting while its backlog is full.
-async fn read_loop<R: AsyncRead + Unpin>(mut reader: FrameReader<R>, incoming: mpsc::Sender<Result<Message, ProtocolError>>) {
+///
+/// Every message shows the relay is there. Once it has sent a ping (it then
+/// sends one every minute), silence for `idle` means the connection is dead.
+/// A relay that never pings gets no deadline.
+async fn read_loop<R: AsyncRead + Unpin>(
+    mut reader: FrameReader<R>,
+    incoming: mpsc::Sender<Result<Message, ProtocolError>>,
+    idle: Duration,
+) {
     loop {
         let message = reader.receive().await;
+        if message == Ok(Message::Ping) {
+            reader.read_timeout = Some(idle);
+            continue; // only a sign of life
+        }
         let stop = message.is_err();
         if incoming.send(message).await.is_err() || stop {
             return;
@@ -692,7 +731,11 @@ impl Actor {
                 message = incoming.recv() => match message {
                     Some(Ok(message)) => self.handle(message).await,
                     Some(Err(e)) => {
-                        let reason = match e { ProtocolError::Closed(_) => String::new(), other => format!(" ({other})") };
+                        let reason = match e {
+                            ProtocolError::Closed(why) if why == "read timed out" => " (the relay fell silent)".to_owned(),
+                            ProtocolError::Closed(_) => String::new(),
+                            other => format!(" ({other})"),
+                        };
                         self.listener.on_notice(&format!("disconnected from the server{reason}"));
                         break;
                     }
@@ -779,11 +822,15 @@ impl Actor {
         if self.broken {
             return Err(ClientError("not connected".into()));
         }
-        match self.writer.send(message).await {
+        let sent = match tokio::time::timeout(self.options.write_timeout, self.writer.send(message)).await {
+            Ok(sent) => sent,
+            Err(_) => Err(ProtocolError::Closed("the relay stopped accepting messages".into())),
+        };
+        match sent {
             Ok(()) => Ok(()),
             Err(ProtocolError::Invalid(e)) => Err(ClientError(e)),
             Err(e) => {
-                self.broken = true;
+                self.broken = true; // a frame cut off midway, or none: either way the stream is unusable
                 Err(ClientError(format!("not connected: {e}")))
             }
         }
@@ -1362,7 +1409,7 @@ mod tests {
     async fn a_flood_waits_in_the_connection_not_in_memory() {
         let (relay_end, client_end) = tokio::io::duplex(64 * 1024);
         let (incoming_tx, _incoming) = mpsc::channel(INCOMING_BACKLOG); // the actor is busy: nothing is taken
-        tokio::spawn(read_loop(FrameReader::new(client_end, None), incoming_tx));
+        tokio::spawn(read_loop(FrameReader::new(client_end, None), incoming_tx, Duration::from_secs(60)));
         let mut relay = FrameWriter::new(relay_end);
         let forged = Message::Cipher { peer: "alice".into(), counter: 1000, ciphertext: vec![0; 1000] };
         let mut sent = 0;

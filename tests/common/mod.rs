@@ -223,8 +223,19 @@ pub struct FakeRelay {
 impl FakeRelay {
     /// Log `name` (holding `identity`, knowing `contacts`) in to a fake relay.
     pub async fn start(name: &str, identity: Arc<Identity>, contacts: &[(&str, PublicIdentity)], options: Options) -> FakeRelay {
-        use chatty::protocol::{FrameReader, FrameWriter};
         let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
+        Self::start_on(listener, name, identity, contacts, options).await
+    }
+
+    /// The same, on a listening socket the test set up.
+    pub async fn start_on(
+        listener: tokio::net::TcpListener,
+        name: &str,
+        identity: Arc<Identity>,
+        contacts: &[(&str, PublicIdentity)],
+        options: Options,
+    ) -> FakeRelay {
+        use chatty::protocol::{FrameReader, FrameWriter};
         let port = listener.local_addr().unwrap().port();
         let contacts: HashMap<String, PublicIdentity> = contacts.iter().map(|(n, k)| (n.to_string(), *k)).collect();
         let recorder = Arc::new(Recorder::default());

@@ -1376,3 +1376,89 @@ fn a_flood_of_forged_messages_gives_one_warning_and_one_rekey() {
         assert_eq!(relay.recorder.next_text().await, "still here");
     });
 }
+
+// --- a relay that stops reading, or falls silent ------------------------------------
+
+/// Bob, with a session with alice, on a fake relay that reads as little as
+/// it can: once it stops reading, what bob sends piles up in the connection.
+async fn bob_with_a_session_on_a_stingy_relay(options: Options) -> (FakeRelay, Session) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind((HOST.parse::<std::net::IpAddr>().unwrap(), 0).into()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let alice = Identity::generate();
+    let mut relay = FakeRelay::start_on(listener, "bob", Arc::new(Identity::generate()), &[("alice", *alice.public())], options).await;
+    let alice_with_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+    let client = relay.client.clone();
+    let sending = tokio::spawn(async move { client.send(&direct("alice"), "hi").await });
+    let session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &alice_with_bob).await;
+    sending.await.unwrap().unwrap();
+    (relay, session)
+}
+
+/// Large messages, sent in the background (each send waits for the client).
+fn send_many_large_messages(client: &Client) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let large = "\u{1f600}".repeat(chatty::chats::MAX_TEXT); // pads to the largest size
+        for _ in 0..40 {
+            if client.send(&direct("alice"), &large).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+async fn wait_long_for(mut condition: impl FnMut() -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !condition() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[test]
+fn a_relay_that_stops_reading_does_not_freeze_the_client() {
+    run(async {
+        let options = Options { write_timeout: Duration::from_millis(500), ..Options::default() };
+        let (relay, _session) = bob_with_a_session_on_a_stingy_relay(options).await;
+        send_many_large_messages(&relay.client); // the relay reads none of it
+        assert!(wait_long_for(|| relay.client.is_closed()).await, "the client froze");
+        assert!(relay.recorder.has_notice(&["disconnected"]), "{:?}", relay.recorder.notices());
+        assert!(relay.client.send(&direct("alice"), "anyone?").await.is_err());
+    });
+}
+
+#[test]
+fn closing_returns_even_when_the_relay_stops_reading() {
+    run(async {
+        let (relay, _session) = bob_with_a_session_on_a_stingy_relay(Options::default()).await; // writes wait 30 s
+        send_many_large_messages(&relay.client);
+        sleep(Duration::from_secs(2)).await; // the connection fills up, and a write waits
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), relay.client.close()).await.expect("close() did not return");
+        assert!(started.elapsed() < Options::default().close_timeout + Duration::from_secs(3));
+        assert!(relay.client.is_closed());
+    });
+}
+
+#[test]
+fn a_relay_that_pinged_and_then_fell_silent_is_given_up() {
+    run(async {
+        let alice = Identity::generate();
+        let options = Options { read_timeout: Duration::from_millis(300), ..Options::default() };
+        let mut relay = bob_on_a_fake_relay(&alice, options).await;
+        // A relay that never pings gets no deadline (Chatty's relay pings every minute).
+        sleep(Duration::from_millis(600)).await;
+        assert!(!relay.client.is_closed());
+        relay.send(&Message::Ping).await;
+        sleep(Duration::from_millis(200)).await;
+        relay.send(&Message::Ping).await; // any message keeps the connection alive
+        sleep(Duration::from_millis(200)).await;
+        assert!(!relay.client.is_closed() && relay.recorder.notices().is_empty(), "{:?}", relay.recorder.notices());
+        assert!(wait_long_for(|| relay.client.is_closed()).await, "silence was not noticed");
+        assert!(relay.recorder.has_notice(&["disconnected", "fell silent"]), "{:?}", relay.recorder.notices());
+    });
+}
