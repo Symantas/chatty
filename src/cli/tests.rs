@@ -198,11 +198,8 @@ fn shell_verify_shows_both_fingerprints() {
 fn shell_fails_closed_when_the_store_is_tampered_with_mid_chat() {
     for line in ["/to bob", "/msg bob hi", "/msg friends hi", "/verify bob", "/contacts"] {
         let mut sh = Shell::new();
-        let path = sh.store.home.join("store.json");
-        let bob = sh.store.contact("bob").unwrap().unwrap();
         let forged = *Identity::generate().public();
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, text.replace(&bob.hex(), &forged.hex())).unwrap(); // swapped behind our back
+        crate::keystore::tests::swap_contact_key(&sh.store, "bob", forged); // swapped behind our back
         assert_eq!(sh.feed(&[line]), vec![true], "{line}: the chat goes on...");
         assert!(sh.sent().is_empty() && sh.shell.current().is_none(), "{line}: ...but nothing is trusted");
         let shown = sh.screen.texts();
@@ -574,9 +571,7 @@ fn live_contacts_and_members_fail_closed_on_a_tampered_store() {
     assert_eq!(members.get("mallory"), None);
     assert!(logged.lock().unwrap().is_empty());
 
-    let path = dir.path().join("store.json");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace(&bob.hex(), &Identity::generate().public().hex())).unwrap();
+    crate::keystore::tests::swap_contact_key(&store, "bob", *Identity::generate().public());
     assert_eq!(LiveContacts(store.clone()).get("bob"), None);
     assert_eq!(members.get("bob"), None);
     assert_eq!(members.get("alice"), None); // nobody, the operator included

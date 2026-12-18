@@ -58,6 +58,10 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# MoveFileExW (write-through renames of the key store) and the home's access list.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Memory"] }
+
 [dev-dependencies]
 
 [lints.rust]

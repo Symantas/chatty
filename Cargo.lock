@@ -504,6 +504,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
 ]
