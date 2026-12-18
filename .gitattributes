@@ -1,3 +1,5 @@
 # Windows files keep Windows line endings: cmd.exe misreads some batch files without them.
 *.bat text eol=crlf
 *.ps1 text eol=crlf
+# The kernel guard, built by bpf/build.sh from bpf/chatty_guard.bpf.c.
+*.o binary

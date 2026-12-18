@@ -12,6 +12,8 @@ rem
 rem The work is done by install.ps1, next to this file. Windows does not run
 rem PowerShell scripts by default; -ExecutionPolicy Bypass allows this one run.
 setlocal
+rem This file's folder, read before shift (which moves %0 too).
+set "here=%~dp0"
 set "wait=yes"
 set "options="
 :options
@@ -24,13 +26,13 @@ shift
 goto options
 :run
 rem Opened from inside the ZIP, Windows extracts this file alone, to a temporary folder.
-if not exist "%~dp0install.ps1" (
+if not exist "%here%install.ps1" (
     echo error: install.ps1 is not next to install.bat. Unpack the whole ZIP first ^(right-click it,
     echo "Extract All..."^), then run install.bat in the unpacked folder.
     set "status=1"
     goto end
 )
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %options%
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%here%install.ps1" %options%
 set "status=%errorlevel%"
 :end
 if defined wait pause
