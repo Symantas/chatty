@@ -12,7 +12,11 @@
 //!
 //! Every secret (private keys, chain keys, message keys, derived passphrase
 //! keys) is wiped from memory when it is dropped (`zeroize`), something the
-//! Python version of Chatty could not do.
+//! Python version of Chatty could not do. This is best effort: secrets are
+//! kept behind a pointer or in `Zeroizing` so that moving them leaves no
+//! copy behind, but the HMAC and HKDF state the RustCrypto crates keep
+//! (keyed hash blocks) is not wiped by them, and the compiler may leave
+//! copies in registers or on the stack.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -23,22 +27,25 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
+use hmac::digest::generic_array::GenericArray;
+use hmac::digest::FixedOutput;
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use x25519_dalek::{PublicKey as XPublic, ReusableSecret};
-use zeroize::{Zeroize, Zeroizing};
+use x25519_dalek::{EphemeralSecret, PublicKey as XPublic};
+use zeroize::Zeroizing;
 
 use crate::json::{self, Value};
+use crate::locked::Locked;
 
 pub const KEY_SIZE: usize = 32;
 /// The ChaCha20-Poly1305 authentication tag on every ciphertext.
 pub const TAG_SIZE: usize = 16;
 pub const SIGNATURE_SIZE: usize = 64;
 const FINGERPRINT_DOMAIN: &[u8] = b"chatty/fingerprint/v1";
-const HANDSHAKE_DOMAIN: &[u8] = b"chatty/handshake/v2";
-const SESSION_DOMAIN: &[u8] = b"chatty/session/v1";
+const HANDSHAKE_DOMAIN: &[u8] = b"chatty/handshake/v3";
+const SESSION_DOMAIN: &[u8] = b"chatty/session/v2";
 
 /// scrypt cost for the identity file, as log2(N): N = 2^17 costs ~128 MiB of memory per guess.
 pub const PRODUCTION_SCRYPT_LOG_N: u8 = 17;
@@ -46,6 +53,10 @@ pub const SCRYPT_LOG_N_MIN: u8 = 14;
 pub const SCRYPT_LOG_N_MAX: u8 = 18;
 const KEYFILE_FORMAT: &str = "chatty-identity-v1";
 const KEYFILE_FIELDS: [&str; 6] = ["format", "kdf", "n", "salt", "nonce", "ciphertext"];
+/// The sizes `export_encrypted` writes; a key file with any other is refused.
+const KEYFILE_SALT: usize = 16;
+const KEYFILE_NONCE: usize = 12;
+const KEYFILE_SEALED: usize = 32 + TAG_SIZE;
 
 /// Every cryptographic failure (bad signature, tampering, ...).
 ///
@@ -72,6 +83,11 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     OsRng.fill_bytes(&mut out);
     out
+}
+
+/// Fill `out` with random bytes from the OS, in place.
+pub fn fill_random(out: &mut [u8]) {
+    OsRng.fill_bytes(out);
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -161,23 +177,31 @@ impl fmt::Debug for PublicIdentity {
 
 /// Your own long-term identity. The private half never leaves this object
 /// except in passphrase-encrypted form, and is wiped from memory when dropped.
+///
+/// Its 32-byte seed lives in guarded memory (`Locked`): on a page of its own,
+/// locked in RAM, unreadable except while signing, and checked for tampering
+/// on every use. The signing key is rebuilt from it for each signature and
+/// wiped straight after; Chatty signs only a few times a session.
 pub struct Identity {
-    key: SigningKey,
+    seed: Locked<32>,
     public: PublicIdentity,
 }
 
 impl Identity {
-    fn from_signing_key(key: SigningKey) -> Result<Self, CryptoError> {
+    fn from_seed(seed: &Zeroizing<[u8; 32]>) -> Result<Self, CryptoError> {
+        let key = Box::new(SigningKey::from_bytes(seed));
         let public = PublicIdentity::from_raw(key.verifying_key().as_bytes())?;
-        Ok(Identity { key, public })
+        let seed = Locked::new(|slot| slot.copy_from_slice(key.as_bytes()));
+        Ok(Identity { seed, public })
     }
 
     pub fn generate() -> Self {
         loop {
             // A weak public key from a random seed is astronomically unlikely; never accept one.
             // A random 32-byte seed, exactly as ed25519's own key generation makes one.
-            let seed = Zeroizing::new(random_bytes::<32>());
-            if let Ok(identity) = Self::from_signing_key(SigningKey::from_bytes(&seed)) {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(seed.as_mut_slice());
+            if let Ok(identity) = Self::from_seed(&seed) {
                 return identity;
             }
         }
@@ -188,7 +212,7 @@ impl Identity {
     }
 
     pub fn sign(&self, data: &[u8]) -> [u8; SIGNATURE_SIZE] {
-        self.key.sign(data).to_bytes()
+        self.seed.with(|seed| SigningKey::from_bytes(seed).sign(data).to_bytes())
     }
 
     /// Seal the private key under a passphrase.
@@ -203,14 +227,14 @@ impl Identity {
         if !(SCRYPT_LOG_N_MIN..=SCRYPT_LOG_N_MAX).contains(&log_n) {
             return Err(CryptoError::new("unsafe scrypt cost"));
         }
-        let salt: [u8; 16] = random_bytes();
-        let nonce: [u8; 12] = random_bytes();
+        let salt: [u8; KEYFILE_SALT] = random_bytes();
+        let nonce: [u8; KEYFILE_NONCE] = random_bytes();
         let n: u64 = 1 << log_n;
         let key = passphrase_key(passphrase, &salt, log_n)?;
-        let seed = Zeroizing::new(self.key.to_bytes());
+        let seed = Zeroizing::new(self.seed.with(|seed| *seed));
         let header = keyfile_header(n);
         let sealed = ChaCha20Poly1305::new(key.as_ref().into())
-            .encrypt((&nonce).into(), Payload { msg: seed.as_ref(), aad: &header })
+            .encrypt((&nonce).into(), Payload { msg: seed.as_slice(), aad: &header })
             .map_err(|_| CryptoError::new("cannot seal the key"))?;
         let file = Value::object([
             ("format", Value::str(KEYFILE_FORMAT)),
@@ -244,14 +268,22 @@ impl Identity {
         let log_n = (SCRYPT_LOG_N_MIN..=SCRYPT_LOG_N_MAX).find(|&l| 1i128 << l == n).ok_or(())?;
         let field = |name: &str| -> Result<Vec<u8>, ()> { B64.decode(data.get(name).and_then(Value::as_str).ok_or(())?).map_err(|_| ()) };
         let (salt, nonce, sealed) = (field("salt")?, field("nonce")?, field("ciphertext")?);
-        let nonce: [u8; 12] = nonce.as_slice().try_into().map_err(|_| ())?;
+        // Exactly what the writer makes: a short salt would weaken the file, and nothing else is ours.
+        if salt.len() != KEYFILE_SALT || sealed.len() != KEYFILE_SEALED {
+            return Err(());
+        }
+        let nonce: [u8; KEYFILE_NONCE] = nonce.as_slice().try_into().map_err(|_| ())?;
         let key = passphrase_key(passphrase, &salt, log_n).map_err(|_| ())?;
         let header = keyfile_header(1 << log_n);
         let seed = Zeroizing::new(
             ChaCha20Poly1305::new(key.as_ref().into()).decrypt((&nonce).into(), Payload { msg: &sealed, aad: &header }).map_err(|_| ())?,
         );
-        let seed: Zeroizing<[u8; 32]> = Zeroizing::new(seed.as_slice().try_into().map_err(|_| ())?);
-        Self::from_signing_key(SigningKey::from_bytes(&seed)).map_err(|_| ())
+        if seed.len() != 32 {
+            return Err(());
+        }
+        let mut exact = Zeroizing::new([0u8; 32]);
+        exact.copy_from_slice(&seed);
+        Self::from_seed(&exact).map_err(|_| ())
     }
 }
 
@@ -278,103 +310,292 @@ fn keyfile_header(n: u64) -> Vec<u8> {
 
 // --- the handshake ------------------------------------------------------------------
 
-/// What one side sends to the other to start a session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HandshakeOffer {
-    pub ephemeral: [u8; KEY_SIZE],
-    pub signature: [u8; SIGNATURE_SIZE],
-    /// True when answering the peer's offer; covered by the signature.
-    pub reply: bool,
+/// The three messages of a handshake, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// The initiator's fresh ephemeral key.
+    Init,
+    /// The responder's fresh ephemeral key, answering the initiator's.
+    Reply,
+    /// The initiator signs the responder's key back: it is live, not a replay.
+    Confirm,
 }
 
-/// One side of a signed ephemeral X25519 key exchange.
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Init => "init",
+            Stage::Reply => "reply",
+            Stage::Confirm => "confirm",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Stage> {
+        [Stage::Init, Stage::Reply, Stage::Confirm].into_iter().find(|stage| stage.name() == name)
+    }
+
+    fn byte(self) -> u8 {
+        match self {
+            Stage::Init => b'I',
+            Stage::Reply => b'R',
+            Stage::Confirm => b'C',
+        }
+    }
+}
+
+/// Where a handshake happens and between whom, as one side sees it. All of
+/// it is signed, so a handshake made on one relay, for other usernames, or
+/// by another version of the protocol is refused everywhere else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Context {
+    /// The protocol version both sides speak.
+    pub version: u64,
+    /// The relay's name, as checked at login.
+    pub relay: String,
+    pub own_name: String,
+    pub peer_name: String,
+}
+
+impl Context {
+    /// The same handshake as the peer sees it.
+    fn reversed(&self) -> Context {
+        Context { own_name: self.peer_name.clone(), peer_name: self.own_name.clone(), ..self.clone() }
+    }
+}
+
+/// Starts a handshake (from the initiator).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Init {
+    pub ephemeral: [u8; KEY_SIZE],
+    pub signature: [u8; SIGNATURE_SIZE],
+}
+
+/// Answers an [`Init`] (from the responder).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub ephemeral: [u8; KEY_SIZE],
+    /// The initiator's ephemeral key.
+    pub answers: [u8; KEY_SIZE],
+    pub signature: [u8; SIGNATURE_SIZE],
+}
+
+/// Ends a handshake (from the initiator).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    /// The initiator's ephemeral key, as in its [`Init`].
+    pub ephemeral: [u8; KEY_SIZE],
+    /// The responder's ephemeral key.
+    pub answers: [u8; KEY_SIZE],
+    pub signature: [u8; SIGNATURE_SIZE],
+}
+
+/// Why a handshake message was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandshakeError {
+    /// Not signed by the peer for this handshake: forged, tampered with, or
+    /// meant for someone (or somewhere) else.
+    Invalid,
+    /// Genuinely the peer's, but it answers an older handshake of ours: late
+    /// or replayed. Harmless.
+    Stale,
+    /// This handshake was already completed.
+    Used,
+}
+
+impl fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            HandshakeError::Invalid => "invalid handshake",
+            HandshakeError::Stale => "a handshake that answers an older one",
+            HandshakeError::Used => "handshake already completed",
+        })
+    }
+}
+
+impl std::error::Error for HandshakeError {}
+
+/// The bytes the sender of a handshake message signs.
 ///
-/// Each side signs `(its ephemeral key, its identity, the peer's identity,
-/// whether it is a reply)`, and a reply also the ephemeral key of the offer
-/// it answers: a late or replayed reply can never complete a newer offer.
-/// Verifying the peer's signature against the *pinned* public identity of the
-/// contact is what stops a man-in-the-middle: he cannot sign as your friend.
+/// domain, stage, version, then the relay and both usernames (each
+/// length-prefixed, so no two different lists give the same bytes), both
+/// identity keys, the initiator's ephemeral key, and from the reply on the
+/// responder's. `context` is the sender's view (`own_name` is the sender).
+pub fn handshake_payload(
+    stage: Stage,
+    context: &Context,
+    sender: &PublicIdentity,
+    recipient: &PublicIdentity,
+    init_ephemeral: &[u8; KEY_SIZE],
+    reply_ephemeral: Option<&[u8; KEY_SIZE]>,
+) -> Vec<u8> {
+    let mut out = HANDSHAKE_DOMAIN.to_vec();
+    out.push(stage.byte());
+    out.extend_from_slice(&context.version.to_be_bytes());
+    for text in [&context.relay, &context.own_name, &context.peer_name] {
+        push_prefixed(&mut out, text.as_bytes());
+    }
+    out.extend_from_slice(sender.raw());
+    out.extend_from_slice(recipient.raw());
+    out.extend_from_slice(init_ephemeral);
+    if let Some(reply) = reply_ephemeral {
+        out.extend_from_slice(reply);
+    }
+    out
+}
+
+fn push_prefixed(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+/// Everything both sides agreed on, from the initiator's point of view.
+struct Transcript {
+    context: Context,
+    initiator: PublicIdentity,
+    responder: PublicIdentity,
+    init_ephemeral: [u8; KEY_SIZE],
+    reply_ephemeral: [u8; KEY_SIZE],
+}
+
+impl Transcript {
+    fn hash(&self) -> [u8; 32] {
+        let mut data = SESSION_DOMAIN.to_vec();
+        data.extend_from_slice(&self.context.version.to_be_bytes());
+        for text in [&self.context.relay, &self.context.own_name, &self.context.peer_name] {
+            push_prefixed(&mut data, text.as_bytes());
+        }
+        for part in [self.initiator.raw(), self.responder.raw(), &self.init_ephemeral, &self.reply_ephemeral] {
+            data.extend_from_slice(part);
+        }
+        sha256(&data)
+    }
+
+    /// Both directions' keys, bound to everything in the transcript.
+    fn session(&self, shared: &x25519_dalek::SharedSecret, initiator: bool) -> Result<Session, HandshakeError> {
+        if !shared.was_contributory() {
+            return Err(HandshakeError::Invalid); // a low-order point
+        }
+        let hash = self.hash();
+        let info = [SESSION_DOMAIN, hash.as_slice()].concat();
+        let mut okm = Zeroizing::new([0u8; 2 * KEY_SIZE]);
+        Hkdf::<Sha256>::new(Some(&hash), shared.as_bytes()).expand(&info, okm.as_mut()).expect("64 bytes is a valid HKDF length");
+        let mut to_responder = Zeroizing::new([0u8; KEY_SIZE]);
+        let mut to_initiator = Zeroizing::new([0u8; KEY_SIZE]);
+        to_responder.copy_from_slice(&okm[..KEY_SIZE]);
+        to_initiator.copy_from_slice(&okm[KEY_SIZE..]);
+        Ok(if initiator { Session::new(to_responder, to_initiator) } else { Session::new(to_initiator, to_responder) })
+    }
+}
+
+/// The initiator's side of the signed X25519 handshake.
+///
+/// Three messages: Init (the initiator's fresh ephemeral key, signed), Reply
+/// (the responder's fresh key, signed together with the initiator's), Confirm
+/// (the initiator signs both again). Each side installs the session only
+/// once the peer has signed *its own* fresh key, so a replayed or delayed
+/// message can never start a session: the replayer would have to sign the
+/// fresh key with the peer's identity key. Verifying signatures against the
+/// *pinned* identity of the contact is what stops a man-in-the-middle.
 /// Ephemeral keys give forward secrecy: once a session ends and its keys are
-/// dropped (and wiped), a later theft of the identity key does not reveal old messages.
+/// wiped, a later theft of the identity key does not reveal old messages.
 pub struct Handshake {
     own: PublicIdentity,
     peer: PublicIdentity,
-    reply: bool,
-    ephemeral: Option<ReusableSecret>,
+    context: Context,
+    ephemeral: Option<EphemeralSecret>,
     ephemeral_public: [u8; KEY_SIZE],
-    peer_ephemeral: Option<[u8; KEY_SIZE]>,
 }
 
 impl Handshake {
-    pub fn new(own: &Identity, peer: PublicIdentity, reply: bool) -> Result<Self, CryptoError> {
+    pub fn initiate(own: &Identity, peer: PublicIdentity, context: Context) -> Result<(Handshake, Init), HandshakeError> {
         if peer == own.public {
-            return Err(CryptoError::new("cannot open a session with yourself"));
+            return Err(HandshakeError::Invalid); // no session with yourself
         }
-        let secret = ReusableSecret::random(); // from the operating system's generator
+        let secret = EphemeralSecret::random(); // from the operating system's generator
         let ephemeral_public = XPublic::from(&secret).to_bytes();
-        Ok(Handshake { own: own.public, peer, reply, ephemeral: Some(secret), ephemeral_public, peer_ephemeral: None })
+        let payload = handshake_payload(Stage::Init, &context, &own.public, &peer, &ephemeral_public, None);
+        let init = Init { ephemeral: ephemeral_public, signature: own.sign(&payload) };
+        Ok((Handshake { own: own.public, peer, context, ephemeral: Some(secret), ephemeral_public }, init))
     }
 
-    /// `answered`: for a reply, the ephemeral key of the offer it answers.
-    pub fn signed_payload(ephemeral: &[u8], sender: &PublicIdentity, recipient: &PublicIdentity, reply: bool, answered: &[u8]) -> Vec<u8> {
-        let mut out = HANDSHAKE_DOMAIN.to_vec();
-        out.push(if reply { b'R' } else { b'I' });
-        out.extend_from_slice(ephemeral);
-        out.extend_from_slice(answered);
-        out.extend_from_slice(sender.raw());
-        out.extend_from_slice(recipient.raw());
-        out
-    }
-
-    /// Our offer. A reply is made only after `complete`, to name what it answers.
-    pub fn offer(&self, own: &Identity) -> Result<HandshakeOffer, CryptoError> {
+    /// Check the peer's reply; derive the session and the confirmation to send. Usable only once.
+    pub fn complete(&mut self, own: &Identity, reply: &Reply) -> Result<(Session, Confirm), HandshakeError> {
+        if self.ephemeral.is_none() {
+            return Err(HandshakeError::Used);
+        }
         if own.public != self.own {
-            return Err(CryptoError::new("not this handshake's identity"));
+            return Err(HandshakeError::Invalid);
         }
-        let answered: &[u8] = if self.reply {
-            self.peer_ephemeral.as_ref().ok_or_else(|| CryptoError::new("complete the offer before replying to it"))?
-        } else {
-            &[]
+        let seen = self.context.reversed();
+        let payload = handshake_payload(Stage::Reply, &seen, &self.peer, &self.own, &reply.answers, Some(&reply.ephemeral));
+        self.peer.verify(&reply.signature, &payload).map_err(|_| HandshakeError::Invalid)?;
+        if !constant_time_eq(&reply.answers, &self.ephemeral_public) {
+            return Err(HandshakeError::Stale);
+        }
+        let secret = self.ephemeral.take().expect("checked"); // used once, then wiped
+        let shared = secret.diffie_hellman(&XPublic::from(reply.ephemeral));
+        let transcript = Transcript {
+            context: self.context.clone(),
+            initiator: self.own,
+            responder: self.peer,
+            init_ephemeral: self.ephemeral_public,
+            reply_ephemeral: reply.ephemeral,
         };
-        let payload = Self::signed_payload(&self.ephemeral_public, &self.own, &self.peer, self.reply, answered);
-        Ok(HandshakeOffer { ephemeral: self.ephemeral_public, signature: own.sign(&payload), reply: self.reply })
+        let session = transcript.session(&shared, true)?;
+        let payload =
+            handshake_payload(Stage::Confirm, &self.context, &self.own, &self.peer, &self.ephemeral_public, Some(&reply.ephemeral));
+        let confirm = Confirm { ephemeral: self.ephemeral_public, answers: reply.ephemeral, signature: own.sign(&payload) };
+        Ok((session, confirm))
+    }
+}
+
+/// The responder's side: answers an [`Init`] at once, but hands out the
+/// session only once the initiator confirms it.
+pub struct Responder {
+    own: PublicIdentity,
+    peer: PublicIdentity,
+    context: Context,
+    init_ephemeral: [u8; KEY_SIZE],
+    reply_ephemeral: [u8; KEY_SIZE],
+    session: Option<Session>,
+}
+
+impl Responder {
+    /// Check the peer's Init and answer it. The session is derived now and
+    /// our ephemeral secret wiped at once; nothing is usable before `confirm`.
+    pub fn respond(own: &Identity, peer: PublicIdentity, context: Context, init: &Init) -> Result<(Responder, Reply), HandshakeError> {
+        if peer == own.public {
+            return Err(HandshakeError::Invalid);
+        }
+        let seen = context.reversed();
+        let payload = handshake_payload(Stage::Init, &seen, &peer, &own.public, &init.ephemeral, None);
+        peer.verify(&init.signature, &payload).map_err(|_| HandshakeError::Invalid)?;
+        let secret = EphemeralSecret::random();
+        let reply_ephemeral = XPublic::from(&secret).to_bytes();
+        let shared = secret.diffie_hellman(&XPublic::from(init.ephemeral));
+        let transcript =
+            Transcript { context: seen, initiator: peer, responder: own.public, init_ephemeral: init.ephemeral, reply_ephemeral };
+        let session = transcript.session(&shared, false)?;
+        let payload = handshake_payload(Stage::Reply, &context, &own.public, &peer, &init.ephemeral, Some(&reply_ephemeral));
+        let reply = Reply { ephemeral: reply_ephemeral, answers: init.ephemeral, signature: own.sign(&payload) };
+        let responder =
+            Responder { own: own.public, peer, context, init_ephemeral: init.ephemeral, reply_ephemeral, session: Some(session) };
+        Ok((responder, reply))
     }
 
-    /// Verify the peer's offer and derive the session. Usable only once.
-    pub fn complete(&mut self, peer_offer: &HandshakeOffer) -> Result<Session, CryptoError> {
-        let Some(secret) = self.ephemeral.as_ref() else {
-            return Err(CryptoError::new("handshake already completed"));
-        };
-        let answered: &[u8] = if peer_offer.reply { &self.ephemeral_public } else { &[] };
-        let payload = Self::signed_payload(&peer_offer.ephemeral, &self.peer, &self.own, peer_offer.reply, answered);
-        self.peer.verify(&peer_offer.signature, &payload)?;
-        let shared = secret.diffie_hellman(&XPublic::from(peer_offer.ephemeral));
-        if !shared.was_contributory() {
-            return Err(CryptoError::new("invalid ephemeral key")); // a low-order point
+    /// Check the initiator's confirmation and hand out the session. Usable only once.
+    pub fn confirm(&mut self, confirm: &Confirm) -> Result<Session, HandshakeError> {
+        if self.session.is_none() {
+            return Err(HandshakeError::Used);
         }
-        let shared = Zeroizing::new(shared.to_bytes());
-        self.ephemeral = None; // forget (and wipe) the private ephemeral key
-        self.peer_ephemeral = Some(peer_offer.ephemeral);
-        Ok(self.derive_session(&shared, &peer_offer.ephemeral))
-    }
-
-    fn derive_session(&self, shared: &[u8; 32], peer_ephemeral: &[u8; KEY_SIZE]) -> Session {
-        // Both sides must derive identical keys, so order the transcript canonically.
-        // The side that sorts "low" sends on the first key and receives on the second.
-        let me = [self.own.raw().as_slice(), &self.ephemeral_public].concat();
-        let them = [self.peer.raw().as_slice(), peer_ephemeral].concat();
-        let (low, high) = if me <= them { (&me, &them) } else { (&them, &me) };
-        let info = [SESSION_DOMAIN, low, high].concat();
-        let mut okm = Zeroizing::new([0u8; 2 * KEY_SIZE]);
-        Hkdf::<Sha256>::new(None, shared).expand(&info, okm.as_mut()).expect("64 bytes is a valid HKDF length");
-        let mut first = [0u8; KEY_SIZE];
-        let mut second = [0u8; KEY_SIZE];
-        first.copy_from_slice(&okm[..KEY_SIZE]);
-        second.copy_from_slice(&okm[KEY_SIZE..]);
-        let session = if me == *low { Session::new(first, second) } else { Session::new(second, first) };
-        first.zeroize();
-        second.zeroize();
-        session
+        let seen = self.context.reversed();
+        let payload = handshake_payload(Stage::Confirm, &seen, &self.peer, &self.own, &confirm.ephemeral, Some(&confirm.answers));
+        self.peer.verify(&confirm.signature, &payload).map_err(|_| HandshakeError::Invalid)?;
+        let ours = [self.init_ephemeral, self.reply_ephemeral].concat();
+        if !constant_time_eq(&[confirm.ephemeral, confirm.answers].concat(), &ours) {
+            return Err(HandshakeError::Stale);
+        }
+        Ok(self.session.take().expect("checked"))
     }
 }
 
@@ -391,6 +612,13 @@ pub struct Session {
     send_counter: u64,
     recv_chain: Zeroizing<[u8; KEY_SIZE]>,
     recv_counter: u64,
+    /// Receiving chain keys already derived past `recv_counter`: `ahead[i]`
+    /// is the one for counter `recv_counter + 1 + i`. A message that skips
+    /// ahead costs up to [`Session::MAX_SKIP`] steps once; forged messages
+    /// that claim far-ahead counters again and again reuse them instead of
+    /// costing that much each. Keeping them reveals nothing the current
+    /// chain key does not: each follows from it.
+    ahead: Vec<Zeroizing<[u8; KEY_SIZE]>>,
 }
 
 const NONCE: [u8; 12] = [0; 12]; // safe: every message key is used exactly once
@@ -398,8 +626,8 @@ const NONCE: [u8; 12] = [0; 12]; // safe: every message key is used exactly once
 impl Session {
     pub const MAX_SKIP: u64 = 1000;
 
-    pub fn new(send_chain: [u8; KEY_SIZE], recv_chain: [u8; KEY_SIZE]) -> Self {
-        Session { send_chain: Zeroizing::new(send_chain), send_counter: 0, recv_chain: Zeroizing::new(recv_chain), recv_counter: 0 }
+    pub fn new(send_chain: Zeroizing<[u8; KEY_SIZE]>, recv_chain: Zeroizing<[u8; KEY_SIZE]>) -> Self {
+        Session { send_chain, send_counter: 0, recv_chain, recv_counter: 0, ahead: Vec::new() }
     }
 
     /// How many messages were sent in this session.
@@ -417,7 +645,10 @@ impl Session {
         let derive = |label: u8| {
             let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(chain).expect("HMAC takes any key size");
             mac.update(&[label]);
-            Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()))
+            // Written straight into memory that is wiped, not returned by value (a copy that is not).
+            let mut key = Zeroizing::new([0u8; 32]);
+            FixedOutput::finalize_into(mac, GenericArray::from_mut_slice(key.as_mut_slice()));
+            key
         };
         (derive(1), derive(2))
     }
@@ -447,19 +678,30 @@ impl Session {
         if counter - self.recv_counter > Self::MAX_SKIP {
             return Err(CryptoError::new("too many missing messages"));
         }
-        // Advance a *copy* of the chain; only commit once the message is authentic,
+        // Look ahead without moving; only commit once the message is authentic,
         // so forged messages cannot desynchronise the session.
-        let mut chain = self.recv_chain.clone();
-        for _ in 0..counter - self.recv_counter {
-            chain = Self::step(&chain).1;
-        }
-        let (message_key, next) = Self::step(&chain);
+        let skip = (counter - self.recv_counter) as usize;
+        let (message_key, next) = Self::step(self.chain_ahead(skip));
         let plaintext = ChaCha20Poly1305::new(message_key.as_ref().into())
             .decrypt((&NONCE).into(), Payload { msg: ciphertext, aad: &Self::ad(counter, associated_data) })
             .map_err(|_| CryptoError::new("message failed authentication"))?;
         self.recv_chain = next;
         self.recv_counter = counter + 1;
+        self.ahead.drain(..(skip + 1).min(self.ahead.len())); // now behind, or the new current one
         Ok(plaintext)
+    }
+
+    /// The receiving chain key `skip` messages past the next expected one.
+    fn chain_ahead(&mut self, skip: usize) -> &[u8; KEY_SIZE] {
+        if skip == 0 {
+            return &self.recv_chain;
+        }
+        while self.ahead.len() < skip {
+            let last = self.ahead.last().unwrap_or(&self.recv_chain);
+            let next = Self::step(last).1;
+            self.ahead.push(next);
+        }
+        &self.ahead[skip - 1]
     }
 }
 
@@ -477,7 +719,7 @@ mod tests {
     #[test]
     fn standard_test_vectors() {
         let seed = bytes32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
-        let identity = Identity::from_signing_key(SigningKey::from_bytes(&seed)).unwrap();
+        let identity = Identity::from_seed(&Zeroizing::new(seed)).unwrap();
         assert_eq!(identity.public().hex().replace(' ', ""), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
         let signature = identity.sign(b"");
         assert_eq!(
@@ -505,13 +747,16 @@ mod tests {
         (Identity::generate(), Identity::generate())
     }
 
+    fn context(own: &str, peer: &str) -> Context {
+        Context { version: 3, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
+    }
+
+    /// A whole handshake, a initiating: (a's session, b's session).
     fn sessions(a: &Identity, b: &Identity) -> (Session, Session) {
-        let mut ha = Handshake::new(a, *b.public(), false).unwrap();
-        let offer = ha.offer(a).unwrap();
-        let mut hb = Handshake::new(b, *a.public(), true).unwrap();
-        let sb = hb.complete(&offer).unwrap();
-        let reply = hb.offer(b).unwrap();
-        (ha.complete(&reply).unwrap(), sb)
+        let (mut ha, init) = Handshake::initiate(a, *b.public(), context("a", "b")).unwrap();
+        let (mut hb, reply) = Responder::respond(b, *a.public(), context("b", "a"), &init).unwrap();
+        let (sa, confirm) = ha.complete(a, &reply).unwrap();
+        (sa, hb.confirm(&confirm).unwrap())
     }
 
     #[test]
@@ -556,7 +801,7 @@ mod tests {
         assert!(Identity::import_encrypted(&blob, b"wrong").is_err());
         assert!(Identity::import_encrypted(b"garbage", b"x").is_err());
         assert!(a.export_encrypted(b"", FAST).is_err());
-        assert!(!String::from_utf8_lossy(&blob).contains(&hex::encode(a.key.to_bytes())));
+        assert!(!String::from_utf8_lossy(&blob).contains(&hex::encode(a.seed.with(|s| *s))));
     }
 
     #[test]
@@ -595,6 +840,40 @@ mod tests {
         assert!(Identity::import_encrypted(&edit(&blob, "ciphertext", Value::str(B64.encode(raw))), b"pw").is_err());
     }
 
+    /// A key file sealed correctly, but with a salt of another size.
+    fn keyfile_with_salt(identity: &Identity, salt: &[u8]) -> Vec<u8> {
+        let n = 1u64 << FAST;
+        let key = passphrase_key(b"pw", salt, FAST).unwrap();
+        let nonce = [3u8; KEYFILE_NONCE];
+        let seed = Zeroizing::new(identity.seed.with(|seed| *seed));
+        let sealed = ChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt((&nonce).into(), Payload { msg: seed.as_slice(), aad: &keyfile_header(n) })
+            .unwrap();
+        let file = Value::object([
+            ("format", Value::str(KEYFILE_FORMAT)),
+            ("kdf", Value::str("scrypt")),
+            ("n", Value::int(n)),
+            ("salt", Value::str(B64.encode(salt))),
+            ("nonce", Value::str(B64.encode(nonce))),
+            ("ciphertext", Value::str(B64.encode(sealed))),
+        ]);
+        json::dumps_pretty(&file).unwrap().into_bytes()
+    }
+
+    #[test]
+    fn import_refuses_a_salt_or_ciphertext_of_another_size() {
+        let a = Identity::generate();
+        assert_eq!(Identity::import_encrypted(&keyfile_with_salt(&a, &[1; KEYFILE_SALT]), b"pw").unwrap().public(), a.public());
+        for size in [0, 1, 8, 15, 17, 32] {
+            assert!(Identity::import_encrypted(&keyfile_with_salt(&a, &vec![1; size]), b"pw").is_err(), "salt of {size} bytes");
+        }
+        let blob = a.export_encrypted(b"pw", FAST).unwrap();
+        let sealed = B64.decode(json::parse(&blob).unwrap().get("ciphertext").unwrap().as_str().unwrap()).unwrap();
+        for bad in [&sealed[..KEYFILE_SEALED - 1], &[sealed.as_slice(), &[0]].concat()] {
+            assert!(Identity::import_encrypted(&edit(&blob, "ciphertext", Value::str(B64.encode(bad))), b"pw").is_err());
+        }
+    }
+
     #[test]
     fn both_sides_can_talk_with_separate_directions() {
         let (a, b) = pair();
@@ -608,53 +887,124 @@ mod tests {
     }
 
     #[test]
-    fn man_in_the_middle_and_misdirected_offers_are_rejected() {
+    fn man_in_the_middle_and_misdirected_inits_are_rejected() {
         let (a, b) = pair();
         let mallory = Identity::generate();
-        let offer = Handshake::new(&mallory, *b.public(), false).unwrap().offer(&mallory).unwrap();
-        let mut hb = Handshake::new(&b, *a.public(), true).unwrap();
-        assert!(hb.complete(&offer).is_err());
-        // An offer a made for someone else.
+        let (_, init) = Handshake::initiate(&mallory, *b.public(), context("a", "b")).unwrap();
+        assert_eq!(Responder::respond(&b, *a.public(), context("b", "a"), &init).err(), Some(HandshakeError::Invalid));
+        // An Init a made for someone else.
         let carol = Identity::generate();
-        let offer = Handshake::new(&a, *carol.public(), false).unwrap().offer(&a).unwrap();
-        assert!(Handshake::new(&b, *a.public(), true).unwrap().complete(&offer).is_err());
-        // A tampered ephemeral key or flipped reply flag.
-        let good = Handshake::new(&a, *b.public(), false).unwrap().offer(&a).unwrap();
-        let mut tampered = good;
-        tampered.ephemeral[0] ^= 1;
-        assert!(Handshake::new(&b, *a.public(), true).unwrap().complete(&tampered).is_err());
-        let mut flipped = good;
-        flipped.reply = true;
-        assert!(Handshake::new(&b, *a.public(), true).unwrap().complete(&flipped).is_err());
+        let (_, init) = Handshake::initiate(&a, *carol.public(), context("a", "b")).unwrap();
+        assert!(Responder::respond(&b, *a.public(), context("b", "a"), &init).is_err());
+        // A tampered ephemeral key.
+        let (_, mut init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        init.ephemeral[0] ^= 1;
+        assert!(Responder::respond(&b, *a.public(), context("b", "a"), &init).is_err());
+    }
+
+    /// Every part of the transcript is signed: change any one and the Init is refused.
+    #[test]
+    fn changing_any_transcript_field_breaks_verification() {
+        let (a, b) = pair();
+        let (_, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        let carol = Identity::generate();
+        let honest = context("b", "a");
+        assert!(Responder::respond(&b, *a.public(), honest.clone(), &init).is_ok());
+        let other_contexts = [
+            Context { version: 4, ..honest.clone() },
+            Context { relay: "other.example.org".into(), ..honest.clone() },
+            Context { own_name: "c".into(), ..honest.clone() },
+            Context { peer_name: "c".into(), ..honest.clone() },
+            // Length prefixes: moving a character from one field to the next is another transcript.
+            Context { relay: "relay.example.orgb".into(), own_name: "".into(), ..honest.clone() },
+        ];
+        for context in other_contexts {
+            assert_eq!(Responder::respond(&b, *a.public(), context.clone(), &init).err(), Some(HandshakeError::Invalid), "{context:?}");
+        }
+        // Another recipient key, or another sender key.
+        assert!(Responder::respond(&carol, *a.public(), honest.clone(), &init).is_err());
+        assert!(Responder::respond(&b, *carol.public(), honest, &init).is_err());
+        // The stage is signed: an Init's signature does not make a Reply or a Confirm.
+        let signed = |stage| handshake_payload(stage, &context("a", "b"), a.public(), b.public(), &init.ephemeral, None);
+        assert_ne!(signed(Stage::Init), signed(Stage::Reply));
+        assert_ne!(signed(Stage::Init), signed(Stage::Confirm));
     }
 
     #[test]
-    fn handshake_is_single_use_and_replies_bind_the_offer() {
+    fn a_reply_and_a_confirm_are_checked_too() {
         let (a, b) = pair();
-        let mut ha = Handshake::new(&a, *b.public(), false).unwrap();
-        let offer = ha.offer(&a).unwrap();
-        let mut hb = Handshake::new(&b, *a.public(), true).unwrap();
-        assert!(hb.offer(&b).is_err()); // a reply only after completing
-        hb.complete(&offer).unwrap();
-        assert!(hb.complete(&offer).is_err());
-        let reply = hb.offer(&b).unwrap();
-        // The reply answers ha's offer; a newer offer by a cannot be completed with it.
-        let mut newer = Handshake::new(&a, *b.public(), false).unwrap();
-        assert!(newer.complete(&reply).is_err());
-        ha.complete(&reply).unwrap();
+        let (mut ha, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        let (mut hb, reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
+        for tamper in 0..3 {
+            let mut bad = reply;
+            match tamper {
+                0 => bad.ephemeral[0] ^= 1,
+                1 => bad.signature[0] ^= 1,
+                _ => bad.answers[0] ^= 1,
+            }
+            assert_eq!(ha.complete(&a, &bad).err(), Some(HandshakeError::Invalid));
+        }
+        let (mut sa, confirm) = ha.complete(&a, &reply).unwrap();
+        assert_eq!(ha.complete(&a, &reply).err(), Some(HandshakeError::Used));
+        let mut bad = confirm;
+        bad.answers[0] ^= 1;
+        assert_eq!(hb.confirm(&bad).err(), Some(HandshakeError::Invalid));
+        let mut sb = hb.confirm(&confirm).unwrap();
+        assert_eq!(hb.confirm(&confirm).err(), Some(HandshakeError::Used));
+        let (counter, ct) = sa.encrypt(b"hi", b"").unwrap();
+        assert_eq!(sb.decrypt(counter, &ct, b"").unwrap(), b"hi");
+    }
+
+    /// A relay replays an old Init whose ephemeral secret leaked: it can
+    /// compute the candidate session's keys, but without the initiator's
+    /// identity key it cannot confirm them, so the responder never uses them.
+    #[test]
+    fn a_confirm_needs_the_initiators_identity_key() {
+        let (a, b) = pair();
+        let (_, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        let (mut hb, reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
+        let mallory = Identity::generate();
+        let payload =
+            handshake_payload(Stage::Confirm, &context("a", "b"), a.public(), b.public(), &init.ephemeral, Some(&reply.ephemeral));
+        let forged = Confirm { ephemeral: init.ephemeral, answers: reply.ephemeral, signature: mallory.sign(&payload) };
+        assert_eq!(hb.confirm(&forged).err(), Some(HandshakeError::Invalid));
+        // Nor does the Init's own signature, or the Reply's, pass for a confirmation.
+        let reused = Confirm { signature: init.signature, ..forged };
+        assert_eq!(hb.confirm(&reused).err(), Some(HandshakeError::Invalid));
+        let reflected = Confirm { signature: reply.signature, ..forged };
+        assert_eq!(hb.confirm(&reflected).err(), Some(HandshakeError::Invalid));
+    }
+
+    #[test]
+    fn a_genuine_reply_to_an_older_init_is_stale_not_invalid() {
+        let (a, b) = pair();
+        let (_, old) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        let (_, late) = Responder::respond(&b, *a.public(), context("b", "a"), &old).unwrap();
+        let (mut newer, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        assert_eq!(newer.complete(&a, &late).err(), Some(HandshakeError::Stale));
+        // The handshake still works with the real answer.
+        let (mut hb, reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
+        let (_, confirm) = newer.complete(&a, &reply).unwrap();
+        // A responder that answered again holds a newer candidate: the earlier confirmation is stale for it.
+        let (mut again, _) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
+        assert_eq!(again.confirm(&confirm).err(), Some(HandshakeError::Stale));
+        hb.confirm(&confirm).unwrap();
     }
 
     #[test]
     fn cannot_handshake_with_self_and_low_order_points_fail() {
         let a = Identity::generate();
-        assert!(Handshake::new(&a, *a.public(), false).is_err());
+        assert!(Handshake::initiate(&a, *a.public(), context("a", "a")).is_err());
         let b = Identity::generate();
         // b signs a low-order ephemeral key: the exchange must still refuse it.
         let zero = [0u8; 32];
-        let payload = Handshake::signed_payload(&zero, b.public(), a.public(), false, b"");
-        let offer = HandshakeOffer { ephemeral: zero, signature: b.sign(&payload), reply: false };
-        let mut h = Handshake::new(&a, *b.public(), true).unwrap();
-        assert!(h.complete(&offer).is_err());
+        let payload = handshake_payload(Stage::Init, &context("b", "a"), b.public(), a.public(), &zero, None);
+        let init = Init { ephemeral: zero, signature: b.sign(&payload) };
+        assert_eq!(Responder::respond(&a, *b.public(), context("a", "b"), &init).err(), Some(HandshakeError::Invalid));
+        let (mut ha, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        let payload = handshake_payload(Stage::Reply, &context("b", "a"), b.public(), a.public(), &init.ephemeral, Some(&zero));
+        let reply = Reply { ephemeral: zero, answers: init.ephemeral, signature: b.sign(&payload) };
+        assert_eq!(ha.complete(&a, &reply).err(), Some(HandshakeError::Invalid));
     }
 
     #[test]
@@ -685,5 +1035,25 @@ mod tests {
         assert_eq!(sb.next_receive_counter(), 4);
         assert!(sb.decrypt(2, &msgs[2].1, b"ad").is_err()); // older after newer
         assert!(sb.decrypt(4 + Session::MAX_SKIP + 1, &msgs[4].1, b"ad").is_err());
+    }
+
+    #[test]
+    fn far_ahead_forgeries_cost_their_steps_once() {
+        let (a, b) = pair();
+        let (mut sa, mut sb) = sessions(&a, &b);
+        let msgs: Vec<_> = (0..6).map(|i| sa.encrypt(format!("m{i}").as_bytes(), b"").unwrap()).collect();
+        for _ in 0..3 {
+            assert!(sb.decrypt(Session::MAX_SKIP, &[0; 40], b"").is_err());
+        }
+        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize); // derived once, kept
+                                                                // Genuine messages still decrypt, skipping ahead or not, and the cache follows.
+        assert_eq!(sb.decrypt(2, &msgs[2].1, b"").unwrap(), b"m2");
+        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize - 3);
+        assert_eq!(sb.decrypt(3, &msgs[3].1, b"").unwrap(), b"m3");
+        assert_eq!(sb.decrypt(5, &msgs[5].1, b"").unwrap(), b"m5");
+        assert_eq!(sb.next_receive_counter(), 6);
+        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize - 6);
+        let (c, ct) = sa.encrypt(b"later", b"").unwrap();
+        assert_eq!(sb.decrypt(c, &ct, b"").unwrap(), b"later");
     }
 }

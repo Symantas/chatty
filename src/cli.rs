@@ -16,6 +16,7 @@ use crate::chats::Conversation;
 use crate::client::{Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
 use crate::crypto::{Identity, PublicIdentity};
 use crate::files::{file_saved, human_size, FileInbox, FilePart, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
+use crate::guard;
 use crate::hardening::harden_process;
 use crate::hosting::{self, Address};
 use crate::invite::Invite;
@@ -208,9 +209,31 @@ fn read_secret(prompt: &str) -> Result<Zeroizing<String>> {
     result.map(|()| secret)
 }
 
+/// Code loaded into Chatty as it started (LD_PRELOAD and the like) could read
+/// the passphrase as it is typed and the keys once unlocked. Say so and ask,
+/// once per run, before unlocking anything.
+fn check_startup_risks() -> Result<()> {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let risks = crate::integrity::startup_risks();
+    if risks.is_empty() || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    eprintln!("Warning: code from outside Chatty was loaded into it as it started. It could read your passphrase and keys:");
+    for risk in &risks {
+        eprintln!("  - {risk}");
+    }
+    eprintln!("If you did not set this up yourself, something on this computer may be spying on programs.");
+    if confirm("Unlock your keys anyway?")? {
+        Ok(())
+    } else {
+        fail("stopped: your keys stay locked")
+    }
+}
+
 /// Every command that handles secrets starts here, so harden the process first.
 fn ask_passphrase(confirm_it: bool) -> Result<Zeroizing<Vec<u8>>> {
     harden_process();
+    check_startup_risks()?;
     let passphrase = read_secret("Passphrase: ")?;
     if confirm_it {
         if passphrase.chars().count() < MIN_PASSPHRASE {
@@ -1953,6 +1976,255 @@ async fn converse(screen: &Arc<dyn Screen>, shell: &mut ChatShell, client: &Clie
     }
 }
 
+// --- the kernel guard ------------------------------------------------------------------
+
+const GUARD_EXPLANATION: &str = "\
+Chatty's kernel guard runs inside the operating system's kernel (ring 0), like
+the anti-cheat drivers some games load, but as a small eBPF program that the
+kernel checks before it runs, so it cannot crash or slow down your computer.
+
+While it is on, no other program, not even one with administrator rights, can
+attach a debugger to Chatty or read or change its memory, where your keys and
+messages are while you chat. Debugging tools (gdb, strace, perf) will not work
+on Chatty; everything else works as before. It reads no files, watches no
+other program and sends nothing anywhere.
+
+It needs administrator rights once, to load: Chatty asks for them with sudo,
+so you type your own password. It changes no files, and is gone at the next
+restart or with 'chatty guard remove'.";
+
+const GUARD_BOOT_EXPLANATION: &str = "\
+With --boot, Chatty also installs a system service (/etc/systemd/system/chatty-guard.service)
+that loads the guard at every start-up, until 'chatty guard remove'.";
+
+const BOOT_UNIT: &str = "/etc/systemd/system/chatty-guard.service";
+
+fn cmd_guard(action: &GuardAction) -> Result<()> {
+    match action {
+        GuardAction::Status => guard_status(),
+        GuardAction::Install { yes, boot } => guard_install(*yes, *boot),
+        GuardAction::Remove { yes } => guard_remove(*yes),
+    }
+}
+
+fn guard_status() -> Result<()> {
+    harden_process(); // this process is protected like any other Chatty command
+    println!("Kernel guard (ring 0): {}", guard::status());
+    if let Some(reason) = guard::unsupported_reason() {
+        println!("  {reason}");
+    }
+    println!("Inside Chatty:");
+    if crate::integrity::watching() {
+        let debugging = if crate::integrity::allow_debugging() {
+            " (debugger, tool, open-memory and code-change checks off: CHATTY_ALLOW_DEBUGGING=1)"
+        } else {
+            ""
+        };
+        println!(
+            "  tamper watchdog: on, every 2 seconds: debuggers, {} regions of code, injected code, keys{debugging}",
+            crate::integrity::code_regions()
+        );
+        println!(
+            "  known memory tools ({} listed, plus {}): stop Chatty if running anywhere on this computer",
+            crate::integrity::KNOWN_TOOLS.len(),
+            crate::integrity::EXTRA_TOOLS
+        );
+        if cfg!(target_os = "linux") {
+            println!("  other processes holding Chatty's memory open (/proc/<pid>/mem): stop Chatty");
+            println!("  Chatty's code in memory: compared with its program and library files on disk");
+        } else if cfg!(windows) {
+            println!("  other programs holding a handle to Chatty with memory access: stop Chatty");
+            println!("  injected threads, executable memory no file backs, new DLLs: stop Chatty");
+            println!("  code of Chatty and every loaded DLL (system DLLs too): hashed, hooks stop Chatty");
+        }
+        println!("  on any of these: keys wiped, Chatty exits with status {}", crate::integrity::TAMPER_EXIT);
+    } else {
+        println!("  tamper watchdog: checks the keys only on this system");
+    }
+    if crate::locked::guarded() {
+        println!("  your identity key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
+    } else {
+        println!("  your identity key: tamper-checked (no page protection on this system)");
+    }
+    if cfg!(target_os = "linux") {
+        println!("  other programs of yours: cannot debug Chatty or read its memory; no core dumps");
+    } else if cfg!(windows) {
+        println!("  other programs of yours: may not open Chatty's memory or inject threads; no generated or hook code");
+    } else if cfg!(unix) {
+        println!("  core dumps: off");
+    }
+    #[cfg(target_os = "linux")]
+    if is_root() && Path::new(guard::PIN_DIR).exists() {
+        match guard::report(Path::new(guard::PIN_DIR)) {
+            Ok(report) => {
+                println!("Refused by the kernel guard since it loaded: {}", report.denied_total);
+                for r in report.recent.iter().rev().take(10) {
+                    println!(
+                        "  {}s after boot: {} (pid {}) tried to {} on Chatty (pid {})",
+                        r.seconds, r.attacker, r.attacker_pid, r.what, r.target_pid
+                    );
+                }
+            }
+            Err(e) => println!("(cannot read the guard's record: {e})"),
+        }
+    }
+    Ok(())
+}
+
+fn guard_install(yes: bool, boot: bool) -> Result<()> {
+    if let Some(reason) = guard::unsupported_reason() {
+        return fail(format!("the kernel guard cannot run here: {reason}"));
+    }
+    if !yes {
+        println!("{GUARD_EXPLANATION}");
+        if boot {
+            println!("\n{GUARD_BOOT_EXPLANATION}");
+        }
+        println!();
+        if !confirm("Load Chatty's kernel guard?")? {
+            println!("Nothing changed.");
+            return Ok(());
+        }
+    }
+    if !is_root() {
+        let mut args = vec!["guard", "install", "--yes"];
+        if boot {
+            args.push("--boot");
+        }
+        return elevate(&args);
+    }
+    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+    if boot {
+        boot_safe(&exe)?;
+    }
+    guard::install(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
+    println!("Kernel guard: {}", guard::status());
+    if boot {
+        install_boot_service(&exe)?;
+        println!("It loads again at every start-up ({BOOT_UNIT}).");
+    }
+    println!("Chatty programs started from {} are protected from their first instruction.", exe.display());
+    Ok(())
+}
+
+fn guard_remove(yes: bool) -> Result<()> {
+    let installed = Path::new(guard::PIN_DIR).exists() || Path::new(BOOT_UNIT).exists();
+    if guard::status() == guard::Status::Off && !installed && is_root() {
+        println!("The kernel guard is not loaded.");
+        return Ok(());
+    }
+    if !yes && !confirm("Unload Chatty's kernel guard? Programs with administrator rights could then read Chatty's memory again.")? {
+        println!("Nothing changed.");
+        return Ok(());
+    }
+    if !is_root() {
+        return elevate(&["guard", "remove", "--yes"]);
+    }
+    let had_service = remove_boot_service()?;
+    let removed = guard::remove(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
+    println!(
+        "{}",
+        match (removed, had_service) {
+            (true, true) => "Kernel guard unloaded, and its start-up service removed.",
+            (true, false) => "Kernel guard unloaded.",
+            (false, true) => "Start-up service removed (the guard was not loaded).",
+            (false, false) => "The kernel guard was not loaded.",
+        }
+    );
+    Ok(())
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    // SAFETY: geteuid cannot fail.
+    return unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    false
+}
+
+/// Run this program again with `args` as administrator. sudo (or pkexec)
+/// asks for the password itself: Chatty never sees it.
+fn elevate(args: &[&str]) -> Result<()> {
+    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+    let on_path =
+        |tool: &str| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
+    let mut command = if on_path("sudo") {
+        let mut c = std::process::Command::new("sudo");
+        c.arg("--").arg(&exe);
+        c
+    } else if on_path("pkexec") {
+        let mut c = std::process::Command::new("pkexec");
+        c.arg(&exe);
+        c
+    } else {
+        return fail(format!("this needs administrator rights: run 'sudo {} {}' as an administrator", exe.display(), args.join(" ")));
+    };
+    println!("This needs administrator rights; your system will ask for your password.");
+    let status = command.args(args).status().map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        fail("not done: administrator rights were refused, or the command failed (see above)")
+    }
+}
+
+/// A start-up service runs this file as root at every boot: refuse unless only
+/// root can change it, or malware running as you could replace it and be run
+/// as root.
+fn boot_safe(exe: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for path in exe.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let meta = std::fs::metadata(path).map_err(|e| CliError::Message(format!("{}: {e}", path.display())))?;
+            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return fail(format!(
+                    "--boot would run {} as administrator at every start-up, but {} can be changed by someone other than root. \
+                     Install Chatty where only root can change it (e.g. /usr/local/bin), or leave out --boot",
+                    exe.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    let _ = exe;
+    Ok(())
+}
+
+fn install_boot_service(exe: &Path) -> Result<()> {
+    let unit = format!(
+        "[Unit]\nDescription=Chatty kernel guard: no other program may read or change Chatty's memory\n\
+         Documentation=https://github.com/Symantas/chatty\nDefaultDependencies=no\nAfter=sys-fs-bpf.mount\n\n\
+         [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={} guard install --yes\n\n\
+         [Install]\nWantedBy=sysinit.target\n",
+        exe.display()
+    );
+    std::fs::write(BOOT_UNIT, unit).map_err(|e| CliError::Message(format!("cannot write {BOOT_UNIT}: {e}")))?;
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", "chatty-guard.service"])
+}
+
+fn remove_boot_service() -> Result<bool> {
+    if !Path::new(BOOT_UNIT).exists() {
+        return Ok(false);
+    }
+    let _ = systemctl(&["disable", "chatty-guard.service"]);
+    std::fs::remove_file(BOOT_UNIT).map_err(|e| CliError::Message(format!("cannot remove {BOOT_UNIT}: {e}")))?;
+    let _ = systemctl(&["daemon-reload"]);
+    Ok(true)
+}
+
+fn systemctl(args: &[&str]) -> Result<()> {
+    let status =
+        std::process::Command::new("systemctl").args(args).status().map_err(|e| CliError::Message(format!("cannot run systemctl: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        fail(format!("systemctl {} failed", args.join(" ")))
+    }
+}
+
 // --- argument parsing -----------------------------------------------------------------
 
 #[derive(Parser, Debug)]
@@ -2006,6 +2278,32 @@ enum Command {
     Serve(ServeArgs),
     /// Connect to a relay and chat (default: your saved relay)
     Chat(ChatArgs),
+    /// How Chatty's memory is protected; turn on the kernel guard (ring 0)
+    Guard {
+        #[command(subcommand)]
+        action: Option<GuardAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum GuardAction {
+    /// Show how Chatty's memory is protected (the default)
+    Status,
+    /// Load the kernel guard: no other program, administrator included, can then read or change Chatty's memory. Asks first; needs administrator rights once
+    Install {
+        /// Do not ask (you agree to what 'chatty guard install' explains)
+        #[arg(long)]
+        yes: bool,
+        /// Also load it at every start-up, with a system service (systemd)
+        #[arg(long)]
+        boot: bool,
+    },
+    /// Unload the kernel guard (and its start-up service)
+    Remove {
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -2111,6 +2409,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Host { port } => cmd_host(*port, &store),
         Command::Serve(args) => cmd_serve(args, &store),
         Command::Chat(args) => cmd_chat(args, &store, None),
+        Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status)),
     };
     match result {
         Ok(()) => 0,

@@ -238,3 +238,97 @@ fn help_and_version() {
     let output = run(dir.path(), &["no-such-command"], "");
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn guard_shows_the_protections_and_asks_before_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(dir.path(), &["guard"], "");
+    assert!(output.status.success(), "{}", text(&output));
+    let said = text(&output);
+    assert!(said.contains("Kernel guard (ring 0):") && said.contains("tamper watchdog") && said.contains("identity key"), "{said}");
+
+    // Answering no changes nothing; where the kernel cannot run it, it says so first.
+    let output = run(dir.path(), &["guard", "install"], "n\n");
+    let said = text(&output);
+    if output.status.success() {
+        assert!(
+            said.contains("ring 0") && said.contains("Load Chatty's kernel guard? [y/N]") && said.contains("Nothing changed."),
+            "{said}"
+        );
+    } else {
+        assert!(said.contains("the kernel guard cannot run here"), "{said}");
+    }
+}
+
+/// An ordinary user is never made administrator silently: Chatty asks, then
+/// hands over to sudo, which asks for the password itself.
+#[test]
+#[cfg(unix)]
+fn guard_asks_sudo_for_administrator_rights() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("skipped: runs as root, so nothing to elevate");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let sudo = bin.join("sudo");
+    std::fs::write(&sudo, "#!/bin/sh\necho \"sudo was asked to run: $*\"\n").unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+
+    let refuse = chatty(dir.path())
+        .args(["guard", "remove"])
+        .env("PATH", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut refuse = refuse;
+    refuse.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let said = text(&refuse.wait_with_output().unwrap());
+    assert!(said.contains("Nothing changed.") && !said.contains("sudo was asked"), "{said}");
+
+    let mut agree = chatty(dir.path())
+        .args(["guard", "remove"])
+        .env("PATH", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    agree.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let said = text(&agree.wait_with_output().unwrap());
+    let exe = env!("CARGO_BIN_EXE_chatty");
+    assert!(said.contains(&format!("sudo was asked to run: -- {exe} guard remove --yes")), "{said}");
+}
+
+/// Code preloaded into Chatty could read the passphrase: it asks before unlocking.
+#[test]
+#[cfg(target_os = "linux")]
+fn preloaded_code_is_named_before_keys_are_unlocked() {
+    let dir = tempfile::tempdir().unwrap();
+    set_up(dir.path(), "alice", ALICE_PW);
+    let preloaded = |input: &str| {
+        let mut child = chatty(dir.path())
+            .arg("invite")
+            .env("LD_PRELOAD", "/nonexistent/spy.so") // the loader skips it, with a warning
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let refused = preloaded("n\n");
+    assert!(!refused.status.success());
+    let said = text(&refused);
+    assert!(said.contains("LD_PRELOAD") && said.contains("/nonexistent/spy.so") && said.contains("your keys stay locked"), "{said}");
+    let agreed = preloaded(&format!("y\n{ALICE_PW}\n"));
+    assert!(agreed.status.success(), "{}", text(&agreed));
+    assert!(text(&agreed).contains("chatty1."));
+}

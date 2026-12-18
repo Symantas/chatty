@@ -16,6 +16,7 @@ use base64::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use unicode_general_category::{get_general_category, GeneralCategory};
 
+use crate::crypto::Stage;
 use crate::json::{self, Value};
 
 /// The version of this protocol, sent in `hello`. Chatty 0.2 sent none (version 2).
@@ -313,12 +314,15 @@ pub enum Message {
     Undeliverable {
         peer: String,
     },
-    /// Routed: signed ephemeral key, starting or answering a handshake.
+    /// Routed: one of the three signed messages of a handshake (see `crypto::Handshake`).
     Offer {
         peer: String,
+        stage: Stage,
+        /// The sender's ephemeral key.
         ephemeral: [u8; 32],
+        /// The peer's ephemeral key this answers: none in an Init, required otherwise.
+        answers: Option<[u8; 32]>,
         signature: [u8; 64],
-        reply: bool,
     },
     /// Routed: an end-to-end encrypted chat message.
     Cipher {
@@ -370,7 +374,14 @@ impl Message {
             Message::Hello { username, .. } => check_username("username", username),
             Message::Challenge { server, .. } => check_server_name("server", server),
             Message::Error { reason } => check_text("reason", reason, 200, None),
-            Message::Undeliverable { peer } | Message::Offer { peer, .. } => check_username("peer", peer),
+            Message::Undeliverable { peer } => check_username("peer", peer),
+            Message::Offer { peer, stage, answers, .. } => {
+                check_username("peer", peer)?;
+                if (*stage == Stage::Init) != answers.is_none() {
+                    return Err(ProtocolError::invalid("answers: required in a reply or a confirmation, and only there"));
+                }
+                Ok(())
+            }
             Message::Cipher { peer, ciphertext, .. } => {
                 check_username("peer", peer)?;
                 if ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT {
@@ -399,11 +410,14 @@ impl Message {
             Message::Welcome | Message::Ping => {}
             Message::Error { reason } => add("reason", Value::str(reason)),
             Message::Undeliverable { peer } => add("peer", Value::str(peer)),
-            Message::Offer { peer, ephemeral, signature, reply } => {
+            Message::Offer { peer, stage, ephemeral, answers, signature } => {
                 add("peer", Value::str(peer));
+                add("stage", Value::str(stage.name()));
                 add("ephemeral", blob(ephemeral));
+                if let Some(answers) = answers {
+                    add("answers", blob(answers));
+                }
                 add("signature", blob(signature));
-                add("reply", Value::Bool(*reply));
             }
             Message::Cipher { peer, counter, ciphertext } => {
                 add("peer", Value::str(peer));
@@ -455,13 +469,22 @@ impl Message {
             "error" => Message::Error { reason: fields(&["reason"])?.text("reason", 200, None)? },
             "undeliverable" => Message::Undeliverable { peer: fields(&["peer"])?.username("peer")? },
             "offer" => {
-                let f = fields(&["peer", "ephemeral", "signature", "reply"])?;
-                Message::Offer {
+                let f = Fields::new(&rest, &["peer", "stage", "ephemeral", "signature"], &["answers"])?;
+                let stage = f.raw("stage").and_then(Value::as_str).and_then(Stage::from_name);
+                let stage = stage.ok_or_else(|| ProtocolError::invalid("stage: expected init, reply or confirm"))?;
+                let answers = match f.omittable("answers")? {
+                    None => None,
+                    Some(_) => Some(f.blob_exact("answers")?),
+                };
+                let message = Message::Offer {
                     peer: f.username("peer")?,
+                    stage,
                     ephemeral: f.blob_exact("ephemeral")?,
+                    answers,
                     signature: f.blob_exact("signature")?,
-                    reply: f.bool("reply")?,
-                }
+                };
+                message.validate()?;
+                message
             }
             "cipher" => {
                 let f = fields(&["peer", "counter", "ciphertext"])?;
@@ -586,7 +609,9 @@ mod tests {
             Message::Ping,
             Message::Error { reason: "nope".into() },
             Message::Undeliverable { peer: "bob".into() },
-            Message::Offer { peer: "bob".into(), ephemeral: [4; 32], signature: [5; 64], reply: true },
+            Message::Offer { peer: "bob".into(), stage: Stage::Init, ephemeral: [4; 32], answers: None, signature: [5; 64] },
+            Message::Offer { peer: "bob".into(), stage: Stage::Reply, ephemeral: [4; 32], answers: Some([6; 32]), signature: [5; 64] },
+            Message::Offer { peer: "bob".into(), stage: Stage::Confirm, ephemeral: [4; 32], answers: Some([6; 32]), signature: [5; 64] },
             Message::Cipher { peer: "bob".into(), counter: u64::MAX, ciphertext: vec![6; 100] },
         ]
     }
@@ -629,7 +654,7 @@ mod tests {
             br#"{"type":"cipher","peer":"bob","counter":1,"ciphertext":"AB=="}"#,
             br#"{"type":"cipher","peer":"bob","counter":1,"ciphertext":"AA"}"#,
             br#"{"type":"cipher","peer":"Bob","counter":1,"ciphertext":"AA=="}"#,
-            br#"{"type":"offer","peer":"bob","ephemeral":"AA==","signature":"AA==","reply":false}"#,
+            br#"{"type":"offer","peer":"bob","stage":"init","ephemeral":"AA==","signature":"AA=="}"#,
             br#"{"type":"hello","username":"","identity":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
         ];
         for raw in bad {
@@ -637,9 +662,38 @@ mod tests {
         }
         let mut offer = all_messages()[7].to_value();
         if let Value::Object(members) = &mut offer {
-            members[4].1 = Value::int(1); // reply: not a bool
+            members[2].1 = Value::int(1); // stage: not text
         }
         assert!(Message::decode(json::dumps(&offer, false).unwrap().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_handshake_message_has_exactly_the_fields_of_its_stage() {
+        let key = B64.encode([4u8; 32]);
+        let signature = B64.encode([5u8; 64]);
+        let offer = |stage: &str, answers: Option<&str>, extra: &str| {
+            let answers = answers.map(|a| format!(r#","answers":"{a}""#)).unwrap_or_default();
+            format!(r#"{{"type":"offer","peer":"bob","stage":"{stage}","ephemeral":"{key}"{answers},"signature":"{signature}"{extra}}}"#)
+        };
+        assert!(Message::decode(offer("init", None, "").as_bytes()).is_ok());
+        assert!(Message::decode(offer("reply", Some(&key), "").as_bytes()).is_ok());
+        assert!(Message::decode(offer("confirm", Some(&key), "").as_bytes()).is_ok());
+        let bad = [
+            offer("init", Some(&key), ""),
+            offer("reply", None, ""),
+            offer("confirm", None, ""),
+            offer("Init", None, ""),
+            offer("hello", None, ""),
+            offer("reply", Some("AA=="), ""),
+            offer("init", None, r#","reply":false"#),
+            offer("reply", Some(&key), r#","answers":null"#),
+            offer("init", None, r#","answers":null"#),
+        ];
+        for raw in bad {
+            assert!(Message::decode(raw.as_bytes()).is_err(), "{raw}");
+        }
+        let invalid = Message::Offer { peer: "bob".into(), stage: Stage::Reply, ephemeral: [4; 32], answers: None, signature: [5; 64] };
+        assert!(invalid.encode().is_err());
     }
 
     #[test]

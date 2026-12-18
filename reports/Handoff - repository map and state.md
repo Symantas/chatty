@@ -20,7 +20,7 @@ Chatty is an end-to-end encrypted command-line messenger for a small circle of f
 
 ### Open items, most important first
 
-1. **Handshake requests carry no date.** Replays are refused while a chat runs, but after a restart a malicious relay can replay each old request once. Closing this needs a timestamp or nonce inside the signed request. 0.3 already breaks compatibility with 0.2 (above), so doing it before 0.3 is released would cost no second break; it is still the owner's decision.
+1. ~~Handshake requests carry no date~~: closed in 0.3 by the three-message handshake (Init, Reply, Confirm, each bound to relay, usernames and version), see README "How it works".
 2. **Unmaintained dependencies** (informational): `zvariant`, `zvariant_derive` and `zbus_names` (through `keyring` 3) and `chrono`. Moving to `keyring` 4 (a rewrite) must keep the keyring entry names existing installs use.
 3. **Remaining design limits**, from `reports/Chatty remaining security gaps.md`: the relay learns who talks to whom and when; malware running as the user defeats any client.
 
@@ -70,8 +70,8 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | `lib.rs` | Declares the modules; forbids `unsafe` code (`#![deny(unsafe_code)]`). | `unsafe` is allowed only in `hardening.rs`. |
 | `cli.rs` | Every `chatty <command>` (setup, add, invite, serve, chat …) and the chat shell's slash commands. Also reads passphrases. | Passphrases go in a fixed, wiped buffer. Safety-number confirmation; asks before adopting an invite's relay; warns when rollback protection is off. |
 | `cli/tests.rs` | Unit tests for `cli.rs`: commands and the chat shell, with a scripted screen. | — |
-| `crypto.rs` | Identity keys (Ed25519), the signed X25519 handshake, session keys (HKDF), the per-message hash ratchet and ChaCha20-Poly1305 encryption, and passphrase-sealed key files (scrypt). | The cryptographic core. RFC known-answer tests pin it to the standard. |
-| `client.rs` | The client: logs in to a relay, runs handshakes and sessions with each friend, sends and receives messages and files, and tracks delivery and re-keying. All state lives in one task (an actor). | Signs only for the relay it dialed. Re-checks each friend's key on every message. Refuses replayed handshake requests. Warns about withheld messages. |
+| `crypto.rs` | Identity keys (Ed25519), the three-message signed X25519 handshake, session keys (HKDF), the per-message hash ratchet and ChaCha20-Poly1305 encryption, and passphrase-sealed key files (scrypt). | The cryptographic core. RFC known-answer tests pin it to the standard. |
+| `client.rs` | The client: logs in to a relay, runs handshakes and sessions with each friend, sends and receives messages and files, and tracks delivery and re-keying. All state lives in one task (an actor). | Signs only for the relay it dialed. Re-checks each friend's key on every message. Installs a session only once the peer signed its fresh key (replayed handshakes change nothing). Warns about withheld messages. |
 | `server.rs` | The relay: authenticates logins, routes sealed messages between online friends, and enforces limits. | Per-IP and global connection caps checked before TLS, 4 KiB frames and one deadline before login, rate limit, byte-bounded queue per client, optional member list. |
 | `protocol.rs` | The wire format: message types, strict field checks, and length-prefixed framing. Also holds the printable-text rules. | Frame size checked before reading; every field validated; `check_text` and `printable` keep control characters out. |
 | `json.rs` | Strict JSON parsing (no duplicate keys, typed numbers) and a canonical writer identical to Python's output. | Linear-time duplicate check. Signed `store.json` depends on the writer being exact, byte for byte. |

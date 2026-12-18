@@ -6,7 +6,7 @@
 //! TLS handshake itself: a relay with any other certificate never sees even
 //! the login hello.
 //!
-//! TLS (rustls: TLS 1.2 and 1.3 only) hides metadata (who talks to whom) from
+//! TLS (rustls, TLS 1.3 only, on both ends) hides metadata (who talks to whom) from
 //! the network. Messages are end-to-end encrypted either way, so the relay's
 //! certificate only protects that metadata and your login, never message content.
 
@@ -31,6 +31,10 @@ pub const CERT_FILE: &str = "relay.crt";
 pub const KEY_FILE: &str = "relay.key";
 /// A pin does not expire; see the README for renewal.
 const VALIDITY_DAYS: i64 = 3650;
+
+/// TLS 1.3 only, for relays and clients alike: every Chatty speaks it, and
+/// older versions only add ways to get the handshake wrong.
+const VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
@@ -115,8 +119,13 @@ fn self_signed(name: &str) -> Result<(String, String), rcgen::Error> {
         Ok(ip) => rcgen::SanType::IpAddress(ip),
         Err(_) => rcgen::SanType::DnsName(name.try_into()?),
     }];
-    // A CA certificate for itself, so it also works where a trusted certificate is expected.
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    // A server certificate and nothing more: it cannot vouch for other
+    // certificates (not a certificate authority) and is only good for a TLS
+    // server. Friends pin it by fingerprint, so certificates made before this
+    // (which said they were authorities) keep working.
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::days(1);
     params.not_after = now + time::Duration::days(VALIDITY_DAYS);
@@ -135,7 +144,7 @@ pub fn server_config(cert: &Path, key: &Path) -> io::Result<Arc<ServerConfig>> {
     let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&pem)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("no usable private key in {}: {e}", key.display())))?;
     let config = ServerConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(VERSIONS)
         .map_err(io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -151,8 +160,8 @@ pub fn system_config() -> Arc<ClientConfig> {
     }
     Arc::new(
         ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .expect("the default versions are supported")
+            .with_protocol_versions(VERSIONS)
+            .expect("TLS 1.3 is supported")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
@@ -165,8 +174,8 @@ pub fn pinned_config(pin: [u8; 32], mismatch: Arc<AtomicBool>) -> Arc<ClientConf
     let verifier = PinnedVerifier { pin, mismatch, algorithms: provider.signature_verification_algorithms };
     Arc::new(
         ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("the default versions are supported")
+            .with_protocol_versions(VERSIONS)
+            .expect("TLS 1.3 is supported")
             .dangerous() // a custom verifier: the pin replaces certificate authorities
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth(),
@@ -266,6 +275,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ensure_certificate(&dir.path().join("a"), "127.0.0.1").unwrap();
         ensure_certificate(&dir.path().join("b"), "::1").unwrap();
+    }
+
+    /// The value of the extension `oid` (its DER bytes, as they follow it), if the certificate has it.
+    fn extension<'a>(der: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
+        let at = der.windows(oid.len()).position(|w| w == oid)?;
+        Some(&der[at + oid.len()..])
+    }
+
+    #[test]
+    fn the_relay_certificate_is_a_server_certificate_not_an_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, _) = ensure_certificate(&dir.path().join("relay"), "relay.example.org").unwrap();
+        let der = load_certs(&cert).unwrap().remove(0);
+        // basicConstraints (2.5.29.19), marked critical or not, holding cA
+        // FALSE, said or left out (a CA would carry the boolean TRUE: 01 01 ff).
+        let basic = extension(&der, &[0x06, 0x03, 0x55, 0x1d, 0x13]).expect("basic constraints");
+        let value = if basic.starts_with(&[0x01, 0x01, 0xff]) { &basic[3..] } else { basic };
+        let not_ca = value.starts_with(&[0x04, 0x02, 0x30, 0x00]) || value.starts_with(&[0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0x00]);
+        assert!(not_ca, "{:02x?}", &value[..8]);
+        // keyUsage (2.5.29.15): digitalSignature only (bit 0, no keyCertSign).
+        let usage = extension(&der, &[0x06, 0x03, 0x55, 0x1d, 0x0f]).expect("key usage");
+        let usage = if usage.starts_with(&[0x01, 0x01, 0xff]) { &usage[3..] } else { usage };
+        let digital_signature_only =
+            usage.starts_with(&[0x04, 0x04, 0x03, 0x02, 0x07, 0x80]) || usage.starts_with(&[0x04, 0x05, 0x03, 0x03, 0x07, 0x80, 0x00]);
+        assert!(digital_signature_only, "{:02x?}", &usage[..8]);
+        // extKeyUsage (2.5.29.37) holding serverAuth (1.3.6.1.5.5.7.3.1).
+        let eku = extension(&der, &[0x06, 0x03, 0x55, 0x1d, 0x25]).expect("extended key usage");
+        assert!(eku[..16].windows(10).any(|w| w == [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]), "{:02x?}", &eku[..16]);
     }
 
     #[test]
