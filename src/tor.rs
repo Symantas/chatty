@@ -225,6 +225,170 @@ fn lost(e: io::Error) -> TorError {
     TorError::Proxy(format!("the connection to Tor broke off ({e})"))
 }
 
+// --- an onion service, for a relay ---------------------------------------------------
+
+/// The Tor program to run for an onion service: `CHATTY_TOR`, else `tor` from the PATH.
+fn tor_program() -> std::ffi::OsString {
+    std::env::var_os("CHATTY_TOR").unwrap_or_else(|| "tor".into())
+}
+
+/// How long Tor may take to load (or make) the onion service's keys.
+const ONION_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Lines of Tor's output kept, to explain a failure.
+const TOR_OUTPUT_KEPT: usize = 30;
+
+/// A relay's onion service, run by a `tor` of Chatty's own.
+///
+/// It needs no administrator rights and leaves the system's Tor alone: its
+/// own settings, its data in `tor/` and the service's keys in `onion/` (both
+/// private, in the relay's directory). The keys stay, so the `.onion` address
+/// does too. That Tor ends with this value, and also if Chatty dies (Tor
+/// watches its process).
+///
+/// Tor sends each connection on to `127.0.0.1:local_port` with a PROXY header
+/// naming its circuit, and lets one circuit open only a few connections at a
+/// time; the relay counts its limits per circuit ([`crate::server::RelayServer::accept_from_tor`]).
+pub struct OnionService {
+    child: std::process::Child,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `….onion`: friends reach the relay there.
+    pub address: String,
+}
+
+impl OnionService {
+    /// Start Tor and wait (blocking, up to 30 seconds) until the service is set up.
+    /// Friends can reach it once Tor is connected and has published it (a minute or so).
+    pub fn start(
+        relay_dir: &std::path::Path,
+        virtual_port: u16,
+        local_port: u16,
+        log: crate::logging::Log,
+    ) -> Result<OnionService, String> {
+        let (onion_dir, data_dir) = (relay_dir.join("onion"), relay_dir.join("tor"));
+        for dir in [&onion_dir, &data_dir] {
+            crate::keystore::make_private_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        // Proof of work against floods of introductions needs Tor 0.4.8 (built with
+        // it); without it, Tor's older defence alone.
+        match Self::try_start(&onion_dir, &data_dir, virtual_port, local_port, true, log.clone()) {
+            Err(why) if why.contains("PoW") => Self::try_start(&onion_dir, &data_dir, virtual_port, local_port, false, log),
+            result => result,
+        }
+    }
+
+    fn try_start(
+        onion_dir: &std::path::Path,
+        data_dir: &std::path::Path,
+        virtual_port: u16,
+        local_port: u16,
+        proof_of_work: bool,
+        log: crate::logging::Log,
+    ) -> Result<OnionService, String> {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let mut command = Command::new(tor_program());
+        // Settings of its own only: never the system's torrc (whose SocksPort
+        // the system's Tor already uses).
+        command.arg("--ignore-missing-torrc").arg("-f").arg(data_dir.join("torrc"));
+        command.arg("--defaults-torrc").arg(data_dir.join("torrc-defaults"));
+        command.args(["--SocksPort", "0", "--Log", "notice stdout"]);
+        command.arg("--DataDirectory").arg(data_dir);
+        command.arg("--HiddenServiceDir").arg(onion_dir);
+        command.arg("--HiddenServicePort").arg(format!("{virtual_port} 127.0.0.1:{local_port}"));
+        command.args(["--HiddenServiceExportCircuitID", "haproxy"]);
+        // A few connections per circuit, else Tor closes the circuit: a stranger
+        // must build new circuits, which costs real work, to open more.
+        command.args(["--HiddenServiceMaxStreams", "16", "--HiddenServiceMaxStreamsCloseCircuit", "1"]);
+        command.args(["--HiddenServiceEnableIntroDoSDefense", "1"]);
+        if proof_of_work {
+            command.args(["--HiddenServicePoWDefensesEnabled", "1"]);
+        }
+        command.arg("--__OwningControllerProcess").arg(std::process::id().to_string());
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => "Tor is not installed: install it (the 'tor' package on Linux; on Windows, the Tor Expert Bundle), \
+                 or set CHATTY_TOR to the tor program"
+                .to_owned(),
+            _ => format!("cannot start tor: {e}"),
+        })?;
+
+        let output = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let started = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::new(AtomicBool::new(false));
+        for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as _)]
+            .into_iter()
+            .flatten()
+        {
+            let (output, started, stopping, log) = (output.clone(), started.clone(), stopping.clone(), log.clone());
+            std::thread::spawn(move || {
+                for line in io::BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    let line = crate::protocol::printable(&line, 300);
+                    if line.contains("Bootstrapped") {
+                        started.store(true, Ordering::SeqCst);
+                    }
+                    if line.contains("Bootstrapped 100%") {
+                        log(
+                            crate::logging::Level::Info,
+                            "Tor is connected: friends can reach your relay once the onion service is published (a minute or so)",
+                        );
+                    } else if line.contains("[warn]") || line.contains("[err]") {
+                        log(crate::logging::Level::Debug, &format!("tor: {line}"));
+                    }
+                    let mut kept = output.lock().unwrap();
+                    if kept.len() >= TOR_OUTPUT_KEPT {
+                        kept.pop_front();
+                    }
+                    kept.push_back(line);
+                }
+                // Both streams end when Tor does.
+                if started.load(Ordering::SeqCst) && !stopping.swap(true, Ordering::SeqCst) {
+                    log(crate::logging::Level::Warning, "Tor stopped: friends cannot reach your relay through it until you restart Chatty");
+                }
+            });
+        }
+
+        let hostname = onion_dir.join("hostname");
+        let deadline = std::time::Instant::now() + ONION_START_TIMEOUT;
+        loop {
+            // The keys are loaded and Tor took its settings (it started bootstrapping).
+            if started.load(Ordering::SeqCst) {
+                if let Ok(text) = std::fs::read_to_string(&hostname) {
+                    let address = text.trim().to_owned();
+                    check_onion(&address).map_err(|e| format!("Tor wrote an unexpected onion address: {e}"))?;
+                    return Ok(OnionService { child, stopping, address });
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                stopping.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(100)); // the last lines
+                let said: Vec<String> =
+                    output.lock().unwrap().iter().filter(|l| l.contains("[warn]") || l.contains("[err]")).cloned().collect();
+                let said = if said.is_empty() { "it said nothing".to_owned() } else { said.join("\n") };
+                return Err(format!("tor stopped ({status}) before the onion service was set up:\n{said}"));
+            }
+            if std::time::Instant::now() >= deadline {
+                stopping.store(true, Ordering::SeqCst);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("tor did not set up the onion service within {} seconds", ONION_START_TIMEOUT.as_secs()));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for OnionService {
+    fn drop(&mut self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

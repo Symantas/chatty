@@ -187,6 +187,25 @@ version.
    Tor. A relay named `….onion` (a Tor onion service, version 3) is only
    ever reached through Tor: without Tor on, Chatty refuses to connect
    rather than look the name up.
+   **Onion relays** (`chatty host --onion`, `chatty serve --onion`). The
+   relay then has no IP address at all: Chatty starts a Tor of its own
+   (its own settings and data, never the system's `torrc`; no
+   administrator rights), whose onion service sends each connection to the
+   relay on this computer. The relay listens on 127.0.0.1 only, and nothing
+   is opened on the router. The service's keys stay in
+   `~/.chatty/relay/onion/`, so the address does too; the relay refuses to
+   start if they no longer give the address in your invite. That Tor stops
+   with Chatty, and by itself if Chatty is killed (it watches Chatty's
+   process). Flood limits: every connection from Tor comes from 127.0.0.1,
+   so counting them per network would let one stranger use up everyone's
+   share. Tor instead starts each connection with a PROXY header naming its
+   circuit (`HiddenServiceExportCircuitID haproxy`), and the relay counts
+   its limits per circuit, on a port of its own that refuses any connection
+   without that header. Tor itself closes a circuit that opens more than 16
+   connections at once, and defends the service's introductions
+   (`HiddenServiceEnableIntroDoSDefense`, and proof of work where the Tor
+   supports it), so each new circuit costs a stranger real work, as a new
+   address would.
 
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
@@ -277,10 +296,13 @@ before use.
 
 **Chatty does not protect against:**
 
-- **Your home address.** A relay on your computer is reached at your
-  public IP address, so everyone with your invite code learns it (roughly
-  where you are, and your internet provider). The port it opens on your
-  router lets anyone on the internet knock; only your contacts can log in.
+- **Your home address, unless the relay is an onion service.** A relay on
+  your computer is reached at your public IP address, so everyone with your
+  invite code learns it (roughly where you are, and your internet
+  provider). The port it opens on your router lets anyone on the internet
+  knock; only your contacts can log in. `chatty host --onion` avoids both.
+  An onion relay still learns everything listed under "Metadata" except
+  the addresses of friends who use Tor (which they must, to reach it).
 - **Your IP address, without Tor.** The relay sees the address each friend
   connects from. With `chatty tor on` it sees a Tor exit instead (see
   "Tor" above), but still your username and everything else listed under

@@ -6,9 +6,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use chatty::client::{Client, Security, Target};
-use chatty::crypto::Identity;
+use chatty::crypto::{Identity, PublicIdentity};
 use chatty::logging;
-use chatty::server::{RelayConfig, RelayServer};
+use chatty::server::{Limits, RelayConfig, RelayServer};
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,16 +21,28 @@ const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.on
 /// What the stand-in Tor was asked: (SOCKS username, address type, name, port).
 type Requests = Arc<Mutex<Vec<(String, u8, String, u16)>>>;
 
+/// Which Tor circuit the n-th connection comes in on, for a relay behind Tor.
+type Circuits = Arc<dyn Fn(usize) -> u32 + Send + Sync>;
+
 /// A SOCKS5 proxy, as Tor's: username and password only, names resolved by
 /// itself (here: `RELAY_NAME` is the relay on `relay_port`), then the bytes copied both ways.
 async fn fake_tor(relay_port: u16) -> (SocketAddr, Requests) {
+    fake_tor_with(relay_port, None).await
+}
+
+/// The same, as the Tor of a relay's onion service too: each connection
+/// starts with Tor's PROXY header naming its circuit.
+async fn fake_tor_with(relay_port: u16, circuits: Option<Circuits>) -> (SocketAddr, Requests) {
     let listener = TcpListener::bind((HOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests: Requests = Arc::default();
     let seen = requests.clone();
     tokio::spawn(async move {
+        let mut count = 0;
         while let Ok((mut client, _)) = listener.accept().await {
             let seen = seen.clone();
+            let circuit = circuits.as_ref().map(|circuits| circuits(count));
+            count += 1;
             tokio::spawn(async move {
                 let mut greeting = [0u8; 3];
                 client.read_exact(&mut greeting).await.unwrap();
@@ -66,6 +78,11 @@ async fn fake_tor(relay_port: u16) -> (SocketAddr, Requests) {
                     return;
                 }
                 let mut relay = TcpStream::connect((HOST, relay_port)).await.unwrap();
+                if let Some(id) = circuit {
+                    // exactly as Tor writes it
+                    let header = format!("PROXY TCP6 fc00:dead:beef:4dad::{:x}:{:x} ::1 {} 7878\r\n", id >> 16, id & 0xffff, id & 0xffff);
+                    relay.write_all(header.as_bytes()).await.unwrap();
+                }
                 client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
             });
@@ -172,4 +189,88 @@ fn an_onion_relay_goes_to_tor_by_name() {
 
 fn live() -> Arc<Mutex<HashMap<String, chatty::crypto::PublicIdentity>>> {
     Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// A relay behind Tor, where a network may open one connection (and hardly another).
+async fn onion_relay() -> (RelayServer, u16) {
+    let mut config = RelayConfig::new(RELAY_NAME, None, logging::silent());
+    config.limits = Limits { connect_rate: 0.001, connect_burst: 1, ..Limits::default() };
+    let mut server = RelayServer::start(config, HOST, 0).await.unwrap();
+    let tor_port = server.accept_from_tor().await.unwrap();
+    (server, tor_port)
+}
+
+async fn join(
+    name: &str,
+    identity: &Arc<Identity>,
+    contacts: Arc<Mutex<HashMap<String, PublicIdentity>>>,
+    target: &Target,
+) -> Option<(Client, Arc<Recorder>)> {
+    let events = Arc::new(Recorder::default());
+    let client = Client::connect(name, identity.clone(), contacts, events.clone(), None, fast(), target).await.ok()?;
+    Some((client, events))
+}
+
+#[test]
+fn behind_tor_each_circuit_has_its_own_limits() {
+    run(async {
+        let (mut server, tor_port) = onion_relay().await;
+        let (proxy, _) = fake_tor_with(tor_port, Some(Arc::new(|n| n as u32 + 1))).await;
+        let target = through(Some(proxy), RELAY_NAME, tor_port);
+        let (alice_id, bob_id) = (Arc::new(Identity::generate()), Arc::new(Identity::generate()));
+        let knows = |name: &str, key: &Identity| Arc::new(Mutex::new(HashMap::from([(name.to_owned(), *key.public())])));
+        // Every connection comes from 127.0.0.1; with one connection per network, the
+        // second friend would be refused if 127.0.0.1 were the network.
+        let (alice, _) = join("alice", &alice_id, knows("bob", &bob_id), &target).await.expect("alice, on circuit 1");
+        let (_bob, bob_events) = join("bob", &bob_id, knows("alice", &alice_id), &target).await.expect("bob, on circuit 2");
+        alice.send(&direct("bob"), "through an onion").await.unwrap();
+        assert_eq!(bob_events.next_text().await, "through an onion");
+        server.stop().await;
+    });
+}
+
+#[test]
+fn behind_tor_one_circuit_is_limited_like_one_network() {
+    run(async {
+        let (mut server, tor_port) = onion_relay().await;
+        let (proxy, _) = fake_tor_with(tor_port, Some(Arc::new(|_| 7))).await;
+        let target = through(Some(proxy), RELAY_NAME, tor_port);
+        let first = Arc::new(Identity::generate());
+        assert!(join("alice", &first, live(), &target).await.is_some());
+        let second = Arc::new(Identity::generate());
+        assert!(join("bob", &second, live(), &target).await.is_none(), "a second connection on the same circuit, past its limit");
+        server.stop().await;
+    });
+}
+
+#[test]
+fn the_tor_port_closes_a_connection_without_tors_header() {
+    run(async {
+        let (mut server, tor_port) = onion_relay().await;
+        // to the Tor port without the header (as a program on this computer could
+        // connect): the same relay name, so the header is all that is missing
+        let (headerless, _) = fake_tor(tor_port).await;
+        assert!(join("alice", &Arc::new(Identity::generate()), live(), &through(Some(headerless), RELAY_NAME, tor_port)).await.is_none());
+        // the relay's own port works as before
+        let (plain, _) = fake_tor(server.port()).await;
+        assert!(join("bob", &Arc::new(Identity::generate()), live(), &through(Some(plain), RELAY_NAME, server.port())).await.is_some());
+        server.stop().await;
+    });
+}
+
+/// With a real `tor` (skipped where none is installed): the onion service is
+/// set up, and keeps its address when Tor starts again.
+#[test]
+fn a_real_tor_runs_the_onion_service_and_keeps_its_address() {
+    if std::process::Command::new("tor").arg("--version").output().is_err() {
+        eprintln!("tor is not installed: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first = chatty::tor::OnionService::start(dir.path(), 7878, 1, logging::silent()).unwrap();
+    let address = first.address.clone();
+    assert_eq!(chatty::tor::check_onion(&address), Ok(()));
+    drop(first);
+    let again = chatty::tor::OnionService::start(dir.path(), 7878, 1, logging::silent()).unwrap();
+    assert_eq!(again.address, address, "the same keys, so the same address");
 }

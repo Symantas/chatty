@@ -403,3 +403,19 @@ fn tor_proxy_answers() {
         }
     });
 }
+
+/// What arrives on a relay's Tor port, mutated: the circuit is read from
+/// Tor's PROXY header or the connection is refused, never a panic.
+#[test]
+fn tor_proxy_headers() {
+    let seeds = vec![
+        b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 7878\r\n".to_vec(),
+        b"PROXY TCP6 fc00:dead:beef:4dad::ffff:ffff ::1 65535 7878\r\n".to_vec(),
+    ];
+    fuzz("server::parse_proxy_header", 0x5eed_000c, seeds, |input| {
+        // (any spelling of an address in Tor's range is accepted: only Tor reaches that port)
+        if let Some(circuit) = chatty::server::parse_proxy_header(input) {
+            assert!(input.starts_with(b"PROXY TCP6 ") && input.ends_with(b"\r\n"), "{circuit}");
+        }
+    });
+}

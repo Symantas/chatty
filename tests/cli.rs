@@ -359,3 +359,37 @@ fn tor_once_on_stays_on_and_never_falls_back_to_a_direct_connection() {
     assert!(off.status.success() && text(&off).contains("Tor is off"), "{}", text(&off));
     assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
 }
+
+/// With a real `tor` (skipped where none is installed; there is no Tor network
+/// here, so only the set-up and this computer's side are checked).
+#[test]
+fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
+    if Command::new("tor").arg("--version").output().is_err() {
+        eprintln!("tor is not installed: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    set_up(&bob, "bob", BOB_PW);
+    let hosted = run(&alice, &["host", "--onion"], &format!("{ALICE_PW}\n"));
+    assert!(hosted.status.success(), "{}", text(&hosted));
+    let onion = text(&hosted).split_whitespace().find(|w| w.contains(".onion:")).expect("an onion address").to_owned();
+    let onion = onion.split(':').next().unwrap().to_owned();
+    assert_eq!(chatty::tor::check_onion(&onion), Ok(()));
+    assert!(!text(&hosted).contains("router now forwards"), "nothing is opened on the router");
+    let code = invite_in(&text(&hosted));
+
+    // a friend without Tor on is told how to reach it
+    let added = run(&bob, &["add", "--yes", &code], &format!("{BOB_PW}\n"));
+    assert!(added.status.success() && text(&added).contains("only Tor reaches it"), "{}", text(&added));
+
+    // serve starts Tor again, and goes on only if its keys give the same address
+    let mut serve = chatty(&alice);
+    serve.arg("serve");
+    let mut relay = Running::start(serve);
+    relay.type_line(ALICE_PW);
+    relay.expect("taking connections from Tor on 127.0.0.1:");
+    let line = relay.expect("Chatty relay");
+    assert!(line.contains(&format!("{onion} on 127.0.0.1:7878")), "{line}");
+}

@@ -16,6 +16,8 @@
 //!   TLS handshake, and few may wait at once. When the pool is full, its oldest
 //!   connection is closed to make room, so holding connections open gains
 //!   nothing. The TLS handshake and the login share one short deadline.
+//!   Behind Tor (an onion service), where every connection comes from this
+//!   computer, each Tor circuit counts as a network of its own.
 //! * The member list is consulted off the async workers (it may be slow: a
 //!   keyring, a file), one lookup at a time, and again every few seconds for
 //!   everyone the relay remembers: a removed contact is disconnected within
@@ -31,7 +33,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -484,6 +486,9 @@ async fn ping_loop(handle: &ClientHandle, every: Duration) {
 enum Network {
     V4([u8; 3]),
     V6([u16; 4]),
+    /// A Tor circuit to the relay's onion service: Tor names it in a PROXY
+    /// header. New circuits cost a stranger real work, as new addresses do.
+    Circuit(u32),
 }
 
 impl Network {
@@ -506,6 +511,7 @@ impl fmt::Display for Network {
         match self {
             Network::V4([a, b, c]) => write!(f, "{a}.{b}.{c}.0/24"),
             Network::V6([a, b, c, d]) => write!(f, "{a:x}:{b:x}:{c:x}:{d:x}::/64"),
+            Network::Circuit(id) => write!(f, "Tor circuit {id}"),
         }
     }
 }
@@ -629,7 +635,7 @@ pub struct RelayServer {
     port: u16,
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
-    accepting: Option<JoinHandle<()>>,
+    accepting: Vec<JoinHandle<()>>,
 }
 
 pub struct RelayConfig {
@@ -708,7 +714,24 @@ impl RelayServer {
         let (shutdown, stopping) = watch::channel(false);
         tokio::spawn(housekeeping(shared.clone(), stopping.clone()));
         let accepting = tokio::spawn(accept_loop(listener, shared.clone(), stopping));
-        Ok(RelayServer { name: config.name, port, shared, shutdown, accepting: Some(accepting) })
+        Ok(RelayServer { name: config.name, port, shared, shutdown, accepting: vec![accepting] })
+    }
+
+    /// Also take connections from a Tor of this computer that runs the relay
+    /// as an onion service (with `HiddenServiceExportCircuitID haproxy`).
+    /// Returns the port, on 127.0.0.1, to point the onion service at.
+    ///
+    /// Every connection there must start with Tor's PROXY header, which names
+    /// its circuit; one without is closed. The limits per network then apply
+    /// per circuit: every connection from Tor comes from 127.0.0.1, and would
+    /// otherwise share one network's limits with any stranger.
+    pub async fn accept_from_tor(&mut self) -> io::Result<u16> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        (self.shared.log)(Level::Info, &format!("relay taking connections from Tor on 127.0.0.1:{port}"));
+        let stopping = self.shutdown.subscribe();
+        self.accepting.push(tokio::spawn(tor_accept_loop(listener, self.shared.clone(), stopping)));
+        Ok(port)
     }
 
     pub fn port(&self) -> u16 {
@@ -737,7 +760,7 @@ impl RelayServer {
     /// Stop accepting, close every connection, and wait (briefly) for them to end.
     pub async fn stop(&mut self) {
         let _ = self.shutdown.send(true);
-        if let Some(task) = self.accepting.take() {
+        for task in std::mem::take(&mut self.accepting) {
             let _ = task.await;
         }
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -768,7 +791,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: w
         match accepted {
             Ok((tcp, peer)) => {
                 let (shared, stopping) = (shared.clone(), stopping.clone());
-                tokio::spawn(async move { handle_connection(shared, tcp, peer, stopping).await });
+                tokio::spawn(async move { handle_connection(shared, tcp, Network::of(peer.ip()), stopping).await });
             }
             Err(e) => {
                 (shared.log)(Level::Debug, &format!("accept failed: {e}"));
@@ -776,6 +799,71 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: w
             }
         }
     }
+}
+
+async fn tor_accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    loop {
+        let accepted = tokio::select! {
+            _ = until_set(&mut stopping) => return,
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
+            Ok((mut tcp, _)) => {
+                let (shared, stopping) = (shared.clone(), stopping.clone());
+                tokio::spawn(async move {
+                    // Tor writes the header at once, before anything the other end sends.
+                    let header = tokio::time::timeout(shared.limits.login_timeout, read_proxy_header(&mut tcp)).await;
+                    match header {
+                        Ok(Some(circuit)) => handle_connection(shared, tcp, Network::Circuit(circuit), stopping).await,
+                        _ => (shared.log)(Level::Warning, "a connection on the Tor port did not start with Tor's PROXY header: closed"),
+                    }
+                });
+            }
+            Err(e) => {
+                (shared.log)(Level::Debug, &format!("accept failed: {e}"));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// The longest PROXY header (version 1), line end included.
+const MAX_PROXY_HEADER: usize = 107;
+/// Where Tor puts the circuit's number: `fc00:dead:beef:4dad::/64`.
+const TOR_CIRCUIT_PREFIX: [u16; 4] = [0xfc00, 0xdead, 0xbeef, 0x4dad];
+
+/// Read Tor's PROXY header one byte at a time (so nothing after it is taken
+/// from the stream): the circuit's number, or None.
+async fn read_proxy_header<R: AsyncRead + Unpin>(stream: &mut R) -> Option<u32> {
+    use tokio::io::AsyncReadExt;
+    let mut line = Vec::with_capacity(MAX_PROXY_HEADER);
+    while !line.ends_with(b"\r\n") {
+        if line.len() >= MAX_PROXY_HEADER {
+            return None;
+        }
+        line.push(stream.read_u8().await.ok()?);
+    }
+    parse_proxy_header(&line)
+}
+
+/// The circuit number in the header Tor's `HiddenServiceExportCircuitID
+/// haproxy` sends: `PROXY TCP6 fc00:dead:beef:4dad::HI:LO ::1 SPORT DPORT\r\n`.
+/// Anything else is refused.
+pub fn parse_proxy_header(line: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(line).ok()?.strip_suffix("\r\n")?;
+    let fields: Vec<&str> = text.split(' ').collect();
+    let ["PROXY", "TCP6", source, destination, source_port, destination_port] = fields.as_slice() else { return None };
+    let source: std::net::Ipv6Addr = source.parse().ok()?;
+    let _: std::net::Ipv6Addr = destination.parse().ok()?;
+    let port = |text: &str| text.bytes().all(|b| b.is_ascii_digit()) && text.parse::<u16>().is_ok();
+    if !port(source_port) || !port(destination_port) {
+        return None;
+    }
+    let s = source.segments();
+    if s[..4] != TOR_CIRCUIT_PREFIX || s[4] != 0 || s[5] != 0 {
+        return None;
+    }
+    Some(u32::from(s[6]) << 16 | u32::from(s[7]))
 }
 
 /// Now and then: forget users long gone, ask the member list again, and say
@@ -899,9 +987,8 @@ impl Drop for PendingSlot {
 
 /// Let a new connection from `ip` wait to log in, making room if needed; None
 /// if its network connects too often. The receiver is set if it is evicted.
-fn admit(shared: &Arc<Shared>, ip: IpAddr) -> Option<(PendingSlot, watch::Receiver<bool>)> {
+fn admit(shared: &Arc<Shared>, network: Network) -> Option<(PendingSlot, watch::Receiver<bool>)> {
     let limits = &shared.limits;
-    let network = Network::of(ip);
     let mut state = shared.state.lock().unwrap();
     if limits.max_pending == 0 || limits.max_pending_per_network == 0 || !state.allow_connect(network, Instant::now(), limits) {
         drop(state);
@@ -940,9 +1027,9 @@ struct Entered {
     writer: Writer,
 }
 
-async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, peer: SocketAddr, mut stopping: watch::Receiver<bool>) {
+async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, network: Network, mut stopping: watch::Receiver<bool>) {
     let _slot = Slot::new(&shared);
-    let Some((pending, mut evicted)) = admit(&shared, peer.ip()) else { return };
+    let Some((pending, mut evicted)) = admit(&shared, network) else { return };
     // One deadline for the TLS handshake and the whole login: answering each step just in time is not enough.
     let deadline = Instant::now() + shared.limits.login_timeout;
     let entered = tokio::select! {
@@ -1242,6 +1329,40 @@ mod tests {
         assert!(bucket.is_full_at(later));
         assert!((0..3).all(|_| bucket.allow_at(later)));
         assert!(!bucket.allow_at(later));
+    }
+
+    #[test]
+    fn tor_proxy_headers_name_the_circuit_and_nothing_else_passes() {
+        // as Tor writes it: "PROXY TCP6 %s:%x:%x %s %d %d\r\n"
+        assert_eq!(parse_proxy_header(b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 7878\r\n"), Some(1));
+        assert_eq!(parse_proxy_header(b"PROXY TCP6 fc00:dead:beef:4dad::12:3456 ::1 13398 7878\r\n"), Some(0x0012_3456));
+        assert_eq!(parse_proxy_header(b"PROXY TCP6 fc00:dead:beef:4dad::ffff:ffff ::1 65535 7878\r\n"), Some(u32::MAX));
+        for bad in [
+            &b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 7878\n"[..],
+            b"PROXY TCP4 127.0.0.1 127.0.0.1 1 7878\r\n",
+            b"PROXY TCP6 2001:db8::1 ::1 1 7878\r\n",
+            b"PROXY TCP6 fc00:dead:beef:4dad:1::1 ::1 1 7878\r\n",
+            b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 78780\r\n",
+            b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 +1 7878\r\n",
+            b"PROXY TCP6 fc00:dead:beef:4dad::0:1  ::1 1 7878\r\n",
+            b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 7878 x\r\n",
+            b"PROXY UNKNOWN\r\n",
+            b"\x16\x03\x01", // a TLS hello: a connection that skipped the header
+        ] {
+            assert_eq!(parse_proxy_header(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(Network::Circuit(7).to_string(), "Tor circuit 7");
+    }
+
+    #[test]
+    fn a_proxy_header_is_read_to_its_end_and_no_further() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut stream = &b"PROXY TCP6 fc00:dead:beef:4dad::0:9 ::1 9 7878\r\nHELLO"[..];
+        assert_eq!(runtime.block_on(read_proxy_header(&mut stream)), Some(9));
+        assert_eq!(stream, b"HELLO");
+        let long = [b'A'; 200];
+        assert_eq!(runtime.block_on(read_proxy_header(&mut &long[..])), None);
+        assert_eq!(runtime.block_on(read_proxy_header(&mut &b"PROXY TCP6"[..])), None);
     }
 
     #[test]
