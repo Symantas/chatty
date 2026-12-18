@@ -18,7 +18,8 @@
 //!   nothing. The TLS handshake and the login share one short deadline.
 //! * The member list is consulted off the async workers (it may be slow: a
 //!   keyring, a file), one lookup at a time, and again every few seconds for
-//!   everyone the relay remembers: a removed contact is disconnected.
+//!   everyone the relay remembers: a removed contact is disconnected within
+//!   two rechecks (20 seconds).
 //! * Each user has a message rate limit and a login rate limit, which last
 //!   across reconnects; every connection has an idle timeout.
 //! * Each client has an outbound queue with its own writer task, bounded in
@@ -144,7 +145,8 @@ pub struct Limits {
     pub max_total_queue_bytes: usize,
     /// A client whose socket takes no frame for this long is disconnected.
     pub write_stall: Duration,
-    /// How often the member list is asked again about everyone the relay remembers.
+    /// How often the member list is asked again about everyone the relay
+    /// remembers. Someone missing from it twice in a row is disconnected.
     pub member_recheck: Duration,
     /// How often the relay pings each client (so dead connections are noticed, and NATs keep them).
     pub ping_interval: Duration,
@@ -783,12 +785,13 @@ async fn housekeeping(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) 
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut report = tokio::time::interval_at(Instant::now() + limits.log_window, limits.log_window);
     report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut suspects = Vec::new();
     loop {
         tokio::select! {
             _ = until_set(&mut stopping) => return,
             _ = recheck.tick() => {
                 forget_old(&shared);
-                recheck_members(&shared).await;
+                recheck_members(&shared, &mut suspects).await;
             }
             _ = report.tick() => shared.report_refusals(),
         }
@@ -806,7 +809,12 @@ fn forget_old(shared: &Shared) {
 
 /// Ask the member list about everyone the relay remembers; forget those no
 /// longer on it, and disconnect them if they are online.
-async fn recheck_members(shared: &Shared) {
+///
+/// Someone must be missing from two lists in a row (`suspects` holds those
+/// missing from the last one): a list that cannot be read for a moment (a file
+/// being replaced, a keyring that is busy) reads as empty, and must not
+/// disconnect everyone.
+async fn recheck_members(shared: &Shared, suspects: &mut Vec<(String, PublicIdentity)>) {
     let Some(members) = shared.members.clone() else { return };
     let mut remembered: Vec<(String, PublicIdentity)> = {
         let state = shared.state.lock().unwrap();
@@ -815,12 +823,14 @@ async fn recheck_members(shared: &Shared) {
     };
     remembered.sort_by(|a, b| a.0.cmp(&b.0));
     remembered.dedup();
-    let mut gone = Vec::new();
+    let mut missing = Vec::new();
     for (name, key) in remembered {
         if lookup(shared, &members, &name).await.is_some_and(|found| found != Some(key)) {
-            gone.push((name, key));
+            missing.push((name, key));
         }
     }
+    let (gone, first_time): (Vec<_>, Vec<_>) = missing.into_iter().partition(|m| suspects.contains(m));
+    *suspects = first_time;
     if gone.is_empty() {
         return;
     }

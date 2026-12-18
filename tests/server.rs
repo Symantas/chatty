@@ -802,3 +802,40 @@ fn a_bounce_does_not_tell_members_from_strangers() {
         assert_eq!(a.receive().await, Message::Undeliverable { peer: "zed".into() });
     });
 }
+
+/// A member list that, for its next `failures` lookups, cannot be read (and reads as empty).
+struct FlakyMembers {
+    members: HashMap<String, PublicIdentity>,
+    failures: std::sync::atomic::AtomicUsize,
+}
+
+impl Contacts for FlakyMembers {
+    fn get(&self, name: &str) -> Option<PublicIdentity> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let failing = self.failures.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+        if failing {
+            None
+        } else {
+            self.members.get(name).copied()
+        }
+    }
+}
+
+#[test]
+fn a_member_list_unreadable_for_a_moment_disconnects_nobody() {
+    run(async {
+        let (alice, bob) = (Identity::generate(), Identity::generate());
+        let members = Arc::new(FlakyMembers {
+            members: [("alice".to_string(), *alice.public()), ("bob".to_string(), *bob.public())].into(),
+            failures: Default::default(),
+        });
+        let limits = Limits { member_recheck: Duration::from_millis(100), ..Limits::default() };
+        let relay = running_with(limits, Some(members.clone())).await;
+        let (_a, _) = login(&relay, "alice", &alice).await;
+        let (_b, _) = login(&relay, "bob", &bob).await;
+        members.failures.store(2, std::sync::atomic::Ordering::SeqCst); // one round's worth
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(members.failures.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(relay.server.is_online("alice") && relay.server.is_online("bob"));
+    });
+}
