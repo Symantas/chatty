@@ -12,7 +12,7 @@
 
 use std::io::Write;
 
-use chatty::chats::{unpad, ChatBody};
+use chatty::chats::{open_body, seal_body, unpad, ChatBody};
 use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Stage};
 use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
 use chatty::invite::Invite;
@@ -194,6 +194,12 @@ fn chat_bodies_and_padding() {
     let padded: Vec<Vec<u8>> = seeds.iter().map(|s| chatty::chats::pad(s).unwrap()).collect();
     fuzz("unpad", 0x5eed_0003, padded, |input| {
         let _ = unpad(input);
+    });
+    let sealed: Vec<Vec<u8>> = seeds.iter().map(|s| seal_body(&ChatBody::decode(s).unwrap()).unwrap()).collect();
+    fuzz("open_body", 0x5eed_000b, sealed, |input| {
+        if let Ok(body) = open_body(input) {
+            assert_eq!(seal_body(&body).unwrap(), input, "more than one sealing for a body");
+        }
     });
 }
 

@@ -24,15 +24,21 @@ const DATA_SEPARATOR: u8 = 0;
 /// tell a quick "ok" from a long story.
 pub fn pad(data: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     let size = PADDED_SIZES.iter().copied().find(|&s| s > data.len()).ok_or_else(|| ProtocolError::invalid("too large to pad"))?;
-    let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(data);
-    out.push(MARKER);
-    out.resize(size, 0);
-    Ok(out)
+    pad_to(data, size)
 }
 
 /// Strictly undo [`pad`]: each message has exactly one valid padding.
 pub fn unpad(padded: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    let data = strip_padding(padded)?;
+    // A fresh padding must give the same bytes: this also refuses a needlessly large bucket.
+    if pad(data)? != padded {
+        return Err(ProtocolError::invalid("invalid padding"));
+    }
+    Ok(data.to_vec())
+}
+
+/// The data before a valid padding, of any of the [`PADDED_SIZES`].
+fn strip_padding(padded: &[u8]) -> Result<&[u8], ProtocolError> {
     let invalid = || ProtocolError::invalid("invalid padding");
     if !PADDED_SIZES.contains(&padded.len()) {
         return Err(invalid());
@@ -41,12 +47,42 @@ pub fn unpad(padded: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     if padded[end] != MARKER {
         return Err(invalid());
     }
-    let data = &padded[..end];
-    // A fresh padding must give the same bytes: this also refuses a needlessly large bucket.
-    if pad(data)? != padded {
-        return Err(invalid());
+    Ok(&padded[..end])
+}
+
+/// A body as it is encrypted: encoded and padded.
+///
+/// A file part always fills the largest size, the last one too, so the
+/// relay learns a file's size only to within a part (252 KiB), not from
+/// how much the last part holds. Anything else gets the smallest size it fits.
+pub fn seal_body(body: &ChatBody) -> Result<Vec<u8>, ProtocolError> {
+    let data = body.encode()?;
+    if body.kind == Kind::File {
+        return pad_to(&data, LARGEST);
     }
-    Ok(data.to_vec())
+    pad(&data)
+}
+
+/// Strictly undo [`seal_body`]: each body has exactly one valid sealing.
+pub fn open_body(padded: &[u8]) -> Result<ChatBody, ProtocolError> {
+    let body = ChatBody::decode(strip_padding(padded)?)?;
+    if seal_body(&body)? != padded {
+        return Err(ProtocolError::invalid("invalid padding"));
+    }
+    Ok(body)
+}
+
+const LARGEST: usize = PADDED_SIZES[PADDED_SIZES.len() - 1];
+
+fn pad_to(data: &[u8], size: usize) -> Result<Vec<u8>, ProtocolError> {
+    if data.len() >= size {
+        return Err(ProtocolError::invalid("too large to pad"));
+    }
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(data);
+    out.push(MARKER);
+    out.resize(size, 0);
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +349,27 @@ mod tests {
         assert!(unpad(&[0; 256]).is_err());
         assert!(unpad(&[1; 256]).is_err());
         assert!(unpad(&[MARKER; 300]).is_err());
+    }
+
+    #[test]
+    fn every_file_part_fills_the_largest_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.txt");
+        std::fs::write(&path, b"only a few bytes").unwrap();
+        let file = crate::files::OutgoingFile::open(&path, crate::files::MAX_FILE_SIZE).unwrap();
+        let part = file.parts().unwrap().next().unwrap().unwrap();
+        let body = ChatBody::file(part, None).unwrap();
+        let sealed = seal_body(&body).unwrap();
+        assert_eq!(sealed.len(), MAX_CIPHERTEXT - TAG_SIZE);
+        assert_eq!(open_body(&sealed).unwrap(), body);
+        // Each body has one sealing: a file part in a smaller size, or a text in a larger one, is refused.
+        assert!(open_body(&pad(&body.encode().unwrap()).unwrap()).is_err());
+        let text = ChatBody::text("hi", None).unwrap();
+        let sealed = seal_body(&text).unwrap();
+        assert_eq!(sealed.len(), PADDED_SIZES[0]);
+        assert_eq!(open_body(&sealed).unwrap(), text);
+        assert!(open_body(&pad_to(&text.encode().unwrap(), 1024).unwrap()).is_err());
+        assert!(open_body(&text.encode().unwrap()).is_err()); // not padded at all
     }
 
     #[test]

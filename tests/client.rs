@@ -1070,6 +1070,17 @@ fn a_file_travels_whole_and_is_checked() {
         let (sender, name, size, path, group) = bob_inbox.files.lock().unwrap()[0].clone();
         assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", size, None));
         assert_eq!(std::fs::read(path).unwrap(), data);
+        // Every part looked the same to the relay, the short last one too.
+        let sizes: std::collections::BTreeSet<usize> = net
+            .spy
+            .ciphers("alice")
+            .iter()
+            .map(|m| match m {
+                Message::Cipher { ciphertext, .. } => ciphertext.len(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), vec![chatty::protocol::MAX_CIPHERTEXT]);
         net.close().await;
     });
 }
@@ -1460,5 +1471,19 @@ fn a_relay_that_pinged_and_then_fell_silent_is_given_up() {
         assert!(!relay.client.is_closed() && relay.recorder.notices().is_empty(), "{:?}", relay.recorder.notices());
         assert!(wait_long_for(|| relay.client.is_closed()).await, "silence was not noticed");
         assert!(relay.recorder.has_notice(&["disconnected", "fell silent"]), "{:?}", relay.recorder.notices());
+    });
+}
+
+#[test]
+fn what_a_relay_says_is_shown_as_its_unverified_word() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        relay.send(&Message::Error { reason: "alice's key changed: run chatty add alice NEWKEY".into() }).await;
+        relay.send(&Message::Error { reason: "x".repeat(200) }).await;
+        relay.recorder.wait_for_notice(&["xxx"]).await;
+        let notices = relay.recorder.notices();
+        assert_eq!(notices[0], "the relay says (not verified, may be false): alice's key changed: run chatty add alice NEWKEY");
+        assert_eq!(notices[1], format!("the relay says (not verified, may be false): {}…", "x".repeat(120)));
     });
 }

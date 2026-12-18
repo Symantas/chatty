@@ -53,7 +53,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep_until, Instant};
 use tokio_rustls::TlsConnector;
 
-use crate::chats::{pad, unpad, ChatBody, Conversation, Kind};
+use crate::chats::{open_body, seal_body, ChatBody, Conversation, Kind};
 use crate::crypto::{Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage};
 use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
 use crate::protocol::{self, auth_payload, FrameReader, FrameWriter, Message, ProtocolError};
@@ -846,7 +846,10 @@ impl Actor {
             },
             Message::Cipher { peer, counter, ciphertext } => self.on_cipher(&peer, counter, &ciphertext).await,
             Message::Undeliverable { peer } => self.on_undeliverable(&peer),
-            Message::Error { reason } => self.listener.on_notice(&format!("server: {reason}")),
+            // Anyone running a relay can write anything here: never shown like Chatty's own notices.
+            Message::Error { reason } => {
+                self.listener.on_notice(&format!("the relay says (not verified, may be false): {}", protocol::printable(&reason, 120)))
+            }
             _ => {} // nothing else is meant for a logged-in client
         }
     }
@@ -931,7 +934,7 @@ impl Actor {
         let first = link.session.next_send_counter() == 0;
         body.acked = link.acked();
         body.prev_sent = if first { link.prev_sent } else { None };
-        let plaintext = pad(&body.encode().map_err(|e| ClientError(e.to_string()))?).map_err(|e| ClientError(e.to_string()))?;
+        let plaintext = seal_body(&body).map_err(|e| ClientError(e.to_string()))?;
         let (counter, ciphertext) = link.session.encrypt(&plaintext, &ad).map_err(|e| ClientError(e.0))?;
         link.ack_due = false; // this message carries the ack
         link.files_unacked = 0;
@@ -1178,7 +1181,7 @@ impl Actor {
         let Ok((current, expected, plaintext)) = decrypted else {
             return self.undecryptable(peer).await;
         };
-        let Ok(body) = unpad(&plaintext).and_then(|data| ChatBody::decode(&data)) else {
+        let Ok(body) = open_body(&plaintext) else {
             self.listener.on_notice(&format!("{peer} sent a malformed message"));
             return;
         };

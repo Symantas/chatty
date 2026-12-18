@@ -373,7 +373,7 @@ be readable by everyone who uses the computer.
    ratchet** and is encrypted with ChaCha20-Poly1305. Before encryption it is
    **padded** to one of a few fixed sizes (256 bytes for anything short, up to
    256 KiB), so the relay cannot tell a quick "ok" from a long story by its
-   length. The authentication tag covers the sender, recipient and a
+   length. Every part of a file fills the largest size, the last one too. The authentication tag covers the sender, recipient and a
    counter, so tampering, redirection and **replays** are all rejected. A jump in the counter means the relay
    withheld messages, and you are warned. If the relay instead forces a
    re-key (which restarts the counter), you get a "could not decrypt ...
