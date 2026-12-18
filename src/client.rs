@@ -58,6 +58,7 @@ use crate::crypto::{Confirm, Context, Handshake, HandshakeError, Identity, Init,
 use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
 use crate::protocol::{self, auth_payload, FrameReader, FrameWriter, Message, ProtocolError};
 use crate::tls;
+use crate::tor;
 
 const MESSAGE_DOMAIN: &[u8] = b"chatty/message/v1";
 /// Messages waiting for a handshake, per peer.
@@ -170,11 +171,14 @@ pub struct Target {
     /// for that name, so only with a pin (proving it is your relay) is another name allowed.
     pub name: Option<String>,
     pub timeout: Duration,
+    /// Tor's SOCKS5 port: when set, the relay is reached only through Tor
+    /// (unless it is on this computer), so it never learns your IP address.
+    pub proxy: Option<std::net::SocketAddr>,
 }
 
 impl Target {
     pub fn new(host: &str, port: u16, security: Security) -> Target {
-        Target { host: host.to_owned(), port, security, name: None, timeout: Duration::from_secs(10) }
+        Target { host: host.to_owned(), port, security, name: None, timeout: Duration::from_secs(10), proxy: None }
     }
 }
 
@@ -248,10 +252,35 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
             format!("cannot reach {host}:{port}: no answer within {} seconds", fmt_seconds(target.timeout)),
         )
     };
-    let tcp = match tokio::time::timeout(target.timeout, TcpStream::connect((host.as_str(), port))).await {
-        Err(_) => return Err(no_answer()),
-        Ok(Err(e)) => return Err(unreachable(&e)),
-        Ok(Ok(tcp)) => tcp,
+    let via_tor = match target.proxy {
+        Some(proxy) if !tor::is_loopback(host) => Some(proxy),
+        _ => None,
+    };
+    if via_tor.is_none() && tor::is_onion(host) {
+        // Never looked up outside Tor: the DNS query alone would tell your
+        // network, and its resolver, which onion service you use.
+        return Err(LoginError::new(
+            LoginFailure::Other,
+            format!("{host} is a Tor onion service: only Tor can reach it. Start Tor, then turn it on with 'chatty tor on'"),
+        ));
+    }
+    let tcp = match via_tor {
+        Some(proxy) => match tokio::time::timeout(target.timeout, tor::connect(proxy, host, port)).await {
+            Err(_) => return Err(no_answer()),
+            Ok(Err(tor::TorError::Refused)) => {
+                return Err(LoginError::new(
+                    LoginFailure::ConnectionRefused,
+                    format!("cannot reach {host}:{port}: {}", tor::TorError::Refused),
+                ))
+            }
+            Ok(Err(e)) => return Err(LoginError::new(LoginFailure::Other, format!("cannot reach {host}:{port}: {e}"))),
+            Ok(Ok(tcp)) => tcp,
+        },
+        None => match tokio::time::timeout(target.timeout, TcpStream::connect((host.as_str(), port))).await {
+            Err(_) => return Err(no_answer()),
+            Ok(Err(e)) => return Err(unreachable(&e)),
+            Ok(Ok(tcp)) => tcp,
+        },
     };
     let _ = tcp.set_nodelay(true);
     let mismatch = Arc::new(AtomicBool::new(false));

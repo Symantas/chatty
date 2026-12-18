@@ -79,6 +79,7 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | `files.rs` | Sending and receiving files as encrypted parts: reading, size and rate limits, checking, and saving under a safe name. | Safe names (path parts, control characters and Windows device names removed), SHA-256 checked, never follows symlinks, never opens a received file. |
 | `keystore.rs` | The on-disk store in `~/.chatty`: your sealed identity, verified contacts, groups and relay, all signed by you. Also the rollback anchor kept in the OS keyring. | Detects tampering and rollback, failing closed; private files (0600 in a 0700 directory). |
 | `invite.rs` | Invite codes (`chatty1.…`): one line holding a username, public key and optional relay, with a checksum against typos. | Parsed strictly; grants nothing on its own (safety numbers do). |
+| `tor.rs` | Reaching relays through the Tor on this computer: a strict SOCKS5 client (RFC 1928/1929) with a fresh circuit per connection, and v3 `.onion` name checks. | Names go to Tor unresolved (no DNS leak); never a direct connection when Tor is on; `.onion` relays never dialed without Tor. |
 | `tls.rs` | TLS for relays: a self-signed certificate on first use, and clients that pin its fingerprint (or use system certificate authorities). | The pin is checked inside the TLS handshake, in constant time. |
 | `hosting.rs` | Finds the address friends can reach a home relay on: asks the router over UPnP, forwards the port, or asks a web service for the public address. | Accepts only a router that points at itself; router text is filtered before display. |
 | `hardening.rs` | Best-effort memory protection: no core dumps, no same-user debugger attach (Linux). | The only file allowed `unsafe`. |
@@ -95,6 +96,7 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | `tests/server.rs` | The relay against hand-made, sometimes malicious, clients: login, caps, limits, rate limits, slow readers, and the pre-login frame cap and deadline. |
 | `tests/client.rs` | End to end: clients chatting through a real relay, including impostors, misrouted, replayed or withheld messages, re-keys and file transfers. |
 | `tests/cli.rs` | The real `chatty` program driven through pipes: two friends set up, exchange invites, run a relay and chat. |
+| `tests/tor.rs` | Chatting through a stand-in Tor (a SOCKS5 proxy) in front of a real relay: names reach Tor unresolved, separate circuits, no fallback to a direct connection, `.onion` relays only through Tor. |
 | `tests/fuzz.rs` | Mutation fuzzing of every parser of outside input; nothing may panic, and no forgery may be accepted. `CHATTY_FUZZ_ROUNDS` sets the length. |
 
 ### `reports/` and `research_notes/`: documents

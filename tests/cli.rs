@@ -332,3 +332,30 @@ fn preloaded_code_is_named_before_keys_are_unlocked() {
     assert!(agreed.status.success(), "{}", text(&agreed));
     assert!(text(&agreed).contains("chatty1."));
 }
+
+#[test]
+fn tor_once_on_stays_on_and_never_falls_back_to_a_direct_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    let pass = format!("{ALICE_PW}\n");
+    assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
+
+    // a port nothing listens on: Tor is "not running"
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let on = run(&home, &["tor", "on", "--socks", &closed], &pass);
+    assert!(on.status.success(), "{}", text(&on));
+    assert!(text(&on).contains("nothing answers"), "{}", text(&on));
+    let status = text(&run(&home, &["tor"], &pass));
+    assert!(status.contains("Tor is on") && status.contains("does not answer"), "{status}");
+
+    // a relay only Tor could find: chatting fails on Tor, not on a lookup of its own
+    assert!(run(&home, &["relay", "relay.chatty-test.invalid"], &pass).status.success());
+    let chat = run(&home, &["chat"], &pass);
+    assert!(!chat.status.success());
+    assert!(text(&chat).contains("Is Tor running?"), "{}", text(&chat));
+
+    let off = run(&home, &["tor", "off", "--yes"], &pass);
+    assert!(off.status.success() && text(&off).contains("Tor is off"), "{}", text(&off));
+    assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
+}

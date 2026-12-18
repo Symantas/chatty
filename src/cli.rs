@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,12 +20,13 @@ use crate::guard;
 use crate::hardening::harden_process;
 use crate::hosting::{self, Address};
 use crate::invite::Invite;
-use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay};
+use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay, TorSetting};
 use crate::logging::{self, Level, Log};
 use crate::protocol::{self, check_server_name, valid_username};
 use crate::screen::{chat_key, notice, BoxFuture, Line, PlainScreen, Screen, SimpleScreen, Style, YES_OR_NO};
 use crate::server::{OnRefused, RelayConfig, RelayServer};
 use crate::tls::{certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, server_config, CERT_FILE};
+use crate::tor;
 
 pub const DEFAULT_PORT: u16 = 7878;
 pub const MIN_PASSPHRASE: usize = 8;
@@ -1764,7 +1765,13 @@ fn chat_destination(args: &ChatArgs, store: &KeyStore) -> Result<Target> {
         Some(pin) => Security::Pinned(pin),
         None => Security::System,
     };
-    Ok(Target::new(&relay.host, relay.port, security))
+    let mut target = Target::new(&relay.host, relay.port, security);
+    // trusted: from your signed store, so nobody can quietly turn it off
+    if let Some(setting) = store.tor()? {
+        target.proxy = Some(setting.socks);
+        target.timeout = tor::CONNECT_TIMEOUT;
+    }
+    Ok(target)
 }
 
 /// What to do about a failed login, when there is something to do.
@@ -1998,6 +2005,63 @@ With --boot, Chatty also installs a system service (/etc/systemd/system/chatty-g
 that loads the guard at every start-up, until 'chatty guard remove'.";
 
 const BOOT_UNIT: &str = "/etc/systemd/system/chatty-guard.service";
+
+fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
+    match action {
+        TorAction::Status => {
+            unlock(store, true)?;
+            let Some(setting) = store.tor()? else {
+                println!("Tor is off: your relay sees your IP address. Turn it on with 'chatty tor on' (Tor must be installed).");
+                return Ok(());
+            };
+            println!("Tor is on: relays are reached only through Tor at {}.", setting.socks);
+            match runtime()?.block_on(tor::probe(setting.socks)) {
+                Ok(()) => println!("Tor answers."),
+                Err(e) => println!("Tor does not answer right now, so Chatty cannot connect: {e}"),
+            }
+        }
+        TorAction::On { socks } => {
+            unlock(store, true)?;
+            let setting = TorSetting { socks: *socks };
+            if let Err(e) = runtime()?.block_on(tor::probe(*socks)) {
+                println!("Note: {e}");
+                println!("Chatty will not connect until Tor answers there.");
+            }
+            if !socks.ip().is_loopback() {
+                println!(
+                    "Note: {} is another computer. The way from here to it is not protected by Tor: use it only \
+                     if it is your own Tor gateway on a network you trust.",
+                    socks.ip()
+                );
+            }
+            store.set_tor(Some(setting))?;
+            println!("Tor is on: from now on Chatty reaches relays only through Tor at {socks}, never directly.");
+            println!("Relays see a Tor exit (or nothing, for a .onion relay), not your IP address.");
+            if own_relay(store, &store.home.join("relay"))?.is_some() {
+                println!(
+                    "Your own relay runs on this computer, though: friends still reach it at your address. \
+                     To hide that too, run the relay as an onion service."
+                );
+            }
+        }
+        TorAction::Off { yes } => {
+            unlock(store, true)?;
+            if store.tor()?.is_none() {
+                println!("Tor is already off.");
+                return Ok(());
+            }
+            if !yes && !confirm("Your relay will then see your IP address. Turn Tor off?")? {
+                return fail("nothing changed");
+            }
+            store.set_tor(None)?;
+            println!("Tor is off: Chatty reaches relays directly, and they see your IP address.");
+            if store.relay()?.is_some_and(|relay| tor::is_onion(&relay.host)) {
+                println!("Your relay is an onion service, which only Tor can reach: turn Tor on again to chat there.");
+            }
+        }
+    }
+    Ok(())
+}
 
 fn cmd_guard(action: &GuardAction) -> Result<()> {
     match action {
@@ -2278,10 +2342,33 @@ enum Command {
     Serve(ServeArgs),
     /// Connect to a relay and chat (default: your saved relay)
     Chat(ChatArgs),
+    /// Reach your relay only through Tor, so it never learns your IP address
+    Tor {
+        #[command(subcommand)]
+        action: Option<TorAction>,
+    },
     /// How Chatty's memory is protected; turn on the kernel guard (ring 0)
     Guard {
         #[command(subcommand)]
         action: Option<GuardAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TorAction {
+    /// Show whether Tor is on, and check that Tor answers (the default)
+    Status,
+    /// From now on, reach relays only through Tor: never directly, not even while Tor is not running
+    On {
+        /// Where Tor listens (SOCKS5). Tor Browser: 127.0.0.1:9150
+        #[arg(long, default_value = tor::DEFAULT_SOCKS)]
+        socks: SocketAddr,
+    },
+    /// Reach relays directly again: they then see your IP address
+    Off {
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2409,6 +2496,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Host { port } => cmd_host(*port, &store),
         Command::Serve(args) => cmd_serve(args, &store),
         Command::Chat(args) => cmd_chat(args, &store, None),
+        Command::Tor { action } => cmd_tor(action.as_ref().unwrap_or(&TorAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status)),
     };
     match result {

@@ -371,3 +371,35 @@ fn frames_from_a_stream() {
         }
     });
 }
+
+/// What a Tor proxy answers, mutated: the whole SOCKS5 conversation (method,
+/// login, CONNECT reply) must end in success or a refusal, never a panic,
+/// and never read past what the answer announced.
+#[test]
+fn tor_proxy_answers() {
+    use chatty::tor;
+    let seeds: Vec<Vec<u8>> = vec![
+        vec![5, 2, 1, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+        vec![5, 2, 1, 0, 5, 0, 0, 3, 3, b'a', b'b', b'c', 0, 80],
+        vec![5, 2, 1, 0, 5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80],
+        vec![5, 2, 1, 0, 5, 0xf0, 0, 1, 0, 0, 0, 0, 0, 0],
+        vec![5, 0xff],
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    fuzz("tor::negotiate", 0x5eed_000a, seeds, |input| {
+        runtime.block_on(async {
+            let mut proxy = tokio::io::join(input, tokio::io::sink());
+            let _ = tor::negotiate(&mut proxy, "isolation", "relay.example.org", 7878).await;
+            let _ = tor::read_reply(&mut &input[..]).await;
+        });
+    });
+    let names = vec![b"2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion".to_vec(), b"x.onion".to_vec()];
+    fuzz("tor::check_onion", 0x5eed_000b, names, |input| {
+        if let Ok(text) = std::str::from_utf8(input) {
+            if tor::is_onion(text) {
+                let _ = tor::check_onion(text);
+            }
+            let _ = Relay::new(text, 7878, None);
+        }
+    });
+}

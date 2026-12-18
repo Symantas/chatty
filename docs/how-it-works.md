@@ -172,6 +172,22 @@ version.
    even without a keyring. Only one Chatty changes the store at a time
    (`store.lock`); a change is refused if that lock cannot be taken.
 
+11. **Tor** (optional, `chatty tor on`). Chatty does not bundle Tor; it
+   uses the Tor running on your computer, through its SOCKS5 port. Every
+   connection to a relay then goes through Tor, except to a relay on this
+   computer (which learns nothing from it), and never directly: if Tor
+   does not answer, Chatty does not connect. The relay's name goes to Tor
+   as a name (SOCKS5 "domain"), so it is never looked up on your network
+   (no DNS query to leak which relay you use). Each connection logs in to
+   Tor with a fresh random username and password, which Tor keeps on a
+   circuit of its own (`IsolateSOCKSAuth`, its default). TLS and the pinned
+   certificate work as before, inside Tor. The setting lives in the signed
+   `store.json`, like the relay: removing it breaks the signature, and a
+   Chatty that predates it refuses the file rather than connect without
+   Tor. A relay named `….onion` (a Tor onion service, version 3) is only
+   ever reached through Tor: without Tor on, Chatty refuses to connect
+   rather than look the name up.
+
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
 [dalek](https://github.com/dalek-cryptography) crates for the end-to-end
@@ -265,6 +281,10 @@ before use.
   public IP address, so everyone with your invite code learns it (roughly
   where you are, and your internet provider). The port it opens on your
   router lets anyone on the internet knock; only your contacts can log in.
+- **Your IP address, without Tor.** The relay sees the address each friend
+  connects from. With `chatty tor on` it sees a Tor exit instead (see
+  "Tor" above), but still your username and everything else listed under
+  "Metadata".
 - **Metadata.** The relay knows who talks to whom, when, and how many
   messages. Padding hides a message's exact length, but not its size bucket.
   TLS (on by default) hides this from the network, but not from the relay

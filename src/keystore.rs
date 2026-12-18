@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -46,8 +47,10 @@ use crate::protocol::{check_server_name, check_username};
 
 const STORE_DOMAIN: &[u8] = b"chatty/store/v1";
 const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups", "signature"];
-/// Missing from files written by older versions: no version means 0, no relay means none.
-const NEWER_FIELDS: [&str; 2] = ["version", "relay"];
+/// Missing from files written by older versions: no version means 0, no relay
+/// means none, no tor means off. A version of Chatty that does not know a field
+/// refuses the file, so an older Chatty never connects without Tor by mistake.
+const NEWER_FIELDS: [&str; 3] = ["version", "relay", "tor"];
 const IDENTITY: &str = "identity.key";
 const STORE: &str = "store.json";
 const LOCK: &str = "store.lock";
@@ -120,6 +123,9 @@ impl Relay {
         if check_server_name("host", host).is_err() {
             return Err(format!("{host:?} is not a lowercase hostname or IP address"));
         }
+        if crate::tor::is_onion(host) {
+            crate::tor::check_onion(host)?;
+        }
         if port == 0 {
             return Err("invalid port 0".into());
         }
@@ -164,6 +170,37 @@ impl fmt::Display for Relay {
     }
 }
 
+// --- Tor ------------------------------------------------------------------------------
+
+/// Reach relays only through Tor, at this SOCKS5 address.
+///
+/// Kept in the signed store, like the relay: someone who can only write your
+/// files cannot turn Tor off and so learn your IP address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TorSetting {
+    pub socks: SocketAddr,
+}
+
+impl TorSetting {
+    fn to_value(self) -> Value {
+        Value::object([("socks", Value::str(self.socks.to_string()))])
+    }
+
+    fn from_value(data: &Value) -> Result<TorSetting, String> {
+        let members = data.as_object().ok_or("not a Tor setting")?;
+        let socks = match members {
+            [(key, Value::Str(text))] if key == "socks" => text,
+            _ => return Err("not a Tor setting".into()),
+        };
+        let parsed: SocketAddr = socks.parse().map_err(|_| "invalid SOCKS address")?;
+        // one spelling only, as written
+        if parsed.to_string() != *socks {
+            return Err("invalid SOCKS address".into());
+        }
+        Ok(TorSetting { socks: parsed })
+    }
+}
+
 // --- the store's contents ------------------------------------------------------------
 
 /// The contents of `store.json`, validated.
@@ -174,6 +211,9 @@ struct State {
     contacts: BTreeMap<String, PublicIdentity>,
     groups: BTreeMap<String, Vec<String>>,
     relay: Option<Relay>,
+    /// Only through Tor, if set. Left out of the file when not set, so a store
+    /// without it reads (and is signed) exactly as before.
+    tor: Option<TorSetting>,
     /// Incremented by every save.
     version: u64,
 }
@@ -181,14 +221,18 @@ struct State {
 impl State {
     /// The signed part of the file.
     fn payload(&self) -> Value {
-        Value::object([
+        let mut fields = vec![
             ("username", Value::str(&self.username)),
             ("public_key", Value::str(self.public_key.hex())),
             ("contacts", Value::object(self.contacts.iter().map(|(n, k)| (n.clone(), Value::str(k.hex()))))),
             ("groups", Value::object(self.groups.iter().map(|(n, m)| (n.clone(), Value::Array(m.iter().map(Value::str).collect()))))),
             ("relay", self.relay.as_ref().map(Relay::to_value).unwrap_or(Value::Null)),
-            ("version", Value::int(self.version)),
-        ])
+        ];
+        if let Some(tor) = self.tor {
+            fields.push(("tor", tor.to_value()));
+        }
+        fields.push(("version", Value::int(self.version)));
+        Value::object(fields)
     }
 
     fn parse(data: &Value) -> Result<State, KeyStoreError> {
@@ -226,8 +270,14 @@ impl State {
             None | Some(Value::Null) => None,
             Some(value) => Some(Relay::from_value(value).map_err(|_| KeyStoreError::refused("store.json is corrupt: invalid relay"))?),
         };
+        let tor = match data.get("tor") {
+            None => None,
+            Some(value) => {
+                Some(TorSetting::from_value(value).map_err(|_| KeyStoreError::refused("store.json is corrupt: invalid Tor setting"))?)
+            }
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
-        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, version })
+        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, tor, version })
     }
 }
 
@@ -405,6 +455,7 @@ pub struct Snapshot {
     pub contacts: BTreeMap<String, PublicIdentity>,
     pub groups: BTreeMap<String, Vec<String>>,
     pub relay: Option<Relay>,
+    pub tor: Option<TorSetting>,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -417,6 +468,7 @@ impl Snapshot {
             contacts: state.contacts.clone(),
             groups: state.groups.clone(),
             relay: state.relay.clone(),
+            tor: state.tor,
             version: state.version,
         }
     }
@@ -560,6 +612,7 @@ impl KeyStore {
             contacts: BTreeMap::new(),
             groups: BTreeMap::new(),
             relay: None,
+            tor: None,
             version: 0,
         };
         let created = self.save(state).and_then(|()| {
@@ -744,6 +797,20 @@ impl KeyStore {
         let _lock = self.lock(true)?;
         let mut state = self.load_locked()?;
         state.relay = relay;
+        self.save(state)
+    }
+
+    // --- Tor ---------------------------------------------------------------------
+
+    /// Whether relays are reached only through Tor, and where Tor listens.
+    pub fn tor(&self) -> Result<Option<TorSetting>, KeyStoreError> {
+        Ok(self.snapshot()?.tor)
+    }
+
+    pub fn set_tor(&self, tor: Option<TorSetting>) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.tor = tor;
         self.save(state)
     }
 
@@ -1714,6 +1781,45 @@ pub(crate) mod tests {
         assert!(store.relay().is_err());
         assert!(Relay::new("Relay.org", 1, None).is_err());
         assert!(Relay::new("relay.org", 0, None).is_err());
+    }
+
+    #[test]
+    fn the_tor_setting_is_signed_and_left_out_when_off() {
+        let (_d, anchor, store) = setup();
+        assert_eq!(store.tor().unwrap(), None);
+        // off: the file holds no "tor" at all, so it reads as before
+        assert!(!inner(&store).0.iter().any(|(k, _)| k == "tor"));
+        let setting = TorSetting { socks: "127.0.0.1:9050".parse().unwrap() };
+        store.set_tor(Some(setting)).unwrap();
+        assert_eq!(reopen(&store, &anchor).tor().unwrap(), Some(setting));
+        // someone who can write the file but not sign it cannot turn Tor off
+        edit_store(&store, |members| members.retain(|(k, _)| k != "tor"));
+        assert!(store.tor().is_err());
+        assert!(reopen_fails(&store, &anchor));
+    }
+
+    fn reopen_fails(store: &KeyStore, anchor: &MemoryAnchor) -> bool {
+        let fresh = store_at(&store.home, anchor);
+        fresh.unlock(b"secret passphrase").is_err() || fresh.tor().is_err()
+    }
+
+    #[test]
+    fn tor_settings_are_read_strictly() {
+        let good = Value::object([("socks", Value::str("127.0.0.1:9050"))]);
+        assert!(TorSetting::from_value(&good).is_ok());
+        assert!(TorSetting::from_value(&Value::object([("socks", Value::str("[::1]:9150"))])).is_ok());
+        for bad in [
+            Value::object([("socks", Value::str("127.0.0.1"))]),
+            Value::object([("socks", Value::str("localhost:9050"))]),
+            Value::object([("socks", Value::str("127.000.0.1:9050"))]),
+            Value::object([("socks", Value::str("127.0.0.1:9050")), ("extra", Value::Null)]),
+            Value::object([("socks", Value::int(9050))]),
+            Value::Null,
+        ] {
+            assert!(TorSetting::from_value(&bad).is_err(), "{bad:?}");
+        }
+        assert!(Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, None).is_ok());
+        assert!(Relay::new("expyuzz4wqqyqhjn.onion", 7878, None).is_err()); // version 2, switched off in 2021
     }
 
     #[test]

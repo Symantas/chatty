@@ -24,6 +24,7 @@ pub mod protocol;
 pub mod screen;
 pub mod server;
 pub mod tls;
+pub mod tor;
 #[cfg(windows)]
 pub(crate) mod winapi;
 
