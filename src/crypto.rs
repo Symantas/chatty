@@ -507,11 +507,6 @@ impl Handshake {
         Ok((Handshake { own: own.public, peer, context, ephemeral: Some(secret), ephemeral_public }, init))
     }
 
-    /// Our ephemeral key, which the peer's reply must answer.
-    pub fn ephemeral(&self) -> &[u8; KEY_SIZE] {
-        &self.ephemeral_public
-    }
-
     /// Check the peer's reply; derive the session and the confirmation to send. Usable only once.
     pub fn complete(&mut self, own: &Identity, reply: &Reply) -> Result<(Session, Confirm), HandshakeError> {
         if self.ephemeral.is_none() {
@@ -575,11 +570,6 @@ impl Responder {
         let responder =
             Responder { own: own.public, peer, context, init_ephemeral: init.ephemeral, reply_ephemeral, session: Some(session) };
         Ok((responder, reply))
-    }
-
-    /// The initiator's ephemeral key this answers.
-    pub fn answers(&self) -> &[u8; KEY_SIZE] {
-        &self.init_ephemeral
     }
 
     /// Check the initiator's confirmation and hand out the session. Usable only once.

@@ -405,8 +405,9 @@ impl Client {
             responding: HashMap::new(),
             outbox: HashMap::new(),
             keys: HashMap::new(),
-            undecryptable: HashMap::new(),
-            stranger_noticed: None,
+            undecryptable: Limiter::default(),
+            invalid_handshake: Limiter::default(),
+            strangers: Limiter::default(),
             timers: BinaryHeap::new(),
             next_id: 0,
             parked: VecDeque::new(),
@@ -704,14 +705,35 @@ struct Actor {
     outbox: HashMap<String, Vec<ChatBody>>,
     /// The key each peer's state above belongs to.
     keys: HashMap<String, PublicIdentity>,
-    /// When we last warned about a message from each contact that did not decrypt.
-    undecryptable: HashMap<String, Instant>,
-    /// When we last said a stranger tried to reach us.
-    stranger_noticed: Option<Instant>,
+    /// Warnings a relay could trigger at will, each at most once per [`NOTICE_INTERVAL`]:
+    /// per contact for messages that do not decrypt, and for invalid handshakes,
+    /// and once for all strangers.
+    undecryptable: Limiter,
+    invalid_handshake: Limiter,
+    strangers: Limiter,
     timers: BinaryHeap<Reverse<(Instant, u64, Timer)>>,
     next_id: u64,
     /// File parts waiting for room in a recipient's window, oldest first.
     parked: VecDeque<Parked>,
+}
+
+/// When something was last allowed, per key: at most once per [`NOTICE_INTERVAL`].
+#[derive(Default)]
+struct Limiter(HashMap<String, Instant>);
+
+impl Limiter {
+    fn allow(&mut self, key: &str) -> bool {
+        let now = Instant::now();
+        if self.0.get(key).is_some_and(|last| now < *last + NOTICE_INTERVAL) {
+            return false;
+        }
+        self.0.insert(key.to_owned(), now);
+        true
+    }
+
+    fn forget(&mut self, key: &str) {
+        self.0.remove(key);
+    }
 }
 
 /// A file part waiting to be sent (see `Options::file_window`).
@@ -1039,7 +1061,8 @@ impl Actor {
     fn forget_key(&mut self, peer: &str, reason: &str) -> usize {
         self.links.remove(peer); // its timers find it gone, and do nothing
         self.keys.remove(peer);
-        self.undecryptable.remove(peer);
+        self.undecryptable.forget(peer);
+        self.invalid_handshake.forget(peer);
         self.peer_offline(peer, reason)
     }
 
@@ -1075,11 +1098,9 @@ impl Actor {
     /// can forge such messages at will, so it must not be able to flood the
     /// screen with warnings, or make us start handshake after handshake.
     async fn undecryptable(&mut self, peer: &str) {
-        let now = Instant::now();
-        if self.undecryptable.get(peer).is_some_and(|last| now < *last + NOTICE_INTERVAL) {
+        if !self.undecryptable.allow(peer) {
             return;
         }
-        self.undecryptable.insert(peer.to_owned(), now);
         self.listener.on_notice(&format!(
             "WARNING: could not decrypt a message from {peer}; earlier messages may have been lost or withheld. \
              Re-establishing a secure session."
@@ -1091,12 +1112,9 @@ impl Actor {
 
     /// Anyone can claim to be anyone through a relay: say so at most once per [`NOTICE_INTERVAL`].
     fn notice_stranger(&mut self, text: &str) {
-        let now = Instant::now();
-        if self.stranger_noticed.is_some_and(|last| now < last + NOTICE_INTERVAL) {
-            return;
+        if self.strangers.allow("") {
+            self.listener.on_notice(text);
         }
-        self.stranger_noticed = Some(now);
-        self.listener.on_notice(text);
     }
 
     /// The peer starts a handshake: answer it, but change nothing yet.
@@ -1161,7 +1179,10 @@ impl Actor {
     }
 
     /// Only for a message the peer did not sign: a late or replayed genuine one says nothing.
-    fn warn_invalid_handshake(&self, peer: &str) {
+    fn warn_invalid_handshake(&mut self, peer: &str) {
+        if !self.invalid_handshake.allow(peer) {
+            return;
+        }
         self.listener.on_notice(&format!(
             "WARNING: invalid handshake from '{peer}'. Someone may be impersonating them. Nothing was sent. \
              Verify their safety number in person."

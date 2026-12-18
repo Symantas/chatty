@@ -1487,3 +1487,20 @@ fn what_a_relay_says_is_shown_as_its_unverified_word() {
         assert_eq!(notices[1], format!("the relay says (not verified, may be false): {}…", "x".repeat(120)));
     });
 }
+
+#[test]
+fn a_flood_of_forged_handshakes_gives_one_warning() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let mallory = Identity::generate();
+        for _ in 0..50 {
+            let (_, forged) = Handshake::initiate(&mallory, relay.key(), context("alice", "bob")).unwrap();
+            relay.send(&init_message("alice", &forged)).await;
+        }
+        relay.recorder.wait_for_notice(&["impersonating"]).await;
+        assert_eq!(relay.next().await, None, "bob answered a forgery");
+        let warnings = relay.recorder.notices().into_iter().filter(|n| n.contains("impersonating")).count();
+        assert_eq!(warnings, 1, "{:?}", relay.recorder.notices());
+    });
+}
