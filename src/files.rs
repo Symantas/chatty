@@ -867,7 +867,7 @@ fn is_stale_part(path: &Path, timeout: Duration) -> bool {
 /// Marking received files as coming from the internet, so the system warns
 /// before opening them, as it does for a browser's downloads.
 #[allow(unsafe_code)]
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+#[allow(dead_code)] // each system uses its own part
 mod mark {
     /// Windows' "mark of the web": an alternate data stream on the file.
     /// Zone 3 is the internet zone (SmartScreen, Office Protected View).

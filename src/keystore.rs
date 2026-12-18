@@ -1160,6 +1160,7 @@ fn read_private(path: &Path) -> std::io::Result<(Vec<u8>, Option<String>)> {
     Ok((data, warning))
 }
 
+#[cfg(unix)]
 fn exposed_warning(path: &Path, mode: u32) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let risk = if name == IDENTITY {
@@ -1172,7 +1173,8 @@ fn exposed_warning(path: &Path, mode: u32) -> String {
 }
 
 /// Unix: `path` must be a folder you own. If others had any access, it is
-/// taken away (0700) and a warning returned. Elsewhere: nothing to check.
+/// taken away (0700) and a warning returned. Windows: a warning if its access
+/// list lets in other accounts (nothing is changed).
 fn check_private_dir(path: &Path) -> std::io::Result<Option<String>> {
     let info = fs::symlink_metadata(path)?;
     #[cfg(unix)]
@@ -1195,8 +1197,129 @@ fn check_private_dir(path: &Path) -> std::io::Result<Option<String>> {
             return Ok(Some(format!("{} was open to other users (mode {mode:03o}); it is private now (700).{writable}", path.display())));
         }
     }
+    #[cfg(windows)]
+    if acl::open_to_others(path) == Some(true) {
+        return Ok(Some(format!(
+            "{} can be opened by other accounts on this computer: its access list allows more than you, SYSTEM \
+             and Administrators. Keep it in your user profile, or remove the other entries (Properties, Security).",
+            path.display()
+        )));
+    }
     let _ = info;
     Ok(None)
+}
+
+/// Windows: whether a folder's access list lets in more than you, SYSTEM and
+/// the Administrators (read only: nothing is changed). Files in the folder
+/// inherit its list, so this covers identity.key and store.json too.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod acl {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetAce, GetTokenInformation, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid,
+        WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// `ACCESS_ALLOWED_ACE_TYPE` (in SystemServices, a feature not otherwise needed).
+    const ACCESS_ALLOWED: u8 = 0;
+    /// The other "allow" kinds: compound, object, callback, callback object.
+    const OTHER_ALLOWED: [u8; 4] = [4, 5, 9, 11];
+
+    /// True if an entry of `path`'s access list allows someone else in.
+    /// None if the list cannot be read (then nothing is said).
+    pub fn open_to_others(path: &Path) -> Option<bool> {
+        let user = current_user()?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; the out pointers are valid; owner,
+        // group and SACL are not asked for (null). `descriptor` is freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        // A null list means "everyone may do everything".
+        let others = dacl.is_null() || dacl_lets_in_others(dacl, user.sid());
+        // SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW for us to free; `dacl` points into it.
+        unsafe { LocalFree(descriptor as _) };
+        Some(others)
+    }
+
+    fn dacl_lets_in_others(dacl: *mut ACL, user: PSID) -> bool {
+        // SAFETY: `dacl` is a valid ACL from GetNamedSecurityInfoW, alive until its descriptor is freed.
+        let count = unsafe { (*dacl).AceCount };
+        for index in 0..u32::from(count) {
+            let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: index < AceCount; `ace` receives a pointer into the ACL.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return true; // unreadable: assume the worst
+            }
+            // SAFETY: every ACE starts with an ACE_HEADER.
+            let header = unsafe { *(ace as *const ACE_HEADER) };
+            if OTHER_ALLOWED.contains(&header.AceType) {
+                return true;
+            }
+            if header.AceType != ACCESS_ALLOWED {
+                continue; // deny and audit entries let no one in
+            }
+            // SAFETY: an ACCESS_ALLOWED_ACE: its SID starts at SidStart, within AceSize.
+            let sid = unsafe { &(*(ace as *const ACCESS_ALLOWED_ACE)).SidStart as *const u32 as PSID };
+            // SAFETY: `sid` and `user` are valid SIDs.
+            let known = |kind| unsafe { IsWellKnownSid(sid, kind) } != 0;
+            // SAFETY: as above.
+            let is_user = unsafe { EqualSid(sid, user) } != 0;
+            let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+            if !(is_user || known(WinLocalSystemSid) || known(WinBuiltinAdministratorsSid) || (inherit_only && known(WinCreatorOwnerSid))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// This process's user SID, in a buffer that keeps it alive.
+    struct User(Vec<u64>);
+
+    impl User {
+        fn sid(&self) -> PSID {
+            // SAFETY: the buffer holds a TOKEN_USER (aligned: u64s), written by GetTokenInformation.
+            unsafe { (*(self.0.as_ptr() as *const TOKEN_USER)).User.Sid }
+        }
+    }
+
+    fn current_user() -> Option<User> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` receives a handle closed below.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        // SAFETY: asking for the size only (null buffer of length 0).
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+        // SAFETY: `buffer` has room for `needed` bytes.
+        let ok = unsafe { GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut needed) };
+        // SAFETY: `token` was opened above and is closed once.
+        unsafe { CloseHandle(token) };
+        (ok != 0).then_some(User(buffer))
+    }
 }
 
 fn verified_members(state: &State, members: &[String]) -> Result<Vec<String>, KeyStoreError> {
