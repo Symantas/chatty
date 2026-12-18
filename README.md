@@ -212,10 +212,14 @@ Chatty prints it while it waits), and you add it with `chatty add CODE`.
 
 To find your address, Chatty asks your router (with UPnP, which most home
 routers have), which also **opens the relay's port** (7878) for your
-friends; nothing leaves your network for this. If the router does not
-answer, Chatty asks a "what is my IP" service (api.ipify.org, which sees
-your address as any website does) and tells you to forward TCP port 7878 on
-your router to this computer yourself. If your public address changed,
+friends, for an hour at a time, renewed while the relay runs. Only the
+router your computer uses may answer (on Linux, the default gateway;
+elsewhere an address on your own home network), and Chatty gives up on it
+after 5 seconds. Chatty also asks a "what is my IP" service over HTTPS
+(api.ipify.org, which sees your address as any website does): to check
+what the router said (something on your network could pose as the router),
+or instead of the router when it does not answer, and then tells you to
+forward TCP port 7878 on your router to this computer yourself. If your public address changed,
 Chatty saves the new one and prints the `chatty relay ...` line your
 friends need. To use a name of your own instead (a domain name, or
 `127.0.0.1` to try Chatty on one computer): `chatty serve --name
@@ -408,7 +412,9 @@ next time a chat starts.
    relay's name, and only if that name is the address you dialed, so one
    relay cannot pass your login on to another. The relay stamps the
    authenticated sender on every message, so it cannot be spoofed by other
-   users. The connection uses TLS. A relay's own self-signed certificate is
+   users. The connection uses TLS 1.3 (only: older versions are refused,
+   both ways). A relay's own self-signed certificate (a server certificate,
+   not a certificate authority) is
    **pinned** like an SSH host key: your Chatty knows its SHA-256
    fingerprint (from an invite code or `chatty relay`) and compares it right
    after the TLS handshake, before sending a single byte, so a machine that
@@ -416,7 +422,9 @@ next time a chat starts.
    the relay admits only its operator and the operator's verified contacts,
    read from the operator's signed contact list at every login: a friend
    added with `chatty add` can log in at once, and a removed one is refused
-   at their next login (a connection already open stays until it ends).
+   at their next login; one already connected is disconnected within about
+   20 seconds (the relay asks the list again every 10 seconds about
+   everyone it remembers, and acts on two misses in a row).
    While that list cannot be trusted (edited, rolled back), the relay
    admits nobody and logs why; it keeps running, so fixing the list brings
    it back. Once started, `chatty serve` forgets the operator's private
@@ -462,7 +470,7 @@ next time a chat starts.
    parts to each recipient on their way without confirmation, and the
    recipient confirms every other part as it arrives: so a file goes as
    fast as the slower of the two connections allows, yet never piles up in
-   the relay (which would drop a recipient that falls too far behind). At
+   the relay (where a part that does not fit bounces back to its sender). At
    most 100 parts a second are sent, so a big file never runs into the
    relay's rate limit, and your messages keep flowing meanwhile.
 9. **Invite codes** are `chatty1.` plus, in base64, your username, public
@@ -544,12 +552,28 @@ before use.
   writes. Every parser of outside input is fuzzed in the test suite;
 - files that try to escape their folder, hide, replace your files, fill
   your memory, or arrive damaged or changed (see "Files" above);
-- flooding and resource exhaustion. There are per-connection rate limits, a
-  per-IP and global connection cap, login (one deadline for the whole login)
-  and idle timeouts, parsing that costs time in proportion to the input, and a slow client
-  cannot stall the relay or fill its memory (at most 8 MiB is queued for
-  each client, and 256 MiB for all of them together: past that, messages
-  bounce and their senders are told);
+- flooding and resource exhaustion. Strangers cannot crowd your friends
+  out: connections that have not logged in have a small pool of their own
+  (32, at most 4 from one network, an IPv4 /24 or IPv6 /64), and when it is
+  full the oldest one is closed to make room, so holding connections open
+  gains nothing; each network may open 5 connections a second (10 at
+  once); the TLS handshake and the login share one 5-second deadline; and
+  the member list is read off to the side, one lookup at a time, so slow
+  lookups for strangers delay neither friends already known to the relay
+  nor anyone's messages. Each user has a rate limit (200 messages a
+  second) and a login limit (one every 2 seconds) that reconnecting does
+  not reset; there are idle timeouts and parsing that costs time in
+  proportion to the input. A slow client cannot stall the relay or fill its
+  memory: at most 8 MiB is queued for each client (half of it from any
+  one sender) and 256 MiB for all of them together; past that, messages
+  bounce and their senders are told, and the recipient stays connected (a
+  friend cannot get another disconnected). A client whose connection takes
+  nothing for 30 seconds is dropped. Refused connections are logged a few
+  at a time, then counted, and the log never waits for a slow terminal.
+  A friend who sends to someone offline learns only that: the relay
+  answers the same for a username that is not a member at all. Someone
+  who shares your network (your /24) can still use up its limits, and so
+  keep you from connecting while they do;
 - a relay that deletes messages in the middle of a conversation (you get a
   warning, even if it also forces a re-key), or holds back the last ones
   (your messages stay "not confirmed delivered");
