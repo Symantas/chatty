@@ -9,15 +9,19 @@
 //! 2. The router, asked with UPnP (the protocol home routers use to let
 //!    programs open a port): its public address, and a port forwarding for the
 //!    relay. Nothing leaves your network for this.
-//! 3. If the router does not answer (UPnP is off on many routers), or its
-//!    address is not a public one (your provider shares one among many
-//!    customers, or there is a second router in between), a public "what is my
-//!    IP" service over HTTPS. It sees your address, as any website does, and
-//!    nothing else. The port must then be forwarded by hand.
+//! 3. A public "what is my IP" service over HTTPS, always: to check the
+//!    router's answer, or instead of it when the router does not answer (UPnP
+//!    is off on many routers) or its address is not a public one (your
+//!    provider shares one among many customers, or there is a second router
+//!    in between). It sees your address, as any website does, and nothing
+//!    else. Without UPnP the port must be forwarded by hand.
 //!
 //! Whatever a router or service answers is checked (it must be a valid public
-//! address) before it is used, and a router may only point us at itself.
-//! Everything here blocks: call it from a blocking task.
+//! address) before it is used. Only the router this computer uses may answer
+//! (see `RouterCheck`), it may only point us at itself, and what it says is
+//! checked against the web service's answer (`Address::confirmed`). A port
+//! forwarding lasts an hour unless renewed (`LEASE`), and `Gateway::unforward`
+//! removes it. Everything here blocks: call it from a blocking task.
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -37,8 +41,13 @@ pub const WEB_SERVICES: [&str; 2] = ["https://api.ipify.org", "https://ipv4.ican
 /// A router's or service's answer is small; never read more.
 const MAX_RESPONSE: u64 = 64 * 1024;
 const DESCRIPTION: &str = "Chatty relay";
-/// For routers that refuse a forwarding without an end (seconds).
-pub const LEASE: u32 = 7 * 24 * 3600;
+/// How long a port forwarding is asked for (seconds): renewed at half time
+/// while the relay runs, so it ends soon after the relay stops, whatever happens.
+pub const LEASE: u32 = 3600;
+/// Router candidates tried at most: on a home network only one should answer.
+const MAX_CANDIDATES: usize = 4;
+/// How long to wait for a fetch from one router candidate, at most.
+const PER_ROUTER: Duration = Duration::from_secs(2);
 
 /// The router did not do what was asked; the message says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +74,14 @@ pub struct Address {
     pub lease: u32,
     /// The router that forwards it.
     pub gateway: Option<Gateway>,
+    /// Whether `public` can be relied on: a web service told it over HTTPS
+    /// (alone, or agreeing with the router). False when only the router (or
+    /// whatever answered as the router) said it, when the two disagree, or
+    /// when it is only the local address. A caller should not replace a
+    /// saved address with one that is not confirmed without asking.
+    pub confirmed: bool,
+    /// The router's answer and the web service's, when they differ (`public` is then the web's).
+    pub mismatch: Option<(String, String)>,
     pub notes: Vec<String>,
 }
 
@@ -127,9 +144,29 @@ impl Gateway {
         Gateway { control_url: control_url.to_owned(), service: service.to_owned(), timeout }
     }
 
-    /// Ask the local network for a router that speaks UPnP; None if none answers in time.
+    /// Ask the local network for a router that speaks UPnP; None if none
+    /// answers in time. Everything, searching and asking, ends by `timeout`.
+    /// Only the router this computer uses may answer (see `RouterCheck`).
     pub fn discover(timeout: Duration, ssdp: &str) -> Option<Gateway> {
-        search(timeout, ssdp).into_iter().find_map(|location| Gateway::from_description(&location, timeout).ok().flatten())
+        let check = RouterCheck::of_this_computer();
+        Gateway::discover_from(timeout, ssdp, &|ip| check.allows(ip))
+    }
+
+    /// As `discover`, taking answers only from senders `accept` allows.
+    fn discover_from(timeout: Duration, ssdp: &str, accept: &dyn Fn(IpAddr) -> bool) -> Option<Gateway> {
+        let deadline = Instant::now() + timeout;
+        // Searching takes the first part; asking the candidates the rest.
+        let candidates = search(Instant::now() + timeout * 2 / 5, ssdp, accept);
+        for location in candidates {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Ok(Some(gateway)) = Gateway::from_description(&location, left.min(PER_ROUTER)) {
+                return Some(gateway);
+            }
+        }
+        None
     }
 
     fn from_description(location: &str, timeout: Duration) -> Result<Option<Gateway>, String> {
@@ -155,7 +192,7 @@ impl Gateway {
             if control.host_str().map(str::to_owned) != location_host {
                 continue; // a router may only point at itself
             }
-            return Ok(Some(Gateway::new(control.as_str(), &kind, timeout)));
+            return Ok(Some(Gateway::new(control.as_str(), &kind, PER_ROUTER))); // each later request: its own time
         }
         Ok(None)
     }
@@ -170,9 +207,13 @@ impl Gateway {
     }
 
     /// Forward TCP `port` to `to`; returns how long it lasts (0: for good).
+    ///
+    /// Asks for `LEASE` (renew it at half time); only a router that refuses a
+    /// forwarding with an end gets one for good, which `unforward` must then
+    /// remove when the relay stops.
     pub fn forward(&self, port: u16, to: &str) -> Result<u32, UpnpError> {
         let mut error = None;
-        for lease in [0, LEASE] {
+        for lease in [LEASE, 0] {
             // some routers only take one or the other
             let (port, lease_text) = (port.to_string(), lease.to_string());
             let arguments = [
@@ -191,6 +232,13 @@ impl Gateway {
             }
         }
         Err(error.expect("tried"))
+    }
+
+    /// Remove the forwarding of TCP `port` (made by `forward`): call it when the relay stops.
+    pub fn unforward(&self, port: u16) -> Result<(), UpnpError> {
+        let port = port.to_string();
+        let arguments = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
+        self.call("DeletePortMapping", &arguments).map(|_| ())
     }
 
     fn call(&self, action: &str, arguments: &[(&str, &str)]) -> Result<Vec<(String, String)>, UpnpError> {
@@ -225,9 +273,70 @@ impl Gateway {
     }
 }
 
-/// The description URLs of the routers that answer a UPnP search, in the order they answered.
-fn search(timeout: Duration, ssdp: &str) -> Vec<String> {
+/// Who may answer a UPnP search as the router.
+///
+/// Any device on the network can answer, and the first answer used to win:
+/// a printer or a guest's laptop could pose as the router and feed us its own
+/// "public address". Now:
+///
+/// * Where the system says which router it uses (Linux: the default route in
+///   /proc/net/route), only that router may answer.
+/// * Elsewhere (macOS, Windows: no portable way to ask), the answer must come
+///   from a private or link-local address in this computer's /24, which home
+///   networks use. A device on the same network can still pose as the router
+///   there; what it says is cross-checked by `find_address` (see `Address::confirmed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouterCheck {
+    pub gateway: Option<Ipv4Addr>,
+    pub local: Option<Ipv4Addr>,
+}
+
+impl RouterCheck {
+    pub fn of_this_computer() -> RouterCheck {
+        let local = local_address().and_then(|a| a.parse().ok());
+        RouterCheck { gateway: default_gateway(), local }
+    }
+
+    pub fn allows(&self, sender: IpAddr) -> bool {
+        let IpAddr::V4(sender) = sender else { return false };
+        if let Some(gateway) = self.gateway {
+            return sender == gateway;
+        }
+        let [a, b, ..] = sender.octets();
+        let private = a == 10 || (a == 172 && (16..32).contains(&b)) || (a == 192 && b == 168) || (a == 169 && b == 254);
+        let nearby = self.local.is_none_or(|local| local.octets()[..3] == sender.octets()[..3]);
+        private && nearby
+    }
+}
+
+/// The router this computer sends internet traffic to, where the system tells (Linux).
+fn default_gateway() -> Option<Ipv4Addr> {
+    parse_default_gateway(&std::fs::read_to_string("/proc/net/route").ok()?)
+}
+
+/// The default route's gateway in the text of /proc/net/route: columns are
+/// interface, destination, gateway, flags...; addresses in hex, as the kernel
+/// keeps them (network byte order read as a native number).
+fn parse_default_gateway(table: &str) -> Option<Ipv4Addr> {
+    const UP_AND_GATEWAY: u32 = 0x1 | 0x2;
+    table.lines().skip(1).find_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        let (destination, gateway, flags) = (columns.get(1)?, columns.get(2)?, columns.get(3)?);
+        let flags = u32::from_str_radix(flags, 16).ok()?;
+        if *destination != "00000000" || flags & UP_AND_GATEWAY != UP_AND_GATEWAY {
+            return None;
+        }
+        let gateway = u32::from_str_radix(gateway, 16).ok()?;
+        Some(Ipv4Addr::from(gateway.to_ne_bytes())).filter(|ip| !ip.is_unspecified())
+    })
+}
+
+/// The description URLs of the routers that answer a UPnP search before
+/// `until`, in the order they answered: at most MAX_CANDIDATES, one per
+/// sender, each from a sender `accept` allows and pointing at that sender.
+fn search(until: Instant, ssdp: &str, accept: &dyn Fn(IpAddr) -> bool) -> Vec<String> {
     let mut locations = Vec::new();
+    let mut senders = Vec::new();
     let _ = (|| -> std::io::Result<()> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_multicast_ttl_v4(2)?;
@@ -235,10 +344,9 @@ fn search(timeout: Duration, ssdp: &str) -> Vec<String> {
             let request = format!("M-SEARCH * HTTP/1.1\r\nHOST: {ssdp}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {target}\r\n\r\n");
             socket.send_to(request.as_bytes(), ssdp)?;
         }
-        let deadline = Instant::now() + timeout;
         let mut buffer = [0u8; 4096];
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+        while locations.len() < MAX_CANDIDATES {
+            let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
             }
@@ -247,14 +355,17 @@ fn search(timeout: Duration, ssdp: &str) -> Vec<String> {
                 Ok(received) => received,
                 Err(_) => return Ok(()), // timed out
             };
-            let location = header(&buffer[..size], "location");
+            let sender = sender.ip().to_canonical();
+            if senders.contains(&sender) || !accept(sender) {
+                continue;
+            }
             // Only a router's own address: whatever answers must not send us elsewhere.
-            if let Some(location) = location {
-                if !locations.contains(&location) && points_at(&location, &sender.ip()) {
-                    locations.push(location);
-                }
+            if let Some(location) = header(&buffer[..size], "location").filter(|l| points_at(l, &sender)) {
+                senders.push(sender);
+                locations.push(location);
             }
         }
+        Ok(())
     })(); // no network, or no multicast: no router found
     locations
 }
@@ -651,16 +762,20 @@ fn web_address_via(services: &[&str], timeout: Duration, reach: Reach) -> Option
 // --- all together --------------------------------------------------------------------
 
 /// Where friends on the internet reach a relay on this computer's `port`,
-/// with the port forwarded by the router if it lets us.
+/// with the port forwarded by the router if it lets us. Takes about 10
+/// seconds at most: 5 for the router, 5 for each web service tried.
 pub fn find_address(port: u16) -> Address {
     find_address_with(
         port,
-        || Gateway::discover(Duration::from_secs(2), SSDP_ADDRESS),
+        || Gateway::discover(Duration::from_secs(5), SSDP_ADDRESS),
         || web_address(&WEB_SERVICES, Duration::from_secs(5)),
         local_address,
     )
 }
 
+/// As `find_address`, with each source given. The web service is asked even
+/// when the router answers, to check the router: anything on the network can
+/// answer as the router, while the web service answers over HTTPS.
 pub fn find_address_with(
     port: u16,
     discover: impl FnOnce() -> Option<Gateway>,
@@ -668,44 +783,38 @@ pub fn find_address_with(
     local: impl FnOnce() -> Option<String>,
 ) -> Address {
     let mut address = Address { local: local(), ..Address::default() };
-    match discover() {
-        None => address.notes.push("Your router did not answer (UPnP is off, or not supported).".into()),
-        Some(gateway) => {
-            let router = match gateway.external_address() {
-                Ok(router) => Some(router),
-                Err(e) => {
-                    address.notes.push(format!("Could not ask your router for its address: {e}."));
-                    None
-                }
-            };
-            match router {
-                Some(router) if is_public(&router) => address.public = router.parse::<IpAddr>().ok().map(|ip| ip.to_string()),
-                // Shown only as an address we parsed: the router wrote this text.
-                Some(router) if router.trim().parse::<IpAddr>().is_err() => {
-                    address.notes.push("Your router answered with something that is not an internet address.".into())
-                }
-                Some(router) => address.notes.push(format!(
-                    "Your router's own internet address, {}, is not a public one: your internet provider may share \
-                     one address among many customers, or there is a second router in between. Friends on the internet \
-                     may not reach you then; ask your provider for a public address, or have a friend with one run the relay.",
-                    router.trim().parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or_default()
-                )),
-                None => {}
-            }
-            if let Some(local) = address.local.clone() {
-                match gateway.forward(port, &local) {
-                    Ok(lease) => {
-                        address.lease = lease;
-                        address.forwarded = true;
-                        address.gateway = Some(gateway);
-                    }
-                    Err(e) => address.notes.push(format!("Could not open port {port} on your router: {e}.")),
-                }
-            }
+    let router = match discover() {
+        None => {
+            address.notes.push("Your router did not answer (UPnP is off, or not supported).".into());
+            None
         }
-    }
-    if address.public.is_none() {
-        address.public = web();
+        Some(gateway) => {
+            let router = router_public_address(&gateway, &mut address.notes);
+            forward_port(&mut address, gateway, port);
+            router
+        }
+    };
+    let web = web();
+    match (router, web) {
+        (Some(router), Some(web)) if router == web => {
+            address.public = Some(web);
+            address.confirmed = true;
+        }
+        (Some(router), Some(web)) => {
+            address.notes.push(format!(
+                "Your router says your public address is {router}, but a web service sees {web}. Using {web}. If you \
+                 use a VPN, that explains it (and friends may not reach you); otherwise a device on your network may \
+                 be posing as your router."
+            ));
+            address.public = Some(web.clone());
+            address.mismatch = Some((router, web));
+        }
+        (None, Some(web)) => {
+            address.public = Some(web);
+            address.confirmed = true;
+        }
+        (Some(router), None) => address.public = Some(router), // the router's word only: not confirmed
+        (None, None) => {}
     }
     if address.public.is_none() {
         address.notes.push("Could not find your public address.".into());
@@ -721,6 +830,44 @@ pub fn find_address_with(
         ));
     }
     address
+}
+
+/// The router's own public address, if it tells one that is public; why not, in `notes`.
+fn router_public_address(gateway: &Gateway, notes: &mut Vec<String>) -> Option<String> {
+    let router = match gateway.external_address() {
+        Ok(router) => router,
+        Err(e) => {
+            notes.push(format!("Could not ask your router for its address: {e}."));
+            return None;
+        }
+    };
+    // Shown only as an address we parsed: the router wrote this text.
+    let Ok(parsed) = router.trim().parse::<IpAddr>() else {
+        notes.push("Your router answered with something that is not an internet address.".into());
+        return None;
+    };
+    if router == parsed.to_string() && is_public(&router) {
+        return Some(router);
+    }
+    notes.push(format!(
+        "Your router's own internet address, {parsed}, is not a public one: your internet provider may share \
+         one address among many customers, or there is a second router in between. Friends on the internet \
+         may not reach you then; ask your provider for a public address, or have a friend with one run the relay."
+    ));
+    None
+}
+
+/// Ask the router to forward `port` to this computer; notes why not if it will not.
+fn forward_port(address: &mut Address, gateway: Gateway, port: u16) {
+    let Some(local) = address.local.clone() else { return };
+    match gateway.forward(port, &local) {
+        Ok(lease) => {
+            address.lease = lease;
+            address.forwarded = true;
+            address.gateway = Some(gateway);
+        }
+        Err(e) => address.notes.push(format!("Could not open port {port} on your router: {e}.")),
+    }
 }
 
 #[cfg(test)]
@@ -850,6 +997,10 @@ mod tests {
                             state.mappings.push(mapping);
                             respond(&mut stream, 200, &soap_response(&action, ""));
                         }
+                    } else if action == "DeletePortMapping" {
+                        let port = field(&body, "NewExternalPort");
+                        state.mappings.retain(|m| m["NewExternalPort"] != port || field(&body, "NewProtocol") != m["NewProtocol"]);
+                        respond(&mut stream, 200, &soap_response(&action, ""));
                     }
                 }
             });
@@ -871,8 +1022,9 @@ mod tests {
             Router { state, http_port, ssdp, location_host }
         }
 
+        /// As `Gateway::discover`, with this router (on 127.0.0.1) as the one the computer uses.
         fn discover(&self) -> Option<Gateway> {
-            Gateway::discover(Duration::from_millis(300), &self.ssdp)
+            Gateway::discover_from(Duration::from_millis(500), &self.ssdp, &|ip| ip == IpAddr::from([127, 0, 0, 1]))
         }
     }
 
@@ -886,20 +1038,26 @@ mod tests {
     }
 
     #[test]
-    fn the_router_forwards_the_relay_s_port_for_good_or_for_a_while() {
+    fn the_router_forwards_the_relay_s_port_for_an_hour_or_for_good_and_forgets_it() {
         let router = Router::start("84.15.1.2");
         let gateway = router.discover().unwrap();
-        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), 0);
+        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), LEASE);
         let mapping = router.state.lock().unwrap().mappings[0].clone();
         assert_eq!(mapping["NewExternalPort"], "7777");
         assert_eq!(mapping["NewInternalPort"], "7777");
         assert_eq!(mapping["NewProtocol"], "TCP");
         assert_eq!(mapping["NewInternalClient"], "192.168.1.20");
-        assert_eq!(mapping["NewLeaseDuration"], "0");
+        assert_eq!(mapping["NewLeaseDuration"], "3600");
         assert_eq!(mapping["NewPortMappingDescription"], "Chatty relay");
+        gateway.unforward(7777).unwrap();
+        assert!(router.state.lock().unwrap().mappings.is_empty());
 
-        router.state.lock().unwrap().refuse = vec![Some(0)];
-        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), LEASE);
+        // A router that takes only forwardings for good.
+        router.state.lock().unwrap().refuse = vec![Some(LEASE)];
+        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), 0);
+        assert_eq!(router.state.lock().unwrap().mappings[0]["NewLeaseDuration"], "0");
+        gateway.unforward(7777).unwrap();
+        assert!(router.state.lock().unwrap().mappings.is_empty());
     }
 
     #[test]
@@ -939,7 +1097,7 @@ mod tests {
     fn nothing_answering_means_no_router() {
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = silent.local_addr().unwrap().to_string();
-        assert!(Gateway::discover(Duration::from_millis(200), &address).is_none());
+        assert!(Gateway::discover_from(Duration::from_millis(200), &address, &|_| true).is_none());
     }
 
     #[test]
@@ -1180,12 +1338,111 @@ mod tests {
     }
 
     #[test]
-    fn the_router_answers_everything() {
+    fn the_router_answers_everything_and_the_web_confirms_it() {
         let router = Router::start("84.15.1.2");
-        let address = find_address_with(7777, || router.discover(), || panic!("the web is not asked"), || Some("192.168.1.20".into()));
+        let address = find_address_with(7777, || router.discover(), || Some("84.15.1.2".into()), || Some("192.168.1.20".into()));
         assert_eq!(address.public.as_deref(), Some("84.15.1.2"));
-        assert!(address.forwarded && address.lease == 0 && address.gateway.is_some());
+        assert!(address.forwarded && address.lease == LEASE && address.gateway.is_some());
+        assert!(address.confirmed && address.mismatch.is_none());
         assert!(address.notes.is_empty(), "{:?}", address.notes);
+        // Without the web, the router's word alone is not confirmed.
+        let address = find_address_with(7777, || router.discover(), || None, || Some("192.168.1.20".into()));
+        assert_eq!(address.public.as_deref(), Some("84.15.1.2"));
+        assert!(!address.confirmed);
+    }
+
+    #[test]
+    fn a_router_the_web_contradicts_is_not_believed() {
+        // Something on the network answering as the router, with an address of its choosing.
+        let router = Router::start("203.0.114.66");
+        let address = find_address_with(7777, || router.discover(), || Some("84.15.1.2".into()), || Some("192.168.1.20".into()));
+        assert_eq!(address.public.as_deref(), Some("84.15.1.2"));
+        assert!(!address.confirmed);
+        assert_eq!(address.mismatch, Some(("203.0.114.66".to_string(), "84.15.1.2".to_string())));
+        assert!(address.notes.iter().any(|n| n.contains("203.0.114.66") && n.contains("posing as your router")));
+    }
+
+    #[test]
+    fn only_the_computer_s_own_router_may_answer() {
+        let router = Router::start("84.15.1.2");
+        // Answers from 127.0.0.1, while the computer's router is 127.0.0.2: ignored.
+        assert!(Gateway::discover_from(Duration::from_millis(300), &router.ssdp, &|ip| ip == IpAddr::from([127, 0, 0, 2])).is_none());
+
+        let with_gateway = RouterCheck { gateway: Some(Ipv4Addr::new(192, 168, 1, 1)), local: Some(Ipv4Addr::new(192, 168, 1, 20)) };
+        assert!(with_gateway.allows("192.168.1.1".parse().unwrap()));
+        for other in ["192.168.1.50", "192.168.1.20", "10.0.0.1", "8.8.8.8", "fe80::1"] {
+            assert!(!with_gateway.allows(other.parse().unwrap()), "{other}");
+        }
+        let without = RouterCheck { gateway: None, local: Some(Ipv4Addr::new(192, 168, 1, 20)) };
+        assert!(without.allows("192.168.1.1".parse().unwrap()) && without.allows("192.168.1.254".parse().unwrap()));
+        for other in ["192.168.2.1", "10.0.0.1", "8.8.8.8", "127.0.0.1", "::1"] {
+            assert!(!without.allows(other.parse().unwrap()), "{other}");
+        }
+        let nothing_known = RouterCheck::default();
+        assert!(nothing_known.allows("10.1.2.3".parse().unwrap()) && nothing_known.allows("169.254.0.1".parse().unwrap()));
+        assert!(!nothing_known.allows("84.15.1.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_default_gateway_is_read_from_the_routing_table() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                     eth0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+                     eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let expected = Ipv4Addr::from(0x0101A8C0u32.to_ne_bytes());
+        assert_eq!(parse_default_gateway(table), Some(expected));
+        if cfg!(target_endian = "little") {
+            assert_eq!(expected, Ipv4Addr::new(192, 168, 1, 1));
+        }
+        assert_eq!(parse_default_gateway("Iface\tDestination\tGateway\tFlags\neth0\t0001A8C0\t00000000\t0001\n"), None);
+        assert_eq!(parse_default_gateway(""), None);
+        assert_eq!(parse_default_gateway("x\neth0 00000000 zz 0003\n"), None);
+    }
+
+    #[test]
+    fn thousands_of_answers_cannot_stall_discovery() {
+        // A listener that accepts and never answers: every fetch from it waits for its timeout.
+        let tarpit = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tarpit_port = tarpit.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in tarpit.incoming() {
+                held.push(stream);
+            }
+        });
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ssdp = udp.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let Ok((_, from)) = udp.recv_from(&mut buffer) else { return };
+            for i in 0..5000 {
+                let answer = format!("HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:{tarpit_port}/d{i}.xml\r\n\r\n");
+                let _ = udp.send_to(answer.as_bytes(), from);
+            }
+        });
+        let started = Instant::now();
+        let timeout = Duration::from_millis(1500);
+        assert!(Gateway::discover_from(timeout, &ssdp, &|_| true).is_none());
+        assert!(started.elapsed() < timeout + Duration::from_millis(500), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn search_keeps_one_location_per_sender_and_a_few_in_all() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ssdp = udp.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let Ok((_, from)) = udp.recv_from(&mut buffer) else { return };
+            for i in 0..100 {
+                // From ten senders (127.0.0.1 to .10), ten answers each.
+                let sender = UdpSocket::bind(format!("127.0.0.{}:0", 1 + i % 10)).unwrap();
+                let answer = format!("HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.{}:1/d{i}.xml\r\n\r\n", 1 + i % 10);
+                let _ = sender.send_to(answer.as_bytes(), from);
+            }
+        });
+        let found = search(Instant::now() + Duration::from_millis(500), &ssdp, &|_| true);
+        assert_eq!(found.len(), MAX_CANDIDATES, "{found:?}");
+        let hosts: Vec<_> = found.iter().map(|l| Url::parse(l).unwrap().host_str().unwrap().to_owned()).collect();
+        assert!(hosts.iter().enumerate().all(|(i, h)| !hosts[..i].contains(h)), "{hosts:?}");
     }
 
     #[test]
