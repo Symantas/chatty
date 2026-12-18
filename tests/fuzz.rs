@@ -239,6 +239,28 @@ fn keyring_anchor_values() {
 }
 
 #[test]
+fn received_file_names() {
+    use chatty::files::{safe_name, safe_name_checked};
+    let seeds: Vec<Vec<u8>> = ["photo.jpg", "../../x.exe", "desktop.ini", "a\u{3164}\u{202e}gpj.exe", "CON .txt", "-rf", "x.library-ms"]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    fuzz("safe_name", 0x5eed_0009, seeds, |input| {
+        let Ok(sent) = std::str::from_utf8(input) else { return };
+        let saved = safe_name_checked(sent);
+        let name = &saved.name;
+        assert!(!name.is_empty() && name.chars().count() <= 122 && name.len() <= 202, "{sent:?} -> {name:?}");
+        assert!(!name.contains(['/', '\\', ':', '\0']) && !name.starts_with(['.', '-', ' ']), "{sent:?} -> {name:?}");
+        assert!(name.chars().all(|c| !c.is_control()), "{sent:?} -> {name:?}");
+        assert!(!name.contains("  ") && !name.ends_with(['.', ' ']), "{sent:?} -> {name:?}");
+        let extension = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        assert!(!["exe", "lnk", "url", "scf", "bat", "js"].contains(&extension.as_str()), "{sent:?} -> {name:?}");
+        assert!(!safe_name_checked(name).neutralised || name.len() > 100, "defused once is enough: {sent:?} -> {name:?}");
+        let _ = safe_name(name);
+    });
+}
+
+#[test]
 fn sessions_refuse_forged_ciphertexts() {
     let (alice, bob) = (Identity::generate(), Identity::generate());
     let mut a = Handshake::new(&alice, *bob.public(), false).unwrap();
