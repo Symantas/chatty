@@ -1211,10 +1211,13 @@ pub(crate) mod tests {
     async fn unfinished_files_are_discarded_after_a_while_or_when_asked() {
         let (dir, recorder, mut inbox) = make_inbox(InboxLimits { timeout: Duration::from_millis(100), ..InboxLimits::default() });
         let parts = parts_of(&vec![1; TWO_PARTS], "a.bin");
+        // Before the parts arrive, so before either deadline however slow the
+        // disk is (writing them took over 0.1 s on a CI machine).
+        let before = Instant::now();
         inbox.receive("bob", &parts[0], None);
         inbox.receive("carol", &parts_of(&vec![1; TWO_PARTS], "b.bin")[0], None);
         assert_eq!(folder_names(&dir).len(), 2); // the private temporary files
-        inbox.expire(Instant::now());
+        inbox.expire(before);
         assert!(recorder.notices.lock().unwrap().is_empty());
         inbox.discard("bob was removed", Some("bob"));
         assert!(recorder.notices.lock().unwrap()[0].contains("bob was removed"));
