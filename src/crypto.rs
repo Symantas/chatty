@@ -590,6 +590,13 @@ pub struct Session {
     send_counter: u64,
     recv_chain: Zeroizing<[u8; KEY_SIZE]>,
     recv_counter: u64,
+    /// Receiving chain keys already derived past `recv_counter`: `ahead[i]`
+    /// is the one for counter `recv_counter + 1 + i`. A message that skips
+    /// ahead costs up to [`Session::MAX_SKIP`] steps once; forged messages
+    /// that claim far-ahead counters again and again reuse them instead of
+    /// costing that much each. Keeping them reveals nothing the current
+    /// chain key does not: each follows from it.
+    ahead: Vec<Zeroizing<[u8; KEY_SIZE]>>,
 }
 
 const NONCE: [u8; 12] = [0; 12]; // safe: every message key is used exactly once
@@ -598,7 +605,7 @@ impl Session {
     pub const MAX_SKIP: u64 = 1000;
 
     pub fn new(send_chain: Zeroizing<[u8; KEY_SIZE]>, recv_chain: Zeroizing<[u8; KEY_SIZE]>) -> Self {
-        Session { send_chain, send_counter: 0, recv_chain, recv_counter: 0 }
+        Session { send_chain, send_counter: 0, recv_chain, recv_counter: 0, ahead: Vec::new() }
     }
 
     /// How many messages were sent in this session.
@@ -646,19 +653,30 @@ impl Session {
         if counter - self.recv_counter > Self::MAX_SKIP {
             return Err(CryptoError::new("too many missing messages"));
         }
-        // Advance a *copy* of the chain; only commit once the message is authentic,
+        // Look ahead without moving; only commit once the message is authentic,
         // so forged messages cannot desynchronise the session.
-        let mut chain = self.recv_chain.clone();
-        for _ in 0..counter - self.recv_counter {
-            chain = Self::step(&chain).1;
-        }
-        let (message_key, next) = Self::step(&chain);
+        let skip = (counter - self.recv_counter) as usize;
+        let (message_key, next) = Self::step(self.chain_ahead(skip));
         let plaintext = ChaCha20Poly1305::new(message_key.as_ref().into())
             .decrypt((&NONCE).into(), Payload { msg: ciphertext, aad: &Self::ad(counter, associated_data) })
             .map_err(|_| CryptoError::new("message failed authentication"))?;
         self.recv_chain = next;
         self.recv_counter = counter + 1;
+        self.ahead.drain(..(skip + 1).min(self.ahead.len())); // now behind, or the new current one
         Ok(plaintext)
+    }
+
+    /// The receiving chain key `skip` messages past the next expected one.
+    fn chain_ahead(&mut self, skip: usize) -> &[u8; KEY_SIZE] {
+        if skip == 0 {
+            return &self.recv_chain;
+        }
+        while self.ahead.len() < skip {
+            let last = self.ahead.last().unwrap_or(&self.recv_chain);
+            let next = Self::step(last).1;
+            self.ahead.push(next);
+        }
+        &self.ahead[skip - 1]
     }
 }
 
@@ -958,5 +976,25 @@ mod tests {
         assert_eq!(sb.next_receive_counter(), 4);
         assert!(sb.decrypt(2, &msgs[2].1, b"ad").is_err()); // older after newer
         assert!(sb.decrypt(4 + Session::MAX_SKIP + 1, &msgs[4].1, b"ad").is_err());
+    }
+
+    #[test]
+    fn far_ahead_forgeries_cost_their_steps_once() {
+        let (a, b) = pair();
+        let (mut sa, mut sb) = sessions(&a, &b);
+        let msgs: Vec<_> = (0..6).map(|i| sa.encrypt(format!("m{i}").as_bytes(), b"").unwrap()).collect();
+        for _ in 0..3 {
+            assert!(sb.decrypt(Session::MAX_SKIP, &[0; 40], b"").is_err());
+        }
+        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize); // derived once, kept
+                                                                // Genuine messages still decrypt, skipping ahead or not, and the cache follows.
+        assert_eq!(sb.decrypt(2, &msgs[2].1, b"").unwrap(), b"m2");
+        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize - 3);
+        assert_eq!(sb.decrypt(3, &msgs[3].1, b"").unwrap(), b"m3");
+        assert_eq!(sb.decrypt(5, &msgs[5].1, b"").unwrap(), b"m5");
+        assert_eq!(sb.next_receive_counter(), 6);
+        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize - 6);
+        let (c, ct) = sa.encrypt(b"later", b"").unwrap();
+        assert_eq!(sb.decrypt(c, &ct, b"").unwrap(), b"later");
     }
 }

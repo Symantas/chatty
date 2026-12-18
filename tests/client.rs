@@ -1344,3 +1344,35 @@ fn two_clients_starting_at_once_converge() {
         net.close().await;
     });
 }
+
+// --- a relay that floods ------------------------------------------------------------
+
+#[test]
+fn a_flood_of_forged_messages_gives_one_warning_and_one_rekey() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let alice_to_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &alice_to_bob).await;
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("hi", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "hi");
+        // Each claims a counter far ahead, to cost the most work.
+        let forged = Message::Cipher { peer: "alice".into(), counter: Session::MAX_SKIP, ciphertext: vec![0; PADDED_SIZES[0] + TAG_SIZE] };
+        let flood = async {
+            for _ in 0..2000 {
+                relay.writer.send(&forged).await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), flood).await.expect("the client stopped reading for good");
+        let mut inits = 0;
+        while let Some(message) = relay.next().await {
+            inits += matches!(message, Message::Offer { stage: Stage::Init, .. }) as usize;
+        }
+        assert_eq!(inits, 1, "one re-key");
+        let warnings: Vec<String> = relay.recorder.notices().into_iter().filter(|n| n.contains("could not decrypt")).collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // The real session still works.
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("still here", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "still here");
+    });
+}

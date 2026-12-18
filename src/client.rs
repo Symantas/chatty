@@ -64,6 +64,13 @@ const MESSAGE_DOMAIN: &[u8] = b"chatty/message/v1";
 pub const MAX_OUTBOX: usize = 100;
 /// File parts received before they are confirmed at once (see `Options::file_window`).
 const FILE_ACK_EVERY: usize = 2;
+/// Messages read from the relay but not handled yet, at most. When the
+/// client falls behind, it stops reading, and a flood waits in the relay
+/// (which drops a client whose queue overflows) instead of in our memory.
+const INCOMING_BACKLOG: usize = 64;
+/// At most one warning (and one re-key) per peer this often for messages that
+/// do not decrypt, and one notice for strangers: a relay can forge any number.
+const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Receives what the client wants to show to the user.
 pub trait Listener: Send + Sync {
@@ -367,7 +374,7 @@ impl Client {
         let (reader, writer, relay) = login(username, &identity, target).await?;
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (finished_tx, finished) = watch::channel(false);
-        let (incoming_tx, incoming) = mpsc::unbounded_channel();
+        let (incoming_tx, incoming) = mpsc::channel(INCOMING_BACKLOG);
         let reading = tokio::spawn(read_loop(reader, incoming_tx));
         let mut actor = Actor {
             username: username.to_owned(),
@@ -385,6 +392,8 @@ impl Client {
             responding: HashMap::new(),
             outbox: HashMap::new(),
             keys: HashMap::new(),
+            undecryptable: HashMap::new(),
+            stranger_noticed: None,
             timers: BinaryHeap::new(),
             next_id: 0,
             parked: VecDeque::new(),
@@ -471,11 +480,12 @@ impl Client {
     }
 }
 
-async fn read_loop(mut reader: Reader, incoming: mpsc::UnboundedSender<Result<Message, ProtocolError>>) {
+/// Read messages and hand them to the actor, waiting while its backlog is full.
+async fn read_loop<R: AsyncRead + Unpin>(mut reader: FrameReader<R>, incoming: mpsc::Sender<Result<Message, ProtocolError>>) {
     loop {
         let message = reader.receive().await;
         let stop = message.is_err();
-        if incoming.send(message).is_err() || stop {
+        if incoming.send(message).await.is_err() || stop {
             return;
         }
     }
@@ -655,6 +665,10 @@ struct Actor {
     outbox: HashMap<String, Vec<ChatBody>>,
     /// The key each peer's state above belongs to.
     keys: HashMap<String, PublicIdentity>,
+    /// When we last warned about a message from each contact that did not decrypt.
+    undecryptable: HashMap<String, Instant>,
+    /// When we last said a stranger tried to reach us.
+    stranger_noticed: Option<Instant>,
     timers: BinaryHeap<Reverse<(Instant, u64, Timer)>>,
     next_id: u64,
     /// File parts waiting for room in a recipient's window, oldest first.
@@ -670,11 +684,7 @@ struct Parked {
 }
 
 impl Actor {
-    async fn run(
-        &mut self,
-        mut incoming: mpsc::UnboundedReceiver<Result<Message, ProtocolError>>,
-        mut commands: mpsc::UnboundedReceiver<Command>,
-    ) {
+    async fn run(&mut self, mut incoming: mpsc::Receiver<Result<Message, ProtocolError>>, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut close_done = None;
         while !self.broken {
             let wake = self.next_wake();
@@ -979,6 +989,7 @@ impl Actor {
     fn forget_key(&mut self, peer: &str, reason: &str) -> usize {
         self.links.remove(peer); // its timers find it gone, and do nothing
         self.keys.remove(peer);
+        self.undecryptable.remove(peer);
         self.peer_offline(peer, reason)
     }
 
@@ -1007,10 +1018,41 @@ impl Actor {
 
     // --- receiving ---------------------------------------------------------------
 
+    /// A message from `peer` that does not decrypt: warn, and re-key, at most once per [`NOTICE_INTERVAL`].
+    ///
+    /// A forced re-key restarts the counters, which would hide a gap from the
+    /// check in `on_cipher`, so say here that messages may be gone. The relay
+    /// can forge such messages at will, so it must not be able to flood the
+    /// screen with warnings, or make us start handshake after handshake.
+    async fn undecryptable(&mut self, peer: &str) {
+        let now = Instant::now();
+        if self.undecryptable.get(peer).is_some_and(|last| now < *last + NOTICE_INTERVAL) {
+            return;
+        }
+        self.undecryptable.insert(peer.to_owned(), now);
+        self.listener.on_notice(&format!(
+            "WARNING: could not decrypt a message from {peer}; earlier messages may have been lost or withheld. \
+             Re-establishing a secure session."
+        ));
+        if !self.handshaking(peer) {
+            let _ = self.start_handshake(peer).await;
+        }
+    }
+
+    /// Anyone can claim to be anyone through a relay: say so at most once per [`NOTICE_INTERVAL`].
+    fn notice_stranger(&mut self, text: &str) {
+        let now = Instant::now();
+        if self.stranger_noticed.is_some_and(|last| now < last + NOTICE_INTERVAL) {
+            return;
+        }
+        self.stranger_noticed = Some(now);
+        self.listener.on_notice(text);
+    }
+
     /// The peer starts a handshake: answer it, but change nothing yet.
     async fn on_init(&mut self, peer: &str, init: Init) {
         let Some(key) = self.current_key(peer) else {
-            self.listener.on_notice(&format!("ignored a connection attempt from unknown user '{peer}'"));
+            self.notice_stranger(&format!("ignored a connection attempt from unknown user '{peer}'"));
             return;
         };
         if self.pending.contains_key(peer) && self.identity.public().raw() < key.raw() {
@@ -1078,7 +1120,7 @@ impl Actor {
 
     async fn on_cipher(&mut self, peer: &str, counter: u64, ciphertext: &[u8]) {
         if self.current_key(peer).is_none() {
-            self.listener.on_notice(&format!("ignored a message from unknown user '{peer}'"));
+            self.notice_stranger(&format!("ignored a message from unknown user '{peer}'"));
             return;
         }
         let ad = associated_data(peer, &self.username);
@@ -1087,16 +1129,7 @@ impl Actor {
             None => Err(()),
         };
         let Ok((current, expected, plaintext)) = decrypted else {
-            // A forced re-key restarts the counters, which would hide a gap
-            // from the check below, so say here that messages may be gone.
-            self.listener.on_notice(&format!(
-                "WARNING: could not decrypt a message from {peer}; earlier messages may have been lost or withheld. \
-                 Re-establishing a secure session."
-            ));
-            if !self.handshaking(peer) {
-                let _ = self.start_handshake(peer).await;
-            }
-            return;
+            return self.undecryptable(peer).await;
         };
         let Ok(body) = unpad(&plaintext).and_then(|data| ChatBody::decode(&data)) else {
             self.listener.on_notice(&format!("{peer} sent a malformed message"));
@@ -1317,4 +1350,28 @@ fn offer_message(peer: &str, stage: Stage, ephemeral: [u8; 32], answers: Option<
 /// redirect a message to someone else unnoticed.
 fn associated_data(sender: &str, recipient: &str) -> Vec<u8> {
     [MESSAGE_DOMAIN, b"\x00", sender.as_bytes(), b"\x00", recipient.as_bytes()].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relay that floods the client gets ahead of it by a bounded number of
+    /// messages: then the client stops reading, and the relay's writes stall.
+    #[tokio::test]
+    async fn a_flood_waits_in_the_connection_not_in_memory() {
+        let (relay_end, client_end) = tokio::io::duplex(64 * 1024);
+        let (incoming_tx, _incoming) = mpsc::channel(INCOMING_BACKLOG); // the actor is busy: nothing is taken
+        tokio::spawn(read_loop(FrameReader::new(client_end, None), incoming_tx));
+        let mut relay = FrameWriter::new(relay_end);
+        let forged = Message::Cipher { peer: "alice".into(), counter: 1000, ciphertext: vec![0; 1000] };
+        let mut sent = 0;
+        while tokio::time::timeout(Duration::from_millis(200), relay.send(&forged)).await.is_ok() {
+            sent += 1;
+            assert!(sent < 10_000, "the client keeps reading");
+        }
+        // The backlog, the frame being read, and what fits in the connection's buffer.
+        let frame = protocol::frame(&forged).unwrap().len();
+        assert!(sent <= INCOMING_BACKLOG + 2 + 64 * 1024 / frame, "{sent} messages read ahead");
+    }
 }
