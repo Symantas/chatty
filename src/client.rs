@@ -6,6 +6,13 @@
 //! handles one thing at a time - a command, an incoming message, a timer - so a
 //! handshake and a chat message can never overtake each other.
 //!
+//! A handshake has three messages (see `crypto::Handshake`): Init, Reply,
+//! Confirm. Each side switches to the new session only once the peer has
+//! signed that side's own fresh key, so a handshake message a relay kept and
+//! sends again, however late, can never make us install a session: an
+//! answered Init changes nothing until its Confirm arrives. If both sides
+//! start at once, the side with the lower identity key stays the initiator.
+//!
 //! A session in use is replaced by a fresh handshake every so many messages or
 //! minutes, so keys stolen from memory stop working (post-compromise security).
 //! A handshake left unanswered is reported, and the next message retries it.
@@ -47,7 +54,7 @@ use tokio::time::{sleep_until, Instant};
 use tokio_rustls::TlsConnector;
 
 use crate::chats::{pad, unpad, ChatBody, Conversation, Kind};
-use crate::crypto::{Handshake, HandshakeOffer, Identity, PublicIdentity, Session};
+use crate::crypto::{Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage};
 use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
 use crate::protocol::{self, auth_payload, FrameReader, FrameWriter, Message, ProtocolError};
 use crate::tls;
@@ -55,8 +62,6 @@ use crate::tls;
 const MESSAGE_DOMAIN: &[u8] = b"chatty/message/v1";
 /// Messages waiting for a handshake, per peer.
 pub const MAX_OUTBOX: usize = 100;
-/// Handshake offers remembered per peer, to refuse replays (see `Actor::seen_offers`).
-const SEEN_OFFERS: usize = 256;
 /// File parts received before they are confirmed at once (see `Options::file_window`).
 const FILE_ACK_EVERY: usize = 2;
 
@@ -206,7 +211,8 @@ type Reader = FrameReader<tokio::io::ReadHalf<Box<dyn Stream>>>;
 type Writer = FrameWriter<tokio::io::WriteHalf<Box<dyn Stream>>>;
 
 /// Open the connection, check the certificate, and log in.
-async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(Reader, Writer), LoginError> {
+/// Returns the connection and the relay's name, as checked.
+async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(Reader, Writer, String), LoginError> {
     if target.name.is_some() && !matches!(target.security, Security::Pinned(_)) {
         return Err(LoginError::new(LoginFailure::Other, "a relay's name other than the address dialed needs its certificate pinned"));
     }
@@ -271,14 +277,16 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     let mut reader = FrameReader::new(read, Some(target.timeout));
     reader.max_frame = protocol::MAX_LOGIN_FRAME; // nothing bigger is part of a login
     let mut writer = FrameWriter::new(write);
-    let result = handshake_login(username, identity, target, &mut reader, &mut writer).await;
-    if let Err(e) = result {
-        writer.close().await;
-        return Err(e);
-    }
+    let relay = match handshake_login(username, identity, target, &mut reader, &mut writer).await {
+        Ok(relay) => relay,
+        Err(e) => {
+            writer.close().await;
+            return Err(e);
+        }
+    };
     reader.read_timeout = None;
     reader.max_frame = protocol::MAX_FRAME;
-    Ok((reader, writer))
+    Ok((reader, writer, relay))
 }
 
 async fn handshake_login(
@@ -287,7 +295,7 @@ async fn handshake_login(
     target: &Target,
     reader: &mut Reader,
     writer: &mut Writer,
-) -> Result<(), LoginError> {
+) -> Result<String, LoginError> {
     let failed = |e: ProtocolError| LoginError::new(LoginFailure::Other, format!("login failed: {e}"));
     let hello = Message::Hello { username: username.to_owned(), identity: *identity.public().raw(), version: protocol::PROTOCOL_VERSION };
     writer.send(&hello).await.map_err(failed)?;
@@ -312,7 +320,7 @@ async fn handshake_login(
     let signature = identity.sign(&auth_payload(&nonce, username, &server));
     writer.send(&Message::Auth { signature }).await.map_err(failed)?;
     match expect(reader.receive().await.map_err(failed)?)? {
-        Message::Welcome => Ok(()),
+        Message::Welcome => Ok(server),
         _ => Err(LoginError::new(LoginFailure::Other, "server did not follow the protocol")),
     }
 }
@@ -356,13 +364,14 @@ impl Client {
         options: Options,
         target: &Target,
     ) -> Result<Client, LoginError> {
-        let (reader, writer) = login(username, &identity, target).await?;
+        let (reader, writer, relay) = login(username, &identity, target).await?;
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (finished_tx, finished) = watch::channel(false);
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
         let reading = tokio::spawn(read_loop(reader, incoming_tx));
         let mut actor = Actor {
             username: username.to_owned(),
+            relay,
             identity,
             contacts,
             listener,
@@ -373,9 +382,9 @@ impl Client {
             broken: false,
             links: HashMap::new(),
             pending: HashMap::new(),
+            responding: HashMap::new(),
             outbox: HashMap::new(),
             keys: HashMap::new(),
-            seen_offers: HashMap::new(),
             timers: BinaryHeap::new(),
             next_id: 0,
             parked: VecDeque::new(),
@@ -601,9 +610,18 @@ impl Link {
     }
 }
 
+/// A handshake we started, waiting for the peer's Reply.
 struct Pending {
     id: u64,
     handshake: Handshake,
+}
+
+/// A peer's Init we answered, waiting for its Confirm. Until then the
+/// session we already had with the peer is left alone: the Init may be an
+/// old one a relay kept, and only the Confirm proves the peer is there.
+struct Responding {
+    id: u64,
+    responder: Responder,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -612,12 +630,15 @@ enum Timer {
     Ack { peer: String, link: u64 },
     Confirm { peer: String, link: u64, generation: u64 },
     HandshakeOverdue { peer: String, handshake: u64 },
+    ConfirmOverdue { peer: String, handshake: u64 },
 }
 
 // --- the actor ----------------------------------------------------------------------------
 
 struct Actor {
     username: String,
+    /// The relay's name, as checked at login: every handshake is signed for it.
+    relay: String,
     identity: Arc<Identity>,
     contacts: Arc<dyn Contacts>,
     listener: Arc<dyn Listener>,
@@ -629,15 +650,11 @@ struct Actor {
     broken: bool,
     links: HashMap<String, Link>,
     pending: HashMap<String, Pending>,
+    /// At most one per peer: a newer Init replaces it.
+    responding: HashMap<String, Responding>,
     outbox: HashMap<String, Vec<ChatBody>>,
     /// The key each peer's state above belongs to.
     keys: HashMap<String, PublicIdentity>,
-    /// The ephemeral keys of the offers each peer started handshakes with
-    /// (newest last, at most [`SEEN_OFFERS`]). Every handshake uses a fresh
-    /// one, so a second offer with the same key is a replay: an initiator's
-    /// offer carries nothing that dates it, and a relay that kept an old one
-    /// could otherwise make us install a session again and again.
-    seen_offers: HashMap<String, VecDeque<[u8; 32]>>,
     timers: BinaryHeap<Reverse<(Instant, u64, Timer)>>,
     next_id: u64,
     /// File parts waiting for room in a recipient's window, oldest first.
@@ -742,6 +759,7 @@ impl Actor {
                 Timer::Ack { peer, link } => self.ack_timer_fired(&peer, link).await,
                 Timer::Confirm { peer, link, generation } => self.confirmation_overdue(&peer, link, generation).await,
                 Timer::HandshakeOverdue { peer, handshake } => self.handshake_overdue(&peer, handshake),
+                Timer::ConfirmOverdue { peer, handshake } => self.confirm_overdue(&peer, handshake).await,
             }
         }
     }
@@ -763,9 +781,12 @@ impl Actor {
 
     async fn handle(&mut self, message: Message) {
         match message {
-            Message::Offer { peer, ephemeral, signature, reply } => {
-                self.on_offer(&peer, HandshakeOffer { ephemeral, signature, reply }).await
-            }
+            Message::Offer { peer, stage, ephemeral, answers, signature } => match (stage, answers) {
+                (Stage::Init, None) => self.on_init(&peer, Init { ephemeral, signature }).await,
+                (Stage::Reply, Some(answers)) => self.on_reply(&peer, Reply { ephemeral, answers, signature }).await,
+                (Stage::Confirm, Some(answers)) => self.on_confirm(&peer, Confirm { ephemeral, answers, signature }).await,
+                _ => {} // refused when decoded
+            },
             Message::Cipher { peer, counter, ciphertext } => self.on_cipher(&peer, counter, &ciphertext).await,
             Message::Undeliverable { peer } => self.on_undeliverable(&peer),
             Message::Error { reason } => self.listener.on_notice(&format!("server: {reason}")),
@@ -808,7 +829,7 @@ impl Actor {
 
     async fn file_part(&mut self, recipients: &[String], body: ChatBody, index: u64) -> Result<(), ClientError> {
         let gone: Vec<&str> =
-            recipients.iter().filter(|r| index > 0 && !self.usable(r) && !self.pending.contains_key(*r)).map(String::as_str).collect();
+            recipients.iter().filter(|r| index > 0 && !self.usable(r) && !self.handshaking(r)).map(String::as_str).collect();
         if !gone.is_empty() {
             // The relay said they went offline, or they never answered.
             return Err(ClientError(format!("{} cannot be reached any more", gone.join(", "))));
@@ -840,7 +861,7 @@ impl Actor {
             return Err(ClientError(format!("too many unsent messages for {peer}")));
         }
         outbox.push(body);
-        if !self.pending.contains_key(peer) {
+        if !self.handshaking(peer) {
             self.start_handshake(peer).await?;
         }
         Ok(())
@@ -870,7 +891,7 @@ impl Actor {
             self.watch_confirmations(peer);
         }
         self.write(&Message::Cipher { peer: peer.to_owned(), counter, ciphertext }).await?;
-        if !self.closing && !self.pending.contains_key(peer) && rekey {
+        if !self.closing && !self.handshaking(peer) && rekey {
             self.start_handshake(peer).await?; // keep sending on this session until it completes
         }
         Ok(())
@@ -878,12 +899,16 @@ impl Actor {
 
     /// Start using a new session, and send what waited for it.
     ///
-    /// A peer that answered our offer switched before answering, so nothing it
-    /// sends can follow in the replaced session: accepting that session any
-    /// longer would only help someone holding its (stolen) keys.
-    async fn install(&mut self, peer: &str, session: Session, peer_answered: bool) {
+    /// The initiator switches when the Reply arrives, before it sends the
+    /// Confirm, so after the Confirm nothing from it can follow in the
+    /// replaced session: the responder stops accepting that session at once,
+    /// which would otherwise only help someone holding its (stolen) keys. The
+    /// responder switches only at the Confirm, so the initiator keeps the
+    /// replaced session for receiving until the responder's first message in
+    /// the new one, or the grace period.
+    async fn install(&mut self, peer: &str, session: Session, initiator: bool) {
         let replaced = self.links.remove(peer);
-        let grace = if peer_answered { Duration::ZERO } else { self.options.old_session_grace };
+        let grace = if initiator { self.options.old_session_grace } else { Duration::ZERO };
         let id = self.new_id();
         let link = Link::new(id, session, replaced, grace);
         let (stranded, waiting) = (link.stranded, !link.unconfirmed.is_empty());
@@ -905,12 +930,26 @@ impl Actor {
 
     async fn start_handshake(&mut self, peer: &str) -> Result<(), ClientError> {
         let key = *self.keys.get(peer).ok_or_else(|| ClientError(format!("not verified contacts: {peer}")))?;
-        let handshake = Handshake::new(&self.identity, key, false).map_err(|e| ClientError(e.0))?;
-        let offer = handshake.offer(&self.identity).map_err(|e| ClientError(e.0))?;
+        let (handshake, init) = Handshake::initiate(&self.identity, key, self.context(peer)).map_err(|e| ClientError(e.to_string()))?;
         let id = self.new_id();
         self.pending.insert(peer.to_owned(), Pending { id, handshake });
         self.schedule(self.options.confirm_timeout, Timer::HandshakeOverdue { peer: peer.to_owned(), handshake: id });
-        self.write(&offer_message(peer, &offer)).await
+        self.write(&offer_message(peer, Stage::Init, init.ephemeral, None, init.signature)).await
+    }
+
+    /// What every handshake with `peer` is signed for.
+    fn context(&self, peer: &str) -> Context {
+        Context {
+            version: protocol::PROTOCOL_VERSION,
+            relay: self.relay.clone(),
+            own_name: self.username.clone(),
+            peer_name: peer.to_owned(),
+        }
+    }
+
+    /// A handshake with `peer` is under way, started by either side.
+    fn handshaking(&self, peer: &str) -> bool {
+        self.pending.contains_key(peer) || self.responding.contains_key(peer)
     }
 
     /// The peer's verified key right now, or None if they are no longer a contact.
@@ -940,7 +979,6 @@ impl Actor {
     fn forget_key(&mut self, peer: &str, reason: &str) -> usize {
         self.links.remove(peer); // its timers find it gone, and do nothing
         self.keys.remove(peer);
-        self.seen_offers.remove(peer);
         self.peer_offline(peer, reason)
     }
 
@@ -948,11 +986,10 @@ impl Actor {
     /// handshake, queued messages, file transfers), so the user hears at once
     /// that it did not go out. Returns how many queued messages were lost.
     ///
-    /// The relay's word is not proof, so everything that protects the user
-    /// stays: the session's delivery accounting (a relay could otherwise
-    /// erase the evidence of messages it withheld) and the record of
-    /// handshakes already used. The session is only marked stale, so the next
-    /// message re-keys and the new session is checked against this one.
+    /// The relay's word is not proof, so what protects the user stays: the
+    /// session's delivery accounting (a relay could otherwise erase the
+    /// evidence of messages it withheld). The session is only marked stale,
+    /// so the next message re-keys and the new session is checked against this one.
     fn peer_offline(&mut self, peer: &str, reason: &str) -> usize {
         if let Some(link) = self.links.get_mut(peer) {
             link.stale = true;
@@ -964,59 +1001,79 @@ impl Actor {
             inbox.discard(reason, Some(peer));
         }
         self.pending.remove(peer);
+        self.responding.remove(peer);
         self.outbox.remove(peer).map_or(0, |queued| queued.len())
     }
 
     // --- receiving ---------------------------------------------------------------
 
-    async fn on_offer(&mut self, peer: &str, offer: HandshakeOffer) {
+    /// The peer starts a handshake: answer it, but change nothing yet.
+    async fn on_init(&mut self, peer: &str, init: Init) {
         let Some(key) = self.current_key(peer) else {
             self.listener.on_notice(&format!("ignored a connection attempt from unknown user '{peer}'"));
             return;
         };
-        let replayed = |seen: &HashMap<String, VecDeque<[u8; 32]>>| seen.get(peer).is_some_and(|keys| keys.contains(&offer.ephemeral));
-        if !offer.reply && replayed(&self.seen_offers) {
-            self.listener.on_notice(&format!("ignored a handshake from '{peer}' that was already used (replayed by the relay?)"));
+        if self.pending.contains_key(peer) && self.identity.public().raw() < key.raw() {
+            // Both sides started at once: the side with the lower key stays the
+            // initiator, and the peer answers our Init instead.
             return;
         }
-        let (mut handshake, answering, id) = match self.pending.remove(peer) {
-            Some(pending) => (pending.handshake, false, Some(pending.id)),
-            None if offer.reply => return, // a reply to a handshake we no longer have: stale or replayed
-            None => match Handshake::new(&self.identity, key, true) {
-                Ok(handshake) => (handshake, true, None),
-                Err(_) => return,
-            },
+        let (responder, reply) = match Responder::respond(&self.identity, key, self.context(peer), &init) {
+            Ok(answer) => answer,
+            Err(_) => return self.warn_invalid_handshake(peer),
         };
-        let session = match handshake.complete(&offer) {
-            Ok(session) => session,
-            Err(_) => {
-                if let Some(id) = id {
-                    self.pending.insert(peer.to_owned(), Pending { id, handshake });
-                    // still waiting for the real answer
-                }
-                self.listener.on_notice(&format!(
-                    "WARNING: invalid handshake from '{peer}'. Someone may be impersonating them. Nothing was sent. \
-                     Verify their safety number in person."
-                ));
-                return;
-            }
+        // Verified: answer it (if we had started too, ours is given up, see above).
+        self.pending.remove(peer);
+        let id = self.new_id();
+        self.responding.insert(peer.to_owned(), Responding { id, responder });
+        self.schedule(self.options.confirm_timeout, Timer::ConfirmOverdue { peer: peer.to_owned(), handshake: id });
+        let _ = self.write(&offer_message(peer, Stage::Reply, reply.ephemeral, Some(reply.answers), reply.signature)).await;
+    }
+
+    /// The peer answered our Init: switch to the new session, and confirm it.
+    async fn on_reply(&mut self, peer: &str, reply: Reply) {
+        if self.current_key(peer).is_none() {
+            return; // we started nothing with a stranger
+        }
+        let Some(pending) = self.pending.get_mut(peer) else {
+            return; // a late or replayed answer to a handshake we no longer have
         };
-        if !offer.reply {
-            // Remembered only once verified: forged offers cannot crowd out real ones.
-            let seen = self.seen_offers.entry(peer.to_owned()).or_default();
-            if seen.len() >= SEEN_OFFERS {
-                seen.pop_front();
-            }
-            seen.push_back(offer.ephemeral);
+        let (session, confirm) = match pending.handshake.complete(&self.identity, &reply) {
+            Ok(done) => done,
+            Err(HandshakeError::Invalid) => return self.warn_invalid_handshake(peer),
+            Err(_) => return, // it answers an older handshake: late or replayed, and harmless
+        };
+        self.pending.remove(peer);
+        let confirm = offer_message(peer, Stage::Confirm, confirm.ephemeral, Some(confirm.answers), confirm.signature);
+        if self.write(&confirm).await.is_ok() {
+            self.install(peer, session, true).await;
         }
-        if answering {
-            // Answer only offers that verified.
-            let Ok(answer) = handshake.offer(&self.identity) else { return };
-            if self.write(&offer_message(peer, &answer)).await.is_err() {
-                return;
-            }
+    }
+
+    /// The peer confirmed the session we answered: it is live, so switch.
+    async fn on_confirm(&mut self, peer: &str, confirm: Confirm) {
+        if self.current_key(peer).is_none() {
+            return;
         }
-        self.install(peer, session, offer.reply).await;
+        let Some(responding) = self.responding.get_mut(peer) else {
+            return; // late or replayed
+        };
+        match responding.responder.confirm(&confirm) {
+            Ok(session) => {
+                self.responding.remove(peer);
+                self.install(peer, session, false).await;
+            }
+            Err(HandshakeError::Invalid) => self.warn_invalid_handshake(peer),
+            Err(_) => {} // it confirms an older answer of ours
+        }
+    }
+
+    /// Only for a message the peer did not sign: a late or replayed genuine one says nothing.
+    fn warn_invalid_handshake(&self, peer: &str) {
+        self.listener.on_notice(&format!(
+            "WARNING: invalid handshake from '{peer}'. Someone may be impersonating them. Nothing was sent. \
+             Verify their safety number in person."
+        ));
     }
 
     async fn on_cipher(&mut self, peer: &str, counter: u64, ciphertext: &[u8]) {
@@ -1036,7 +1093,7 @@ impl Actor {
                 "WARNING: could not decrypt a message from {peer}; earlier messages may have been lost or withheld. \
                  Re-establishing a secure session."
             ));
-            if !self.pending.contains_key(peer) {
+            if !self.handshaking(peer) {
                 let _ = self.start_handshake(peer).await;
             }
             return;
@@ -1200,7 +1257,7 @@ impl Actor {
         // An ack only confirms messages with nothing missing before it, so after
         // a gap this session would never confirm anything again: re-key to start afresh.
         let current = self.current_key(peer).is_some() && self.links.get(peer).is_some_and(|link| link.id == link_id);
-        if current && !self.pending.contains_key(peer) {
+        if current && !self.handshaking(peer) {
             let _ = self.start_handshake(peer).await;
         }
     }
@@ -1209,7 +1266,7 @@ impl Actor {
         self.listener.on_notice(&unconfirmed_text(peer, count, reason));
     }
 
-    /// The peer has not answered our offer in time: say so, and let the next message retry.
+    /// The peer has not answered our Init in time: say so, and let the next message retry.
     fn handshake_overdue(&mut self, peer: &str, id: u64) {
         if self.closing || self.pending.get(peer).is_none_or(|pending| pending.id != id) {
             return; // completed or abandoned
@@ -1229,6 +1286,19 @@ impl Actor {
             ));
         }
     }
+
+    /// The peer never confirmed the session we answered: forget it, and if
+    /// messages wait for that peer, start a handshake of our own.
+    async fn confirm_overdue(&mut self, peer: &str, id: u64) {
+        if self.responding.get(peer).is_none_or(|responding| responding.id != id) {
+            return; // confirmed or replaced
+        }
+        self.responding.remove(peer);
+        let waiting = self.outbox.get(peer).is_some_and(|queued| !queued.is_empty());
+        if waiting && !self.closing && !self.pending.contains_key(peer) && self.current_key(peer).is_some() {
+            let _ = self.start_handshake(peer).await;
+        }
+    }
 }
 
 fn far_future() -> Instant {
@@ -1239,8 +1309,8 @@ fn unconfirmed_text(peer: &str, count: usize, reason: &str) -> String {
     format!("{count} message(s) to {peer} not confirmed delivered: {reason}. The relay may be withholding them.")
 }
 
-fn offer_message(peer: &str, offer: &HandshakeOffer) -> Message {
-    Message::Offer { peer: peer.to_owned(), ephemeral: offer.ephemeral, signature: offer.signature, reply: offer.reply }
+fn offer_message(peer: &str, stage: Stage, ephemeral: [u8; 32], answers: Option<[u8; 32]>, signature: [u8; 64]) -> Message {
+    Message::Offer { peer: peer.to_owned(), stage, ephemeral, answers, signature }
 }
 
 /// Binds each ciphertext to its sender and recipient, so the relay cannot

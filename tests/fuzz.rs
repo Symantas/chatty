@@ -13,7 +13,7 @@
 use std::io::Write;
 
 use chatty::chats::{unpad, ChatBody};
-use chatty::crypto::{Handshake, Identity};
+use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Stage};
 use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
 use chatty::invite::Invite;
 use chatty::json;
@@ -147,7 +147,9 @@ fn messages() -> Vec<Vec<u8>> {
         Message::Ping,
         Message::Error { reason: "nope ünï 😀".into() },
         Message::Undeliverable { peer: peer() },
-        Message::Offer { peer: peer(), ephemeral: [4; 32], signature: [5; 64], reply: true },
+        Message::Offer { peer: peer(), stage: Stage::Init, ephemeral: [4; 32], answers: None, signature: [5; 64] },
+        Message::Offer { peer: peer(), stage: Stage::Reply, ephemeral: [4; 32], answers: Some([7; 32]), signature: [5; 64] },
+        Message::Offer { peer: peer(), stage: Stage::Confirm, ephemeral: [4; 32], answers: Some([7; 32]), signature: [5; 64] },
         Message::Cipher { peer: peer(), counter: u64::MAX, ciphertext: vec![6; 100] },
     ]
     .iter()
@@ -238,14 +240,66 @@ fn keyring_anchor_values() {
     });
 }
 
+fn context(own: &str, peer: &str) -> Context {
+    Context { version: 3, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
+}
+
+/// A whole handshake: (alice's session, bob's session).
+fn sessions(alice: &Identity, bob: &Identity) -> (Session, Session) {
+    let (mut a, init) = Handshake::initiate(alice, *bob.public(), context("alice", "bob")).unwrap();
+    let (mut b, reply) = Responder::respond(bob, *alice.public(), context("bob", "alice"), &init).unwrap();
+    let (at_alice, confirm) = a.complete(alice, &reply).unwrap();
+    (at_alice, b.confirm(&confirm).unwrap())
+}
+
+fn offer(stage: Stage, ephemeral: [u8; 32], answers: Option<[u8; 32]>, signature: [u8; 64]) -> Vec<u8> {
+    Message::Offer { peer: "alice".into(), stage, ephemeral, answers, signature }.encode().unwrap()
+}
+
+/// Mutated handshake messages, decoded as a client would: only the genuine
+/// one is ever accepted, at its own stage; anything else is refused, never a panic.
+#[test]
+fn handshakes_refuse_forgeries() {
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let (mut a, init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
+    let (mut b, reply) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
+    let (_, confirm) = a.complete(&alice, &reply).unwrap();
+    let (mut a, fresh_init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
+    let seeds = vec![
+        offer(Stage::Init, init.ephemeral, None, init.signature),
+        offer(Stage::Reply, reply.ephemeral, Some(reply.answers), reply.signature),
+        offer(Stage::Confirm, confirm.ephemeral, Some(confirm.answers), confirm.signature),
+    ];
+    fuzz("handshake messages", 0x5eed_000a, seeds, |input| {
+        let Ok(Message::Offer { stage, ephemeral, answers, signature, .. }) = Message::decode(input) else { return };
+        match (stage, answers) {
+            (Stage::Init, None) => {
+                let candidate = Init { ephemeral, signature };
+                if Responder::respond(&bob, *alice.public(), context("bob", "alice"), &candidate).is_ok() {
+                    assert!(candidate == init || candidate == fresh_init, "accepted a forged Init");
+                }
+            }
+            (Stage::Reply, Some(answers)) => {
+                // Answers an older Init of alice's: at best stale, never accepted.
+                assert!(a.complete(&alice, &Reply { ephemeral, answers, signature }).is_err(), "accepted a forged Reply");
+            }
+            (Stage::Confirm, Some(answers)) => {
+                let candidate = Confirm { ephemeral, answers, signature };
+                if b.confirm(&candidate).is_ok() {
+                    assert_eq!(candidate, confirm, "accepted a forged Confirm");
+                    let (again, _) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
+                    b = again; // a fresh candidate, for the rest of the run
+                }
+            }
+            _ => unreachable!("refused when decoded"),
+        }
+    });
+}
+
 #[test]
 fn sessions_refuse_forged_ciphertexts() {
     let (alice, bob) = (Identity::generate(), Identity::generate());
-    let mut a = Handshake::new(&alice, *bob.public(), false).unwrap();
-    let mut b = Handshake::new(&bob, *alice.public(), false).unwrap();
-    let (offer_a, offer_b) = (a.offer(&alice).unwrap(), b.offer(&bob).unwrap());
-    let mut to_bob = a.complete(&offer_b).unwrap();
-    let mut at_bob = b.complete(&offer_a).unwrap();
+    let (mut to_bob, mut at_bob) = sessions(&alice, &bob);
     let ad = b"alice->bob";
     let sent: Vec<(u64, Vec<u8>)> = (0..4).map(|i| to_bob.encrypt(format!("message {i}").as_bytes(), ad).unwrap()).collect();
     let seeds: Vec<Vec<u8>> = sent.iter().map(|(_, c)| c.clone()).collect();
