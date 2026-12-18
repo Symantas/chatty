@@ -357,16 +357,25 @@ next time a chat starts.
    **scrypt**. scrypt is memory-hard, so each passphrase guess costs an
    attacker about 128 MiB of RAM.
 2. **Handshake.** For each conversation, both sides make a fresh *ephemeral*
-   X25519 key and **sign** it with their identity key. You check the
-   signature against the key you verified in step 3 of the quick start. A
-   man-in-the-middle cannot produce that signature. The answer also signs
-   the ephemeral key it answers, so a late or replayed answer to an earlier
-   request cannot complete a newer one. A request itself carries no date, so
-   Chatty remembers the ephemeral keys of the requests it accepted and
-   refuses a second one with the same key: a relay cannot replay an old
-   request to restart a session while the chat runs.
+   X25519 key and **sign** it with their identity key, in three messages:
+   the initiator's key (*init*), the friend's key together with the
+   initiator's (*reply*), and the initiator signing both again
+   (*confirm*). You check every signature against the key you verified in
+   step 3 of the quick start, so a man-in-the-middle cannot produce them.
+   Each side starts using the new session only once the friend has signed
+   *its own* fresh key: an old or delayed handshake message, replayed by a
+   relay at any time (even after a restart), is answered at most, and never
+   replaces a working session. Every signature also covers the relay's name
+   (as checked at login), both usernames, both identity keys and the
+   protocol version, so a handshake made on one relay, or for another pair
+   of names, is refused everywhere else. A late but genuine answer is
+   ignored quietly; only a signature that does not verify gives the
+   "Someone may be impersonating them" warning. If both of you start at
+   once, the side whose identity key sorts lower stays the initiator and the
+   other answers it.
 3. **Session keys.** X25519 gives both sides the same shared secret, and
-   HKDF-SHA256 turns it into one key per direction. The ephemeral keys are
+   HKDF-SHA256 turns it, with a hash of everything the handshake signed,
+   into one key per direction. The ephemeral keys are
    thrown away afterwards (**forward secrecy**): stealing your identity key
    later does not unlock old conversations. A session in use is **re-keyed**
    with a fresh handshake after 100 messages or 10 minutes (a routine
@@ -375,18 +384,18 @@ next time a chat starts.
    copied the session keys (say, from a memory dump) can read along only
    until then (**post-compromise security**). If your friend does not answer
    a re-key within a minute, you are warned and the next message tries
-   again. Messages already on their way are not lost: when your friend
-   started the re-key (or you both did at once), the old session still
-   *receives* until the first
+   again. Messages already on their way are not lost: your friend keeps
+   sending in the old session until your confirmation arrives, so when you
+   started the re-key the old session still *receives* until the first
    message in the new one arrives, or for 30 seconds (so stolen old keys
    could still forge a message in that window), but is never used to send
-   again. When you started it, your friend switched before answering, so the
-   old session is dropped at once.
+   again. When your friend started it, they switched before confirming, so
+   the old session is dropped at once.
 4. **Messages.** Each message gets its own key from a one-way **hash
    ratchet** and is encrypted with ChaCha20-Poly1305. Before encryption it is
    **padded** to one of a few fixed sizes (256 bytes for anything short, up to
    256 KiB), so the relay cannot tell a quick "ok" from a long story by its
-   length. The authentication tag covers the sender, recipient and a
+   length. Every part of a file fills the largest size, the last one too. The authentication tag covers the sender, recipient and a
    counter, so tampering, redirection and **replays** are all rejected. A jump in the counter means the relay
    withheld messages, and you are warned. If the relay instead forces a
    re-key (which restarts the counter), you get a "could not decrypt ...
@@ -527,7 +536,10 @@ that wipes freed memory (see Threat model).
 Integer overflow is checked in release builds too, and a panic aborts
 rather than leave a half-updated state behind. Secret keys, passphrases
 and session keys are overwritten in memory as soon as they are dropped
-([`zeroize`](https://docs.rs/zeroize)), which Python could not do. The JSON
+([`zeroize`](https://docs.rs/zeroize)), which Python could not do. That is
+best effort: the hashing libraries do not wipe their own internal state
+(HMAC and HKDF keep keyed blocks), and the compiler may leave copies in
+registers or on the stack. The JSON
 the relay and your friends send is parsed strictly (no duplicate keys, no
 `NaN`, bounded nesting), and every message type is checked field by field
 before use.
@@ -537,7 +549,10 @@ before use.
 **Chatty protects against:**
 
 - anyone reading messages in transit, **including the relay operator**;
-- modified, forged, redirected or replayed messages;
+- modified, forged, redirected or replayed messages, and replayed, delayed
+  or moved handshakes: an old handshake message (even one from before a
+  restart, or with a leaked ephemeral key) never starts a session, and one
+  made on another relay or for other usernames is refused;
 - man-in-the-middle key substitution, *if you verified safety numbers*;
 - strangers using your relay (only you and your contacts, or `--members`,
   may log in), or logging in as you, even a malicious relay that forwards
@@ -576,7 +591,14 @@ before use.
   keep you from connecting while they do;
 - a relay that deletes messages in the middle of a conversation (you get a
   warning, even if it also forces a re-key), or holds back the last ones
-  (your messages stay "not confirmed delivered");
+  (your messages stay "not confirmed delivered"). Its claim that a friend
+  went offline is only believed so far as to stop sending: it cannot erase
+  the evidence of what it withheld;
+- a relay that floods your Chatty with forged messages (at most 64 wait to
+  be handled, then Chatty stops reading; one warning per friend every 10
+  seconds), or stops reading what you send (the connection is given up
+  after 30 seconds instead of freezing Chatty). What a relay says in an
+  error is shown as its unverified word;
 - someone who can write your files but does not know your passphrase and
   tries to swap a friend's key or replace your whole contact list (the store
   refuses to unlock, and `invite` never shows a key that is not yours), or,

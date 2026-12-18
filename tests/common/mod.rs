@@ -209,3 +209,68 @@ pub fn group(name: &str, members: &[&str]) -> Conversation {
 pub fn run<F: Future<Output = ()>>(future: F) {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(future)
 }
+
+/// A fake (malicious) relay with one real client logged in to it: the test
+/// plays the relay and every other user, with hand-made messages.
+pub struct FakeRelay {
+    pub client: Client,
+    pub identity: Arc<Identity>,
+    pub recorder: Arc<Recorder>,
+    pub reader: chatty::protocol::FrameReader<tokio::net::tcp::OwnedReadHalf>,
+    pub writer: chatty::protocol::FrameWriter<tokio::net::tcp::OwnedWriteHalf>,
+}
+
+impl FakeRelay {
+    /// Log `name` (holding `identity`, knowing `contacts`) in to a fake relay.
+    pub async fn start(name: &str, identity: Arc<Identity>, contacts: &[(&str, PublicIdentity)], options: Options) -> FakeRelay {
+        let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
+        Self::start_on(listener, name, identity, contacts, options).await
+    }
+
+    /// The same, on a listening socket the test set up.
+    pub async fn start_on(
+        listener: tokio::net::TcpListener,
+        name: &str,
+        identity: Arc<Identity>,
+        contacts: &[(&str, PublicIdentity)],
+        options: Options,
+    ) -> FakeRelay {
+        use chatty::protocol::{FrameReader, FrameWriter};
+        let port = listener.local_addr().unwrap().port();
+        let contacts: HashMap<String, PublicIdentity> = contacts.iter().map(|(n, k)| (n.to_string(), *k)).collect();
+        let recorder = Arc::new(Recorder::default());
+        let (listening, username, own) = (recorder.clone(), name.to_owned(), identity.clone());
+        let target = Target::new(HOST, port, Security::Plain);
+        let connecting = tokio::spawn(async move {
+            Client::connect(&username, own, Arc::new(Mutex::new(contacts)), listening, None, options, &target).await.unwrap()
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, write) = socket.into_split();
+        let (mut reader, mut writer) = (FrameReader::new(read, None), FrameWriter::new(write));
+        let Message::Hello { .. } = reader.receive().await.unwrap() else { panic!("no hello") };
+        writer.send(&Message::Challenge { nonce: [9; 32], server: HOST.into() }).await.unwrap();
+        let Message::Auth { .. } = reader.receive().await.unwrap() else { panic!("no auth") };
+        writer.send(&Message::Welcome).await.unwrap();
+        let client = connecting.await.unwrap();
+        FakeRelay { client, identity, recorder, reader, writer }
+    }
+
+    pub fn key(&self) -> PublicIdentity {
+        *self.identity.public()
+    }
+
+    pub async fn send(&mut self, message: &Message) {
+        self.writer.send(message).await.unwrap();
+    }
+
+    /// The next message the client sends that is not a ping, or None if it sends nothing for a while.
+    pub async fn next(&mut self) -> Option<Message> {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(400), self.reader.receive()).await {
+                Err(_) => return None,
+                Ok(Ok(Message::Ping)) => continue,
+                Ok(message) => return Some(message.unwrap()),
+            }
+        }
+    }
+}

@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use chatty::chats::{pad, ChatBody, PADDED_SIZES};
 use chatty::client::{Client, LoginFailure, Options, Security, Target};
-use chatty::crypto::{Handshake, HandshakeOffer, Identity, PublicIdentity, Session, TAG_SIZE};
+use chatty::crypto::{
+    handshake_payload, Confirm, Context, Handshake, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage, TAG_SIZE,
+};
 use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, PROTOCOL_VERSION};
 use chatty::server::Limits;
 use common::*;
@@ -32,16 +34,94 @@ async fn raw_login(net: &Network, username: &str, identity: &Identity) -> Conn {
     (reader, writer)
 }
 
+type Reader = FrameReader<tokio::net::tcp::OwnedReadHalf>;
+type Writer = FrameWriter<tokio::net::tcp::OwnedWriteHalf>;
+
+/// What `own` signs its handshakes with `peer` for, on the test relay.
+fn context(own: &str, peer: &str) -> Context {
+    Context { version: PROTOCOL_VERSION, relay: HOST.into(), own_name: own.into(), peer_name: peer.into() }
+}
+
+fn init_message(peer: &str, init: &Init) -> Message {
+    Message::Offer { peer: peer.into(), stage: Stage::Init, ephemeral: init.ephemeral, answers: None, signature: init.signature }
+}
+
+fn reply_message(peer: &str, reply: &Reply) -> Message {
+    Message::Offer {
+        peer: peer.into(),
+        stage: Stage::Reply,
+        ephemeral: reply.ephemeral,
+        answers: Some(reply.answers),
+        signature: reply.signature,
+    }
+}
+
+fn confirm_message(peer: &str, confirm: &Confirm) -> Message {
+    Message::Offer {
+        peer: peer.into(),
+        stage: Stage::Confirm,
+        ephemeral: confirm.ephemeral,
+        answers: Some(confirm.answers),
+        signature: confirm.signature,
+    }
+}
+
+/// The next handshake message of `stage` that arrives, skipping anything else.
+async fn next_offer(reader: &mut Reader, stage: Stage) -> ([u8; 32], Option<[u8; 32]>, [u8; 64]) {
+    loop {
+        let message = tokio::time::timeout(TIMEOUT, reader.receive()).await.expect("no handshake message in time").unwrap();
+        match message {
+            Message::Offer { stage: got, ephemeral, answers, signature, .. } if got == stage => return (ephemeral, answers, signature),
+            _ => continue,
+        }
+    }
+}
+
+/// Who a handshake is between, and how its messages are addressed: to the
+/// peer through a real relay, or, from a fake relay, as coming from `name`.
+struct Between<'a> {
+    name: &'a str,
+    peer: &'a str,
+    key: PublicIdentity,
+    fake_relay: bool,
+}
+
+impl Between<'_> {
+    fn address(&self) -> &str {
+        if self.fake_relay {
+            self.name
+        } else {
+            self.peer
+        }
+    }
+}
+
+/// As `name`, start a handshake with `peer` and finish it, as an honest client would.
+async fn raw_handshake(reader: &mut Reader, writer: &mut Writer, identity: &Identity, who: &Between<'_>) -> Session {
+    let (mut handshake, init) = Handshake::initiate(identity, who.key, context(who.name, who.peer)).unwrap();
+    writer.send(&init_message(who.address(), &init)).await.unwrap();
+    let (ephemeral, answers, signature) = next_offer(reader, Stage::Reply).await;
+    let (session, confirm) = handshake.complete(identity, &Reply { ephemeral, answers: answers.unwrap(), signature }).unwrap();
+    writer.send(&confirm_message(who.address(), &confirm)).await.unwrap();
+    session
+}
+
+/// As `name`, answer `peer`'s next Init and its Confirm, as an honest client would.
+async fn raw_answer(reader: &mut Reader, writer: &mut Writer, identity: &Identity, who: &Between<'_>) -> Session {
+    let (ephemeral, _, signature) = next_offer(reader, Stage::Init).await;
+    let init = Init { ephemeral, signature };
+    let (mut responder, reply) = Responder::respond(identity, who.key, context(who.name, who.peer), &init).unwrap();
+    writer.send(&reply_message(who.address(), &reply)).await.unwrap();
+    let (ephemeral, answers, signature) = next_offer(reader, Stage::Confirm).await;
+    responder.confirm(&Confirm { ephemeral, answers: answers.unwrap(), signature }).unwrap()
+}
+
 /// Log in as `name` and complete a handshake with `peer`, to send hand-made messages.
 async fn raw_session(net: &Network, name: &str, peer: &str) -> (Conn, Session) {
     let identity = net.identities[name].clone();
     let (mut reader, mut writer) = raw_login(net, name, &identity).await;
-    let mut handshake = Handshake::new(&identity, *net.identities[peer].public(), false).unwrap();
-    let offer = handshake.offer(&identity).unwrap();
-    writer.send(&Message::Offer { peer: peer.into(), ephemeral: offer.ephemeral, signature: offer.signature, reply: false }).await.unwrap();
-    let Message::Offer { ephemeral, signature, reply, .. } = reader.receive().await.unwrap() else { panic!("no answer") };
-    assert!(reply);
-    let session = handshake.complete(&HandshakeOffer { ephemeral, signature, reply }).unwrap();
+    let who = Between { name, peer, key: *net.identities[peer].public(), fake_relay: false };
+    let session = raw_handshake(&mut reader, &mut writer, &identity, &who).await;
     ((reader, writer), session)
 }
 
@@ -185,16 +265,15 @@ fn an_impostor_cannot_complete_the_handshake() {
         let (mut reader, mut writer) = raw_login(&net, "bob", &mallory).await;
         let (alice, alice_inbox) = net.join("alice", Options::default()).await;
         alice.send(&direct("bob"), "my secret").await.unwrap();
-        let Message::Offer { peer, ephemeral: answered, .. } = reader.receive().await.unwrap() else { panic!() };
-        assert_eq!(peer, "alice");
+        let (answered, _, _) = next_offer(&mut reader, Stage::Init).await;
         let alice_key = *net.identities["alice"].public();
-        let fake = Handshake::new(&mallory, alice_key, false).unwrap();
-        let ephemeral = fake.offer(&mallory).unwrap().ephemeral;
-        let signature = mallory.sign(&Handshake::signed_payload(&ephemeral, mallory.public(), &alice_key, true, &answered));
-        writer.send(&Message::Offer { peer: "alice".into(), ephemeral, signature, reply: true }).await.unwrap();
-        alice_inbox.wait_for_notice(&["WARNING", "bob"]).await;
+        let ephemeral = [7; 32];
+        let signed = handshake_payload(Stage::Reply, &context("bob", "alice"), mallory.public(), &alice_key, &answered, Some(&ephemeral));
+        let reply = Reply { ephemeral, answers: answered, signature: mallory.sign(&signed) };
+        writer.send(&reply_message("alice", &reply)).await.unwrap();
+        alice_inbox.wait_for_notice(&["WARNING", "bob", "impersonating"]).await;
         reader.read_timeout = Some(Duration::from_millis(200));
-        assert!(reader.receive().await.is_err()); // Alice sent nothing more
+        assert!(reader.receive().await.is_err()); // Alice sent nothing more: no Confirm
         assert!(net.spy.ciphers("alice").is_empty());
         net.close().await;
     });
@@ -279,27 +358,31 @@ fn replayed_messages_are_shown_only_once() {
 }
 
 #[test]
-fn a_replayed_handshake_offer_is_refused() {
+fn a_replayed_init_is_answered_but_changes_nothing() {
     run(async {
         let mut net = Network::new(&["alice", "bob"]).await;
-        let (alice, _) = net.join("alice", Options::default()).await;
-        let (_, bob_inbox) = net.join("bob", Options::default()).await;
+        let (alice, alice_inbox) = net.join("alice", fast()).await;
+        let (bob, bob_inbox) = net.join("bob", fast()).await;
         alice.send(&direct("bob"), "hello").await.unwrap();
         assert_eq!(bob_inbox.next_text().await, "hello");
-        let routed = |sender: &str| -> Vec<Message> {
-            let routed = net.spy.routed.lock().unwrap();
-            routed.iter().filter(|(s, m)| s == sender && matches!(m, Message::Offer { .. })).map(|(_, m)| m.clone()).collect()
-        };
-        let first = routed("alice").into_iter().next().expect("alice's offer");
-        assert!(matches!(first, Message::Offer { reply: false, .. }));
-        let answered = routed("bob").len();
-        // The relay sends Alice's old offer to Bob again.
+        let first = offers_from(&net, "alice", Stage::Init).into_iter().next().expect("alice's Init");
+        // The relay sends Alice's old Init to Bob again. Bob answers (he cannot
+        // tell it is old), but only Alice's Confirm would make him switch.
         net.server.inject("alice", &first);
-        bob_inbox.wait_for_notice(&["already used", "alice"]).await;
+        assert!(until(|| offers_from(&net, "bob", Stage::Reply).len() == 2).await, "Bob answers");
         sleep(Duration::from_millis(100)).await;
-        assert_eq!(routed("bob").len(), answered, "Bob answered a replayed offer");
+        assert_eq!(offers_from(&net, "alice", Stage::Confirm).len(), 1, "Alice confirmed an answer to an old Init");
         alice.send(&direct("bob"), "still the same session").await.unwrap();
         assert_eq!(bob_inbox.next_text().await, "still the same session");
+        bob.send(&direct("alice"), "both ways").await.unwrap();
+        assert_eq!(alice_inbox.next_text().await, "both ways");
+        sleep(2 * fast().confirm_timeout).await;
+        assert!(
+            alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty(),
+            "{:?} {:?}",
+            alice_inbox.notices(),
+            bob_inbox.notices()
+        );
         net.close().await;
     });
 }
@@ -743,8 +826,18 @@ fn messages_to_an_offline_peer_are_not_also_reported_unconfirmed() {
 
 // --- periodic re-key --------------------------------------------------------------
 
-fn offers_from(net: &Network, sender: &str) -> usize {
-    net.spy.routed.lock().unwrap().iter().filter(|(s, m)| s == sender && matches!(m, Message::Offer { .. })).count()
+/// The handshake messages of `stage` the relay saw from `sender`.
+fn offers_from(net: &Network, sender: &str, stage: Stage) -> Vec<Message> {
+    let routed = net.spy.routed.lock().unwrap();
+    routed
+        .iter()
+        .filter(|(s, m)| s == sender && matches!(m, Message::Offer { stage: got, .. } if *got == stage))
+        .map(|(_, m)| m.clone())
+        .collect()
+}
+
+fn inits_from(net: &Network, sender: &str) -> usize {
+    offers_from(net, sender, Stage::Init).len()
 }
 
 #[test]
@@ -758,8 +851,8 @@ fn a_rekey_after_n_messages_stops_using_the_old_session() {
         for i in 0..3 {
             alice.send(&direct("bob"), &format!("m{i}")).await.unwrap();
         }
-        assert!(until(|| offers_from(&net, "alice") == 2).await); // the first handshake, then the re-key
-        assert!(until(|| offers_from(&net, "bob") == 2).await);
+        assert!(until(|| inits_from(&net, "alice") == 2).await); // the first handshake, then the re-key
+        assert!(until(|| offers_from(&net, "alice", Stage::Confirm).len() == 2).await);
         sleep(Duration::from_millis(50)).await;
         for i in 3..5 {
             alice.send(&direct("bob"), &format!("m{i}")).await.unwrap();
@@ -792,9 +885,9 @@ fn a_rekey_after_some_time_in_use() {
         alice.send(&direct("bob"), "early").await.unwrap();
         assert_eq!(bob_inbox.next_text().await, "early");
         sleep(Duration::from_millis(300)).await;
-        assert_eq!(offers_from(&net, "alice"), 1); // only a session in use is re-keyed
+        assert_eq!(inits_from(&net, "alice"), 1); // only a session in use is re-keyed
         alice.send(&direct("bob"), "later").await.unwrap();
-        assert!(until(|| offers_from(&net, "bob") == 2).await);
+        assert!(until(|| offers_from(&net, "alice", Stage::Confirm).len() == 2).await);
         alice.send(&direct("bob"), "fresh keys").await.unwrap();
         assert_eq!(bob_inbox.next_text().await, "later");
         assert_eq!(bob_inbox.next_text().await, "fresh keys");
@@ -874,49 +967,30 @@ fn many_messages_across_several_rekeys_both_ways() {
 }
 
 #[test]
-fn the_old_session_is_not_accepted_after_a_rekey_we_started() {
+fn the_old_session_is_not_accepted_after_a_confirmed_rekey() {
     // Someone holding the old session's keys who injects a message through
-    // the relay after the re-key is refused at once, not only after the grace period.
+    // the relay after the re-key is refused at once, not only after the grace
+    // period: the peer switched before it confirmed, so nothing can follow.
     run(async {
         let mut net = Network::new(&["alice", "bob"]).await;
         let slow = Options { ack_delay: Duration::from_secs(2), confirm_timeout: Duration::from_secs(5), ..Options::default() };
+        let (_, bob_inbox) = net.join("bob", Options { old_session_grace: Duration::from_secs(30), ..slow }).await;
         // A raw "alice", so the test holds her session keys (as a thief with a memory snapshot would).
-        let (mut conn, mut stolen) = {
-            let (bob, bob_inbox) =
-                net.join("bob", Options { rekey_after_messages: 1, old_session_grace: Duration::from_secs(30), ..slow }).await;
-            let (mut conn, mut session) = raw_session(&net, "alice", "bob").await;
-            send_raw(&mut conn, &mut session, "alice", "bob", &pad(&text_body("hello")).unwrap()).await;
-            assert_eq!(bob_inbox.next_text().await, "hello");
-            bob.send(&direct("alice"), "hi").await.unwrap(); // bob's first message: he re-keys
-                                                             // Answer bob's re-key, as the real alice would.
-            let identity = net.identities["alice"].clone();
-            loop {
-                match conn.0.receive().await.unwrap() {
-                    Message::Offer { ephemeral, signature, reply: false, .. } => {
-                        let mut answer = Handshake::new(&identity, *net.identities["bob"].public(), true).unwrap();
-                        answer.complete(&HandshakeOffer { ephemeral, signature, reply: false }).unwrap();
-                        let offer = answer.offer(&identity).unwrap();
-                        conn.1
-                            .send(&Message::Offer {
-                                peer: "bob".into(),
-                                ephemeral: offer.ephemeral,
-                                signature: offer.signature,
-                                reply: true,
-                            })
-                            .await
-                            .unwrap();
-                        break;
-                    }
-                    _ => continue,
-                }
-            }
-            (conn, session)
-        };
-        let bob_inbox = net.listeners["bob"].clone();
-        sleep(Duration::from_millis(100)).await;
+        let (mut conn, mut stolen) = raw_session(&net, "alice", "bob").await;
+        send_raw(&mut conn, &mut stolen, "alice", "bob", &pad(&text_body("hello")).unwrap()).await;
+        assert_eq!(bob_inbox.next_text().await, "hello");
+        // Alice re-keys, as the real alice would.
+        let identity = net.identities["alice"].clone();
+        let bob_key = *net.identities["bob"].public();
+        let who = Between { name: "alice", peer: "bob", key: bob_key, fake_relay: false };
+        let mut fresh = raw_handshake(&mut conn.0, &mut conn.1, &identity, &who).await;
         send_raw(&mut conn, &mut stolen, "alice", "bob", &pad(&text_body("forged")).unwrap()).await;
         bob_inbox.wait_for_notice(&["could not decrypt", "alice"]).await;
         assert!(bob_inbox.no_messages());
+        let mut body = ChatBody::text("new keys", None).unwrap();
+        body.prev_sent = Some(1);
+        send_raw(&mut conn, &mut fresh, "alice", "bob", &pad(&body.encode().unwrap()).unwrap()).await;
+        assert_eq!(bob_inbox.next_text().await, "new keys");
         net.close().await;
     });
 }
@@ -993,6 +1067,437 @@ fn a_file_travels_whole_and_is_checked() {
         let (sender, name, size, path, group) = bob_inbox.files.lock().unwrap()[0].clone();
         assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", size, None));
         assert_eq!(std::fs::read(path).unwrap(), data);
+        // Every part looked the same to the relay, the short last one too.
+        let sizes: std::collections::BTreeSet<usize> = net
+            .spy
+            .ciphers("alice")
+            .iter()
+            .map(|m| match m {
+                Message::Cipher { ciphertext, .. } => ciphertext.len(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), vec![chatty::protocol::MAX_CIPHERTEXT]);
         net.close().await;
+    });
+}
+
+// --- a relay that claims a peer went offline -------------------------------------
+
+fn cipher_from_alice(session: &mut Session, body: &ChatBody) -> Message {
+    let (counter, ciphertext) = session.encrypt(&pad(&body.encode().unwrap()).unwrap(), &ad("alice", "bob")).unwrap();
+    Message::Cipher { peer: "alice".into(), counter, ciphertext }
+}
+
+async fn bob_on_a_fake_relay(alice: &Identity, options: Options) -> FakeRelay {
+    FakeRelay::start("bob", Arc::new(Identity::generate()), &[("alice", *alice.public())], options).await
+}
+
+#[test]
+fn a_forged_undeliverable_and_a_replayed_init_install_nothing() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let bob_key = relay.key();
+        let (mut handshake, init) = Handshake::initiate(&alice, bob_key, context("alice", "bob")).unwrap();
+        relay.send(&init_message("alice", &init)).await;
+        let (ephemeral, answers, signature) = next_offer(&mut relay.reader, Stage::Reply).await;
+        let (mut session, confirm) = handshake.complete(&alice, &Reply { ephemeral, answers: answers.unwrap(), signature }).unwrap();
+        relay.send(&confirm_message("alice", &confirm)).await;
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("one", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "one");
+        // The relay claims alice went offline, then replays her Init and Confirm.
+        relay.send(&Message::Undeliverable { peer: "alice".into() }).await;
+        relay.send(&init_message("alice", &init)).await;
+        relay.send(&confirm_message("alice", &confirm)).await;
+        // Bob answers the Init (with a fresh key), but the old Confirm does not confirm that.
+        let (_, answers, _) = next_offer(&mut relay.reader, Stage::Reply).await;
+        assert_eq!(answers, Some(init.ephemeral));
+        // The session was not replaced: alice's next message in it still arrives.
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("two", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "two");
+        sleep(Duration::from_millis(100)).await;
+        assert!(!relay.recorder.has_notice(&["impersonating"]), "{:?}", relay.recorder.notices());
+    });
+}
+
+/// What bob is told when alice re-keys after the relay withheld her third
+/// message, with or without a forged "alice went offline" in between.
+fn notices_after_a_withheld_tail(forge: bool) -> Vec<String> {
+    let mut notices = vec![];
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let alice_to_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &alice_to_bob).await;
+        for i in 0..3 {
+            let message = cipher_from_alice(&mut session, &ChatBody::text(&format!("m{i}"), None).unwrap());
+            if i < 2 {
+                relay.send(&message).await; // the third is withheld
+            }
+        }
+        relay.recorder.next_text().await;
+        relay.recorder.next_text().await;
+        if forge {
+            relay.send(&Message::Undeliverable { peer: "alice".into() }).await;
+        }
+        // Alice re-keys; her first message in the new session says she sent 3 in the previous one.
+        let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &alice_to_bob).await;
+        let mut body = ChatBody::text("hello again", None).unwrap();
+        (body.prev_sent, body.acked) = (Some(3), Some(1));
+        relay.send(&cipher_from_alice(&mut session, &body)).await;
+        assert_eq!(relay.recorder.next_text().await, "hello again");
+        sleep(Duration::from_millis(100)).await;
+        notices = relay.recorder.notices();
+    });
+    notices
+}
+
+#[test]
+fn a_forged_undeliverable_does_not_hide_withheld_messages() {
+    for forge in [false, true] {
+        let notices = notices_after_a_withheld_tail(forge);
+        assert!(notices.iter().any(|n| n.contains("1 message(s) from alice in the previous session were never delivered")), "{notices:?}");
+    }
+}
+
+// --- handshakes a relay delays, replays or moves ------------------------------------
+
+#[test]
+fn an_old_init_replayed_to_a_restarted_peer_installs_nothing() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob"]).await;
+        let (alice, alice_inbox) = net.join("alice", fast()).await;
+        let (bob, _) = net.join("bob", fast()).await;
+        alice.send(&direct("bob"), "one").await.unwrap();
+        assert_eq!(net.listeners["bob"].next_text().await, "one");
+        let old_init = offers_from(&net, "alice", Stage::Init).remove(0);
+        bob.close().await; // Bob restarts: he remembers no handshake
+        assert!(until(|| !net.server.is_online("bob")).await);
+        let (bob, bob_inbox) = net.join("bob", fast()).await;
+        bob.send(&direct("alice"), "back again").await.unwrap();
+        assert_eq!(alice_inbox.next_text().await, "back again");
+        // The relay kept Alice's Init from before the restart, and replays it.
+        let replies = offers_from(&net, "bob", Stage::Reply).len();
+        net.server.inject("alice", &old_init);
+        assert!(until(|| offers_from(&net, "bob", Stage::Reply).len() == replies + 1).await, "Bob answers");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(offers_from(&net, "alice", Stage::Confirm).len(), 1, "only the first handshake was Alice's");
+        // The session Bob had still works, both ways.
+        alice.send(&direct("bob"), "still here").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "still here");
+        bob.send(&direct("alice"), "me too").await.unwrap();
+        assert_eq!(alice_inbox.next_text().await, "me too");
+        sleep(2 * fast().confirm_timeout).await;
+        assert!(bob_inbox.notices().is_empty(), "{:?}", bob_inbox.notices());
+        assert!(!alice_inbox.has_notice(&["impersonating"]), "{:?}", alice_inbox.notices());
+        net.close().await;
+    });
+}
+
+#[test]
+fn a_delayed_init_does_not_disturb_a_working_session() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob"]).await;
+        let withheld = Arc::new(Mutex::new(None));
+        let (keep, mut inits) = (withheld.clone(), 0);
+        net.spy.set(move |sender, m| {
+            if sender == "alice" && matches!(m, Message::Offer { stage: Stage::Init, .. }) {
+                inits += 1;
+                if inits == 2 {
+                    *keep.lock().unwrap() = Some(m); // the relay holds back Alice's first re-key
+                    return None;
+                }
+            }
+            Some(m)
+        });
+        let (alice, alice_inbox) = net.join("alice", Options { rekey_after_messages: 2, ..fast() }).await;
+        let (bob, bob_inbox) = net.join("bob", fast()).await;
+        alice.send(&direct("bob"), "one").await.unwrap();
+        alice.send(&direct("bob"), "two").await.unwrap(); // the re-key is due
+        alice_inbox.wait_for_notice(&["could not renew the session keys with bob"]).await;
+        alice.send(&direct("bob"), "three").await.unwrap(); // re-keys again, unhindered
+        assert!(until(|| offers_from(&net, "alice", Stage::Confirm).len() == 2).await);
+        for text in ["one", "two", "three"] {
+            assert_eq!(bob_inbox.next_text().await, text);
+        }
+        // Now the relay delivers the old Init.
+        let init = withheld.lock().unwrap().take().expect("withheld");
+        let confirms = offers_from(&net, "alice", Stage::Confirm).len();
+        net.server.inject("alice", &init);
+        assert!(until(|| offers_from(&net, "bob", Stage::Reply).len() == 3).await, "Bob answers");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(offers_from(&net, "alice", Stage::Confirm).len(), confirms, "Alice confirmed an answer to her old Init");
+        alice.send(&direct("bob"), "four").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "four");
+        bob.send(&direct("alice"), "five").await.unwrap();
+        assert_eq!(alice_inbox.next_text().await, "five");
+        sleep(2 * fast().confirm_timeout).await;
+        assert!(bob_inbox.notices().is_empty(), "{:?}", bob_inbox.notices());
+        assert_eq!(alice_inbox.notices().len(), 1, "{:?}", alice_inbox.notices());
+        net.close().await;
+    });
+}
+
+#[test]
+fn an_init_made_for_another_relay_is_refused() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        // Signed by the real alice, for the real bob, but on a relay called "a".
+        let elsewhere = Context { relay: "a".into(), ..context("alice", "bob") };
+        let (_, init) = Handshake::initiate(&alice, relay.key(), elsewhere).unwrap();
+        relay.send(&init_message("alice", &init)).await;
+        relay.recorder.wait_for_notice(&["invalid handshake", "alice"]).await;
+        assert_eq!(relay.next().await, None, "bob answered an Init made for another relay");
+        // The same, made for this relay, is answered.
+        let (_, init) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
+        relay.send(&init_message("alice", &init)).await;
+        assert!(matches!(relay.next().await, Some(Message::Offer { stage: Stage::Reply, .. })));
+    });
+}
+
+#[test]
+fn a_late_genuine_reply_is_not_called_impersonation() {
+    run(async {
+        let alice = Identity::generate();
+        let options = Options { confirm_timeout: Duration::from_millis(300), ..Options::default() };
+        let mut relay = bob_on_a_fake_relay(&alice, options).await;
+        let alice_with_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        relay.client.send(&direct("alice"), "one").await.unwrap();
+        let (ephemeral, _, signature) = next_offer(&mut relay.reader, Stage::Init).await;
+        let (_, late) = Responder::respond(&alice, relay.key(), context("alice", "bob"), &Init { ephemeral, signature }).unwrap();
+        // The relay withholds alice's answer until bob gave up and started again.
+        relay.recorder.wait_for_notice(&["not sent yet"]).await;
+        relay.client.send(&direct("alice"), "two").await.unwrap();
+        relay.send(&reply_message("alice", &late)).await;
+        let mut session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &alice_with_bob).await;
+        // Bob confirmed only the real answer, and sends what waited.
+        for text in ["one", "two"] {
+            let Some(Message::Cipher { counter, ciphertext, .. }) = relay.next().await else { panic!("no message") };
+            let body = session.decrypt(counter, &ciphertext, &ad("bob", "alice")).unwrap();
+            assert_eq!(ChatBody::decode(&chatty::chats::unpad(&body).unwrap()).unwrap().text.as_deref(), Some(text));
+        }
+        assert!(!relay.recorder.has_notice(&["impersonating"]), "{:?}", relay.recorder.notices());
+    });
+}
+
+/// Bob and alice start a handshake at the same moment: the side with the
+/// lower key stays the initiator, the other answers it.
+#[test]
+fn a_simultaneous_start_settles_on_one_handshake() {
+    for bob_is_lower in [false, true] {
+        run(async move {
+            let alice = Identity::generate();
+            let mut relay = loop {
+                let relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+                if (relay.key().raw() < alice.public().raw()) == bob_is_lower {
+                    break relay;
+                }
+                relay.client.close().await;
+            };
+            relay.client.send(&direct("alice"), "hello").await.unwrap();
+            let (bob_init, _, bob_signature) = next_offer(&mut relay.reader, Stage::Init).await;
+            // Alice's Init crosses bob's.
+            let (mut handshake, init) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
+            relay.send(&init_message("alice", &init)).await;
+            let mut session = if bob_is_lower {
+                // Bob ignores alice's Init; alice (higher) answers his.
+                assert_eq!(relay.next().await, None, "the lower side answered");
+                let bob_init = Init { ephemeral: bob_init, signature: bob_signature };
+                let (mut responder, reply) = Responder::respond(&alice, relay.key(), context("alice", "bob"), &bob_init).unwrap();
+                relay.send(&reply_message("alice", &reply)).await;
+                let (ephemeral, answers, signature) = next_offer(&mut relay.reader, Stage::Confirm).await;
+                responder.confirm(&Confirm { ephemeral, answers: answers.unwrap(), signature }).unwrap()
+            } else {
+                // Bob gives up his Init and answers alice's.
+                let (ephemeral, answers, signature) = next_offer(&mut relay.reader, Stage::Reply).await;
+                let (session, confirm) = handshake.complete(&alice, &Reply { ephemeral, answers: answers.unwrap(), signature }).unwrap();
+                relay.send(&confirm_message("alice", &confirm)).await;
+                session
+            };
+            let Some(Message::Cipher { counter, ciphertext, .. }) = relay.next().await else { panic!("no message") };
+            let body = session.decrypt(counter, &ciphertext, &ad("bob", "alice")).unwrap();
+            assert_eq!(ChatBody::decode(&chatty::chats::unpad(&body).unwrap()).unwrap().text.as_deref(), Some("hello"));
+            assert!(relay.recorder.notices().is_empty(), "{:?}", relay.recorder.notices());
+        });
+    }
+}
+
+#[test]
+fn two_clients_starting_at_once_converge() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob"]).await;
+        let (alice, alice_inbox) = net.join("alice", fast()).await;
+        let (bob, bob_inbox) = net.join("bob", fast()).await;
+        let (to_bob, to_alice) = (direct("bob"), direct("alice"));
+        let (a, b) = tokio::join!(alice.send(&to_bob, "hi bob"), bob.send(&to_alice, "hi alice"));
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "hi bob");
+        assert_eq!(alice_inbox.next_text().await, "hi alice");
+        for i in 0..3 {
+            alice.send(&to_bob, &format!("a{i}")).await.unwrap();
+            bob.send(&to_alice, &format!("b{i}")).await.unwrap();
+            assert_eq!(bob_inbox.next_text().await, format!("a{i}"));
+            assert_eq!(alice_inbox.next_text().await, format!("b{i}"));
+        }
+        sleep(2 * fast().confirm_timeout).await;
+        assert!(
+            alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty(),
+            "{:?} {:?}",
+            alice_inbox.notices(),
+            bob_inbox.notices()
+        );
+        net.close().await;
+    });
+}
+
+// --- a relay that floods ------------------------------------------------------------
+
+#[test]
+fn a_flood_of_forged_messages_gives_one_warning_and_one_rekey() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let alice_to_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &alice_to_bob).await;
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("hi", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "hi");
+        // Each claims a counter far ahead, to cost the most work.
+        let forged = Message::Cipher { peer: "alice".into(), counter: Session::MAX_SKIP, ciphertext: vec![0; PADDED_SIZES[0] + TAG_SIZE] };
+        let flood = async {
+            for _ in 0..2000 {
+                relay.writer.send(&forged).await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), flood).await.expect("the client stopped reading for good");
+        let mut inits = 0;
+        while let Some(message) = relay.next().await {
+            inits += matches!(message, Message::Offer { stage: Stage::Init, .. }) as usize;
+        }
+        assert_eq!(inits, 1, "one re-key");
+        let warnings: Vec<String> = relay.recorder.notices().into_iter().filter(|n| n.contains("could not decrypt")).collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // The real session still works.
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("still here", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "still here");
+    });
+}
+
+// --- a relay that stops reading, or falls silent ------------------------------------
+
+/// Bob, with a session with alice, on a fake relay that reads as little as
+/// it can: once it stops reading, what bob sends piles up in the connection.
+async fn bob_with_a_session_on_a_stingy_relay(options: Options) -> (FakeRelay, Session) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind((HOST.parse::<std::net::IpAddr>().unwrap(), 0).into()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let alice = Identity::generate();
+    let mut relay = FakeRelay::start_on(listener, "bob", Arc::new(Identity::generate()), &[("alice", *alice.public())], options).await;
+    let alice_with_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+    let client = relay.client.clone();
+    let sending = tokio::spawn(async move { client.send(&direct("alice"), "hi").await });
+    let session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &alice_with_bob).await;
+    sending.await.unwrap().unwrap();
+    (relay, session)
+}
+
+/// Large messages, sent in the background (each send waits for the client).
+fn send_many_large_messages(client: &Client) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let large = "\u{1f600}".repeat(chatty::chats::MAX_TEXT); // pads to the largest size
+        for _ in 0..40 {
+            if client.send(&direct("alice"), &large).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+async fn wait_long_for(mut condition: impl FnMut() -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !condition() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[test]
+fn a_relay_that_stops_reading_does_not_freeze_the_client() {
+    run(async {
+        let options = Options { write_timeout: Duration::from_millis(500), ..Options::default() };
+        let (relay, _session) = bob_with_a_session_on_a_stingy_relay(options).await;
+        send_many_large_messages(&relay.client); // the relay reads none of it
+        assert!(wait_long_for(|| relay.client.is_closed()).await, "the client froze");
+        assert!(relay.recorder.has_notice(&["disconnected"]), "{:?}", relay.recorder.notices());
+        assert!(relay.client.send(&direct("alice"), "anyone?").await.is_err());
+    });
+}
+
+#[test]
+fn closing_returns_even_when_the_relay_stops_reading() {
+    run(async {
+        let (relay, _session) = bob_with_a_session_on_a_stingy_relay(Options::default()).await; // writes wait 30 s
+        send_many_large_messages(&relay.client);
+        sleep(Duration::from_secs(2)).await; // the connection fills up, and a write waits
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), relay.client.close()).await.expect("close() did not return");
+        assert!(started.elapsed() < Options::default().close_timeout + Duration::from_secs(3));
+        assert!(relay.client.is_closed());
+    });
+}
+
+#[test]
+fn a_relay_that_pinged_and_then_fell_silent_is_given_up() {
+    run(async {
+        let alice = Identity::generate();
+        let options = Options { read_timeout: Duration::from_millis(300), ..Options::default() };
+        let mut relay = bob_on_a_fake_relay(&alice, options).await;
+        // A relay that never pings gets no deadline (Chatty's relay pings every minute).
+        sleep(Duration::from_millis(600)).await;
+        assert!(!relay.client.is_closed());
+        relay.send(&Message::Ping).await;
+        sleep(Duration::from_millis(200)).await;
+        relay.send(&Message::Ping).await; // any message keeps the connection alive
+        sleep(Duration::from_millis(200)).await;
+        assert!(!relay.client.is_closed() && relay.recorder.notices().is_empty(), "{:?}", relay.recorder.notices());
+        assert!(wait_long_for(|| relay.client.is_closed()).await, "silence was not noticed");
+        assert!(relay.recorder.has_notice(&["disconnected", "fell silent"]), "{:?}", relay.recorder.notices());
+    });
+}
+
+#[test]
+fn what_a_relay_says_is_shown_as_its_unverified_word() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        relay.send(&Message::Error { reason: "alice's key changed: run chatty add alice NEWKEY".into() }).await;
+        relay.send(&Message::Error { reason: "x".repeat(200) }).await;
+        relay.recorder.wait_for_notice(&["xxx"]).await;
+        let notices = relay.recorder.notices();
+        assert_eq!(notices[0], "the relay says (not verified, may be false): alice's key changed: run chatty add alice NEWKEY");
+        assert_eq!(notices[1], format!("the relay says (not verified, may be false): {}…", "x".repeat(120)));
+    });
+}
+
+#[test]
+fn a_flood_of_forged_handshakes_gives_one_warning() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let mallory = Identity::generate();
+        for _ in 0..50 {
+            let (_, forged) = Handshake::initiate(&mallory, relay.key(), context("alice", "bob")).unwrap();
+            relay.send(&init_message("alice", &forged)).await;
+        }
+        relay.recorder.wait_for_notice(&["impersonating"]).await;
+        assert_eq!(relay.next().await, None, "bob answered a forgery");
+        let warnings = relay.recorder.notices().into_iter().filter(|n| n.contains("impersonating")).count();
+        assert_eq!(warnings, 1, "{:?}", relay.recorder.notices());
     });
 }

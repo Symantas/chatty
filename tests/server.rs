@@ -8,7 +8,7 @@ use std::time::Duration;
 use std::collections::HashMap;
 
 use chatty::client::Contacts;
-use chatty::crypto::{Identity, PublicIdentity};
+use chatty::crypto::{Identity, PublicIdentity, Stage};
 use chatty::logging::{Level, Log};
 use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, MAX_FRAME, PROTOCOL_VERSION};
 use chatty::server::{Limits, RelayConfig, RelayServer};
@@ -236,7 +236,7 @@ fn messages_are_routed_with_the_authenticated_sender() {
         let relay = running(Limits::default(), None).await;
         let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
         let (mut bob, _) = login(&relay, "bob", &Identity::generate()).await;
-        let offer = Message::Offer { peer: "bob".into(), ephemeral: [1; 32], signature: [2; 64], reply: true };
+        let offer = Message::Offer { peer: "bob".into(), stage: Stage::Init, ephemeral: [1; 32], answers: None, signature: [2; 64] };
         alice.send(&offer).await;
         alice.send(&cipher("bob")).await;
         assert_eq!(bob.receive().await, offer.with_peer("alice").unwrap());
