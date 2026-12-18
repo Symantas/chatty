@@ -18,7 +18,6 @@ fn is_child() -> bool {
 }
 
 /// Wait for the watchdog; returning means it missed the tampering.
-#[cfg(target_os = "linux")]
 fn wait_for_the_watchdog() -> ! {
     std::thread::sleep(INTERVAL * 3);
     eprintln!("the watchdog did not notice");
@@ -38,10 +37,143 @@ fn a_normal_process_raises_no_alarm() {
     assert!(in_child("a_normal_process_raises_no_alarm").success());
 }
 
+#[test]
+fn known_tools_are_recognised_by_their_program_files() {
+    assert_eq!(known_tool("cheatengine-x86_64.exe"), Some("Cheat Engine"));
+    assert_eq!(known_tool(r"C:\Tools\x64dbg\release\x64\X64DBG.EXE"), Some("x64dbg"));
+    assert_eq!(known_tool("/usr/bin/gdb"), Some("GDB"));
+    assert_eq!(known_tool("frida-server"), Some("Frida"));
+    assert_eq!(known_tool("chatty"), None);
+    assert_eq!(known_tool("gdbus"), None); // whole names only
+    let extra = vec!["mytool".to_owned()];
+    assert_eq!(tool_named(r"D:\x\MyTool.exe", &extra).as_deref(), Some("mytool"));
+    assert_eq!(tool_named("other", &extra), None);
+}
+
+/// Stands in for a memory tool in `a_running_known_tool_stops_chatty`.
+#[test]
+fn stand_in_for_a_tool() {
+    if std::env::var_os("CHATTY_STAND_IN").is_some() {
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
+
+#[test]
+fn a_running_known_tool_stops_chatty() {
+    if is_child() {
+        crate::hardening::harden_process();
+        wait_for_the_watchdog();
+    }
+    // A copy of this program under a tool's name, idling. The name is unique
+    // and listed only for the child (CHATTY_EXTRA_KNOWN_TOOLS), so no other
+    // Chatty running now reacts to it.
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("cttool{}", std::process::id() % 100_000);
+    let tool = dir.path().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(std::env::current_exe().unwrap(), &tool).unwrap();
+    let mut stand_in = Command::new(&tool)
+        .args(["--exact", "integrity::tests::stand_in_for_a_tool", "--test-threads=1"])
+        .env("CHATTY_STAND_IN", "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "integrity::tests::a_running_known_tool_stops_chatty", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env(EXTRA_TOOLS, &name)
+        .env_remove(ALLOW_DEBUGGING)
+        .status()
+        .unwrap();
+    let _ = stand_in.kill();
+    let _ = stand_in.wait();
+    assert_eq!(status.code(), Some(TAMPER_EXIT));
+}
+
+#[cfg(windows)]
+mod windows_only {
+    use super::*;
+    use crate::integrity::windows;
+
+    /// Opens the process in CHATTY_HOLD with memory access and keeps it open,
+    /// for `a_handle_to_chatty_is_found_with_its_holder`.
+    #[test]
+    #[allow(unsafe_code)]
+    fn hold_a_handle() {
+        let Ok(target) = std::env::var("CHATTY_HOLD") else { return };
+        // SAFETY: a plain open; the handle stays open until this process ends.
+        let handle = unsafe { crate::winapi::OpenProcess(crate::winapi::PROCESS_VM_READ, 0, target.parse().unwrap()) };
+        assert_ne!(handle, 0);
+        println!("holding");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_handle_to_chatty_is_found_with_its_holder() {
+        use std::io::BufRead;
+        if !is_child() {
+            // In a fresh process: this one may be hardened by another test, and
+            // then the helper could not open it.
+            assert!(in_child("windows_only::a_handle_to_chatty_is_found_with_its_holder").success());
+            return;
+        }
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "integrity::tests::windows_only::hold_a_handle", "--nocapture", "--test-threads=1"])
+            .env("CHATTY_HOLD", std::process::id().to_string())
+            .env_remove(CHILD)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(helper.stdout.take().unwrap());
+        let mut line = String::new();
+        while line.trim() != "holding" {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the helper ended");
+        }
+        let holders = windows::memory_handle_holders();
+        let found = windows::foreign_handles(&Default::default());
+        let _ = helper.kill();
+        let _ = helper.wait();
+        assert!(holders.contains_key(&helper.id()), "{holders:?}");
+        let found = found.expect("a holder");
+        assert!(found.contains("holds a handle"), "{found}");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn injected_code_stops_chatty() {
+        if is_child() {
+            use crate::winapi::*;
+            // SAFETY: executable memory no file backs, as injected shellcode is.
+            // Made before hardening: afterwards, Arbitrary Code Guard forbids it.
+            let p = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, 0x40) };
+            assert!(!p.is_null());
+            crate::hardening::harden_process(); // the first check stops the process
+            std::process::exit(1);
+        }
+        assert_eq!(in_child("windows_only::injected_code_stops_chatty").code(), Some(TAMPER_EXIT));
+    }
+
+    #[test]
+    fn code_hashes_see_a_change() {
+        let mut bytes = vec![7u8; 10_000];
+        let (start, end) = (bytes.as_ptr() as u64, bytes.as_ptr() as u64 + bytes.len() as u64);
+        let before = windows::hash_memory(start, end).unwrap();
+        assert_eq!(windows::hash_memory(start, end), Some(before));
+        bytes[5_000] = 8;
+        assert_ne!(windows::hash_memory(start, end).unwrap(), before);
+        // Not code of a loaded image: never compared (it may be a reused range).
+        assert_eq!(windows::hash(start, end), None);
+        assert!(!windows::modules().is_empty());
+        assert!(!windows::baseline().is_empty(), "no code regions found");
+        assert!(windows::processes().iter().any(|(pid, _)| *pid == std::process::id()));
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_only {
     use super::*;
-    use crate::integrity::linux::{foreign, parse_maps, tracer_pid};
+    use crate::integrity::linux::{foreign, is_our_memory, parse_maps, tracer_pid};
 
     #[inline(never)]
     fn patched_later() -> u32 {
@@ -158,6 +290,72 @@ mod linux_only {
         assert!(status.success());
     }
 
+    #[inline(never)]
+    fn patched_early() -> u32 {
+        std::hint::black_box(6) * 7
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn code_patched_before_the_watch_began_stops_chatty() {
+        if is_child() {
+            let page = 4096usize;
+            let address = patched_early as fn() -> u32 as usize;
+            // SAFETY: a hook put in before Chatty starts watching, as an injected
+            // library's constructor would; the hash taken then includes it, the
+            // comparison with the file on disk does not.
+            unsafe {
+                assert_eq!(
+                    libc::mprotect(
+                        (address & !(page - 1)) as *mut libc::c_void,
+                        2 * page,
+                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
+                    ),
+                    0
+                );
+                *(address as *mut u8) ^= 0xff;
+            }
+            crate::hardening::harden_process(); // the first check stops the process
+            std::process::exit(1);
+        }
+        assert_eq!(in_child("linux_only::code_patched_before_the_watch_began_stops_chatty").code(), Some(TAMPER_EXIT));
+    }
+
+    #[test]
+    fn a_process_holding_chattys_memory_stops_it() {
+        use std::io::{BufRead, Write};
+        if is_child() {
+            println!("ready");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap(); // the parent has our memory open now
+            crate::hardening::harden_process(); // the first check stops the process
+            std::process::exit(1);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "integrity::tests::linux_only::a_process_holding_chattys_memory_stops_it", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env_remove(ALLOW_DEBUGGING)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        // The test runner may have begun a line ("test … ... ") before ours.
+        let mut line = String::new();
+        while !line.trim_end().ends_with("ready") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0);
+        }
+        // A parent may open its child's memory (even under Yama's ptrace_scope=1).
+        let memory = std::fs::File::open(format!("/proc/{}/mem", child.id())).unwrap();
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let status = child.wait().unwrap();
+        drop(memory);
+        assert_eq!(status.code(), Some(TAMPER_EXIT));
+        assert!(is_our_memory("/proc/42/mem", 42) && is_our_memory("/proc/42/task/43/mem", 42));
+        assert!(!is_our_memory("/proc/421/mem", 42) && !is_our_memory("/proc/42/maps", 42));
+    }
+
     #[test]
     fn maps_are_read_and_judged() {
         let maps = "\
@@ -178,7 +376,7 @@ mod linux_only {
             (0x55d0c0a20000, 0x55d0c0b00000, 1311, "/home/me/.local/bin/chatty")
         );
         assert_eq!(m[4].path, "");
-        let known = [CodeRegion { start: m[1].start, end: m[1].end, inode: 1311, name: "chatty".into(), hash: [0; 32] }];
+        let known = [CodeRegion { start: m[1].start, end: m[1].end, inode: 1311, name: "chatty".into(), hash: [0; 32], pristine: true }];
         let verdicts: Vec<bool> = m.iter().map(|m| foreign(m, &known).is_some()).collect();
         // data; chatty (known); libc and a late NSS module (system); anonymous rwx;
         // memfd; /tmp library; vdso; uprobes

@@ -49,6 +49,10 @@ pub enum Finding {
     CodeModified(String),
     ForeignCode(String),
     SecretModified,
+    /// A known memory editor, debugger or injector is running on this computer.
+    Interference(String),
+    /// Another process holds something that reads or writes Chatty's memory.
+    ForeignAccess(String),
 }
 
 impl fmt::Display for Finding {
@@ -58,6 +62,10 @@ impl fmt::Display for Finding {
             Finding::CodeModified(region) => write!(f, "Chatty's code was changed in memory ({region})"),
             Finding::ForeignCode(what) => write!(f, "foreign code appeared in Chatty's memory: {what}"),
             Finding::SecretModified => f.write_str("a key in Chatty's protected memory was changed"),
+            Finding::Interference(what) => {
+                write!(f, "{what} is running on this computer: a tool that reads or changes other programs' memory")
+            }
+            Finding::ForeignAccess(what) => f.write_str(what),
         }
     }
 }
@@ -81,6 +89,75 @@ pub fn allow_debugging() -> bool {
     std::env::var(ALLOW_DEBUGGING).is_ok_and(|v| v == "1")
 }
 
+/// Tools made to read, change or inject into other programs' memory: (name,
+/// program file names without .exe, lower case). Any of them running, anywhere
+/// on this computer, stops Chatty. Renaming one gets past this list, which is
+/// why the watchdog also looks for what such tools do (debuggers, handles,
+/// injected code); the list catches them before they act, and names them.
+pub const KNOWN_TOOLS: &[(&str, &[&str])] = &[
+    ("Cheat Engine", &["cheatengine", "cheatengine-x86_64", "cheatengine-x86_64-sse4-avx2", "cheatengine-i386", "cheat engine"]),
+    ("x64dbg", &["x64dbg", "x32dbg", "x96dbg"]),
+    ("OllyDbg", &["ollydbg"]),
+    ("WinDbg", &["windbg", "windbgx", "dbgx.shell"]),
+    ("IDA", &["ida", "ida64", "idaq", "idaq64"]),
+    ("ReClass", &["reclass", "reclass.net", "reclassex", "reclassex64"]),
+    ("System Informer (Process Hacker)", &["systeminformer", "processhacker"]),
+    ("HxD", &["hxd", "hxd32", "hxd64"]),
+    ("ArtMoney", &["artmoney"]),
+    ("Extreme Injector", &["extreme injector v3", "extreme injector"]),
+    ("Xenos injector", &["xenos", "xenos64"]),
+    ("Scylla", &["scylla", "scylla_x64", "scylla_x86"]),
+    ("Frida", &["frida", "frida-server", "frida-inject"]),
+    ("GDB", &["gdb", "gdbserver"]),
+    ("LLDB", &["lldb", "lldb-server"]),
+    ("strace", &["strace"]),
+    ("ltrace", &["ltrace"]),
+    ("scanmem / GameConqueror", &["scanmem", "gameconqueror"]),
+    ("PINCE", &["pince"]),
+    ("radare2", &["radare2", "r2"]),
+    ("edb", &["edb"]),
+];
+
+/// Which known tool a program file named `name` is, if any.
+pub fn known_tool(name: &str) -> Option<&'static str> {
+    let stem = file_stem(name);
+    KNOWN_TOOLS.iter().find(|(_, files)| files.contains(&stem.as_str())).map(|(tool, _)| *tool)
+}
+
+/// More program names to treat as known tools, comma-separated (your own
+/// additions to `KNOWN_TOOLS`; it can only add to the list).
+pub const EXTRA_TOOLS: &str = "CHATTY_EXTRA_KNOWN_TOOLS";
+
+fn file_stem(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_lowercase();
+    base.strip_suffix(".exe").map(str::to_owned).unwrap_or(base)
+}
+
+/// Which tool a program file named `name` is, from `KNOWN_TOOLS` and `extra`.
+fn tool_named(name: &str, extra: &[String]) -> Option<String> {
+    known_tool(name).map(str::to_owned).or_else(|| {
+        let stem = file_stem(name);
+        extra.contains(&stem).then_some(stem)
+    })
+}
+
+/// The first known tool running, other than in this process.
+fn interference() -> Option<String> {
+    let extra: Vec<String> =
+        std::env::var(EXTRA_TOOLS).unwrap_or_default().split(',').map(str::trim).map(file_stem).filter(|s| !s.is_empty()).collect();
+    let own = std::process::id();
+    #[cfg(target_os = "linux")]
+    let processes = linux::processes();
+    #[cfg(windows)]
+    let processes = windows::processes();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let processes: Vec<(u32, Vec<String>)> = Vec::new();
+    processes
+        .into_iter()
+        .filter(|(pid, _)| *pid != own)
+        .find_map(|(pid, names)| names.iter().find_map(|file| Some(format!("{} ({file}, process {pid})", tool_named(file, &extra)?))))
+}
+
 /// One executable region and the hash of its contents when the watch began.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -91,12 +168,21 @@ struct CodeRegion {
     inode: u64,
     name: String,
     hash: [u8; 32],
+    /// False if, already when the watch began, it differed from its file on disk.
+    pristine: bool,
 }
 
 struct Watch {
     code: Vec<CodeRegion>,
     #[cfg(target_os = "linux")]
     mem: std::fs::File,
+    /// Modules loaded when the watch began (lower-case paths).
+    #[cfg(windows)]
+    modules: std::collections::HashSet<String>,
+    /// Processes holding a handle to Chatty with memory access when the watch
+    /// began: the program that started it, its console.
+    #[cfg(windows)]
+    holders: std::collections::HashSet<u32>,
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
@@ -122,7 +208,7 @@ pub(crate) fn start() {
         Watch { code: linux::baseline(&mem), mem }
     };
     #[cfg(windows)]
-    let watch = Watch { code: windows::baseline() };
+    let watch = Watch { code: windows::baseline(), modules: windows::modules().into_iter().collect(), holders: windows::holders() };
     #[cfg(not(any(target_os = "linux", windows)))]
     let watch = Watch { code: Vec::new() };
     *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
@@ -149,21 +235,44 @@ pub fn code_regions() -> usize {
 
 /// Run every check once.
 pub fn check_now() -> Result<(), Finding> {
+    // Debugging on purpose: debuggers, the tools, their handles and breakpoints are expected.
     let debugging = allow_debugging();
     if !debugging {
         if let Some(who) = debugger() {
             return Err(Finding::Debugger(who));
+        }
+        if let Some(tool) = interference() {
+            return Err(Finding::Interference(tool));
         }
     }
     {
         let watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(watch) = watch.as_ref() {
             #[cfg(target_os = "linux")]
+            if !debugging {
+                if let Some(what) = linux::memory_holders() {
+                    return Err(Finding::ForeignAccess(what));
+                }
+            }
+            #[cfg(windows)]
+            if !debugging {
+                if let Some(what) = windows::foreign_handles(&watch.holders) {
+                    return Err(Finding::ForeignAccess(what));
+                }
+            }
+            #[cfg(target_os = "linux")]
             if let Some(what) = linux::foreign_code(&watch.code) {
+                return Err(Finding::ForeignCode(what));
+            }
+            #[cfg(windows)]
+            if let Some(what) = windows::foreign_code(&watch.modules) {
                 return Err(Finding::ForeignCode(what));
             }
             if !debugging {
                 for region in &watch.code {
+                    if !region.pristine {
+                        return Err(Finding::CodeModified(format!("{}, already before Chatty started watching", region.name)));
+                    }
                     #[cfg(target_os = "linux")]
                     let now = linux::hash(&watch.mem, region.start, region.end);
                     #[cfg(windows)]
@@ -234,6 +343,7 @@ mod linux {
         pub start: u64,
         pub end: u64,
         pub perms: String,
+        pub offset: u64,
         pub inode: u64,
         pub path: String,
     }
@@ -242,13 +352,14 @@ mod linux {
         text.lines()
             .filter_map(|line| {
                 let mut fields = line.splitn(6, ' ');
-                let (range, perms, _offset, _dev, inode) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+                let (range, perms, offset, _dev, inode) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?, fields.next()?);
                 let path = fields.next().unwrap_or("").trim_start().to_owned();
                 let (start, end) = range.split_once('-')?;
                 Some(Mapping {
                     start: u64::from_str_radix(start, 16).ok()?,
                     end: u64::from_str_radix(end, 16).ok()?,
                     perms: perms.to_owned(),
+                    offset: u64::from_str_radix(offset, 16).ok()?,
                     inode: inode.parse().ok()?,
                     path,
                 })
@@ -307,6 +418,31 @@ mod linux {
         Some(hasher.finalize().into())
     }
 
+    /// Whether the region `m` of memory still holds exactly what its file on
+    /// disk has there. Code needs no relocation once loaded (no text
+    /// relocations in PIE programs and shared libraries), so any difference
+    /// is a hook put in before the watch began. Unknown counts as yes.
+    pub fn matches_file(mem: &std::fs::File, m: &Mapping) -> bool {
+        let Ok(file) = std::fs::File::open(&m.path) else { return true };
+        let Ok(size) = file.metadata().map(|meta| meta.len()) else { return true };
+        let len = (m.end - m.start).min(size.saturating_sub(m.offset)); // past the end of the file is zeros
+        let (mut on_disk, mut in_memory) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+        let mut done = 0;
+        while done < len {
+            let n = ((len - done) as usize).min(on_disk.len());
+            if file.read_exact_at(&mut on_disk[..n], m.offset + done).is_err()
+                || mem.read_exact_at(&mut in_memory[..n], m.start + done).is_err()
+            {
+                return true;
+            }
+            if on_disk[..n] != in_memory[..n] {
+                return false;
+            }
+            done += n as u64;
+        }
+        true
+    }
+
     /// Every file-backed executable region now: Chatty and its libraries.
     pub fn baseline(mem: &std::fs::File) -> Vec<CodeRegion> {
         let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return Vec::new() };
@@ -316,7 +452,8 @@ mod linux {
             .filter_map(|m| {
                 let hash = hash(mem, m.start, m.end)?;
                 let name = m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
-                Some(CodeRegion { start: m.start, end: m.end, inode: m.inode, name, hash })
+                let pristine = matches_file(mem, &m);
+                Some(CodeRegion { start: m.start, end: m.end, inode: m.inode, name, hash, pristine })
             })
             .collect()
     }
@@ -327,10 +464,52 @@ mod linux {
         (pid != 0).then_some(pid)
     }
 
+    fn name_of(pid: u32) -> String {
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|n| n.trim().to_owned()).unwrap_or_else(|_| "?".into())
+    }
+
     pub fn tracer() -> Option<String> {
         let pid = tracer_pid(&std::fs::read_to_string("/proc/self/status").ok()?)?;
-        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|n| n.trim().to_owned()).unwrap_or_else(|_| "?".into());
-        Some(format!("process {pid}, {name}"))
+        Some(format!("process {pid}, {}", name_of(pid)))
+    }
+
+    fn pids() -> impl Iterator<Item = u32> {
+        std::fs::read_dir("/proc").into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+    }
+
+    /// Every process, with its names: the kernel's name for it (comm; the
+    /// script's name for a script) and, where readable, its program file.
+    pub fn processes() -> Vec<(u32, Vec<String>)> {
+        pids()
+            .map(|pid| {
+                let mut names = vec![name_of(pid)];
+                if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                    names.push(exe.to_string_lossy().trim_end_matches(" (deleted)").to_owned());
+                }
+                (pid, names)
+            })
+            .collect()
+    }
+
+    /// Whether `target`, an open file's path, is this process's memory.
+    pub fn is_our_memory(target: &str, own: u32) -> bool {
+        let Some(rest) = target.strip_prefix(&format!("/proc/{own}/")) else { return false };
+        rest == "mem" || rest.starts_with("task/") && rest.ends_with("/mem")
+    }
+
+    /// A process other than this one with this one's memory open (opened before
+    /// Chatty became undumpable, or by root). Only processes whose open files
+    /// can be listed are seen: your own, or all of them as root.
+    pub fn memory_holders() -> Option<String> {
+        let own = std::process::id();
+        pids().filter(|&pid| pid != own).find_map(|pid| {
+            let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+            fds.filter_map(Result::ok).find_map(|fd| {
+                let target = std::fs::read_link(fd.path()).ok()?;
+                is_our_memory(&target.to_string_lossy(), own)
+                    .then(|| format!("{} (process {pid}) has Chatty's memory open, to read or change it", name_of(pid)))
+            })
+        })
     }
 }
 
@@ -339,58 +518,145 @@ mod linux {
 mod windows {
     use super::*;
     use crate::winapi::*;
+    use std::collections::{BTreeMap, HashSet};
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
 
-    fn read_u8(base: *const u8, at: usize) -> u8 {
-        // SAFETY: called only on our own loaded image's headers, which are mapped.
-        unsafe { *base.add(at) }
+    /// Read our own memory without crashing if it is gone (a module unloaded).
+    fn read_own(address: u64, buffer: &mut [u8]) -> bool {
+        let mut read = 0;
+        // SAFETY: ReadProcessMemory on our own process fails instead of faulting.
+        unsafe {
+            ReadProcessMemory(GetCurrentProcess(), address as *const c_void, buffer.as_mut_ptr().cast(), buffer.len(), &mut read) != 0
+                && read == buffer.len()
+        }
     }
 
-    fn read_u16(base: *const u8, at: usize) -> u16 {
-        // SAFETY: called only on our own loaded image's headers, which are mapped.
-        unsafe { std::ptr::read_unaligned(base.add(at) as *const u16) }
+    fn read_u16(at: u64) -> Option<u16> {
+        let mut b = [0u8; 2];
+        read_own(at, &mut b).then(|| u16::from_le_bytes(b))
     }
 
-    fn read_u32(base: *const u8, at: usize) -> u32 {
-        // SAFETY: as above.
-        unsafe { std::ptr::read_unaligned(base.add(at) as *const u32) }
+    fn read_u32(at: u64) -> Option<u32> {
+        let mut b = [0u8; 4];
+        read_own(at, &mut b).then(|| u32::from_le_bytes(b))
     }
 
-    /// The executable sections of Chatty's own image, from its PE headers.
-    pub fn baseline() -> Vec<CodeRegion> {
+    /// The executable sections of the image loaded at `base`, from its PE headers.
+    fn image_code(base: u64, module: &str) -> Vec<CodeRegion> {
         const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-        // SAFETY: the module handle of the process's own executable is its load address.
-        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as *const u8;
-        if base.is_null() || read_u16(base, 0) != 0x5a4d {
-            return Vec::new(); // no "MZ": not an image we understand
-        }
-        let nt = read_u32(base, 0x3c) as usize;
-        if read_u32(base, nt) != 0x4550 {
-            return Vec::new(); // no "PE\0\0"
-        }
-        let sections = read_u16(base, nt + 6) as usize;
-        let optional = read_u16(base, nt + 20) as usize;
-        let table = nt + 24 + optional;
-        (0..sections.min(96))
-            .filter_map(|i| {
+        const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+        let sections = || -> Option<Vec<CodeRegion>> {
+            if read_u16(base)? != 0x5a4d {
+                return None; // no "MZ"
+            }
+            let nt = base + read_u32(base + 0x3c)? as u64;
+            if read_u32(nt)? != 0x4550 {
+                return None; // no "PE\0\0"
+            }
+            let count = read_u16(nt + 6)? as u64;
+            let table = nt + 24 + read_u16(nt + 20)? as u64;
+            let mut regions = Vec::new();
+            for i in 0..count.min(96) {
                 let header = table + 40 * i;
-                if read_u32(base, header + 36) & IMAGE_SCN_MEM_EXECUTE == 0 {
-                    return None;
+                let flags = read_u32(header + 36)?;
+                // Writable code (packers, self-patching) changes by design: not compared.
+                if flags & IMAGE_SCN_MEM_EXECUTE == 0 || flags & IMAGE_SCN_MEM_WRITE != 0 {
+                    continue;
                 }
-                let name: Vec<u8> = (0..8).map(|k| read_u8(base, header + k)).take_while(|&b| b != 0).collect();
-                let start = base as u64 + read_u32(base, header + 12) as u64;
-                let end = start + read_u32(base, header + 8) as u64;
-                let hash = hash(start, end)?;
-                Some(CodeRegion { start, end, inode: 0, name: String::from_utf8_lossy(&name).into_owned(), hash })
-            })
-            .collect()
+                let mut name = [0u8; 8];
+                read_own(header, &mut name);
+                let name = String::from_utf8_lossy(&name).trim_end_matches('\0').to_owned();
+                let start = base + read_u32(header + 12)? as u64;
+                // VirtualSize; some linkers leave it 0 and give only SizeOfRawData.
+                let size = match read_u32(header + 8)? {
+                    0 => read_u32(header + 16)?,
+                    size => size,
+                };
+                let end = start + size as u64;
+                if let Some(hash) = hash(start, end) {
+                    regions.push(CodeRegion { start, end, inode: 0, name: format!("{module} {name}"), hash, pristine: true });
+                }
+            }
+            Some(regions)
+        };
+        sections().unwrap_or_default()
     }
 
+    /// Whether `start..end` is all committed memory of one loaded image.
+    fn one_image(start: u64, end: u64) -> bool {
+        let mut at = start;
+        let mut image = None;
+        while at < end {
+            // SAFETY: VirtualQuery only describes our address space.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+            if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+                || info.State != MEM_COMMIT_STATE
+                || info.Type != MEM_IMAGE
+                || *image.get_or_insert(info.AllocationBase) != info.AllocationBase
+            {
+                return false;
+            }
+            at = info.BaseAddress as u64 + info.RegionSize as u64;
+        }
+        true
+    }
+
+    /// The hash of the code at `start..end`, if a loaded image still holds it.
+    /// When a DLL is unloaded its addresses can be reused (by the heap, say):
+    /// those contents are not its code, and comparing them would be a false alarm.
     pub fn hash(start: u64, end: u64) -> Option<[u8; 32]> {
-        // SAFETY: an executable section of our own image, mapped for the life of the process.
-        let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, (end - start) as usize) };
+        if !one_image(start, end) {
+            return None;
+        }
+        hash_memory(start, end)
+    }
+
+    /// The hash of whatever is at `start..end` in this process.
+    pub fn hash_memory(start: u64, end: u64) -> Option<[u8; 32]> {
         let mut hasher = Sha256::new();
-        digest(bytes, &mut hasher);
+        let mut buffer = vec![0u8; ((end.saturating_sub(start)) as usize).min(1 << 20)];
+        let mut at = start;
+        while at < end {
+            let n = ((end - at) as usize).min(buffer.len());
+            if !read_own(at, &mut buffer[..n]) {
+                return None; // unloaded: nothing to compare
+            }
+            digest(&buffer[..n], &mut hasher);
+            at += n as u64;
+        }
         Some(hasher.finalize().into())
+    }
+
+    /// Every module loaded in this process: (load address, path).
+    fn module_list() -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        // SAFETY: a module snapshot of our own process, walked with a correctly sized entry.
+        unsafe {
+            let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0));
+            if snapshot.0 == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut entry: MODULEENTRY32W = zeroed();
+            entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+            let mut more = Module32FirstW(snapshot.0, &mut entry);
+            while more != 0 {
+                out.push((entry.modBaseAddr as u64, from_wide(&entry.szExePath)));
+                more = Module32NextW(snapshot.0, &mut entry);
+            }
+        }
+        out
+    }
+
+    /// Paths of the modules loaded now, lower case.
+    pub fn modules() -> Vec<String> {
+        module_list().into_iter().map(|(_, path)| path.to_lowercase()).collect()
+    }
+
+    /// The code of Chatty and of every DLL loaded now (ntdll, kernel32, ...):
+    /// a hook in any of them changes its hash.
+    pub fn baseline() -> Vec<CodeRegion> {
+        module_list().into_iter().flat_map(|(base, path)| image_code(base, path.rsplit('\\').next().unwrap_or(&path))).collect()
     }
 
     pub fn debugger() -> Option<String> {
@@ -405,6 +671,253 @@ mod windows {
             }
         }
         None
+    }
+
+    /// Every process: (id, [program file name]).
+    pub fn processes() -> Vec<(u32, Vec<String>)> {
+        let mut out = Vec::new();
+        // SAFETY: a process snapshot, walked with a correctly sized entry.
+        unsafe {
+            let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+            if snapshot.0 == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut entry: PROCESSENTRY32W = zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snapshot.0, &mut entry);
+            while more != 0 {
+                out.push((entry.th32ProcessID, vec![from_wide(&entry.szExeFile)]));
+                more = Process32NextW(snapshot.0, &mut entry);
+            }
+        }
+        out
+    }
+
+    /// Executable memory that no program file backs: shellcode, a manually
+    /// mapped DLL. Chatty makes none itself (and cannot: Arbitrary Code Guard).
+    fn executable_unbacked_memory() -> Option<String> {
+        let mut address: usize = 0;
+        loop {
+            // SAFETY: VirtualQuery only describes our address space.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+            if unsafe { VirtualQuery(address as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                return None;
+            }
+            let base = info.BaseAddress as usize;
+            if info.State == MEM_COMMIT_STATE
+                && info.Protect & PAGE_EXECUTE_ANY != 0
+                && (info.Type == MEM_PRIVATE || info.Type == MEM_MAPPED)
+            {
+                return Some(format!("{base:#x} ({} bytes) is executable but no program file backs it (injected code?)", info.RegionSize));
+            }
+            let next = base.checked_add(info.RegionSize)?;
+            if next <= address {
+                return None;
+            }
+            address = next;
+        }
+    }
+
+    /// A thread of ours that started outside every program file: one another
+    /// process created in Chatty (CreateRemoteThread into shellcode).
+    fn injected_thread() -> Option<String> {
+        let own = std::process::id();
+        // SAFETY: a thread snapshot walked with a correctly sized entry; each
+        // thread opened only to ask where it started, then closed.
+        unsafe {
+            let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+            if snapshot.0 == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut entry: THREADENTRY32 = zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot.0, &mut entry);
+            while more != 0 {
+                if entry.th32OwnerProcessID == own {
+                    let thread = Owned(OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID));
+                    let mut start: usize = 0;
+                    if thread.0 != 0
+                        && NtQueryInformationThread(
+                            thread.0,
+                            THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                            (&mut start as *mut usize).cast(),
+                            size_of::<usize>() as u32,
+                            std::ptr::null_mut(),
+                        ) == 0
+                        && start != 0
+                    {
+                        let mut info: MEMORY_BASIC_INFORMATION = zeroed();
+                        if VirtualQuery(start as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0
+                            && info.Type != MEM_IMAGE
+                        {
+                            return Some(format!(
+                                "thread {} started at {start:#x}, outside every program file (put there by another process?)",
+                                entry.th32ThreadID
+                            ));
+                        }
+                    }
+                }
+                more = Thread32Next(snapshot.0, &mut entry);
+            }
+        }
+        None
+    }
+
+    /// A DLL loaded since the watch began from outside Windows' own folder and
+    /// Chatty's: an injected one. (Windows loads its own DLLs late, from there.)
+    fn new_module(known: &HashSet<String>) -> Option<String> {
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase() + "\\";
+        let own_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_string_lossy().to_lowercase() + "\\"));
+        modules()
+            .into_iter()
+            .find(|path| !known.contains(path) && !path.starts_with(&system) && !own_dir.as_ref().is_some_and(|d| path.starts_with(d)))
+            .map(|path| format!("a DLL loaded from {path}, outside Windows' own folder"))
+    }
+
+    pub fn foreign_code(known: &HashSet<String>) -> Option<String> {
+        executable_unbacked_memory().or_else(injected_thread).or_else(|| new_module(known))
+    }
+
+    // --- handles to Chatty -----------------------------------------------------
+
+    /// Access that reads or changes a process's memory, or gets it some other way.
+    const MEMORY_ACCESS: u32 = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE;
+
+    /// Every open handle on the system.
+    fn handle_table() -> Option<Vec<HandleEntry>> {
+        let mut size: usize = 4 << 20;
+        loop {
+            let mut buffer = vec![0u64; size / 8]; // 8-byte aligned
+            let mut needed = 0u32;
+            // SAFETY: the buffer is `size` bytes; the call writes at most that.
+            let status = unsafe {
+                NtQuerySystemInformation(SYSTEM_EXTENDED_HANDLE_INFORMATION, buffer.as_mut_ptr().cast(), size as u32, &mut needed)
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                size = (needed as usize).max(size * 2) + (1 << 16);
+                if size > 1 << 30 {
+                    return None;
+                }
+                continue;
+            }
+            if status < 0 {
+                return None;
+            }
+            // SYSTEM_HANDLE_INFORMATION_EX: count, reserved, then the entries.
+            let count = buffer[0] as usize;
+            let room = (size - 16) / size_of::<HandleEntry>();
+            // SAFETY: the entries start 16 bytes in, and `room` of them fit.
+            let entries =
+                unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(16).cast::<HandleEntry>(), count.min(room)) };
+            return Some(entries.to_vec());
+        }
+    }
+
+    /// The user a process runs as (a TOKEN_USER buffer; its first word points at the SID inside it).
+    fn token_user(process: HANDLE) -> Option<Vec<usize>> {
+        // SAFETY: a token opened for query only, read into a buffer of the size given, then closed.
+        unsafe {
+            let mut token = 0;
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let token = Owned(token);
+            let mut buffer = vec![0usize; 64];
+            let mut returned = 0;
+            if GetTokenInformation(
+                token.0,
+                TOKEN_USER,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * size_of::<usize>()) as u32,
+                &mut returned,
+            ) == 0
+            {
+                return None;
+            }
+            Some(buffer)
+        }
+    }
+
+    fn same_user(a: &[usize], b: &[usize]) -> bool {
+        // SAFETY: both point at SIDs inside their own live buffers.
+        unsafe { EqualSid(a[0] as *mut c_void, b[0] as *mut c_void) != 0 }
+    }
+
+    /// Processes of the same user, other than this one, holding a handle to
+    /// this process with memory access, by process id. Processes of other
+    /// users (SYSTEM: Windows itself, antivirus) are left out: they are outside
+    /// what Chatty can defend against without a driver, and some open every
+    /// process routinely.
+    pub fn memory_handle_holders() -> BTreeMap<u32, String> {
+        let mut found = BTreeMap::new();
+        let own = std::process::id();
+        // SAFETY: handles are opened only to query or duplicate, and closed by Owned.
+        unsafe {
+            let me = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, own));
+            let (Some(table), Some(own_user)) = (handle_table(), token_user(GetCurrentProcess())) else { return found };
+            let Some(mine) = table.iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == me.0 as usize) else {
+                return found;
+            };
+            // Where Windows still shows kernel addresses, the handle's object says
+            // whom it opens; where it hides them (Windows 11 24H2, without
+            // administrator rights), a copy of the handle is asked instead.
+            let by_address = !mine.Object.is_null();
+            let mut candidates: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for e in &table {
+                if e.ObjectTypeIndex == mine.ObjectTypeIndex
+                    && e.UniqueProcessId != own as usize
+                    && e.GrantedAccess & MEMORY_ACCESS != 0
+                    && (!by_address || e.Object == mine.Object)
+                {
+                    candidates.entry(e.UniqueProcessId as u32).or_default().push(e.HandleValue);
+                }
+            }
+            let names: BTreeMap<u32, String> =
+                processes().into_iter().map(|(pid, names)| (pid, names.into_iter().next().unwrap_or_default())).collect();
+            for (pid, handles) in candidates {
+                let mut holder = Owned(OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+                if holder.0 == 0 {
+                    holder = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+                }
+                if holder.0 == 0 || !token_user(holder.0).is_some_and(|user| same_user(&user, &own_user)) {
+                    continue;
+                }
+                let holds_ours = by_address
+                    || handles.iter().any(|&value| {
+                        let mut copy = 0;
+                        DuplicateHandle(holder.0, value as HANDLE, GetCurrentProcess(), &mut copy, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0)
+                            != 0
+                            && {
+                                let copy = Owned(copy);
+                                GetProcessId(copy.0) == own
+                            }
+                    });
+                if holds_ours {
+                    found.insert(pid, names.get(&pid).cloned().unwrap_or_else(|| "?".into()));
+                }
+            }
+        }
+        found
+    }
+
+    /// Who held such a handle when the watch began: the program that started
+    /// Chatty (from creating it), its console host. They are trusted, by
+    /// process id, rather than the parent being singled out: these handles
+    /// were opened before Chatty narrowed its access list, every program
+    /// started gets them, and whoever held them then could already have
+    /// changed Chatty before the watch began. Only handles that appear later
+    /// count as interference.
+    pub fn holders() -> HashSet<u32> {
+        memory_handle_holders().into_keys().collect()
+    }
+
+    /// A process that got such a handle since: e.g. by copying it out of one of
+    /// those, which Chatty's narrowed access list cannot stop.
+    pub fn foreign_handles(known: &HashSet<u32>) -> Option<String> {
+        memory_handle_holders()
+            .into_iter()
+            .find(|(pid, _)| !known.contains(pid))
+            .map(|(pid, name)| format!("{name} (process {pid}) holds a handle that can read or change Chatty's memory"))
     }
 }
 

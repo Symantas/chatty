@@ -2015,11 +2015,29 @@ fn guard_status() -> Result<()> {
     }
     println!("Inside Chatty:");
     if crate::integrity::watching() {
-        let debugging = if crate::integrity::allow_debugging() { " (debugger and code checks off: CHATTY_ALLOW_DEBUGGING=1)" } else { "" };
+        let debugging = if crate::integrity::allow_debugging() {
+            " (debugger, tool, open-memory and code-change checks off: CHATTY_ALLOW_DEBUGGING=1)"
+        } else {
+            ""
+        };
         println!(
             "  tamper watchdog: on, every 2 seconds: debuggers, {} regions of code, injected code, keys{debugging}",
             crate::integrity::code_regions()
         );
+        println!(
+            "  known memory tools ({} listed, plus {}): stop Chatty if running anywhere on this computer",
+            crate::integrity::KNOWN_TOOLS.len(),
+            crate::integrity::EXTRA_TOOLS
+        );
+        if cfg!(target_os = "linux") {
+            println!("  other processes holding Chatty's memory open (/proc/<pid>/mem): stop Chatty");
+            println!("  Chatty's code in memory: compared with its program and library files on disk");
+        } else if cfg!(windows) {
+            println!("  other programs holding a handle to Chatty with memory access: stop Chatty");
+            println!("  injected threads, executable memory no file backs, new DLLs: stop Chatty");
+            println!("  code of Chatty and every loaded DLL (system DLLs too): hashed, hooks stop Chatty");
+        }
+        println!("  on any of these: keys wiped, Chatty exits with status {}", crate::integrity::TAMPER_EXIT);
     } else {
         println!("  tamper watchdog: checks the keys only on this system");
     }

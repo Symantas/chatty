@@ -605,14 +605,43 @@ before use.
      key sits on a page of its own between two guard pages, locked in RAM (never
      swapped), left out of dumps and child processes, and unreadable except for
      the moment Chatty signs with it.
-  2. **Tampering noticed.** A watchdog checks every two seconds for a
-     debugger, for changes to Chatty's code in memory (inline hooks, patched
-     checks), for executable memory no file backs (injected code; Linux), and
-     for changes to the identity key (it carries a keyed hash). On any of
-     these, Chatty wipes its keys and stops with status 70. Before unlocking
-     your keys it also names code preloaded into it (`LD_PRELOAD`,
-     `/etc/ld.so.preload`) and asks whether to go on. To debug Chatty on
-     purpose, set `CHATTY_ALLOW_DEBUGGING=1`.
+  2. **Tampering noticed.** A watchdog checks every two seconds, without any
+     driver, for:
+     - a debugger attached to Chatty;
+     - **known memory tools running anywhere on the computer** (Cheat Engine,
+       x64dbg, WinDbg, IDA, ReClass, System Informer, Frida, GDB, strace,
+       scanmem and others), even ones not touching Chatty yet; add your own
+       with `CHATTY_EXTRA_KNOWN_TOOLS=name1,name2` (it can only add to the
+       list);
+     - **another process holding Chatty's memory open**: on Linux an open
+       `/proc/<chatty>/mem`, on Windows a handle to Chatty with memory read,
+       write or thread-creation access (from processes running as you);
+     - **injected code**: executable memory no file backs, libraries loaded
+       from outside the system folders and Chatty's own folder, and on Windows
+       threads started outside any loaded module;
+     - **changed code**: the code of Chatty and of every library it loaded
+       (system libraries and DLLs too) is hashed and compared on each check,
+       and on Linux also
+       compared at start with the files on disk, so a hook put in before
+       Chatty started watching is caught too;
+     - changes to the identity key (it carries a keyed hash).
+
+     On any of these, Chatty wipes its keys and stops with status 70: a memory
+     tool running at the same time as Chatty is treated as an attack, even if
+     you started it for something else. Before unlocking your keys it also
+     names code preloaded into it (`LD_PRELOAD`, `/etc/ld.so.preload`) and asks
+     whether to go on. To debug Chatty on purpose, set
+     `CHATTY_ALLOW_DEBUGGING=1` (it turns off the debugger, tool, open-memory
+     and code-change checks; the injected-code and key checks stay).
+
+     Limits: a renamed tool gets past the name list (the other checks look for
+     what such tools do instead); an administrator (root) can hide from or
+     switch off any check that runs as you; and security software, screen
+     overlays or recorders that inject into every program, Task Manager or
+     Process Explorer run as administrator, or Windows hotpatching a system
+     DLL, can look like tampering and stop Chatty. On
+     Windows there is no kernel-level protection: that needs a driver signed
+     by Microsoft (see layer 3).
   3. **The kernel guard (ring 0, Linux, optional).** Layers 1 and 2 run as
      you, so an administrator (root), or malware that became one, can still
      read Chatty's memory. `chatty guard install` loads a small eBPF program
