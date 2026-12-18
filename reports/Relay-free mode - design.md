@@ -1,6 +1,6 @@
 # Relay-free mode: friends connect directly, over Tor
 
-Status: **design, not built yet.** Branch `claude/exciting-goldberg-8he0ar`, after onion relays
+Status: **being built** (see Progress at the end). Branch `claude/exciting-goldberg-8he0ar`, after onion relays
 (`chatty host --onion`) and Tor for clients (`chatty tor on`).
 
 ## The goal in one paragraph
@@ -134,7 +134,19 @@ also less code. The cost: a group moves over together, as it did from 0.2 to 0.3
 - [x] 2. Chatty's own Tor as the SOCKS port too (`OnionService::start(.., socks: true, ..)`: Tor picks a free
   port on 127.0.0.1 and names it in its log). Tests: `the_socks_port_is_read_from_tors_log`;
   `a_real_tor_gives_its_own_socks_port_too`.
-- [ ] 3. Store and invite.
+- [x] 3. Store and invite. The signed store holds `inboxes` (contact name to inbox, each a contact's) and
+  `direct` (`{"inbox": ...}`: the mode is on, with your own inbox); both are left out when empty, so older
+  stores read and sign as before, and both are in `NEWER_FIELDS`. An inbox must be a `.onion` with a
+  certificate fingerprint (`Relay::check_inbox`). Invite codes: `chatty2.` = name, key, inbox (no flag: the
+  version is the flag), its own checksum domain; `Invite::place` is `Relay` or `Inbox`. `chatty add` saves an
+  inbox with the contact, never as your relay, and asks before replacing a different one (in the chat: says so
+  and keeps it); `chatty invite` and `/invite` carry your inbox when the mode is on. A `chatty1.` code from a
+  contact with an inbox leaves the inbox alone: stripping it from a code must not take it away. Tests:
+  `inboxes_are_signed_belong_to_contacts_and_are_left_out_when_none`, `removing_a_contact_forgets_their_inbox`,
+  `inboxes_and_the_mode_are_read_strictly`, `an_inbox_code_is_a_new_version_and_reads_back_as_an_inbox`,
+  `an_inbox_is_an_onion_service_with_its_certificate`, `a_code_from_a_newer_chatty_says_so`,
+  `add_saves_an_inbox_and_never_swaps_it_quietly`, `an_inbox_code_saves_the_inbox_and_never_becomes_your_relay`;
+  the invite fuzz target has an inbox seed.
 - [ ] 4. The mesh.
 - [ ] 5. The chat and commands.
 - [ ] 6. Docs; by hand on two machines.

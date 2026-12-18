@@ -326,7 +326,7 @@ impl State {
         }
         choices.push((
             "Add a friend (paste their invite code)".into(),
-            Action::Fill("/add ".into(), "paste your friend's invite code (chatty1....) here, then press Enter".into()),
+            Action::Fill("/add ".into(), "paste your friend's invite code (chatty1.... or chatty2....) here, then press Enter".into()),
         ));
         choices.push(("Show my invite code and safety number".into(), Action::Run("/invite".into())));
         if !directs.is_empty() {

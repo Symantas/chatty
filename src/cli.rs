@@ -622,9 +622,18 @@ pub fn username_from(typed: &str) -> Result<String> {
     Ok(name)
 }
 
+/// Your invite: with your inbox in relay-free mode, else with your relay.
+fn own_invite(store: &KeyStore, key: PublicIdentity) -> std::result::Result<Invite, KeyStoreError> {
+    let snapshot = store.snapshot()?;
+    Ok(match &snapshot.direct {
+        Some(inbox) => Invite::with_inbox(&snapshot.username, key, inbox.clone()),
+        None => Invite::new(&snapshot.username, key, snapshot.relay.clone()),
+    })
+}
+
 fn cmd_invite(store: &Arc<KeyStore>) -> Result<()> {
     let identity = unlock(store, false)?; // the key you really hold, not what a file claims
-    println!("{}", Invite::new(&store.username()?, *identity.public(), store.relay()?).encode());
+    println!("{}", own_invite(store, *identity.public())?.encode());
     println!(
         "Send this line to your friends: they add you with 'chatty add <code>'. It is not secret. Then compare your \
          safety number, {}, on a call or in person.",
@@ -641,17 +650,24 @@ fn cmd_add(code: &str, yes: bool, store: &Arc<KeyStore>) -> Result<()> {
 }
 
 fn verify_invite(invite: &Invite, yes: bool) -> Result<()> {
-    if let Some(relay) = &invite.relay {
+    if let Some(relay) = invite.relay() {
         println!("{} chats on relay {}", invite.username, describe_relay(relay));
+    }
+    if let Some(inbox) = invite.inbox() {
+        println!("{} chats without a relay, over Tor. Their inbox: {}", invite.username, describe_relay(inbox));
     }
     confirm_safety_number(&invite.username, &invite.key, yes)
 }
 
-/// Add a verified invite's contact, and learn its relay if you have none.
+/// Add a verified invite's contact, and learn its relay if you have none, or
+/// its inbox.
 fn add_invited(store: &KeyStore, invite: &Invite, ask_first: bool) -> Result<()> {
     store.add_contact(&invite.username, invite.key)?;
     println!("Added {}.", invite.username);
-    let (Some(relay), current) = (&invite.relay, store.relay()?) else { return Ok(()) };
+    if let Some(inbox) = invite.inbox() {
+        return save_inbox(store, &invite.username, inbox, ask_first);
+    }
+    let (Some(relay), current) = (invite.relay(), store.relay()?) else { return Ok(()) };
     if Some(relay) == current.as_ref() {
         return Ok(());
     }
@@ -666,6 +682,30 @@ fn add_invited(store: &KeyStore, invite: &Invite, ask_first: bool) -> Result<()>
     store.set_relay(Some(relay.clone()))?;
     println!("Your relay is now {}.", describe_relay(relay));
     tor_hint(store, relay)
+}
+
+/// Save a contact's inbox, asking before replacing a different one.
+fn save_inbox(store: &KeyStore, name: &str, inbox: &Relay, ask_first: bool) -> Result<()> {
+    match store.inbox(name)? {
+        Some(current) if current == *inbox => {}
+        Some(current) => {
+            println!("{name}'s inbox was {}.", describe_relay(&current));
+            if !(ask_first && confirm(&format!("Replace it with {}?", describe_relay(inbox)))?) {
+                println!("Kept {name}'s inbox. To take the new one, add their invite code again: chatty add <code>");
+                return Ok(());
+            }
+            store.set_inbox(name, Some(inbox.clone()))?;
+            println!("{name}'s inbox is now {}.", describe_relay(inbox));
+        }
+        None => {
+            store.set_inbox(name, Some(inbox.clone()))?;
+            println!("Saved {name}'s inbox.");
+        }
+    }
+    if store.direct()?.is_none() {
+        println!("{name} chats without a relay, over Tor: you can write to them once you do too.");
+    }
+    Ok(())
 }
 
 /// An onion relay can only be reached through Tor: say how, if Tor is off.
@@ -1575,7 +1615,7 @@ impl ChatShell {
     fn show_invite(&self) {
         let shown = (|| -> std::result::Result<_, KeyStoreError> {
             let key = self.store().public_key()?;
-            Ok((Invite::new(&self.store().username()?, key, self.store().relay()?).encode(), key.fingerprint()))
+            Ok((own_invite(self.store(), key)?.encode(), key.fingerprint()))
         })();
         match shown {
             Err(e) => self.say(&format!("cannot use your contact list: {e}")),
@@ -1605,7 +1645,7 @@ impl ChatShell {
     /// Returns Ok(false) when you left the chat instead of answering.
     async fn add(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
         if rest.is_empty() {
-            self.say("usage: /add <invite code>   (the chatty1.... line a friend sent you)");
+            self.say("usage: /add <invite code>   (the chatty1.... or chatty2.... line a friend sent you)");
             return Ok(true);
         }
         let invite = match Invite::decode(rest) {
@@ -1619,14 +1659,24 @@ impl ChatShell {
             self.say("not added: that is your own invite code. Send it to friends, and add theirs");
             return Ok(true);
         }
+        let known = self.store().contact(&invite.username)? == Some(invite.key);
         match self.verify_and_add(&invite.username, invite.key, "chatty add <code>").await? {
             Some(true) => {}
-            Some(false) => return Ok(true),
+            Some(false) => {
+                if known {
+                    self.note_inbox(&invite)?;
+                }
+                return Ok(true);
+            }
             None => return Ok(false),
         }
         self.say("they need your invite code too, if they do not have it yet (/invite)");
+        if invite.inbox().is_some() {
+            self.note_inbox(&invite)?;
+            return Ok(true);
+        }
         let current = self.store().relay()?;
-        match (&invite.relay, &current) {
+        match (invite.relay(), &current) {
             (Some(relay), None) => {
                 self.store().set_relay(Some(relay.clone()))?;
                 self.say(&format!("your relay is now {}", describe_relay(relay)));
@@ -1640,6 +1690,25 @@ impl ChatShell {
             _ => {}
         }
         Ok(true)
+    }
+
+    /// Save the inbox in a contact's invite if they have none, else say it is
+    /// new (replacing one asks, which `chatty add` in a terminal does).
+    fn note_inbox(&self, invite: &Invite) -> std::result::Result<(), KeyStoreError> {
+        let (Some(inbox), name) = (invite.inbox(), &invite.username) else { return Ok(()) };
+        match self.store().inbox(name)? {
+            None => {
+                self.store().set_inbox(name, Some(inbox.clone()))?;
+                self.say(&format!("{name} chats without a relay, over Tor: saved their inbox, {}", describe_relay(inbox)));
+            }
+            Some(current) if current != *inbox => self.say(&format!(
+                "{name} has a new inbox, {}; you keep the one you had. To take the new one, add their code again in a \
+                 terminal: chatty add <code>",
+                describe_relay(inbox)
+            )),
+            Some(_) => {}
+        }
+        Ok(())
     }
 
     async fn accept(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
@@ -2412,7 +2481,7 @@ enum Command {
         /// Skip the verification question (for scripts; never switches relays)
         #[arg(long)]
         yes: bool,
-        /// Their invite code (chatty1....)
+        /// Their invite code (chatty1.... or chatty2....)
         code: String,
     },
     /// Show or set the relay you chat on

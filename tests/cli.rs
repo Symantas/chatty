@@ -225,6 +225,37 @@ fn invite_contacts_and_remove_contact() {
 }
 
 #[test]
+fn an_inbox_code_saves_the_inbox_and_never_becomes_your_relay() {
+    use chatty::invite::Invite;
+    use chatty::keystore::Relay;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let bob_key = Invite::decode(&set_up(&bob, "bob", BOB_PW)).unwrap().key;
+    let inbox = |byte| Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([byte; 32])).unwrap();
+    let code = Invite::with_inbox("bob", bob_key, inbox(1)).encode();
+    assert!(code.starts_with("chatty2."));
+
+    let added = run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n"));
+    let said = text(&added);
+    assert!(added.status.success(), "{said}");
+    assert!(said.contains("Their inbox: 2gzyxa5") && said.contains("Saved bob's inbox"), "{said}");
+    assert!(said.contains("once you do too"), "{said}");
+    // an inbox is never taken for a relay to share
+    let relay = run(&alice, &["relay"], &format!("{ALICE_PW}\n"));
+    assert!(text(&relay).contains("No relay saved yet"), "{}", text(&relay));
+
+    // a different inbox for bob is not taken without asking
+    let other = Invite::with_inbox("bob", bob_key, inbox(2)).encode();
+    let kept = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
+    assert!(kept.status.success() && text(&kept).contains("Kept bob's inbox"), "{}", text(&kept));
+    // removing bob forgets it: added again, it is saved anew
+    assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
+    let again = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
+    assert!(text(&again).contains("Saved bob's inbox"), "{}", text(&again));
+}
+
+#[test]
 fn help_and_version() {
     let dir = tempfile::tempdir().unwrap();
     for word in ["help", "--help", "-h"] {

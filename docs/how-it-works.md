@@ -143,6 +143,15 @@ version.
    the safety number you compare. The relay part is not covered by the
    safety number, so Chatty shows it, saves it only if you have no relay
    yet, and asks before replacing the one you have (`--yes` never does).
+   Someone in relay-free mode sends a `chatty2.` code instead: the same,
+   but with their **inbox** (always a `.onion` address and its certificate's
+   fingerprint) where the relay was, and a checksum of its own, so no code
+   reads as both versions. It is a new version on purpose: a Chatty from
+   before relay-free mode refuses it, instead of taking the inbox for a
+   relay to share. Chatty saves the inbox with that contact (never as your
+   relay), and asks before replacing a different one; removing the contact
+   forgets it. A code from a later version (`chatty3.` and on) is refused
+   with a note to update Chatty.
 10. **Your contact list** (`store.json`) is signed with your identity key,
    then encrypted (XChaCha20-Poly1305) with a key derived from it, so the
    file shows nobody's name. Anyone who edits it without your passphrase,
@@ -156,7 +165,10 @@ version.
    changed or once a second, so this stays cheap.)
    Your relay (address and pinned certificate) is kept in the same signed
    file, so it gets the same protection: nobody can point your Chatty at
-   another relay by editing a file.
+   another relay by editing a file. So are your contacts' inboxes and your
+   own (relay-free mode): the mode cannot be switched off, nor an inbox
+   swapped, by editing the file. A Chatty that does not know these fields
+   refuses the file rather than ignore them.
    Every save also increments a **version** inside the signed file, and the
    newest version and file hash are remembered in your **OS keyring**
    (where there is one, see [Install details](../README.md#install-details)). A signed but older copy of `store.json`, or a

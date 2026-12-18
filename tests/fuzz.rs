@@ -223,6 +223,11 @@ fn invites() {
         Invite::new("alice", key, None),
         Invite::new("bob_2", key, Some(Relay::new("relay.example.org", 7878, Some([9; 32])).unwrap())),
         Invite::new("c", key, Some(Relay::new("::1", 1, None).unwrap())),
+        Invite::with_inbox(
+            "dee",
+            key,
+            Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([4; 32])).unwrap(),
+        ),
     ]
     .iter()
     .map(|i| i.encode().into_bytes())
