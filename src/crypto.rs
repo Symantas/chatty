@@ -52,6 +52,10 @@ pub const SCRYPT_LOG_N_MIN: u8 = 14;
 pub const SCRYPT_LOG_N_MAX: u8 = 18;
 const KEYFILE_FORMAT: &str = "chatty-identity-v1";
 const KEYFILE_FIELDS: [&str; 6] = ["format", "kdf", "n", "salt", "nonce", "ciphertext"];
+/// The sizes `export_encrypted` writes; a key file with any other is refused.
+const KEYFILE_SALT: usize = 16;
+const KEYFILE_NONCE: usize = 12;
+const KEYFILE_SEALED: usize = 32 + TAG_SIZE;
 
 /// Every cryptographic failure (bad signature, tampering, ...).
 ///
@@ -212,8 +216,8 @@ impl Identity {
         if !(SCRYPT_LOG_N_MIN..=SCRYPT_LOG_N_MAX).contains(&log_n) {
             return Err(CryptoError::new("unsafe scrypt cost"));
         }
-        let salt: [u8; 16] = random_bytes();
-        let nonce: [u8; 12] = random_bytes();
+        let salt: [u8; KEYFILE_SALT] = random_bytes();
+        let nonce: [u8; KEYFILE_NONCE] = random_bytes();
         let n: u64 = 1 << log_n;
         let key = passphrase_key(passphrase, &salt, log_n)?;
         let seed = self.key.as_bytes();
@@ -253,7 +257,11 @@ impl Identity {
         let log_n = (SCRYPT_LOG_N_MIN..=SCRYPT_LOG_N_MAX).find(|&l| 1i128 << l == n).ok_or(())?;
         let field = |name: &str| -> Result<Vec<u8>, ()> { B64.decode(data.get(name).and_then(Value::as_str).ok_or(())?).map_err(|_| ()) };
         let (salt, nonce, sealed) = (field("salt")?, field("nonce")?, field("ciphertext")?);
-        let nonce: [u8; 12] = nonce.as_slice().try_into().map_err(|_| ())?;
+        // Exactly what the writer makes: a short salt would weaken the file, and nothing else is ours.
+        if salt.len() != KEYFILE_SALT || sealed.len() != KEYFILE_SEALED {
+            return Err(());
+        }
+        let nonce: [u8; KEYFILE_NONCE] = nonce.as_slice().try_into().map_err(|_| ())?;
         let key = passphrase_key(passphrase, &salt, log_n).map_err(|_| ())?;
         let header = keyfile_header(1 << log_n);
         let seed = Zeroizing::new(
@@ -829,6 +837,39 @@ mod tests {
         let mut raw = B64.decode(sealed).unwrap();
         raw[0] ^= 1;
         assert!(Identity::import_encrypted(&edit(&blob, "ciphertext", Value::str(B64.encode(raw))), b"pw").is_err());
+    }
+
+    /// A key file sealed correctly, but with a salt of another size.
+    fn keyfile_with_salt(identity: &Identity, salt: &[u8]) -> Vec<u8> {
+        let n = 1u64 << FAST;
+        let key = passphrase_key(b"pw", salt, FAST).unwrap();
+        let nonce = [3u8; KEYFILE_NONCE];
+        let sealed = ChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt((&nonce).into(), Payload { msg: identity.key.as_bytes(), aad: &keyfile_header(n) })
+            .unwrap();
+        let file = Value::object([
+            ("format", Value::str(KEYFILE_FORMAT)),
+            ("kdf", Value::str("scrypt")),
+            ("n", Value::int(n)),
+            ("salt", Value::str(B64.encode(salt))),
+            ("nonce", Value::str(B64.encode(nonce))),
+            ("ciphertext", Value::str(B64.encode(sealed))),
+        ]);
+        json::dumps_pretty(&file).unwrap().into_bytes()
+    }
+
+    #[test]
+    fn import_refuses_a_salt_or_ciphertext_of_another_size() {
+        let a = Identity::generate();
+        assert_eq!(Identity::import_encrypted(&keyfile_with_salt(&a, &[1; KEYFILE_SALT]), b"pw").unwrap().public(), a.public());
+        for size in [0, 1, 8, 15, 17, 32] {
+            assert!(Identity::import_encrypted(&keyfile_with_salt(&a, &vec![1; size]), b"pw").is_err(), "salt of {size} bytes");
+        }
+        let blob = a.export_encrypted(b"pw", FAST).unwrap();
+        let sealed = B64.decode(json::parse(&blob).unwrap().get("ciphertext").unwrap().as_str().unwrap()).unwrap();
+        for bad in [&sealed[..KEYFILE_SEALED - 1], &[sealed.as_slice(), &[0]].concat()] {
+            assert!(Identity::import_encrypted(&edit(&blob, "ciphertext", Value::str(B64.encode(bad))), b"pw").is_err());
+        }
     }
 
     #[test]
