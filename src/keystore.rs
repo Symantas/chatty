@@ -891,6 +891,14 @@ impl KeyStore {
         if !self.has_private_key() {
             return Ok(());
         }
+        // Looked at first under the shared lock: an unlock needs no exclusive one (a read-only home).
+        let plain = {
+            let _lock = self.lock(false)?;
+            self.verified()?.2
+        };
+        if !plain {
+            return Ok(());
+        }
         let _lock = self.lock(true)?;
         let (state, digest, plain) = self.verified()?;
         if plain {
@@ -1834,6 +1842,8 @@ pub(crate) mod tests {
         let e = store.add_contact("bob", key()).unwrap_err();
         assert!(e.0.contains("cannot lock") && e.is_unavailable(), "{e:?}");
         assert!(store.contacts().unwrap().is_empty()); // reading goes on
+        store_at(&store.home, &MemoryAnchor::default()).unlock(b"secret passphrase").unwrap();
+        // and unlocking
     }
 
     #[test]
