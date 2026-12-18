@@ -376,3 +376,75 @@ fn strangers_get_small_frames_and_one_deadline_before_login() {
         assert!(matches!(b.receive().await, Message::Cipher { ciphertext, .. } if ciphertext.len() == MAX_FRAME / 2));
     });
 }
+
+// --- TLS -----------------------------------------------------------------------------
+
+/// A relay with its own self-signed certificate, as `chatty serve` makes it.
+struct TlsRelay {
+    relay: Relay,
+    pin: [u8; 32],
+    _dir: tempfile::TempDir,
+}
+
+async fn running_tls(limits: Limits) -> TlsRelay {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = chatty::tls::ensure_certificate(&dir.path().join("relay"), HOST).unwrap();
+    let mut config = RelayConfig::new(HOST, Some(chatty::tls::server_config(&cert, &key).unwrap()), chatty::logging::silent());
+    config.limits = limits;
+    let pin = chatty::tls::certificate_fingerprint(&cert).unwrap();
+    let relay = Relay { server: RelayServer::start(config, HOST, 0).await.unwrap(), log: Default::default(), refused: Default::default() };
+    TlsRelay { relay, pin, _dir: dir }
+}
+
+type TlsConn = (FrameReader<tokio::io::ReadHalf<TlsStream>>, FrameWriter<tokio::io::WriteHalf<TlsStream>>);
+type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// The TLS handshake (pinned, as clients do) on a connection already open.
+async fn tls_handshake(relay: &TlsRelay, tcp: TcpStream) -> std::io::Result<TlsConn> {
+    let config = chatty::tls::pinned_config(relay.pin, Default::default());
+    let stream = tokio_rustls::TlsConnector::from(config).connect(chatty::tls::server_name(HOST)?, tcp).await?;
+    let (read, write) = tokio::io::split(stream);
+    Ok((FrameReader::new(read, Some(Duration::from_secs(2))), FrameWriter::new(write)))
+}
+
+/// A TLS 1.2 ClientHello, made by hand (this build of rustls speaks only 1.3).
+fn tls12_client_hello() -> Vec<u8> {
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x17]); // groups: P-256
+    extensions.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]); // point formats
+    extensions.extend_from_slice(&[0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03]); // ECDSA P-256 SHA-256
+    let mut body = vec![0x03, 0x03]; // TLS 1.2, and no supported_versions extension
+    body.extend_from_slice(&[7; 32]); // random
+    body.push(0); // no session id
+    body.extend_from_slice(&[0x00, 0x04, 0xc0, 0x2b, 0xc0, 0x2f]); // ECDHE AES-128-GCM suites
+    body.extend_from_slice(&[0x01, 0x00]); // no compression
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+    let mut handshake = vec![0x01, 0x00];
+    handshake.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
+}
+
+#[test]
+fn the_relay_speaks_tls_1_3_and_refuses_1_2() {
+    run(async {
+        let relay = running_tls(Limits::default()).await;
+        let tcp = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
+        let (mut reader, mut writer) = tls_handshake(&relay, tcp).await.unwrap();
+        let identity = Identity::generate();
+        writer.send(&Message::Hello { username: "alice".into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION }).await.unwrap();
+        assert!(matches!(reader.receive().await.unwrap(), Message::Challenge { .. }));
+
+        let mut old = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
+        old.write_all(&tls12_client_hello()).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), old.read_to_end(&mut answer)).await;
+        // A relay speaking 1.2 would go on with a ServerHello (a handshake record, 0x16);
+        // this one sends an alert (0x15) and hangs up.
+        assert_eq!(answer.first(), Some(&0x15), "{answer:02x?}");
+    });
+}
