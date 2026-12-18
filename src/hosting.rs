@@ -20,8 +20,8 @@
 //! Everything here blocks: call it from a blocking task.
 
 use std::fmt;
-use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use url::Url;
@@ -133,7 +133,7 @@ impl Gateway {
     }
 
     fn from_description(location: &str, timeout: Duration) -> Result<Option<Gateway>, String> {
-        let text = fetch(location, None, timeout).map_err(|e| e.to_string())?;
+        let text = fetch(location, None, timeout, Reach::Lan).map_err(|e| e.to_string())?;
         let document = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
         let base = document
             .descendants()
@@ -203,7 +203,7 @@ impl Gateway {
         );
         let soap_action = format!("\"{}#{action}\"", self.service);
         let headers = [("Content-Type", "text/xml; charset=\"utf-8\""), ("SOAPAction", soap_action.as_str())];
-        let answer = match fetch_with(&self.control_url, Some((body.as_bytes(), &headers)), self.timeout, false) {
+        let answer = match fetch(&self.control_url, Some((body.as_bytes(), &headers)), self.timeout, Reach::Lan) {
             Ok(answer) => answer,
             Err(FetchError::Status(code, body)) => {
                 // a SOAP fault comes with status 500
@@ -285,8 +285,31 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+// --- a small HTTP client -----------------------------------------------------------
+//
+// Two kinds of request leave this computer: SOAP over plain HTTP to the router
+// (on the local network), and one HTTPS GET to a "what is my IP" service.
+// Both get only what they need: one request per connection, an overall
+// deadline, small caps on headers and body, no redirects, no proxies, no
+// cookies. Plain HTTP goes only to a local address; HTTPS is checked against
+// the system's certificate authorities, with TLS 1.3.
+
+/// The headers of an answer: never more bytes, or lines, than this.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
+
+/// Where a request may go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// The router: plain HTTP to an address on the local network, never the internet.
+    Lan,
+    /// A web service: HTTPS only.
+    Web,
+}
+
 #[derive(Debug)]
 enum FetchError {
+    /// The server answered with a status other than 2xx (redirects included: never followed).
     Status(u16, String),
     Other(String),
 }
@@ -300,47 +323,326 @@ impl fmt::Display for FetchError {
     }
 }
 
-fn fetch(url: &str, body: Option<(&[u8], &[(&str, &str)])>, timeout: Duration) -> Result<String, FetchError> {
-    fetch_with(url, body, timeout, false)
+fn other(text: impl Into<String>) -> FetchError {
+    FetchError::Other(text.into())
 }
 
-/// GET (or POST `body`) `url`, reading at most MAX_RESPONSE bytes. The router
-/// is never behind a proxy; the web may be (`via_proxy`: from the environment).
-fn fetch_with(url: &str, body: Option<(&[u8], &[(&str, &str)])>, timeout: Duration, via_proxy: bool) -> Result<String, FetchError> {
-    let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).try_proxy_from_env(via_proxy).build();
-    let read = |response: ureq::Response| -> Result<String, FetchError> {
-        let mut data = Vec::new();
-        response.into_reader().take(MAX_RESPONSE).read_to_end(&mut data).map_err(|e| FetchError::Other(e.to_string()))?;
-        String::from_utf8(data).map_err(|_| FetchError::Other("the answer is not text".into()))
+/// GET (or POST `body`, with its headers) `url`, all within `timeout`,
+/// reading at most MAX_RESPONSE bytes of answer.
+fn fetch(url: &str, body: Option<(&[u8], &[(&str, &str)])>, timeout: Duration, reach: Reach) -> Result<String, FetchError> {
+    fetch_trusting(url, body, timeout, reach, crate::tls::system_config)
+}
+
+/// As `fetch`, with HTTPS checked by `trust` (the system's authorities, but for tests).
+fn fetch_trusting(
+    url: &str,
+    body: Option<(&[u8], &[(&str, &str)])>,
+    timeout: Duration,
+    reach: Reach,
+    trust: impl FnOnce() -> std::sync::Arc<rustls::ClientConfig>,
+) -> Result<String, FetchError> {
+    let deadline = Instant::now() + timeout;
+    let url = Url::parse(url).map_err(|e| other(format!("invalid address: {e}")))?;
+    let host = url.host_str().ok_or_else(|| other("no host in the address"))?.trim_matches(['[', ']']).to_owned();
+    let port = url.port_or_known_default().ok_or_else(|| other("no port in the address"))?;
+    match (reach, url.scheme()) {
+        (Reach::Lan, "http") if host.parse::<IpAddr>().is_ok_and(|ip| !is_public(&ip.to_string())) => {}
+        (Reach::Lan, _) => return Err(other("a router is only asked over plain HTTP, at an address on your own network")),
+        (Reach::Web, "https") => {}
+        (Reach::Web, _) => return Err(other("a web service is only asked over HTTPS")),
+    }
+    let request = request_bytes(&url, body)?;
+    let tcp = connect(&host, port, deadline)?;
+    let stream = Timed { tcp, deadline };
+    if reach == Reach::Lan {
+        exchange(stream, &request)
+    } else {
+        let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| other("invalid host name"))?;
+        let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| other(e.to_string()))?;
+        exchange(rustls::StreamOwned::new(connection, stream), &request)
+    }
+}
+
+/// The request, refusing anything that would break out of its line.
+fn request_bytes(url: &Url, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
+    let mut target = url.path().to_owned();
+    if let Some(query) = url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    let host = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+        None => url.host_str().unwrap_or_default().to_owned(),
     };
-    let result = match body {
-        None => agent.get(url).call(),
-        Some((data, headers)) => {
-            let mut request = agent.post(url);
-            for (name, value) in headers {
-                request = request.set(name, value);
-            }
-            request.send_bytes(data)
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Chatty\r\nAccept: */*\r\nConnection: close\r\n");
+    let (data, headers) = body.unwrap_or((&[], &[]));
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        head.push_str(&format!("Content-Length: {}\r\n", data.len()));
+    }
+    // A router wrote the service name that goes into SOAPAction: no line breaks may sneak in.
+    let fields = [target.as_str(), host.as_str()].into_iter().chain(headers.iter().flat_map(|(name, value)| [*name, *value]));
+    if fields.into_iter().any(|field| field.chars().any(char::is_control)) {
+        return Err(other("the request would not be valid"));
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(data);
+    Ok(bytes)
+}
+
+/// A TCP connection to `host:port` before `deadline`, trying each of its addresses.
+fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, FetchError> {
+    let mut last = other(format!("{host} has no address"));
+    for address in resolve(host, port, deadline)? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(other("timed out"));
         }
+        match TcpStream::connect_timeout(&address, left) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = other(e.to_string()),
+        }
+    }
+    Err(last)
+}
+
+/// The addresses of `host`, looked up before `deadline` (the system's lookup
+/// has no timeout of its own, so it runs on a thread we stop waiting for).
+fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, FetchError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let name = host.to_owned();
+    std::thread::spawn(move || {
+        let _ = send.send((name.as_str(), port).to_socket_addrs().map(|a| a.take(8).collect::<Vec<_>>()));
+    });
+    match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(e)) => Err(other(format!("cannot find {host}: {e}"))),
+        Err(_) => Err(other(format!("cannot find {host}: timed out"))),
+    }
+}
+
+/// A TCP stream whose every read and write must finish before one deadline.
+struct Timed {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl Timed {
+    fn time_left(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.set_read_timeout(Some(self.time_left()?))?;
+        self.tcp.read(buffer)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.tcp.set_write_timeout(Some(self.time_left()?))?;
+        self.tcp.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Send the request, read the answer: its body as text if the status is 2xx.
+fn exchange(mut stream: impl Read + Write, request: &[u8]) -> Result<String, FetchError> {
+    let failed = |e: std::io::Error| other(e.to_string());
+    stream.write_all(request).map_err(failed)?;
+    stream.flush().map_err(failed)?;
+    let mut reader = Capped { inner: stream, buffer: Vec::new(), start: 0 };
+    let head = reader.head()?;
+    let (status, framing) = parse_head(&head)?;
+    let body = match framing {
+        Framing::Length(length) if length > MAX_RESPONSE as usize => return Err(other("the answer is too large")),
+        Framing::Length(length) => reader.exactly(length)?,
+        Framing::Chunked => reader.chunked()?,
+        Framing::UntilClosed => reader.until_closed()?,
     };
-    match result {
-        Ok(response) => read(response),
-        Err(ureq::Error::Status(code, response)) => Err(FetchError::Status(code, read(response).unwrap_or_default())),
-        Err(e) => Err(FetchError::Other(e.to_string())),
+    let text = String::from_utf8(body).map_err(|_| other("the answer is not text"));
+    if !(200..300).contains(&status) {
+        return Err(FetchError::Status(status, text.unwrap_or_default()));
+    }
+    text
+}
+
+enum Framing {
+    Length(usize),
+    Chunked,
+    UntilClosed,
+}
+
+/// The status, and how the body is delimited, from the status line and headers.
+fn parse_head(head: &str) -> Result<(u16, Framing), FetchError> {
+    let invalid = || other("the answer is not valid HTTP");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or_else(invalid)?;
+    let mut parts = status_line.splitn(3, ' ');
+    let (version, code) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    if !(version == "HTTP/1.1" || version == "HTTP/1.0") || code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let status: u16 = code.parse().map_err(|_| invalid())?;
+    let mut framing = Framing::UntilClosed;
+    for (count, line) in lines.filter(|l| !l.is_empty()).enumerate() {
+        if count >= MAX_HEADERS {
+            return Err(other("the answer has too many headers"));
+        }
+        let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !value.eq_ignore_ascii_case("chunked") {
+                return Err(other("the answer's encoding is not supported"));
+            }
+            framing = Framing::Chunked;
+        } else if name.eq_ignore_ascii_case("content-length") && !matches!(framing, Framing::Chunked) {
+            if value.is_empty() || value.len() > 12 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            framing = Framing::Length(value.parse().map_err(|_| invalid())?);
+        }
+    }
+    Ok((status, framing))
+}
+
+/// Reads an answer from `inner` without ever holding more than its caps.
+struct Capped<S> {
+    inner: S,
+    /// Read but not yet used: `buffer[start..]`.
+    buffer: Vec<u8>,
+    start: usize,
+}
+
+impl<S: Read> Capped<S> {
+    /// Read more into the buffer; false at the end of the stream.
+    fn fill(&mut self) -> Result<bool, FetchError> {
+        // Framing (chunk lines) counts too: a body of one-byte chunks must not pin megabytes.
+        if self.buffer.len() > MAX_HEADER_BYTES + 2 * MAX_RESPONSE as usize {
+            return Err(other("the answer is too large"));
+        }
+        let mut chunk = [0u8; 8192];
+        match self.inner.read(&mut chunk) {
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                self.buffer.extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
+            // A TLS server that hangs up without saying goodbye: the body's
+            // framing still tells whether everything arrived.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(other(e.to_string())),
+        }
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.buffer[self.start..]
+    }
+
+    /// The status line and headers, up to the blank line after them.
+    fn head(&mut self) -> Result<String, FetchError> {
+        loop {
+            if let Some(end) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                self.start = end + 4;
+                return Ok(self.buffer[..end].iter().map(|&b| b as char).collect());
+                // latin-1
+            }
+            if self.buffer.len() > MAX_HEADER_BYTES {
+                return Err(other("the answer's headers are too large"));
+            }
+            if !self.fill()? {
+                return Err(other("the answer ended early"));
+            }
+        }
+    }
+
+    fn exactly(&mut self, length: usize) -> Result<Vec<u8>, FetchError> {
+        while self.pending().len() < length {
+            if !self.fill()? {
+                return Err(other("the answer ended early"));
+            }
+        }
+        let body = self.pending()[..length].to_vec();
+        self.start += length;
+        Ok(body)
+    }
+
+    fn until_closed(&mut self) -> Result<Vec<u8>, FetchError> {
+        while self.fill()? {
+            if self.pending().len() > MAX_RESPONSE as usize {
+                return Err(other("the answer is too large"));
+            }
+        }
+        Ok(self.pending().to_vec())
+    }
+
+    /// One line (without its CRLF), at most `max` bytes.
+    fn line(&mut self, max: usize) -> Result<String, FetchError> {
+        loop {
+            if let Some(end) = self.pending().windows(2).position(|w| w == b"\r\n") {
+                let line = self.pending()[..end].iter().map(|&b| b as char).collect();
+                self.start += end + 2;
+                return Ok(line);
+            }
+            if self.pending().len() > max {
+                return Err(other("the answer is not valid HTTP"));
+            }
+            if !self.fill()? {
+                return Err(other("the answer ended early"));
+            }
+        }
+    }
+
+    /// A chunked body, whole, if it fits in MAX_RESPONSE.
+    fn chunked(&mut self) -> Result<Vec<u8>, FetchError> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.line(1024)?;
+            let size = line.split(';').next().unwrap_or("").trim();
+            if size.is_empty() || size.len() > 8 {
+                return Err(other("the answer is not valid HTTP"));
+            }
+            let size = usize::from_str_radix(size, 16).map_err(|_| other("the answer is not valid HTTP"))?;
+            if body.len() + size > MAX_RESPONSE as usize {
+                return Err(other("the answer is too large"));
+            }
+            if size == 0 {
+                return Ok(body); // trailers, if any, are not needed
+            }
+            body.extend_from_slice(&self.exactly(size)?);
+            if !self.line(2)?.is_empty() {
+                return Err(other("the answer is not valid HTTP"));
+            }
+        }
     }
 }
 
 // --- the web -------------------------------------------------------------------------
 
-/// Your public address as a "what is my IP" service sees it; None if none answers sensibly.
+/// Your public address as a "what is my IP" service sees it (over HTTPS); None if none answers sensibly.
 pub fn web_address(services: &[&str], timeout: Duration) -> Option<String> {
-    web_address_via(services, timeout, true)
+    web_address_via(services, timeout, Reach::Web)
 }
 
-/// `via_proxy`: through the proxy the environment names, if any (as browsers do).
-fn web_address_via(services: &[&str], timeout: Duration, via_proxy: bool) -> Option<String> {
+fn web_address_via(services: &[&str], timeout: Duration, reach: Reach) -> Option<String> {
     services.iter().find_map(|url| {
-        let text = fetch_with(url, None, timeout, via_proxy).ok()?;
+        let text = fetch(url, None, timeout, reach).ok()?;
         let text = text.trim();
         is_public(text).then(|| text.parse::<IpAddr>().ok().map(|ip| ip.to_string())).flatten()
     })
@@ -719,13 +1021,162 @@ mod tests {
     #[test]
     fn a_web_service_tells_the_public_address_and_nonsense_is_not_taken() {
         let good = website("84.15.1.2\n");
-        assert_eq!(web_address_via(&[&good], Duration::from_secs(2), false).as_deref(), Some("84.15.1.2"));
+        assert_eq!(web_address_via(&[&good], Duration::from_secs(2), Reach::Lan).as_deref(), Some("84.15.1.2"));
         for answer in ["192.168.1.1", "<html>hello</html>", ""] {
             let bad = website(answer);
-            assert_eq!(web_address_via(&[&bad], Duration::from_secs(2), false), None);
+            assert_eq!(web_address_via(&[&bad], Duration::from_secs(2), Reach::Lan), None);
         }
         let bad = website("10.1.1.1");
-        assert_eq!(web_address_via(&[&bad, &good], Duration::from_secs(2), false).as_deref(), Some("84.15.1.2"));
+        assert_eq!(web_address_via(&[&bad, &good], Duration::from_secs(2), Reach::Lan).as_deref(), Some("84.15.1.2"));
+    }
+
+    /// A web server on localhost that answers every request with `answer`, as
+    /// given (status line and all), sent in pieces `pause` apart. Counts requests.
+    fn raw_server(answer: Vec<u8>, pause: Duration) -> (String, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                *counted.lock().unwrap() += 1;
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request);
+                    for piece in answer.chunks(if pause.is_zero() { usize::MAX } else { 1 }) {
+                        if stream.write_all(piece).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(pause);
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/"), hits)
+    }
+
+    fn get(url: &str) -> Result<String, FetchError> {
+        fetch(url, None, Duration::from_secs(2), Reach::Lan)
+    }
+
+    #[test]
+    fn answers_are_read_with_content_length_chunked_or_until_closed() {
+        let (url, _) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello, and more".to_vec(), Duration::ZERO);
+        assert_eq!(get(&url).unwrap(), "hello");
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let (url, _) = raw_server(chunked.to_vec(), Duration::ZERO);
+        assert_eq!(get(&url).unwrap(), "hello world");
+        let (url, _) = raw_server(b"HTTP/1.0 200 OK\r\n\r\n84.15.1.2".to_vec(), Duration::ZERO);
+        assert_eq!(get(&url).unwrap(), "84.15.1.2");
+        let (url, _) = raw_server(b"HTTP/1.1 500 X\r\nContent-Length: 4\r\n\r\nfail".to_vec(), Duration::ZERO);
+        assert!(matches!(get(&url), Err(FetchError::Status(500, body)) if body == "fail"));
+    }
+
+    #[test]
+    fn an_answer_larger_than_the_cap_is_refused_without_reading_it_all() {
+        let huge = 10 << 20;
+        let mut stream = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        stream.resize(stream.len() + huge, b'a');
+        let (url, _) = raw_server(stream, Duration::ZERO);
+        let started = Instant::now();
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (url, _) = raw_server(format!("HTTP/1.1 200 OK\r\nContent-Length: {huge}\r\n\r\n").into_bytes(), Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        // Many one-byte chunks with long extensions: the framing counts too.
+        let mut chunks = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..20_000 {
+            chunks.extend_from_slice(format!("1;{}\r\na\r\n", "x".repeat(1000)).as_bytes());
+        }
+        let (url, _) = raw_server(chunks, Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        // Endless headers.
+        let mut headers = b"HTTP/1.1 200 OK\r\n".to_vec();
+        headers.extend(std::iter::repeat_n(b"X-A: b\r\n".as_slice(), 10_000).flatten());
+        let (url, _) = raw_server(headers.clone(), Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        let few = [b"HTTP/1.1 200 OK\r\n".as_slice(), &headers[17..17 + 8 * 100], b"\r\nok"].concat();
+        let (url, _) = raw_server(few, Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too many headers"));
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        let (elsewhere, hits) = raw_server(b"HTTP/1.1 200 OK\r\n\r\n84.15.1.2".to_vec(), Duration::ZERO);
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\n\r\n");
+        let (url, _) = raw_server(redirect.into_bytes(), Duration::ZERO);
+        assert!(matches!(get(&url), Err(FetchError::Status(302, _))));
+        assert_eq!(web_address_via(&[&url], Duration::from_secs(2), Reach::Lan), None);
+        assert_eq!(*hits.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_slow_answer_runs_into_one_deadline() {
+        let (url, _) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n".repeat(4), Duration::from_millis(30));
+        let started = Instant::now();
+        assert!(fetch(&url, None, Duration::from_millis(500), Reach::Lan).is_err());
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn plain_http_only_on_the_local_network_and_https_only_on_the_web() {
+        let (url, hits) = raw_server(b"HTTP/1.1 200 OK\r\n\r\nx".to_vec(), Duration::ZERO);
+        assert!(fetch(&url, None, Duration::from_secs(1), Reach::Web).unwrap_err().to_string().contains("only asked over HTTPS"));
+        for refused in ["http://8.8.8.8/", "https://127.0.0.1/", "http://router.example/", "ftp://192.168.1.1/"] {
+            let error = fetch(refused, None, Duration::from_secs(1), Reach::Lan).unwrap_err().to_string();
+            assert!(error.contains("own network"), "{refused}: {error}");
+        }
+        assert_eq!(*hits.lock().unwrap(), 0);
+        // A header value with a line break in it (a router's service name) is never sent.
+        let headers = [("SOAPAction", "\"x\"\r\nX-Injected: 1")];
+        assert!(fetch(&url, Some((b"", &headers)), Duration::from_secs(1), Reach::Lan).is_err());
+        assert_eq!(*hits.lock().unwrap(), 0);
+    }
+
+    /// An HTTPS server on localhost with a certificate of its own; returns its URL and that certificate.
+    fn https_server(answer: &'static [u8]) -> (String, rustls::pki_types::CertificateDer<'static>, tempfile::TempDir) {
+        use rustls::pki_types::pem::PemObject;
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = crate::tls::ensure_certificate(&dir.path().join("web"), "127.0.0.1").unwrap();
+        let config = crate::tls::server_config(&cert, &key).unwrap();
+        let der = rustls::pki_types::CertificateDer::pem_file_iter(&cert).unwrap().next().unwrap().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let Ok(connection) = rustls::ServerConnection::new(config.clone()) else { continue };
+                let mut tls = rustls::StreamOwned::new(connection, stream);
+                let mut request = [0u8; 4096];
+                if tls.read(&mut request).is_ok() {
+                    let _ = tls.write_all(answer);
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                }
+            }
+        });
+        (format!("https://127.0.0.1:{port}/"), der, dir)
+    }
+
+    #[test]
+    fn https_answers_are_checked_against_trusted_certificates() {
+        let (url, cert, _dir) = https_server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n84.15.1.2");
+        let trusting = || {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(config)
+        };
+        assert_eq!(fetch_trusting(&url, None, Duration::from_secs(2), Reach::Web, trusting).unwrap(), "84.15.1.2");
+        // The system's authorities know nothing of it.
+        let error = fetch(&url, None, Duration::from_secs(2), Reach::Web).unwrap_err().to_string();
+        assert!(error.contains("certificate"), "{error}");
     }
 
     #[test]

@@ -436,7 +436,10 @@ fn the_relay_speaks_tls_1_3_and_refuses_1_2() {
         let tcp = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
         let (mut reader, mut writer) = tls_handshake(&relay, tcp).await.unwrap();
         let identity = Identity::generate();
-        writer.send(&Message::Hello { username: "alice".into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION }).await.unwrap();
+        writer
+            .send(&Message::Hello { username: "alice".into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION })
+            .await
+            .unwrap();
         assert!(matches!(reader.receive().await.unwrap(), Message::Challenge { .. }));
 
         let mut old = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
