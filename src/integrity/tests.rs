@@ -125,8 +125,9 @@ mod windows_only {
             .spawn()
             .unwrap();
         let mut out = std::io::BufReader::new(helper.stdout.take().unwrap());
+        // The test runner may have begun a line ("test … ... ") before ours.
         let mut line = String::new();
-        while line.trim() != "holding" {
+        while !line.trim_end().ends_with("holding") {
             line.clear();
             assert!(out.read_line(&mut line).unwrap() > 0, "the helper ended");
         }
