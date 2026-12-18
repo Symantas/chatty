@@ -110,6 +110,7 @@ struct Region {
 // `wipe` on the way out of a process that is stopping.
 #[allow(unsafe_code)]
 unsafe impl Send for Region {}
+// SAFETY: as for Send: shared use goes through `tag`'s lock.
 #[allow(unsafe_code)]
 unsafe impl Sync for Region {}
 

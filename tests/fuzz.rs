@@ -12,8 +12,8 @@
 
 use std::io::Write;
 
-use chatty::chats::{unpad, ChatBody};
-use chatty::crypto::{Handshake, Identity};
+use chatty::chats::{open_body, seal_body, unpad, ChatBody};
+use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Stage};
 use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
 use chatty::invite::Invite;
 use chatty::json;
@@ -147,7 +147,9 @@ fn messages() -> Vec<Vec<u8>> {
         Message::Ping,
         Message::Error { reason: "nope ünï 😀".into() },
         Message::Undeliverable { peer: peer() },
-        Message::Offer { peer: peer(), ephemeral: [4; 32], signature: [5; 64], reply: true },
+        Message::Offer { peer: peer(), stage: Stage::Init, ephemeral: [4; 32], answers: None, signature: [5; 64] },
+        Message::Offer { peer: peer(), stage: Stage::Reply, ephemeral: [4; 32], answers: Some([7; 32]), signature: [5; 64] },
+        Message::Offer { peer: peer(), stage: Stage::Confirm, ephemeral: [4; 32], answers: Some([7; 32]), signature: [5; 64] },
         Message::Cipher { peer: peer(), counter: u64::MAX, ciphertext: vec![6; 100] },
     ]
     .iter()
@@ -192,6 +194,12 @@ fn chat_bodies_and_padding() {
     let padded: Vec<Vec<u8>> = seeds.iter().map(|s| chatty::chats::pad(s).unwrap()).collect();
     fuzz("unpad", 0x5eed_0003, padded, |input| {
         let _ = unpad(input);
+    });
+    let sealed: Vec<Vec<u8>> = seeds.iter().map(|s| seal_body(&ChatBody::decode(s).unwrap()).unwrap()).collect();
+    fuzz("open_body", 0x5eed_000b, sealed, |input| {
+        if let Ok(body) = open_body(input) {
+            assert_eq!(seal_body(&body).unwrap(), input, "more than one sealing for a body");
+        }
     });
 }
 
@@ -238,14 +246,88 @@ fn keyring_anchor_values() {
     });
 }
 
+fn context(own: &str, peer: &str) -> Context {
+    Context { version: 3, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
+}
+
+/// A whole handshake: (alice's session, bob's session).
+fn sessions(alice: &Identity, bob: &Identity) -> (Session, Session) {
+    let (mut a, init) = Handshake::initiate(alice, *bob.public(), context("alice", "bob")).unwrap();
+    let (mut b, reply) = Responder::respond(bob, *alice.public(), context("bob", "alice"), &init).unwrap();
+    let (at_alice, confirm) = a.complete(alice, &reply).unwrap();
+    (at_alice, b.confirm(&confirm).unwrap())
+}
+
+fn offer(stage: Stage, ephemeral: [u8; 32], answers: Option<[u8; 32]>, signature: [u8; 64]) -> Vec<u8> {
+    Message::Offer { peer: "alice".into(), stage, ephemeral, answers, signature }.encode().unwrap()
+}
+
+/// Mutated handshake messages, decoded as a client would: only the genuine
+/// one is ever accepted, at its own stage; anything else is refused, never a panic.
+#[test]
+fn handshakes_refuse_forgeries() {
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let (mut a, init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
+    let (mut b, reply) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
+    let (_, confirm) = a.complete(&alice, &reply).unwrap();
+    let (mut a, fresh_init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
+    let seeds = vec![
+        offer(Stage::Init, init.ephemeral, None, init.signature),
+        offer(Stage::Reply, reply.ephemeral, Some(reply.answers), reply.signature),
+        offer(Stage::Confirm, confirm.ephemeral, Some(confirm.answers), confirm.signature),
+    ];
+    fuzz("handshake messages", 0x5eed_000a, seeds, |input| {
+        let Ok(Message::Offer { stage, ephemeral, answers, signature, .. }) = Message::decode(input) else { return };
+        match (stage, answers) {
+            (Stage::Init, None) => {
+                let candidate = Init { ephemeral, signature };
+                if Responder::respond(&bob, *alice.public(), context("bob", "alice"), &candidate).is_ok() {
+                    assert!(candidate == init || candidate == fresh_init, "accepted a forged Init");
+                }
+            }
+            (Stage::Reply, Some(answers)) => {
+                // Answers an older Init of alice's: at best stale, never accepted.
+                assert!(a.complete(&alice, &Reply { ephemeral, answers, signature }).is_err(), "accepted a forged Reply");
+            }
+            (Stage::Confirm, Some(answers)) => {
+                let candidate = Confirm { ephemeral, answers, signature };
+                if b.confirm(&candidate).is_ok() {
+                    assert_eq!(candidate, confirm, "accepted a forged Confirm");
+                    let (again, _) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
+                    b = again; // a fresh candidate, for the rest of the run
+                }
+            }
+            _ => unreachable!("refused when decoded"),
+        }
+    });
+}
+
+#[test]
+fn received_file_names() {
+    use chatty::files::{safe_name, safe_name_checked};
+    let seeds: Vec<Vec<u8>> = ["photo.jpg", "../../x.exe", "desktop.ini", "a\u{3164}\u{202e}gpj.exe", "CON .txt", "-rf", "x.library-ms"]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    fuzz("safe_name", 0x5eed_0009, seeds, |input| {
+        let Ok(sent) = std::str::from_utf8(input) else { return };
+        let saved = safe_name_checked(sent);
+        let name = &saved.name;
+        assert!(!name.is_empty() && name.chars().count() <= 122 && name.len() <= 202, "{sent:?} -> {name:?}");
+        assert!(!name.contains(['/', '\\', ':', '\0']) && !name.starts_with(['.', '-', ' ']), "{sent:?} -> {name:?}");
+        assert!(name.chars().all(|c| !c.is_control()), "{sent:?} -> {name:?}");
+        assert!(!name.contains("  ") && !name.ends_with(['.', ' ']), "{sent:?} -> {name:?}");
+        let extension = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        assert!(!["exe", "lnk", "url", "scf", "bat", "js"].contains(&extension.as_str()), "{sent:?} -> {name:?}");
+        assert!(!safe_name_checked(name).neutralised || name.len() > 100, "defused once is enough: {sent:?} -> {name:?}");
+        let _ = safe_name(name);
+    });
+}
+
 #[test]
 fn sessions_refuse_forged_ciphertexts() {
     let (alice, bob) = (Identity::generate(), Identity::generate());
-    let mut a = Handshake::new(&alice, *bob.public(), false).unwrap();
-    let mut b = Handshake::new(&bob, *alice.public(), false).unwrap();
-    let (offer_a, offer_b) = (a.offer(&alice).unwrap(), b.offer(&bob).unwrap());
-    let mut to_bob = a.complete(&offer_b).unwrap();
-    let mut at_bob = b.complete(&offer_a).unwrap();
+    let (mut to_bob, mut at_bob) = sessions(&alice, &bob);
     let ad = b"alice->bob";
     let sent: Vec<(u64, Vec<u8>)> = (0..4).map(|i| to_bob.encrypt(format!("message {i}").as_bytes(), ad).unwrap()).collect();
     let seeds: Vec<Vec<u8>> = sent.iter().map(|(_, c)| c.clone()).collect();

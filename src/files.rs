@@ -12,7 +12,7 @@
 //! overwritten, opened or made executable.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -164,16 +164,167 @@ fn split_suffix(name: &str) -> (&str, &str) {
     }
 }
 
-/// The name to save a file under, whatever name a friend sent.
-///
-/// Only the last component of a path is kept, so it stays in the folder
-/// it is saved to. Control and format characters (which could hide the
-/// real extension) are dropped, and so are leading dots (hidden files,
-/// ".."), trailing dots and spaces, and characters Windows refuses. Long
-/// names are shortened, keeping the extension.
+/// Extensions that run something when the file is opened (programs, scripts,
+/// shortcuts, installers, disk images, documents with macros) on Windows,
+/// macOS or Linux desktops. A received file with one gets `_` appended, so a
+/// double-click opens nothing; the user renames it on purpose if they trust it.
+const DANGEROUS_EXTENSIONS: &[&str] = &[
+    // Windows programs, scripts and installers
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "ps1xml",
+    "psc1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "ws",
+    "hta",
+    "msi",
+    "msp",
+    "mst",
+    "msc",
+    "cpl",
+    "scr",
+    "pif",
+    "reg",
+    "jar",
+    "chm",
+    "hlp",
+    "gadget",
+    "xll",
+    "xbap",
+    "appx",
+    "appxbundle",
+    "msix",
+    "msixbundle",
+    "appinstaller",
+    "diagcab",
+    "inf",
+    // Windows shortcuts and shell files that act when shown or opened
+    "lnk",
+    "url",
+    "scf",
+    "library-ms",
+    "searchconnector-ms",
+    "settingcontent-ms",
+    "application",
+    "appref-ms",
+    // macOS
+    "terminal",
+    "command",
+    "tool",
+    "fileloc",
+    "inetloc",
+    "webloc",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "app",
+    "scpt",
+    "applescript",
+    "workflow",
+    // Linux desktops and shells
+    "desktop",
+    "sh",
+    "bash",
+    "zsh",
+    "csh",
+    "run",
+    "appimage",
+    // disk images, which open as a drive (and once escaped the mark of the web)
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    // Office documents with macros
+    "docm",
+    "dotm",
+    "xlsm",
+    "xltm",
+    "xlam",
+    "pptm",
+    "potm",
+    "ppam",
+    "ppsm",
+    "sldm",
+];
+
+/// Names that Windows Explorer acts on by themselves in a folder.
+const SPECIAL_NAMES: &[&str] = &["desktop.ini", "autorun.inf", "folder.htt", "thumbs.db"];
+
+/// Fillers that are visible to software but show as nothing (Unicode's
+/// Default_Ignorable_Code_Point, plus blank Braille and the Hangul fillers):
+/// they could make two different names look the same, or a name look empty.
+fn invisible(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x206F | 0x2800 | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8 | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+}
+
+/// A received file's name, made safe to save, and whether its type was changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeName {
+    pub name: String,
+    /// `_` was added to the name because it would have run something when
+    /// opened (or is a name Windows acts on): worth telling the user.
+    pub neutralised: bool,
+}
+
+/// The name to save a received file under, whatever name a friend sent
+/// (see [`clean_name`]); also defuses names that would run something when
+/// opened: `setup.exe` is saved as `setup.exe_`, `desktop.ini` as `_desktop.ini`.
 pub fn safe_name(name: &str) -> String {
+    safe_name_checked(name).name
+}
+
+/// [`safe_name`], saying whether the name was neutralised.
+pub fn safe_name_checked(name: &str) -> SafeName {
+    let mut name = clean_name(name);
+    let mut neutralised = false;
+    if SPECIAL_NAMES.contains(&name.to_lowercase().as_str()) {
+        name.insert(0, '_');
+        neutralised = true;
+    }
+    let (_, suffix) = split_suffix(&name);
+    let extension = suffix.trim_start_matches('.').to_lowercase();
+    if DANGEROUS_EXTENSIONS.contains(&extension.as_str()) {
+        name.push('_');
+        neutralised = true;
+    }
+    SafeName { name, neutralised }
+}
+
+/// A file name reduced to something plain, also used for the files you send.
+///
+/// Only the last component of a path is kept, so it stays in the folder it is
+/// saved to. The name is normalised (NFC, so the same name always has the same
+/// bytes); control, format and invisible characters (which could hide the real
+/// extension or make two names look alike) are dropped, and every run of
+/// spaces becomes one (`invoice.pdf          .exe` shows its `.exe`). Also
+/// dropped: leading dots (hidden files, ".."), trailing dots and spaces, and
+/// characters Windows refuses. A leading `-` (an option to a command) gets a
+/// `_` before it; long names are shortened, keeping the extension; Windows'
+/// device names get a `_` before them.
+pub fn clean_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = last.chars().filter(|&c| is_printable_char(c) && !NOT_IN_NAMES.contains(&c)).collect();
+    let mut cleaned = String::new();
+    for c in last.nfc() {
+        let c = if c.is_whitespace() { ' ' } else { c };
+        if !is_printable_char(c) || NOT_IN_NAMES.contains(&c) || invisible(c) || (c == ' ' && cleaned.ends_with(' ')) {
+            continue;
+        }
+        cleaned.push(c);
+    }
     let name = cleaned.trim_matches([' ', '.']);
     let (stem, mut suffix) = split_suffix(name);
     if suffix.chars().count() > 16 {
@@ -189,7 +340,7 @@ pub fn safe_name(name: &str) -> String {
     }
     // Windows ignores spaces at the end of a device's name: "CON .txt" is CON too.
     let first = stem.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
-    if DEVICES.contains(&first.as_str()) {
+    if DEVICES.contains(&first.as_str()) || stem.starts_with('-') {
         stem.insert(0, '_');
     }
     stem + suffix
@@ -232,7 +383,7 @@ impl OutgoingFile {
         if info.len() == 0 {
             return Err(FileError(format!("{} is empty", path.display())));
         }
-        let name = safe_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let name = clean_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         if info.len() > max_size {
             return Err(FileError(format!("{name} is {}; you can send files up to {}", human_size(info.len()), human_size(max_size))));
         }
@@ -321,19 +472,34 @@ impl Iterator for PartReader {
 struct Transfer {
     sender: String,
     id: [u8; 16],
+    /// The sender's folder, where the file is written and saved.
+    folder: PathBuf,
     first_name: String,
     size: u64,
     count: u64,
     /// Until the file is saved: then it has its name.
     temp: Option<tempfile::NamedTempFile>,
+    /// Whether the disk space for the whole file was set aside when it started.
+    preallocated: bool,
     digest: Sha256,
     received: u64,
+    /// File bytes written so far.
+    written: u64,
     deadline: Instant,
 }
 
 impl Transfer {
     fn name(&self) -> String {
         safe_name(&self.first_name)
+    }
+
+    /// Disk space this file will still take, not yet taken from the free space.
+    fn promised(&self) -> u64 {
+        if self.preallocated {
+            0
+        } else {
+            self.size - self.written
+        }
     }
 }
 
@@ -343,31 +509,91 @@ pub struct InboxLimits {
     pub max_transfers: usize,
     pub timeout: Duration,
     pub keep_free: u64,
+    /// Files each friend may start sending you in an hour.
+    pub files_per_hour: usize,
+    /// Bytes each friend may start sending you in an hour.
+    pub bytes_per_hour: u64,
 }
+
+/// The defaults for [`InboxLimits::files_per_hour`] and [`InboxLimits::bytes_per_hour`].
+pub const FILES_PER_HOUR: usize = 500;
+pub const BYTES_PER_HOUR: u64 = 20 << 30;
+/// "did not save" notices shown per friend and minute; more are counted, then summed up.
+const REFUSALS_PER_MINUTE: u32 = 5;
+const HOUR: Duration = Duration::from_secs(3600);
+const MINUTE: Duration = Duration::from_secs(60);
 
 impl Default for InboxLimits {
     fn default() -> Self {
-        InboxLimits { max_size: MAX_FILE_SIZE, max_transfers: MAX_TRANSFERS, timeout: TRANSFER_TIMEOUT, keep_free: KEEP_FREE }
+        InboxLimits {
+            max_size: MAX_FILE_SIZE,
+            max_transfers: MAX_TRANSFERS,
+            timeout: TRANSFER_TIMEOUT,
+            keep_free: KEEP_FREE,
+            files_per_hour: FILES_PER_HOUR,
+            bytes_per_hour: BYTES_PER_HOUR,
+        }
     }
 }
 
-/// Saves the files friends send into `folder` (made, private, at the first one).
+/// How much disk space is free where a folder is (replaceable in tests).
+pub type FreeSpace = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
+
+/// What one friend sent lately: for the hourly budget and the refusal notices.
+#[derive(Default)]
+struct SenderHistory {
+    /// When each file of the last hour started, and its size.
+    started: Vec<(Instant, u64)>,
+    /// The minute refusal notices are counted in, and how many fell in it.
+    refusals: Option<(Instant, u32)>,
+}
+
+/// Saves the files friends send, each friend's into their own folder under
+/// `folder` (made, private, at the first one): `folder/bob/photo.jpg`.
 ///
 /// Call `receive` only with parts from verified contacts; it tells the
 /// listener about every file saved (`on_file`) or refused. At most
 /// `max_transfers` files per friend are received at once, none larger than
-/// `max_size` or leaving less than `keep_free` bytes free on the disk, and an
-/// unfinished one is discarded after `timeout` without a new part.
+/// `max_size`, and no more than `files_per_hour` files or `bytes_per_hour`
+/// bytes per friend in an hour. A file is refused unless it fits on the disk
+/// with `keep_free` bytes to spare, counting what files already on their way
+/// will still take; its space is set aside when it starts where the file
+/// system allows. An unfinished file is discarded after `timeout` without a
+/// new part. Refusals are told at most 5 a minute per friend.
+///
+/// A saved file is marked as coming from the internet (Windows' mark of the
+/// web, macOS' quarantine), so the system warns before opening it, and a
+/// name that would run something when opened is defused (see [`safe_name`]).
 pub struct FileInbox {
     folder: PathBuf,
     listener: Arc<dyn Listener>,
     limits: InboxLimits,
     transfers: Vec<Transfer>,
+    history: std::collections::HashMap<String, SenderHistory>,
+    free_space: FreeSpace,
+    /// Set aside each file's space when it starts (off in some tests).
+    preallocate: bool,
 }
 
 impl FileInbox {
     pub fn new(folder: impl Into<PathBuf>, listener: Arc<dyn Listener>, limits: InboxLimits) -> FileInbox {
-        FileInbox { folder: folder.into(), listener, limits, transfers: Vec::new() }
+        let folder = folder.into();
+        sweep_stale_parts(&folder, limits.timeout);
+        FileInbox {
+            folder,
+            listener,
+            limits,
+            transfers: Vec::new(),
+            history: Default::default(),
+            free_space: Arc::new(|path: &Path| fs4::available_space(path)),
+            preallocate: true,
+        }
+    }
+
+    /// Ask `free_space` how much disk space is free, instead of the file system.
+    pub fn with_free_space(mut self, free_space: FreeSpace) -> FileInbox {
+        self.free_space = free_space;
+        self
     }
 
     fn find(&self, sender: &str, id: &[u8; 16]) -> Option<usize> {
@@ -395,6 +621,13 @@ impl FileInbox {
                 let transfer = self.transfers.remove(index);
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.listener.on_file(&transfer.sender, &name, transfer.size, &path, group);
+                if safe_name_checked(&transfer.first_name).neutralised {
+                    self.listener.on_notice(&format!(
+                        "{name} from {}: \"_\" was added to its name so that opening it runs nothing. \
+                         Rename it only if you trust it and expected it.",
+                        transfer.sender
+                    ));
+                }
             }
             Err(e) => self.drop_transfer(index, &e.0),
         }
@@ -420,7 +653,7 @@ impl FileInbox {
         }
     }
 
-    fn start(&self, sender: &str, part: &FilePart) -> Result<Transfer, FileError> {
+    fn start(&mut self, sender: &str, part: &FilePart) -> Result<Transfer, FileError> {
         if part.size > self.limits.max_size {
             return Err(FileError(format!(
                 "it is {}, more than the {} you accept",
@@ -431,28 +664,68 @@ impl FileInbox {
         if self.transfers.iter().filter(|t| t.sender == sender).count() >= self.limits.max_transfers {
             return Err(FileError(format!("{sender} is already sending you {} files", self.limits.max_transfers)));
         }
-        make_private_dir(&self.folder)?;
-        let free = fs4::available_space(&self.folder)?;
-        if part.size.saturating_add(self.limits.keep_free) > free {
+        self.check_budget(sender, part.size)?;
+        let folder = self.sender_folder(sender)?;
+        let free = (self.free_space)(&folder)?;
+        let promised: u64 = self.transfers.iter().map(Transfer::promised).sum();
+        if part.size.saturating_add(promised).saturating_add(self.limits.keep_free) > free {
+            let pending =
+                if promised > 0 { format!(", {} is promised to files on their way,", human_size(promised)) } else { String::new() };
             return Err(FileError(format!(
-                "only {} of disk space is free, and {} is kept free",
+                "only {} of disk space is free{pending} and {} is kept free",
                 human_size(free),
                 human_size(self.limits.keep_free)
             )));
         }
         // Readable only by you (0600), in the folder the file will be saved in.
-        let temp = tempfile::Builder::new().prefix(".chatty-").suffix(".part").tempfile_in(&self.folder)?;
+        let temp = tempfile::Builder::new().prefix(PART_PREFIX).suffix(PART_SUFFIX).tempfile_in(&folder)?;
+        let preallocated = self.preallocate && preallocate(temp.as_file(), part.size)?;
+        self.history.entry(sender.to_owned()).or_default().started.push((Instant::now(), part.size));
         Ok(Transfer {
             sender: sender.to_owned(),
             id: part.transfer,
+            folder,
             first_name: part.name.clone(),
             size: part.size,
             count: part.count,
             temp: Some(temp),
+            preallocated,
             digest: Sha256::new(),
             received: 0,
+            written: 0,
             deadline: Instant::now() + self.limits.timeout,
         })
+    }
+
+    /// Refuse a file beyond what `sender` may send in an hour.
+    fn check_budget(&mut self, sender: &str, size: u64) -> Result<(), FileError> {
+        let history = self.history.entry(sender.to_owned()).or_default();
+        let now = Instant::now();
+        history.started.retain(|(when, _)| now.duration_since(*when) < HOUR);
+        let bytes: u64 = history.started.iter().map(|(_, size)| size).sum();
+        if history.started.len() >= self.limits.files_per_hour || bytes.saturating_add(size) > self.limits.bytes_per_hour {
+            return Err(FileError(format!(
+                "{sender} has sent you {} files ({}) in the last hour, the most you accept",
+                history.started.len(),
+                human_size(bytes)
+            )));
+        }
+        Ok(())
+    }
+
+    /// `folder/<sender>`, made and private. Contacts' names are plain (a-z, 0-9, _),
+    /// so the name is safe as a folder name; anything else is refused.
+    fn sender_folder(&self, sender: &str) -> Result<PathBuf, FileError> {
+        if crate::protocol::check_username("sender", sender).is_err() {
+            return Err(FileError("the sender's name is not a contact's name".into()));
+        }
+        let folder = self.folder.join(sender);
+        make_private_dir(&self.folder)?;
+        if fs::symlink_metadata(&folder).is_ok_and(|info| !info.is_dir()) {
+            return Err(FileError(format!("{} is in the way (not a folder)", folder.display())));
+        }
+        make_private_dir(&folder)?;
+        Ok(folder)
     }
 
     /// Write one part; returns where the file was saved after the last part.
@@ -471,6 +744,7 @@ impl FileInbox {
         temp.as_file_mut().write_all(&part.data)?;
         transfer.digest.update(&part.data);
         transfer.received += 1;
+        transfer.written += part.data.len() as u64;
         transfer.deadline = Instant::now() + timeout;
         if !part.last() {
             return Ok(None);
@@ -480,36 +754,11 @@ impl FileInbox {
         if !part.digest.is_some_and(|d| constant_time_eq(&d, &digest)) {
             return Err(FileError("it was damaged on the way (its checksum does not match)".into()));
         }
-        let name = transfer.name();
-        let path = self.reserve(&name)?;
-        let temp = self.transfers[index].temp.take().expect("checked above");
-        // Renamed over the reserved (empty) name: the file only gets its name now.
-        if let Err(e) = temp.persist(&path) {
-            let _ = fs::remove_file(&path);
-            return Err(e.error.into());
-        }
-        Ok(Some(path))
-    }
-
-    /// A new, empty file named `name` or "stem (n).ext": never one that exists.
-    fn reserve(&self, name: &str) -> Result<PathBuf, FileError> {
-        let (stem, suffix) = split_suffix(name);
-        for n in 0..1000 {
-            let path = self.folder.join(if n == 0 { name.to_owned() } else { format!("{stem} ({n}){suffix}") });
-            if fs::symlink_metadata(&path).is_ok() {
-                continue; // anything in the way, a symlink to nowhere included, is left alone
-            }
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true); // also refuses to follow a symlink
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            match options.open(&path) {
-                Ok(_) => return Ok(path),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(FileError(format!("there are too many files named {name} already")))
+        // Marked before it gets its name: it is never there unmarked.
+        mark::untrusted(temp);
+        let (name, folder) = (transfer.name(), transfer.folder.clone());
+        let temp = transfer.temp.take().expect("checked above");
+        Ok(Some(persist_new(temp, &folder, &name)?))
     }
 
     fn drop_transfer(&mut self, index: usize, reason: &str) {
@@ -520,8 +769,138 @@ impl FileInbox {
         self.refused(&sender, &name, reason);
     }
 
-    fn refused(&self, sender: &str, name: &str, reason: &str) {
-        self.listener.on_notice(&format!("did not save {name} from {sender}: {reason}"));
+    /// Tell the user a file was not saved: at most a few times a minute per
+    /// friend, so a friend's program cannot flood the screen with refusals.
+    fn refused(&mut self, sender: &str, name: &str, reason: &str) {
+        let now = Instant::now();
+        let history = self.history.entry(sender.to_owned()).or_default();
+        let (since, count) = match history.refusals {
+            Some((since, count)) if now.duration_since(since) < MINUTE => (since, count + 1),
+            _ => (now, 1),
+        };
+        history.refusals = Some((since, count));
+        if count <= REFUSALS_PER_MINUTE {
+            self.listener.on_notice(&format!("did not save {name} from {sender}: {reason}"));
+        }
+        if count == REFUSALS_PER_MINUTE {
+            self.listener.on_notice(&format!("(more files {sender} sends that are not saved will not be told for a minute)"));
+        }
+    }
+}
+
+/// Temporary files of files being received: `.chatty-XXXXXX.part`.
+const PART_PREFIX: &str = ".chatty-";
+const PART_SUFFIX: &str = ".part";
+
+/// Set aside `size` bytes for `file`, so a full disk shows now, not halfway.
+/// False where the file system cannot (the space is then counted as promised).
+fn preallocate(file: &File, size: u64) -> Result<bool, FileError> {
+    use fs4::fs_std::FileExt;
+    match FileExt::allocate(file, size) {
+        // Some systems only make a sparse file: then nothing was set aside.
+        Ok(()) => Ok(FileExt::allocated_size(file).is_ok_and(|allocated| allocated >= size)),
+        Err(e) if e.kind() == ErrorKind::StorageFull || e.kind() == ErrorKind::QuotaExceeded => {
+            Err(FileError(format!("there is not enough disk space for it ({})", io_reason(&e))))
+        }
+        Err(_) => Ok(false), // not supported here
+    }
+}
+
+/// Give `temp` the name `name` in `folder`, or "stem (n).ext": never replacing
+/// anything there, a symlink to nowhere included.
+fn persist_new(mut temp: tempfile::NamedTempFile, folder: &Path, name: &str) -> Result<PathBuf, FileError> {
+    let (stem, suffix) = split_suffix(name);
+    for n in 0..1000 {
+        let path = folder.join(if n == 0 { name.to_owned() } else { format!("{stem} ({n}){suffix}") });
+        if fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        // An atomic rename that fails if the name is taken (renameat2 NOREPLACE, link, MoveFileEx).
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => temp = e.file,
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    Err(FileError(format!("there are too many files named {name} already")))
+}
+
+/// Delete what files being received left behind when Chatty stopped
+/// abruptly: `.chatty-XXXXXX.part` files in `folder` and its friends'
+/// folders, untouched for longer than `timeout`. Only regular files of
+/// exactly that name, owned by you, are deleted; symlinks are never followed.
+fn sweep_stale_parts(folder: &Path, timeout: Duration) {
+    let mut folders = vec![folder.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(folder) {
+        // file_type() does not follow symlinks: a link to a folder is skipped.
+        folders.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+    }
+    for dir in folders {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_part_name(&entry.file_name().to_string_lossy()) && is_stale_part(&path, timeout) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Whether `name` is exactly what `tempfile` makes with our prefix and suffix.
+fn is_part_name(name: &str) -> bool {
+    let middle = name.strip_prefix(PART_PREFIX).and_then(|rest| rest.strip_suffix(PART_SUFFIX));
+    middle.is_some_and(|m| m.len() == 6 && m.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn is_stale_part(path: &Path, timeout: Duration) -> bool {
+    let Ok(info) = fs::symlink_metadata(path) else { return false };
+    if !info.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&info) != crate::hardening::euid() {
+        return false;
+    }
+    info.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > timeout)
+}
+
+/// Marking received files as coming from the internet, so the system warns
+/// before opening them, as it does for a browser's downloads.
+#[allow(unsafe_code)]
+#[allow(dead_code)] // each system uses its own part
+mod mark {
+    /// Windows' "mark of the web": an alternate data stream on the file.
+    /// Zone 3 is the internet zone (SmartScreen, Office Protected View).
+    pub const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+
+    /// macOS' quarantine attribute: flags, the time (hex seconds), the agent.
+    /// 0081: downloaded, not yet approved by the user.
+    pub fn quarantine_value(unix_seconds: u64) -> String {
+        format!("0081;{unix_seconds:08x};Chatty;")
+    }
+
+    /// Mark `temp` (best effort: some file systems, such as FAT, keep no marks).
+    pub fn untrusted(temp: &tempfile::NamedTempFile) {
+        #[cfg(windows)]
+        {
+            let mut stream = temp.path().as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            let _ = std::fs::write(&stream, ZONE_IDENTIFIER);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let value = quarantine_value(now);
+            let name = c"com.apple.quarantine";
+            // SAFETY: the descriptor is open for as long as `temp` lives; name is a
+            // NUL-terminated C string and value a buffer of the length passed;
+            // position and options are 0. Failure is ignored (best effort).
+            unsafe {
+                libc::fsetxattr(temp.as_file().as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0);
+            }
+        }
+        let _ = temp;
     }
 }
 
@@ -576,10 +955,14 @@ pub(crate) mod tests {
         (dir, recorder, inbox)
     }
 
+    /// Every file under the inbox's folder, as "friend/name".
     fn folder_names(dir: &tempfile::TempDir) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir.path().join("in"))
-            .map(|r| r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
-            .unwrap_or_default();
+        let mut names = Vec::new();
+        for sender in fs::read_dir(dir.path().join("in")).into_iter().flatten().flatten() {
+            for file in fs::read_dir(sender.path()).into_iter().flatten().flatten() {
+                names.push(format!("{}/{}", sender.file_name().to_string_lossy(), file.file_name().to_string_lossy()));
+            }
+        }
         names.sort();
         names
     }
@@ -621,17 +1004,17 @@ pub(crate) mod tests {
     fn file_names_are_neutralised() {
         let cases = [
             ("../../etc/passwd", "passwd"),
-            ("..\\..\\x.bat", "x.bat"),
+            ("..\\..\\x.bat", "x.bat_"),
             (".bashrc", "bashrc"),
             ("..", "file"),
             ("", "file"),
-            ("evil\u{202e}gpj.exe", "evilgpj.exe"),
+            ("evil\u{202e}gpj.exe", "evilgpj.exe_"),
             ("a\x1b[31m.txt", "a[31m.txt"),
             ("what?<>.txt", "what.txt"),
             ("CON.txt", "_CON.txt"),
             ("nul", "_nul"),
             ("CON .txt", "_CON.txt"),
-            ("aux  .tar.gz", "_aux  .tar.gz"),
+            ("aux  .tar.gz", "_aux .tar.gz"),
             ("conin$.log", "_conin$.log"),
             ("COM¹.txt", "_COM¹.txt"),
             ("lpt0", "_lpt0"),
@@ -649,6 +1032,78 @@ pub(crate) mod tests {
         let wide = safe_name(&format!("{}.txt", "ñ".repeat(150)));
         assert!(wide.len() <= MAX_SAVED_BYTES && wide.ends_with(".txt"));
         assert_eq!(safe_name(&format!("x.{}", "e".repeat(20))), format!("x.{}", "e".repeat(20)));
+    }
+
+    #[test]
+    fn names_that_would_run_something_are_defused() {
+        let cases = [
+            ("setup.exe", "setup.exe_"),
+            ("SETUP.EXE", "SETUP.EXE_"),
+            ("x.library-ms", "x.library-ms_"),
+            ("x.searchconnector-ms", "x.searchconnector-ms_"),
+            ("x.settingcontent-ms", "x.settingcontent-ms_"),
+            ("x.url", "x.url_"),
+            ("x.scf", "x.scf_"),
+            ("x.lnk", "x.lnk_"),
+            ("x.terminal", "x.terminal_"),
+            ("run.sh", "run.sh_"),
+            ("report.xlsm", "report.xlsm_"),
+            ("disk.iso", "disk.iso_"),
+            ("app.desktop", "app.desktop_"),
+            ("desktop.ini", "_desktop.ini"),
+            ("Desktop.INI", "_Desktop.INI"),
+            ("autorun.inf", "_autorun.inf_"),
+            ("x.exe.", "x.exe_"),
+            ("x.exe   ", "x.exe_"),
+            // A padded extension cannot hide: spaces collapse to one, and none is left before the extension.
+            (&format!("invoice.pdf{}.exe", " ".repeat(80)), "invoice.pdf.exe_"),
+            ("invoice.pdf\u{3000}\u{2003}\t.exe", "invoice.pdf.exe_"),
+            ("invoice   final.pdf", "invoice final.pdf"),
+            // An option to a command.
+            ("-rf", "_-rf"),
+            ("--help.txt", "_--help.txt"),
+            // Harmless types are left as they are.
+            ("photo.jpg", "photo.jpg"),
+            ("notes.txt", "notes.txt"),
+            ("archive.tar.gz", "archive.tar.gz"),
+            ("setup.exe_", "setup.exe_"),
+        ];
+        for (sent, saved) in cases {
+            assert_eq!(safe_name(sent), saved, "{sent:?}");
+        }
+        assert!(safe_name_checked("setup.exe").neutralised);
+        assert!(safe_name_checked("desktop.ini").neutralised);
+        assert!(!safe_name_checked("photo.jpg").neutralised);
+        // Shortening a long name cannot make up a dangerous extension.
+        let long = format!("{}.exe{}", "a".repeat(MAX_SAVED_NAME - 4), "b".repeat(50));
+        assert!(!safe_name(&long).ends_with(".exe"), "{}", safe_name(&long));
+        // What you send keeps its name: only the receiver defuses it.
+        assert_eq!(clean_name("setup.exe"), "setup.exe");
+    }
+
+    #[test]
+    fn invisible_characters_are_dropped_and_names_are_normalised() {
+        for invisible in
+            ['\u{3164}', '\u{115F}', '\u{FFA0}', '\u{2800}', '\u{034F}', '\u{FE0F}', '\u{180B}', '\u{E0101}', '\u{200B}', '\u{00AD}']
+        {
+            assert_eq!(safe_name(&format!("a{invisible}b.txt")), "ab.txt", "U+{:04X}", invisible as u32);
+            assert_eq!(safe_name(&format!("{invisible}")), "file", "U+{:04X}", invisible as u32);
+            assert_eq!(safe_name(&format!("{invisible}.txt")), "txt", "U+{:04X}", invisible as u32);
+        }
+        assert_eq!(safe_name("\u{3164}\u{3164}"), "file");
+        // The same name, composed (NFC) or decomposed (NFD), is saved the same.
+        let (composed, decomposed) = ("caf\u{e9}.txt", "cafe\u{301}.txt");
+        assert_eq!(safe_name(decomposed), safe_name(composed));
+        assert_eq!(safe_name(decomposed), composed);
+    }
+
+    #[test]
+    fn received_files_are_marked_as_from_the_internet() {
+        assert_eq!(mark::ZONE_IDENTIFIER, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(mark::quarantine_value(0x6123_4567), "0081;61234567;Chatty;");
+        // Runs everywhere (a no-op where the system keeps no such mark).
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        mark::untrusted(&temp);
     }
 
     #[test]
@@ -675,12 +1130,13 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&files[0].3).unwrap(), data);
         assert_eq!(files[1].1, "photo (1).jpg");
         assert_eq!(files[0].4.as_deref(), Some("friends"));
-        assert_eq!(folder_names(&dir), ["photo (1).jpg", "photo.jpg"]);
+        assert_eq!(folder_names(&dir), ["bob/photo (1).jpg", "bob/photo.jpg"]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&files[0].3).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(fs::metadata(dir.path().join("in")).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(dir.path().join("in/bob")).unwrap().permissions().mode() & 0o777, 0o700);
         }
     }
 
@@ -688,9 +1144,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_symlink_in_the_way_is_not_followed() {
         let (dir, recorder, mut inbox) = make_inbox(InboxLimits::default());
-        fs::create_dir(dir.path().join("in")).unwrap();
+        fs::create_dir_all(dir.path().join("in/bob")).unwrap();
         let target = dir.path().join("target");
-        std::os::unix::fs::symlink(&target, dir.path().join("in").join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("in/bob/a.txt")).unwrap();
         for part in parts_of(b"hello", "a.txt") {
             inbox.receive("bob", &part, None);
         }
@@ -767,6 +1223,130 @@ pub(crate) mod tests {
         assert!(recorder.notices.lock().unwrap()[1].contains("nothing more arrived for 0.1 s"));
         assert!(folder_names(&dir).is_empty());
         assert!(inbox.next_deadline().is_none());
+    }
+
+    /// A disk with `total` bytes, of which the files under `folder` take their length.
+    fn disk_of(total: u64, folder: PathBuf) -> FreeSpace {
+        fn used(path: &Path) -> u64 {
+            let Ok(info) = fs::symlink_metadata(path) else { return 0 };
+            if info.is_dir() {
+                fs::read_dir(path).into_iter().flatten().flatten().map(|e| used(&e.path())).sum()
+            } else {
+                info.len()
+            }
+        }
+        Arc::new(move |_: &Path| Ok(total.saturating_sub(used(&folder))))
+    }
+
+    #[tokio::test]
+    async fn space_promised_to_files_on_their_way_counts() {
+        let size = TWO_PARTS as u64;
+        // Without preallocation: the free space stays the same, the promises add up.
+        for preallocate in [false, true] {
+            let (dir, recorder, inbox) = make_inbox(InboxLimits::default());
+            let mut inbox = inbox.with_free_space(disk_of(2 * size + 1000 + 10, dir.path().join("in")));
+            inbox.limits.keep_free = 1000;
+            inbox.preallocate = preallocate;
+            inbox.receive("bob", &parts_of(&vec![1; TWO_PARTS], "a.bin")[0], None);
+            inbox.receive("carol", &parts_of(&vec![1; TWO_PARTS], "b.bin")[0], None);
+            assert!(recorder.notices.lock().unwrap().is_empty(), "{:?}", recorder.notices.lock().unwrap());
+            inbox.receive("dave", &parts_of(&vec![1; TWO_PARTS], "c.bin")[0], None);
+            let notices = recorder.notices.lock().unwrap().clone();
+            assert_eq!(notices.len(), 1, "preallocate {preallocate}: {notices:?}");
+            assert!(notices[0].contains("did not save c.bin from dave: only"), "{notices:?}");
+            assert_eq!(folder_names(&dir).len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_friend_has_an_hourly_budget() {
+        let (_dir, recorder, mut inbox) = make_inbox(InboxLimits { files_per_hour: 2, ..InboxLimits::default() });
+        for i in 0..3 {
+            for part in parts_of(b"hello", &format!("{i}.txt")) {
+                inbox.receive("bob", &part, None);
+            }
+        }
+        for part in parts_of(b"hello", "c.txt") {
+            inbox.receive("carol", &part, None);
+        }
+        assert_eq!(recorder.files.lock().unwrap().len(), 3);
+        let notices = recorder.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("bob has sent you 2 files (10 bytes) in the last hour"), "{notices:?}");
+
+        let (_dir, recorder, mut inbox) = make_inbox(InboxLimits { bytes_per_hour: 12, ..InboxLimits::default() });
+        for i in 0..3 {
+            for part in parts_of(b"hello", &format!("{i}.txt")) {
+                inbox.receive("bob", &part, None);
+            }
+        }
+        assert_eq!(recorder.files.lock().unwrap().len(), 2);
+        assert!(recorder.notices.lock().unwrap()[0].contains("the most you accept"));
+    }
+
+    #[tokio::test]
+    async fn refusals_are_told_a_few_times_a_minute() {
+        let (_dir, recorder, mut inbox) = make_inbox(InboxLimits { max_size: 1, ..InboxLimits::default() });
+        for i in 0..20 {
+            inbox.receive("bob", &parts_of(b"too big", &format!("{i}.txt"))[0], None);
+        }
+        inbox.receive("carol", &parts_of(b"too big", "c.txt")[0], None);
+        let notices = recorder.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), REFUSALS_PER_MINUTE as usize + 2, "{notices:?}");
+        assert!(notices[REFUSALS_PER_MINUTE as usize].contains("will not be told for a minute"));
+        assert!(notices.last().unwrap().contains("from carol"));
+    }
+
+    #[tokio::test]
+    async fn files_go_into_their_senders_folder_and_defused_names_are_told() {
+        let (dir, recorder, mut inbox) = make_inbox(InboxLimits::default());
+        for part in parts_of(b"MZ", "setup.exe") {
+            inbox.receive("bob", &part, None);
+        }
+        assert_eq!(folder_names(&dir), ["bob/setup.exe_"]);
+        let notices = recorder.notices.lock().unwrap().clone();
+        assert!(notices[0].contains("setup.exe_ from bob") && notices[0].contains("runs nothing"), "{notices:?}");
+        // A name that is not a contact's never becomes a path.
+        inbox.receive("../evil", &parts_of(b"x", "x.txt")[0], None);
+        assert!(recorder.notices.lock().unwrap()[1].contains("not a contact's name"));
+        assert_eq!(folder_names(&dir), ["bob/setup.exe_"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_parts_are_swept_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("in");
+        fs::create_dir_all(folder.join("bob")).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let make = |path: PathBuf, stale: bool| {
+            let file = File::create(&path).unwrap();
+            if stale {
+                file.set_modified(old).unwrap();
+            }
+            path
+        };
+        let stale = make(folder.join("bob/.chatty-a1B2c3.part"), true);
+        let stale_top = make(folder.join(".chatty-zzzzzz.part"), true);
+        let fresh = make(folder.join("bob/.chatty-q1w2e3.part"), false);
+        let other = make(folder.join("bob/.chatty-a1B2c3.partial"), true);
+        let user_file = make(folder.join("bob/notes.part"), true);
+        let empty = make(folder.join("bob/photo.jpg"), true);
+        // A symlink with the right name, to an old file elsewhere: neither is touched.
+        let outside = make(dir.path().join(".chatty-target.part"), true);
+        let link = folder.join("bob/.chatty-l1nk00.part");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // A symlinked folder is not looked into.
+        fs::create_dir(dir.path().join("elsewhere")).unwrap();
+        let hidden = make(dir.path().join("elsewhere/.chatty-h1dden.part"), true);
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), folder.join("carol")).unwrap();
+
+        FileInbox::new(&folder, Arc::new(Recorder::default()), InboxLimits::default());
+        assert!(!stale.exists() && !stale_top.exists());
+        for kept in [&fresh, &other, &user_file, &empty, &outside, &hidden] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        assert!(fs::symlink_metadata(&link).is_ok());
     }
 
     #[test]

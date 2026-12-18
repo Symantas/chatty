@@ -306,8 +306,9 @@ mod imp {
         const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
         let root = dir.parent().unwrap_or(dir);
         let path = std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).map_err(|_| GuardError("bad pin path".into()))?;
-        // SAFETY: statfs writes into a zeroed struct we own; path is NUL-terminated.
+        // SAFETY: statfs is plain old data; all zeros is a valid value.
         let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: statfs writes into the struct we own; path is NUL-terminated.
         if unsafe { libc::statfs(path.as_ptr(), &mut fs) } == 0 && fs.f_type as i64 == BPF_FS_MAGIC {
             return Ok(());
         }

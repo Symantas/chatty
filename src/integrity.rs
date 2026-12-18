@@ -588,8 +588,9 @@ mod windows {
         let mut at = start;
         let mut image = None;
         while at < end {
-            // SAFETY: VirtualQuery only describes our address space.
+            // SAFETY: plain old data; all zeros is a valid value.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+            // SAFETY: VirtualQuery only describes our address space, into a struct we own.
             if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
                 || info.State != MEM_COMMIT_STATE
                 || info.Type != MEM_IMAGE
@@ -698,8 +699,9 @@ mod windows {
     fn executable_unbacked_memory() -> Option<String> {
         let mut address: usize = 0;
         loop {
-            // SAFETY: VirtualQuery only describes our address space.
+            // SAFETY: plain old data; all zeros is a valid value.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+            // SAFETY: VirtualQuery only describes our address space, into a struct we own.
             if unsafe { VirtualQuery(address as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
                 return None;
             }

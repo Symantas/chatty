@@ -9,19 +9,23 @@
 //! 2. The router, asked with UPnP (the protocol home routers use to let
 //!    programs open a port): its public address, and a port forwarding for the
 //!    relay. Nothing leaves your network for this.
-//! 3. If the router does not answer (UPnP is off on many routers), or its
-//!    address is not a public one (your provider shares one among many
-//!    customers, or there is a second router in between), a public "what is my
-//!    IP" service over HTTPS. It sees your address, as any website does, and
-//!    nothing else. The port must then be forwarded by hand.
+//! 3. A public "what is my IP" service over HTTPS, always: to check the
+//!    router's answer, or instead of it when the router does not answer (UPnP
+//!    is off on many routers) or its address is not a public one (your
+//!    provider shares one among many customers, or there is a second router
+//!    in between). It sees your address, as any website does, and nothing
+//!    else. Without UPnP the port must be forwarded by hand.
 //!
 //! Whatever a router or service answers is checked (it must be a valid public
-//! address) before it is used, and a router may only point us at itself.
-//! Everything here blocks: call it from a blocking task.
+//! address) before it is used. Only the router this computer uses may answer
+//! (see `RouterCheck`), it may only point us at itself, and what it says is
+//! checked against the web service's answer (`Address::confirmed`). A port
+//! forwarding lasts an hour unless renewed (`LEASE`), and `Gateway::unforward`
+//! removes it. Everything here blocks: call it from a blocking task.
 
 use std::fmt;
-use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use url::Url;
@@ -37,8 +41,13 @@ pub const WEB_SERVICES: [&str; 2] = ["https://api.ipify.org", "https://ipv4.ican
 /// A router's or service's answer is small; never read more.
 const MAX_RESPONSE: u64 = 64 * 1024;
 const DESCRIPTION: &str = "Chatty relay";
-/// For routers that refuse a forwarding without an end (seconds).
-pub const LEASE: u32 = 7 * 24 * 3600;
+/// How long a port forwarding is asked for (seconds): renewed at half time
+/// while the relay runs, so it ends soon after the relay stops, whatever happens.
+pub const LEASE: u32 = 3600;
+/// Router candidates tried at most: on a home network only one should answer.
+const MAX_CANDIDATES: usize = 4;
+/// How long to wait for a fetch from one router candidate, at most.
+const PER_ROUTER: Duration = Duration::from_secs(2);
 
 /// The router did not do what was asked; the message says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +74,14 @@ pub struct Address {
     pub lease: u32,
     /// The router that forwards it.
     pub gateway: Option<Gateway>,
+    /// Whether `public` can be relied on: a web service told it over HTTPS
+    /// (alone, or agreeing with the router). False when only the router (or
+    /// whatever answered as the router) said it, when the two disagree, or
+    /// when it is only the local address. A caller should not replace a
+    /// saved address with one that is not confirmed without asking.
+    pub confirmed: bool,
+    /// The router's answer and the web service's, when they differ (`public` is then the web's).
+    pub mismatch: Option<(String, String)>,
     pub notes: Vec<String>,
 }
 
@@ -127,13 +144,33 @@ impl Gateway {
         Gateway { control_url: control_url.to_owned(), service: service.to_owned(), timeout }
     }
 
-    /// Ask the local network for a router that speaks UPnP; None if none answers in time.
+    /// Ask the local network for a router that speaks UPnP; None if none
+    /// answers in time. Everything, searching and asking, ends by `timeout`.
+    /// Only the router this computer uses may answer (see `RouterCheck`).
     pub fn discover(timeout: Duration, ssdp: &str) -> Option<Gateway> {
-        search(timeout, ssdp).into_iter().find_map(|location| Gateway::from_description(&location, timeout).ok().flatten())
+        let check = RouterCheck::of_this_computer();
+        Gateway::discover_from(timeout, ssdp, &|ip| check.allows(ip))
+    }
+
+    /// As `discover`, taking answers only from senders `accept` allows.
+    fn discover_from(timeout: Duration, ssdp: &str, accept: &dyn Fn(IpAddr) -> bool) -> Option<Gateway> {
+        let deadline = Instant::now() + timeout;
+        // Searching takes the first part; asking the candidates the rest.
+        let candidates = search(Instant::now() + timeout * 2 / 5, ssdp, accept);
+        for location in candidates {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Ok(Some(gateway)) = Gateway::from_description(&location, left.min(PER_ROUTER)) {
+                return Some(gateway);
+            }
+        }
+        None
     }
 
     fn from_description(location: &str, timeout: Duration) -> Result<Option<Gateway>, String> {
-        let text = fetch(location, None, timeout).map_err(|e| e.to_string())?;
+        let text = fetch(location, None, timeout, Reach::Lan).map_err(|e| e.to_string())?;
         let document = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
         let base = document
             .descendants()
@@ -155,7 +192,7 @@ impl Gateway {
             if control.host_str().map(str::to_owned) != location_host {
                 continue; // a router may only point at itself
             }
-            return Ok(Some(Gateway::new(control.as_str(), &kind, timeout)));
+            return Ok(Some(Gateway::new(control.as_str(), &kind, PER_ROUTER))); // each later request: its own time
         }
         Ok(None)
     }
@@ -170,9 +207,13 @@ impl Gateway {
     }
 
     /// Forward TCP `port` to `to`; returns how long it lasts (0: for good).
+    ///
+    /// Asks for `LEASE` (renew it at half time); only a router that refuses a
+    /// forwarding with an end gets one for good, which `unforward` must then
+    /// remove when the relay stops.
     pub fn forward(&self, port: u16, to: &str) -> Result<u32, UpnpError> {
         let mut error = None;
-        for lease in [0, LEASE] {
+        for lease in [LEASE, 0] {
             // some routers only take one or the other
             let (port, lease_text) = (port.to_string(), lease.to_string());
             let arguments = [
@@ -193,6 +234,13 @@ impl Gateway {
         Err(error.expect("tried"))
     }
 
+    /// Remove the forwarding of TCP `port` (made by `forward`): call it when the relay stops.
+    pub fn unforward(&self, port: u16) -> Result<(), UpnpError> {
+        let port = port.to_string();
+        let arguments = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
+        self.call("DeletePortMapping", &arguments).map(|_| ())
+    }
+
     fn call(&self, action: &str, arguments: &[(&str, &str)]) -> Result<Vec<(String, String)>, UpnpError> {
         let args: String = arguments.iter().map(|(name, value)| format!("<{name}>{}</{name}>", escape(value))).collect();
         let body = format!(
@@ -203,7 +251,7 @@ impl Gateway {
         );
         let soap_action = format!("\"{}#{action}\"", self.service);
         let headers = [("Content-Type", "text/xml; charset=\"utf-8\""), ("SOAPAction", soap_action.as_str())];
-        let answer = match fetch_with(&self.control_url, Some((body.as_bytes(), &headers)), self.timeout, false) {
+        let answer = match fetch(&self.control_url, Some((body.as_bytes(), &headers)), self.timeout, Reach::Lan) {
             Ok(answer) => answer,
             Err(FetchError::Status(code, body)) => {
                 // a SOAP fault comes with status 500
@@ -225,9 +273,70 @@ impl Gateway {
     }
 }
 
-/// The description URLs of the routers that answer a UPnP search, in the order they answered.
-fn search(timeout: Duration, ssdp: &str) -> Vec<String> {
+/// Who may answer a UPnP search as the router.
+///
+/// Any device on the network can answer, and the first answer used to win:
+/// a printer or a guest's laptop could pose as the router and feed us its own
+/// "public address". Now:
+///
+/// * Where the system says which router it uses (Linux: the default route in
+///   /proc/net/route), only that router may answer.
+/// * Elsewhere (macOS, Windows: no portable way to ask), the answer must come
+///   from a private or link-local address in this computer's /24, which home
+///   networks use. A device on the same network can still pose as the router
+///   there; what it says is cross-checked by `find_address` (see `Address::confirmed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouterCheck {
+    pub gateway: Option<Ipv4Addr>,
+    pub local: Option<Ipv4Addr>,
+}
+
+impl RouterCheck {
+    pub fn of_this_computer() -> RouterCheck {
+        let local = local_address().and_then(|a| a.parse().ok());
+        RouterCheck { gateway: default_gateway(), local }
+    }
+
+    pub fn allows(&self, sender: IpAddr) -> bool {
+        let IpAddr::V4(sender) = sender else { return false };
+        if let Some(gateway) = self.gateway {
+            return sender == gateway;
+        }
+        let [a, b, ..] = sender.octets();
+        let private = a == 10 || (a == 172 && (16..32).contains(&b)) || (a == 192 && b == 168) || (a == 169 && b == 254);
+        let nearby = self.local.is_none_or(|local| local.octets()[..3] == sender.octets()[..3]);
+        private && nearby
+    }
+}
+
+/// The router this computer sends internet traffic to, where the system tells (Linux).
+fn default_gateway() -> Option<Ipv4Addr> {
+    parse_default_gateway(&std::fs::read_to_string("/proc/net/route").ok()?)
+}
+
+/// The default route's gateway in the text of /proc/net/route: columns are
+/// interface, destination, gateway, flags...; addresses in hex, as the kernel
+/// keeps them (network byte order read as a native number).
+fn parse_default_gateway(table: &str) -> Option<Ipv4Addr> {
+    const UP_AND_GATEWAY: u32 = 0x1 | 0x2;
+    table.lines().skip(1).find_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        let (destination, gateway, flags) = (columns.get(1)?, columns.get(2)?, columns.get(3)?);
+        let flags = u32::from_str_radix(flags, 16).ok()?;
+        if *destination != "00000000" || flags & UP_AND_GATEWAY != UP_AND_GATEWAY {
+            return None;
+        }
+        let gateway = u32::from_str_radix(gateway, 16).ok()?;
+        Some(Ipv4Addr::from(gateway.to_ne_bytes())).filter(|ip| !ip.is_unspecified())
+    })
+}
+
+/// The description URLs of the routers that answer a UPnP search before
+/// `until`, in the order they answered: at most MAX_CANDIDATES, one per
+/// sender, each from a sender `accept` allows and pointing at that sender.
+fn search(until: Instant, ssdp: &str, accept: &dyn Fn(IpAddr) -> bool) -> Vec<String> {
     let mut locations = Vec::new();
+    let mut senders = Vec::new();
     let _ = (|| -> std::io::Result<()> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_multicast_ttl_v4(2)?;
@@ -235,10 +344,9 @@ fn search(timeout: Duration, ssdp: &str) -> Vec<String> {
             let request = format!("M-SEARCH * HTTP/1.1\r\nHOST: {ssdp}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {target}\r\n\r\n");
             socket.send_to(request.as_bytes(), ssdp)?;
         }
-        let deadline = Instant::now() + timeout;
         let mut buffer = [0u8; 4096];
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+        while locations.len() < MAX_CANDIDATES {
+            let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
             }
@@ -247,14 +355,17 @@ fn search(timeout: Duration, ssdp: &str) -> Vec<String> {
                 Ok(received) => received,
                 Err(_) => return Ok(()), // timed out
             };
-            let location = header(&buffer[..size], "location");
+            let sender = sender.ip().to_canonical();
+            if senders.contains(&sender) || !accept(sender) {
+                continue;
+            }
             // Only a router's own address: whatever answers must not send us elsewhere.
-            if let Some(location) = location {
-                if !locations.contains(&location) && points_at(&location, &sender.ip()) {
-                    locations.push(location);
-                }
+            if let Some(location) = header(&buffer[..size], "location").filter(|l| points_at(l, &sender)) {
+                senders.push(sender);
+                locations.push(location);
             }
         }
+        Ok(())
     })(); // no network, or no multicast: no router found
     locations
 }
@@ -285,8 +396,31 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+// --- a small HTTP client -----------------------------------------------------------
+//
+// Two kinds of request leave this computer: SOAP over plain HTTP to the router
+// (on the local network), and one HTTPS GET to a "what is my IP" service.
+// Both get only what they need: one request per connection, an overall
+// deadline, small caps on headers and body, no redirects, no proxies, no
+// cookies. Plain HTTP goes only to a local address; HTTPS is checked against
+// the system's certificate authorities, with TLS 1.3.
+
+/// The headers of an answer: never more bytes, or lines, than this.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
+
+/// Where a request may go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// The router: plain HTTP to an address on the local network, never the internet.
+    Lan,
+    /// A web service: HTTPS only.
+    Web,
+}
+
 #[derive(Debug)]
 enum FetchError {
+    /// The server answered with a status other than 2xx (redirects included: never followed).
     Status(u16, String),
     Other(String),
 }
@@ -300,47 +434,326 @@ impl fmt::Display for FetchError {
     }
 }
 
-fn fetch(url: &str, body: Option<(&[u8], &[(&str, &str)])>, timeout: Duration) -> Result<String, FetchError> {
-    fetch_with(url, body, timeout, false)
+fn other(text: impl Into<String>) -> FetchError {
+    FetchError::Other(text.into())
 }
 
-/// GET (or POST `body`) `url`, reading at most MAX_RESPONSE bytes. The router
-/// is never behind a proxy; the web may be (`via_proxy`: from the environment).
-fn fetch_with(url: &str, body: Option<(&[u8], &[(&str, &str)])>, timeout: Duration, via_proxy: bool) -> Result<String, FetchError> {
-    let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).try_proxy_from_env(via_proxy).build();
-    let read = |response: ureq::Response| -> Result<String, FetchError> {
-        let mut data = Vec::new();
-        response.into_reader().take(MAX_RESPONSE).read_to_end(&mut data).map_err(|e| FetchError::Other(e.to_string()))?;
-        String::from_utf8(data).map_err(|_| FetchError::Other("the answer is not text".into()))
+/// GET (or POST `body`, with its headers) `url`, all within `timeout`,
+/// reading at most MAX_RESPONSE bytes of answer.
+fn fetch(url: &str, body: Option<(&[u8], &[(&str, &str)])>, timeout: Duration, reach: Reach) -> Result<String, FetchError> {
+    fetch_trusting(url, body, timeout, reach, crate::tls::system_config)
+}
+
+/// As `fetch`, with HTTPS checked by `trust` (the system's authorities, but for tests).
+fn fetch_trusting(
+    url: &str,
+    body: Option<(&[u8], &[(&str, &str)])>,
+    timeout: Duration,
+    reach: Reach,
+    trust: impl FnOnce() -> std::sync::Arc<rustls::ClientConfig>,
+) -> Result<String, FetchError> {
+    let deadline = Instant::now() + timeout;
+    let url = Url::parse(url).map_err(|e| other(format!("invalid address: {e}")))?;
+    let host = url.host_str().ok_or_else(|| other("no host in the address"))?.trim_matches(['[', ']']).to_owned();
+    let port = url.port_or_known_default().ok_or_else(|| other("no port in the address"))?;
+    match (reach, url.scheme()) {
+        (Reach::Lan, "http") if host.parse::<IpAddr>().is_ok_and(|ip| !is_public(&ip.to_string())) => {}
+        (Reach::Lan, _) => return Err(other("a router is only asked over plain HTTP, at an address on your own network")),
+        (Reach::Web, "https") => {}
+        (Reach::Web, _) => return Err(other("a web service is only asked over HTTPS")),
+    }
+    let request = request_bytes(&url, body)?;
+    let tcp = connect(&host, port, deadline)?;
+    let stream = Timed { tcp, deadline };
+    if reach == Reach::Lan {
+        exchange(stream, &request)
+    } else {
+        let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| other("invalid host name"))?;
+        let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| other(e.to_string()))?;
+        exchange(rustls::StreamOwned::new(connection, stream), &request)
+    }
+}
+
+/// The request, refusing anything that would break out of its line.
+fn request_bytes(url: &Url, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
+    let mut target = url.path().to_owned();
+    if let Some(query) = url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    let host = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+        None => url.host_str().unwrap_or_default().to_owned(),
     };
-    let result = match body {
-        None => agent.get(url).call(),
-        Some((data, headers)) => {
-            let mut request = agent.post(url);
-            for (name, value) in headers {
-                request = request.set(name, value);
-            }
-            request.send_bytes(data)
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Chatty\r\nAccept: */*\r\nConnection: close\r\n");
+    let (data, headers) = body.unwrap_or((&[], &[]));
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        head.push_str(&format!("Content-Length: {}\r\n", data.len()));
+    }
+    // A router wrote the service name that goes into SOAPAction: no line breaks may sneak in.
+    let fields = [target.as_str(), host.as_str()].into_iter().chain(headers.iter().flat_map(|(name, value)| [*name, *value]));
+    if fields.into_iter().any(|field| field.chars().any(char::is_control)) {
+        return Err(other("the request would not be valid"));
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(data);
+    Ok(bytes)
+}
+
+/// A TCP connection to `host:port` before `deadline`, trying each of its addresses.
+fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, FetchError> {
+    let mut last = other(format!("{host} has no address"));
+    for address in resolve(host, port, deadline)? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(other("timed out"));
         }
+        match TcpStream::connect_timeout(&address, left) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = other(e.to_string()),
+        }
+    }
+    Err(last)
+}
+
+/// The addresses of `host`, looked up before `deadline` (the system's lookup
+/// has no timeout of its own, so it runs on a thread we stop waiting for).
+fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, FetchError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let name = host.to_owned();
+    std::thread::spawn(move || {
+        let _ = send.send((name.as_str(), port).to_socket_addrs().map(|a| a.take(8).collect::<Vec<_>>()));
+    });
+    match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(e)) => Err(other(format!("cannot find {host}: {e}"))),
+        Err(_) => Err(other(format!("cannot find {host}: timed out"))),
+    }
+}
+
+/// A TCP stream whose every read and write must finish before one deadline.
+struct Timed {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl Timed {
+    fn time_left(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.set_read_timeout(Some(self.time_left()?))?;
+        self.tcp.read(buffer)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.tcp.set_write_timeout(Some(self.time_left()?))?;
+        self.tcp.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Send the request, read the answer: its body as text if the status is 2xx.
+fn exchange(mut stream: impl Read + Write, request: &[u8]) -> Result<String, FetchError> {
+    let failed = |e: std::io::Error| other(e.to_string());
+    stream.write_all(request).map_err(failed)?;
+    stream.flush().map_err(failed)?;
+    let mut reader = Capped { inner: stream, buffer: Vec::new(), start: 0 };
+    let head = reader.head()?;
+    let (status, framing) = parse_head(&head)?;
+    let body = match framing {
+        Framing::Length(length) if length > MAX_RESPONSE as usize => return Err(other("the answer is too large")),
+        Framing::Length(length) => reader.exactly(length)?,
+        Framing::Chunked => reader.chunked()?,
+        Framing::UntilClosed => reader.until_closed()?,
     };
-    match result {
-        Ok(response) => read(response),
-        Err(ureq::Error::Status(code, response)) => Err(FetchError::Status(code, read(response).unwrap_or_default())),
-        Err(e) => Err(FetchError::Other(e.to_string())),
+    let text = String::from_utf8(body).map_err(|_| other("the answer is not text"));
+    if !(200..300).contains(&status) {
+        return Err(FetchError::Status(status, text.unwrap_or_default()));
+    }
+    text
+}
+
+enum Framing {
+    Length(usize),
+    Chunked,
+    UntilClosed,
+}
+
+/// The status, and how the body is delimited, from the status line and headers.
+fn parse_head(head: &str) -> Result<(u16, Framing), FetchError> {
+    let invalid = || other("the answer is not valid HTTP");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or_else(invalid)?;
+    let mut parts = status_line.splitn(3, ' ');
+    let (version, code) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    if !(version == "HTTP/1.1" || version == "HTTP/1.0") || code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let status: u16 = code.parse().map_err(|_| invalid())?;
+    let mut framing = Framing::UntilClosed;
+    for (count, line) in lines.filter(|l| !l.is_empty()).enumerate() {
+        if count >= MAX_HEADERS {
+            return Err(other("the answer has too many headers"));
+        }
+        let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !value.eq_ignore_ascii_case("chunked") {
+                return Err(other("the answer's encoding is not supported"));
+            }
+            framing = Framing::Chunked;
+        } else if name.eq_ignore_ascii_case("content-length") && !matches!(framing, Framing::Chunked) {
+            if value.is_empty() || value.len() > 12 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            framing = Framing::Length(value.parse().map_err(|_| invalid())?);
+        }
+    }
+    Ok((status, framing))
+}
+
+/// Reads an answer from `inner` without ever holding more than its caps.
+struct Capped<S> {
+    inner: S,
+    /// Read but not yet used: `buffer[start..]`.
+    buffer: Vec<u8>,
+    start: usize,
+}
+
+impl<S: Read> Capped<S> {
+    /// Read more into the buffer; false at the end of the stream.
+    fn fill(&mut self) -> Result<bool, FetchError> {
+        // Framing (chunk lines) counts too: a body of one-byte chunks must not pin megabytes.
+        if self.buffer.len() > MAX_HEADER_BYTES + 2 * MAX_RESPONSE as usize {
+            return Err(other("the answer is too large"));
+        }
+        let mut chunk = [0u8; 8192];
+        match self.inner.read(&mut chunk) {
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                self.buffer.extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
+            // A TLS server that hangs up without saying goodbye: the body's
+            // framing still tells whether everything arrived.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(other(e.to_string())),
+        }
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.buffer[self.start..]
+    }
+
+    /// The status line and headers, up to the blank line after them.
+    fn head(&mut self) -> Result<String, FetchError> {
+        loop {
+            if let Some(end) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                self.start = end + 4;
+                return Ok(self.buffer[..end].iter().map(|&b| b as char).collect());
+                // latin-1
+            }
+            if self.buffer.len() > MAX_HEADER_BYTES {
+                return Err(other("the answer's headers are too large"));
+            }
+            if !self.fill()? {
+                return Err(other("the answer ended early"));
+            }
+        }
+    }
+
+    fn exactly(&mut self, length: usize) -> Result<Vec<u8>, FetchError> {
+        while self.pending().len() < length {
+            if !self.fill()? {
+                return Err(other("the answer ended early"));
+            }
+        }
+        let body = self.pending()[..length].to_vec();
+        self.start += length;
+        Ok(body)
+    }
+
+    fn until_closed(&mut self) -> Result<Vec<u8>, FetchError> {
+        while self.fill()? {
+            if self.pending().len() > MAX_RESPONSE as usize {
+                return Err(other("the answer is too large"));
+            }
+        }
+        Ok(self.pending().to_vec())
+    }
+
+    /// One line (without its CRLF), at most `max` bytes.
+    fn line(&mut self, max: usize) -> Result<String, FetchError> {
+        loop {
+            if let Some(end) = self.pending().windows(2).position(|w| w == b"\r\n") {
+                let line = self.pending()[..end].iter().map(|&b| b as char).collect();
+                self.start += end + 2;
+                return Ok(line);
+            }
+            if self.pending().len() > max {
+                return Err(other("the answer is not valid HTTP"));
+            }
+            if !self.fill()? {
+                return Err(other("the answer ended early"));
+            }
+        }
+    }
+
+    /// A chunked body, whole, if it fits in MAX_RESPONSE.
+    fn chunked(&mut self) -> Result<Vec<u8>, FetchError> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.line(1024)?;
+            let size = line.split(';').next().unwrap_or("").trim();
+            if size.is_empty() || size.len() > 8 {
+                return Err(other("the answer is not valid HTTP"));
+            }
+            let size = usize::from_str_radix(size, 16).map_err(|_| other("the answer is not valid HTTP"))?;
+            if body.len().saturating_add(size) > MAX_RESPONSE as usize {
+                return Err(other("the answer is too large"));
+            }
+            if size == 0 {
+                return Ok(body); // trailers, if any, are not needed
+            }
+            body.extend_from_slice(&self.exactly(size)?);
+            if !self.line(2)?.is_empty() {
+                return Err(other("the answer is not valid HTTP"));
+            }
+        }
     }
 }
 
 // --- the web -------------------------------------------------------------------------
 
-/// Your public address as a "what is my IP" service sees it; None if none answers sensibly.
+/// Your public address as a "what is my IP" service sees it (over HTTPS); None if none answers sensibly.
 pub fn web_address(services: &[&str], timeout: Duration) -> Option<String> {
-    web_address_via(services, timeout, true)
+    web_address_via(services, timeout, Reach::Web)
 }
 
-/// `via_proxy`: through the proxy the environment names, if any (as browsers do).
-fn web_address_via(services: &[&str], timeout: Duration, via_proxy: bool) -> Option<String> {
+fn web_address_via(services: &[&str], timeout: Duration, reach: Reach) -> Option<String> {
     services.iter().find_map(|url| {
-        let text = fetch_with(url, None, timeout, via_proxy).ok()?;
+        let text = fetch(url, None, timeout, reach).ok()?;
         let text = text.trim();
         is_public(text).then(|| text.parse::<IpAddr>().ok().map(|ip| ip.to_string())).flatten()
     })
@@ -349,16 +762,20 @@ fn web_address_via(services: &[&str], timeout: Duration, via_proxy: bool) -> Opt
 // --- all together --------------------------------------------------------------------
 
 /// Where friends on the internet reach a relay on this computer's `port`,
-/// with the port forwarded by the router if it lets us.
+/// with the port forwarded by the router if it lets us. Takes about 10
+/// seconds at most: 5 for the router, 5 for each web service tried.
 pub fn find_address(port: u16) -> Address {
     find_address_with(
         port,
-        || Gateway::discover(Duration::from_secs(2), SSDP_ADDRESS),
+        || Gateway::discover(Duration::from_secs(5), SSDP_ADDRESS),
         || web_address(&WEB_SERVICES, Duration::from_secs(5)),
         local_address,
     )
 }
 
+/// As `find_address`, with each source given. The web service is asked even
+/// when the router answers, to check the router: anything on the network can
+/// answer as the router, while the web service answers over HTTPS.
 pub fn find_address_with(
     port: u16,
     discover: impl FnOnce() -> Option<Gateway>,
@@ -366,44 +783,38 @@ pub fn find_address_with(
     local: impl FnOnce() -> Option<String>,
 ) -> Address {
     let mut address = Address { local: local(), ..Address::default() };
-    match discover() {
-        None => address.notes.push("Your router did not answer (UPnP is off, or not supported).".into()),
-        Some(gateway) => {
-            let router = match gateway.external_address() {
-                Ok(router) => Some(router),
-                Err(e) => {
-                    address.notes.push(format!("Could not ask your router for its address: {e}."));
-                    None
-                }
-            };
-            match router {
-                Some(router) if is_public(&router) => address.public = router.parse::<IpAddr>().ok().map(|ip| ip.to_string()),
-                // Shown only as an address we parsed: the router wrote this text.
-                Some(router) if router.trim().parse::<IpAddr>().is_err() => {
-                    address.notes.push("Your router answered with something that is not an internet address.".into())
-                }
-                Some(router) => address.notes.push(format!(
-                    "Your router's own internet address, {}, is not a public one: your internet provider may share \
-                     one address among many customers, or there is a second router in between. Friends on the internet \
-                     may not reach you then; ask your provider for a public address, or have a friend with one run the relay.",
-                    router.trim().parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or_default()
-                )),
-                None => {}
-            }
-            if let Some(local) = address.local.clone() {
-                match gateway.forward(port, &local) {
-                    Ok(lease) => {
-                        address.lease = lease;
-                        address.forwarded = true;
-                        address.gateway = Some(gateway);
-                    }
-                    Err(e) => address.notes.push(format!("Could not open port {port} on your router: {e}.")),
-                }
-            }
+    let router = match discover() {
+        None => {
+            address.notes.push("Your router did not answer (UPnP is off, or not supported).".into());
+            None
         }
-    }
-    if address.public.is_none() {
-        address.public = web();
+        Some(gateway) => {
+            let router = router_public_address(&gateway, &mut address.notes);
+            forward_port(&mut address, gateway, port);
+            router
+        }
+    };
+    let web = web();
+    match (router, web) {
+        (Some(router), Some(web)) if router == web => {
+            address.public = Some(web);
+            address.confirmed = true;
+        }
+        (Some(router), Some(web)) => {
+            address.notes.push(format!(
+                "Your router says your public address is {router}, but a web service sees {web}. Using {web}. If you \
+                 use a VPN, that explains it (and friends may not reach you); otherwise a device on your network may \
+                 be posing as your router."
+            ));
+            address.public = Some(web.clone());
+            address.mismatch = Some((router, web));
+        }
+        (None, Some(web)) => {
+            address.public = Some(web);
+            address.confirmed = true;
+        }
+        (Some(router), None) => address.public = Some(router), // the router's word only: not confirmed
+        (None, None) => {}
     }
     if address.public.is_none() {
         address.notes.push("Could not find your public address.".into());
@@ -419,6 +830,44 @@ pub fn find_address_with(
         ));
     }
     address
+}
+
+/// The router's own public address, if it tells one that is public; why not, in `notes`.
+fn router_public_address(gateway: &Gateway, notes: &mut Vec<String>) -> Option<String> {
+    let router = match gateway.external_address() {
+        Ok(router) => router,
+        Err(e) => {
+            notes.push(format!("Could not ask your router for its address: {e}."));
+            return None;
+        }
+    };
+    // Shown only as an address we parsed: the router wrote this text.
+    let Ok(parsed) = router.trim().parse::<IpAddr>() else {
+        notes.push("Your router answered with something that is not an internet address.".into());
+        return None;
+    };
+    if router == parsed.to_string() && is_public(&router) {
+        return Some(router);
+    }
+    notes.push(format!(
+        "Your router's own internet address, {parsed}, is not a public one: your internet provider may share \
+         one address among many customers, or there is a second router in between. Friends on the internet \
+         may not reach you then; ask your provider for a public address, or have a friend with one run the relay."
+    ));
+    None
+}
+
+/// Ask the router to forward `port` to this computer; notes why not if it will not.
+fn forward_port(address: &mut Address, gateway: Gateway, port: u16) {
+    let Some(local) = address.local.clone() else { return };
+    match gateway.forward(port, &local) {
+        Ok(lease) => {
+            address.lease = lease;
+            address.forwarded = true;
+            address.gateway = Some(gateway);
+        }
+        Err(e) => address.notes.push(format!("Could not open port {port} on your router: {e}.")),
+    }
 }
 
 #[cfg(test)]
@@ -548,6 +997,10 @@ mod tests {
                             state.mappings.push(mapping);
                             respond(&mut stream, 200, &soap_response(&action, ""));
                         }
+                    } else if action == "DeletePortMapping" {
+                        let port = field(&body, "NewExternalPort");
+                        state.mappings.retain(|m| m["NewExternalPort"] != port || field(&body, "NewProtocol") != m["NewProtocol"]);
+                        respond(&mut stream, 200, &soap_response(&action, ""));
                     }
                 }
             });
@@ -569,8 +1022,9 @@ mod tests {
             Router { state, http_port, ssdp, location_host }
         }
 
+        /// As `Gateway::discover`, with this router (on 127.0.0.1) as the one the computer uses.
         fn discover(&self) -> Option<Gateway> {
-            Gateway::discover(Duration::from_millis(300), &self.ssdp)
+            Gateway::discover_from(Duration::from_millis(500), &self.ssdp, &|ip| ip == IpAddr::from([127, 0, 0, 1]))
         }
     }
 
@@ -584,20 +1038,26 @@ mod tests {
     }
 
     #[test]
-    fn the_router_forwards_the_relay_s_port_for_good_or_for_a_while() {
+    fn the_router_forwards_the_relay_s_port_for_an_hour_or_for_good_and_forgets_it() {
         let router = Router::start("84.15.1.2");
         let gateway = router.discover().unwrap();
-        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), 0);
+        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), LEASE);
         let mapping = router.state.lock().unwrap().mappings[0].clone();
         assert_eq!(mapping["NewExternalPort"], "7777");
         assert_eq!(mapping["NewInternalPort"], "7777");
         assert_eq!(mapping["NewProtocol"], "TCP");
         assert_eq!(mapping["NewInternalClient"], "192.168.1.20");
-        assert_eq!(mapping["NewLeaseDuration"], "0");
+        assert_eq!(mapping["NewLeaseDuration"], "3600");
         assert_eq!(mapping["NewPortMappingDescription"], "Chatty relay");
+        gateway.unforward(7777).unwrap();
+        assert!(router.state.lock().unwrap().mappings.is_empty());
 
-        router.state.lock().unwrap().refuse = vec![Some(0)];
-        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), LEASE);
+        // A router that takes only forwardings for good.
+        router.state.lock().unwrap().refuse = vec![Some(LEASE)];
+        assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), 0);
+        assert_eq!(router.state.lock().unwrap().mappings[0]["NewLeaseDuration"], "0");
+        gateway.unforward(7777).unwrap();
+        assert!(router.state.lock().unwrap().mappings.is_empty());
     }
 
     #[test]
@@ -637,7 +1097,7 @@ mod tests {
     fn nothing_answering_means_no_router() {
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = silent.local_addr().unwrap().to_string();
-        assert!(Gateway::discover(Duration::from_millis(200), &address).is_none());
+        assert!(Gateway::discover_from(Duration::from_millis(200), &address, &|_| true).is_none());
     }
 
     #[test]
@@ -719,22 +1179,325 @@ mod tests {
     #[test]
     fn a_web_service_tells_the_public_address_and_nonsense_is_not_taken() {
         let good = website("84.15.1.2\n");
-        assert_eq!(web_address_via(&[&good], Duration::from_secs(2), false).as_deref(), Some("84.15.1.2"));
+        assert_eq!(web_address_via(&[&good], Duration::from_secs(2), Reach::Lan).as_deref(), Some("84.15.1.2"));
         for answer in ["192.168.1.1", "<html>hello</html>", ""] {
             let bad = website(answer);
-            assert_eq!(web_address_via(&[&bad], Duration::from_secs(2), false), None);
+            assert_eq!(web_address_via(&[&bad], Duration::from_secs(2), Reach::Lan), None);
         }
         let bad = website("10.1.1.1");
-        assert_eq!(web_address_via(&[&bad, &good], Duration::from_secs(2), false).as_deref(), Some("84.15.1.2"));
+        assert_eq!(web_address_via(&[&bad, &good], Duration::from_secs(2), Reach::Lan).as_deref(), Some("84.15.1.2"));
+    }
+
+    /// A web server on localhost that answers every request with `answer`, as
+    /// given (status line and all), sent in pieces `pause` apart. Counts requests.
+    fn raw_server(answer: Vec<u8>, pause: Duration) -> (String, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                *counted.lock().unwrap() += 1;
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request);
+                    for piece in answer.chunks(if pause.is_zero() { usize::MAX } else { 1 }) {
+                        if stream.write_all(piece).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(pause);
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/"), hits)
+    }
+
+    fn get(url: &str) -> Result<String, FetchError> {
+        fetch(url, None, Duration::from_secs(2), Reach::Lan)
     }
 
     #[test]
-    fn the_router_answers_everything() {
+    fn answers_are_read_with_content_length_chunked_or_until_closed() {
+        let (url, _) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello, and more".to_vec(), Duration::ZERO);
+        assert_eq!(get(&url).unwrap(), "hello");
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let (url, _) = raw_server(chunked.to_vec(), Duration::ZERO);
+        assert_eq!(get(&url).unwrap(), "hello world");
+        let (url, _) = raw_server(b"HTTP/1.0 200 OK\r\n\r\n84.15.1.2".to_vec(), Duration::ZERO);
+        assert_eq!(get(&url).unwrap(), "84.15.1.2");
+        let (url, _) = raw_server(b"HTTP/1.1 500 X\r\nContent-Length: 4\r\n\r\nfail".to_vec(), Duration::ZERO);
+        assert!(matches!(get(&url), Err(FetchError::Status(500, body)) if body == "fail"));
+    }
+
+    #[test]
+    fn an_answer_larger_than_the_cap_is_refused_without_reading_it_all() {
+        let huge = 10 << 20;
+        let mut stream = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        stream.resize(stream.len() + huge, b'a');
+        let (url, _) = raw_server(stream, Duration::ZERO);
+        let started = Instant::now();
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (url, _) = raw_server(format!("HTTP/1.1 200 OK\r\nContent-Length: {huge}\r\n\r\n").into_bytes(), Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        // Many one-byte chunks with long extensions: the framing counts too.
+        let mut chunks = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..20_000 {
+            chunks.extend_from_slice(format!("1;{}\r\na\r\n", "x".repeat(1000)).as_bytes());
+        }
+        let (url, _) = raw_server(chunks, Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        // Endless headers.
+        let mut headers = b"HTTP/1.1 200 OK\r\n".to_vec();
+        headers.extend(std::iter::repeat_n(b"X-A: b\r\n".as_slice(), 10_000).flatten());
+        let (url, _) = raw_server(headers.clone(), Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too large"));
+        let few = [b"HTTP/1.1 200 OK\r\n".as_slice(), &headers[17..17 + 8 * 100], b"\r\nok"].concat();
+        let (url, _) = raw_server(few, Duration::ZERO);
+        assert!(get(&url).unwrap_err().to_string().contains("too many headers"));
+    }
+
+    /// A stream that reads from canned bytes and swallows writes.
+    struct Canned(std::io::Cursor<Vec<u8>>);
+
+    impl Read for Canned {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Write for Canned {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mangled_answers_never_panic() {
+        let seeds: [&[u8]; 4] = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nffffffff\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.0 500 X\r\nContent-Length: 999999999999\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: http://x/\r\n\r\n",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let rounds: usize = std::env::var("CHATTY_FUZZ_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3000);
+        for round in 0..rounds {
+            let mut input = seeds[round % seeds.len()].to_vec();
+            for _ in 0..1 + next() % 8 {
+                let at = (next() as usize) % (input.len() + 1);
+                match next() % 4 {
+                    0 if at < input.len() => input[at] = next() as u8,
+                    1 => {
+                        let alphabet = b"\r\n:;0123456789abcdefHTTP/1.1 ";
+                        input.insert(at, alphabet[next() as usize % alphabet.len()]);
+                    }
+                    2 if at < input.len() => {
+                        input.remove(at);
+                    }
+                    _ => input.truncate(at),
+                }
+            }
+            let _ = exchange(Canned(std::io::Cursor::new(input)), b"GET / HTTP/1.1\r\n\r\n");
+        }
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        let (elsewhere, hits) = raw_server(b"HTTP/1.1 200 OK\r\n\r\n84.15.1.2".to_vec(), Duration::ZERO);
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\n\r\n");
+        let (url, _) = raw_server(redirect.into_bytes(), Duration::ZERO);
+        assert!(matches!(get(&url), Err(FetchError::Status(302, _))));
+        assert_eq!(web_address_via(&[&url], Duration::from_secs(2), Reach::Lan), None);
+        assert_eq!(*hits.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_slow_answer_runs_into_one_deadline() {
+        let (url, _) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n".repeat(4), Duration::from_millis(30));
+        let started = Instant::now();
+        assert!(fetch(&url, None, Duration::from_millis(500), Reach::Lan).is_err());
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn plain_http_only_on_the_local_network_and_https_only_on_the_web() {
+        let (url, hits) = raw_server(b"HTTP/1.1 200 OK\r\n\r\nx".to_vec(), Duration::ZERO);
+        assert!(fetch(&url, None, Duration::from_secs(1), Reach::Web).unwrap_err().to_string().contains("only asked over HTTPS"));
+        for refused in ["http://8.8.8.8/", "https://127.0.0.1/", "http://router.example/", "ftp://192.168.1.1/"] {
+            let error = fetch(refused, None, Duration::from_secs(1), Reach::Lan).unwrap_err().to_string();
+            assert!(error.contains("own network"), "{refused}: {error}");
+        }
+        assert_eq!(*hits.lock().unwrap(), 0);
+        // A header value with a line break in it (a router's service name) is never sent.
+        let headers = [("SOAPAction", "\"x\"\r\nX-Injected: 1")];
+        assert!(fetch(&url, Some((b"", &headers)), Duration::from_secs(1), Reach::Lan).is_err());
+        assert_eq!(*hits.lock().unwrap(), 0);
+    }
+
+    /// An HTTPS server on localhost with a certificate of its own; returns its URL and that certificate.
+    fn https_server(answer: &'static [u8]) -> (String, rustls::pki_types::CertificateDer<'static>, tempfile::TempDir) {
+        use rustls::pki_types::pem::PemObject;
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = crate::tls::ensure_certificate(&dir.path().join("web"), "127.0.0.1").unwrap();
+        let config = crate::tls::server_config(&cert, &key).unwrap();
+        let der = rustls::pki_types::CertificateDer::pem_file_iter(&cert).unwrap().next().unwrap().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let Ok(connection) = rustls::ServerConnection::new(config.clone()) else { continue };
+                let mut tls = rustls::StreamOwned::new(connection, stream);
+                let mut request = [0u8; 4096];
+                if tls.read(&mut request).is_ok() {
+                    let _ = tls.write_all(answer);
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                }
+            }
+        });
+        (format!("https://127.0.0.1:{port}/"), der, dir)
+    }
+
+    #[test]
+    fn https_answers_are_checked_against_trusted_certificates() {
+        let (url, cert, _dir) = https_server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n84.15.1.2");
+        let trusting = || {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(config)
+        };
+        assert_eq!(fetch_trusting(&url, None, Duration::from_secs(2), Reach::Web, trusting).unwrap(), "84.15.1.2");
+        // The system's authorities know nothing of it.
+        let error = fetch(&url, None, Duration::from_secs(2), Reach::Web).unwrap_err().to_string();
+        assert!(error.contains("certificate"), "{error}");
+    }
+
+    #[test]
+    fn the_router_answers_everything_and_the_web_confirms_it() {
         let router = Router::start("84.15.1.2");
-        let address = find_address_with(7777, || router.discover(), || panic!("the web is not asked"), || Some("192.168.1.20".into()));
+        let address = find_address_with(7777, || router.discover(), || Some("84.15.1.2".into()), || Some("192.168.1.20".into()));
         assert_eq!(address.public.as_deref(), Some("84.15.1.2"));
-        assert!(address.forwarded && address.lease == 0 && address.gateway.is_some());
+        assert!(address.forwarded && address.lease == LEASE && address.gateway.is_some());
+        assert!(address.confirmed && address.mismatch.is_none());
         assert!(address.notes.is_empty(), "{:?}", address.notes);
+        // Without the web, the router's word alone is not confirmed.
+        let address = find_address_with(7777, || router.discover(), || None, || Some("192.168.1.20".into()));
+        assert_eq!(address.public.as_deref(), Some("84.15.1.2"));
+        assert!(!address.confirmed);
+    }
+
+    #[test]
+    fn a_router_the_web_contradicts_is_not_believed() {
+        // Something on the network answering as the router, with an address of its choosing.
+        let router = Router::start("203.0.114.66");
+        let address = find_address_with(7777, || router.discover(), || Some("84.15.1.2".into()), || Some("192.168.1.20".into()));
+        assert_eq!(address.public.as_deref(), Some("84.15.1.2"));
+        assert!(!address.confirmed);
+        assert_eq!(address.mismatch, Some(("203.0.114.66".to_string(), "84.15.1.2".to_string())));
+        assert!(address.notes.iter().any(|n| n.contains("203.0.114.66") && n.contains("posing as your router")));
+    }
+
+    #[test]
+    fn only_the_computer_s_own_router_may_answer() {
+        let router = Router::start("84.15.1.2");
+        // Answers from 127.0.0.1, while the computer's router is 127.0.0.2: ignored.
+        assert!(Gateway::discover_from(Duration::from_millis(300), &router.ssdp, &|ip| ip == IpAddr::from([127, 0, 0, 2])).is_none());
+
+        let with_gateway = RouterCheck { gateway: Some(Ipv4Addr::new(192, 168, 1, 1)), local: Some(Ipv4Addr::new(192, 168, 1, 20)) };
+        assert!(with_gateway.allows("192.168.1.1".parse().unwrap()));
+        for other in ["192.168.1.50", "192.168.1.20", "10.0.0.1", "8.8.8.8", "fe80::1"] {
+            assert!(!with_gateway.allows(other.parse().unwrap()), "{other}");
+        }
+        let without = RouterCheck { gateway: None, local: Some(Ipv4Addr::new(192, 168, 1, 20)) };
+        assert!(without.allows("192.168.1.1".parse().unwrap()) && without.allows("192.168.1.254".parse().unwrap()));
+        for other in ["192.168.2.1", "10.0.0.1", "8.8.8.8", "127.0.0.1", "::1"] {
+            assert!(!without.allows(other.parse().unwrap()), "{other}");
+        }
+        let nothing_known = RouterCheck::default();
+        assert!(nothing_known.allows("10.1.2.3".parse().unwrap()) && nothing_known.allows("169.254.0.1".parse().unwrap()));
+        assert!(!nothing_known.allows("84.15.1.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_default_gateway_is_read_from_the_routing_table() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                     eth0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+                     eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let expected = Ipv4Addr::from(0x0101A8C0u32.to_ne_bytes());
+        assert_eq!(parse_default_gateway(table), Some(expected));
+        if cfg!(target_endian = "little") {
+            assert_eq!(expected, Ipv4Addr::new(192, 168, 1, 1));
+        }
+        assert_eq!(parse_default_gateway("Iface\tDestination\tGateway\tFlags\neth0\t0001A8C0\t00000000\t0001\n"), None);
+        assert_eq!(parse_default_gateway(""), None);
+        assert_eq!(parse_default_gateway("x\neth0 00000000 zz 0003\n"), None);
+    }
+
+    #[test]
+    fn thousands_of_answers_cannot_stall_discovery() {
+        // A listener that accepts and never answers: every fetch from it waits for its timeout.
+        let tarpit = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tarpit_port = tarpit.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in tarpit.incoming() {
+                held.push(stream);
+            }
+        });
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ssdp = udp.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let Ok((_, from)) = udp.recv_from(&mut buffer) else { return };
+            for i in 0..5000 {
+                let answer = format!("HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:{tarpit_port}/d{i}.xml\r\n\r\n");
+                let _ = udp.send_to(answer.as_bytes(), from);
+            }
+        });
+        let started = Instant::now();
+        let timeout = Duration::from_millis(1500);
+        assert!(Gateway::discover_from(timeout, &ssdp, &|_| true).is_none());
+        assert!(started.elapsed() < timeout + Duration::from_millis(500), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn search_keeps_one_location_per_sender_and_a_few_in_all() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ssdp = udp.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let Ok((_, from)) = udp.recv_from(&mut buffer) else { return };
+            for i in 0..100 {
+                // From ten senders (127.0.0.1 to .10), ten answers each.
+                let sender = UdpSocket::bind(format!("127.0.0.{}:0", 1 + i % 10)).unwrap();
+                let answer = format!("HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.{}:1/d{i}.xml\r\n\r\n", 1 + i % 10);
+                let _ = sender.send_to(answer.as_bytes(), from);
+            }
+        });
+        let found = search(Instant::now() + Duration::from_millis(500), &ssdp, &|_| true);
+        assert_eq!(found.len(), MAX_CANDIDATES, "{found:?}");
+        let hosts: Vec<_> = found.iter().map(|l| Url::parse(l).unwrap().host_str().unwrap().to_owned()).collect();
+        assert!(hosts.iter().enumerate().all(|(i, h)| !hosts[..i].contains(h)), "{hosts:?}");
     }
 
     #[test]
