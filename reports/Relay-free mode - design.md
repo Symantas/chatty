@@ -43,7 +43,8 @@ from an adversary who watches both ends at once.
    three-message handshake, the ratchet, padding, acknowledgements, re-keys, files. Your own Chatty is logged
    in to your own inbox too (over 127.0.0.1, as a host is today), and that one connection serves every friend
    who dialed you.
-6. **Groups** send one encrypted copy per member already; each copy goes over that member's link.
+6. **Groups** send one encrypted copy per member already; each copy goes over that member's link. A member
+   without an inbox gets nothing, and you are told.
 7. **One Tor, Chatty's own.** The Tor that runs your inbox also gives Chatty a SOCKS port for dialing, so you
    install Tor and nothing else: no system Tor, no `chatty tor on`.
 
@@ -71,17 +72,20 @@ The later step "signed inbox address" makes this fail at `chatty add` already, i
 | `invite.rs` | a flag in the relay part: "this is my inbox" vs "this is our relay". Old Chatty refuses the flag (it is a new invite version, `chatty2.`), never misreads it | small |
 | `keystore.rs` | signed per-contact inbox addresses (`inboxes: {name: Relay}`), and the mode; added to `NEWER_FIELDS`, so an older Chatty refuses the file instead of ignoring them | small |
 | `mesh.rs` (new) | the coordinator: your inbox and its onion service; one `Client` per link; dial-on-start, accept, tie-break, redial a few times after a dropped link; which link a contact's messages go over; one stream of events for the screen | **large: the core** |
-| `cli.rs`, `app.rs` | `chatty direct on` (makes your inbox, as `host --onion` does) and `off`; the chat opens a mesh instead of one client; who is online, in the chat list | medium |
+| `cli.rs`, `app.rs` | `chatty direct on` (makes your inbox, as `host --onion` does) and `off`; the chat opens a mesh instead of one client; who is online, in the chat list; contacts without an inbox shown as unreachable | medium |
 | docs | README section, how-it-works (protocol and threat model), handoff map | small |
 
 `client.rs` needs no change in principle: a link *is* a client connection. That is why most of the work
 is one new module, not a new protocol.
 
-### Shared relay and direct friends together
+### No shared relay in relay-free mode (decided)
 
-The mesh holds several `Client`s anyway, so a shared relay is just one more link, one that carries many
-contacts. A contact with an inbox is reached directly; one without, over the shared relay, as today. This
-lets a group move over one friend at a time.
+The mesh could hold a shared relay as one more link, and reach contacts without an inbox through it. It
+will not: **in relay-free mode Chatty never uses a shared relay**, and a contact without an inbox cannot be
+written to until they make one (you are told so). The reason is a downgrade: someone who can change an
+invite on its way to you could strip the inbox from it, and your Chatty would quietly talk to that friend
+through a relay that sees the metadata again. With one way only, there is nothing to fall back to. It is
+also less code. The cost: a group moves over together, as it did from 0.2 to 0.3.
 
 ## How it will be tested
 
@@ -118,8 +122,17 @@ lets a group move over one friend at a time.
   above). Encrypting it, and handing it to Tor only while Chatty runs (through Tor's control port), would
   close that.
 
-## Decisions for you
+## Decisions
 
-1. **Keep the shared relay alongside?** Recommended: yes, as one more link (above). The alternative, direct
-   only, is a little simpler, but makes the whole group switch at once.
-2. **Name.** `chatty direct on` (my suggestion), or another name you prefer.
+1. **No shared relay in relay-free mode**: the safer choice (see above).
+2. **Name:** `chatty direct on` / `chatty direct off`.
+
+## Progress
+
+- [x] 1. `RelayConfig::owner` (an inbox carries messages only to and from its owner; to a visitor every
+  other name looks offline, as a name nobody has). Test: `an_inbox_carries_messages_only_to_and_from_its_owner`.
+- [ ] 2. Chatty's own Tor as the SOCKS port too.
+- [ ] 3. Store and invite.
+- [ ] 4. The mesh.
+- [ ] 5. The chat and commands.
+- [ ] 6. Docs; by hand on two machines.

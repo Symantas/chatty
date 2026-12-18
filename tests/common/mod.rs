@@ -142,6 +142,15 @@ impl Network {
     }
 
     pub async fn with_limits(names: &[&str], limits: Limits, members: Option<Arc<dyn Contacts>>) -> Network {
+        Network::with_owner(names, limits, members, None).await
+    }
+
+    /// `owner`'s inbox: it carries messages only to and from `owner`.
+    pub async fn inbox(names: &[&str], owner: &str) -> Network {
+        Network::with_owner(names, Limits::default(), None, Some(owner)).await
+    }
+
+    async fn with_owner(names: &[&str], limits: Limits, members: Option<Arc<dyn Contacts>>, owner: Option<&str>) -> Network {
         let spy = Arc::new(Spy::default());
         let seen = spy.clone();
         let meddler: Meddler = Arc::new(move |sender: &str, message: Message| {
@@ -158,6 +167,7 @@ impl Network {
         config.limits = limits;
         config.members = members;
         config.meddle = Some(meddler);
+        config.owner = owner.map(str::to_owned);
         let server = RelayServer::start(config, HOST, 0).await.unwrap();
         let identities = names.iter().map(|n| (n.to_string(), Arc::new(Identity::generate()))).collect();
         Network { server, spy, identities, clients: HashMap::new(), listeners: HashMap::new(), relay_log }

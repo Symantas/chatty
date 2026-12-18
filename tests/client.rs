@@ -228,6 +228,33 @@ fn the_relay_log_never_pairs_who_writes_to_whom() {
 }
 
 #[test]
+fn an_inbox_carries_messages_only_to_and_from_its_owner() {
+    run(async {
+        let mut net = Network::inbox(&["alice", "bob", "carol"], "bob").await;
+        let (alice, alice_events) = net.join("alice", fast()).await;
+        let (bob, bob_events) = net.join("bob", fast()).await;
+        alice.send(&direct("bob"), "to the owner").await.unwrap();
+        assert_eq!(bob_events.next_text().await, "to the owner");
+        bob.send(&direct("alice"), "from the owner").await.unwrap();
+        assert_eq!(alice_events.next_text().await, "from the owner");
+
+        // Another visitor writes to Alice, who is online, and to a name nobody has:
+        // the same answer for both, so Carol learns nothing about Bob's other contacts.
+        let carol = net.identities["carol"].clone();
+        let (mut reader, mut writer) = raw_login(&net, "carol", &carol).await;
+        for peer in ["alice", "nobody"] {
+            writer.send(&Message::Cipher { peer: peer.into(), counter: 0, ciphertext: vec![7; 300] }).await.unwrap();
+            assert_eq!(reader.receive().await.unwrap(), Message::Undeliverable { peer: peer.into() });
+        }
+        // and nothing of it reached Alice
+        sleep(10 * fast().ack_delay).await;
+        assert!(alice_events.no_messages());
+        assert!(alice_events.notices().iter().all(|notice| !notice.contains("carol")), "{:?}", alice_events.notices());
+        net.close().await;
+    });
+}
+
+#[test]
 fn strangers_are_ignored() {
     run(async {
         let mut net = Network::new(&["alice", "bob"]).await;

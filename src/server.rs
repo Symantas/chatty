@@ -588,6 +588,8 @@ struct Shared {
     limits: Limits,
     tls: Option<TlsAcceptor>,
     log: Log,
+    /// Only to and from this user, if set (see [`RelayConfig::owner`]).
+    owner: Option<String>,
     meddle: Option<Meddler>,
     state: Mutex<State>,
     /// One member lookup at a time: each may be slow, and a stranger can ask for one.
@@ -651,13 +653,27 @@ pub struct RelayConfig {
     /// None: no TLS (only for tests on this computer).
     pub tls: Option<Arc<ServerConfig>>,
     pub log: Log,
+    /// An inbox: this relay carries messages only to and from its owner, never
+    /// between two visitors. A visitor can then learn nothing about the owner's
+    /// other contacts (whether they are online, even whether they exist), and
+    /// the owner sees no conversation but their own.
+    pub owner: Option<String>,
     #[doc(hidden)]
     pub meddle: Option<Meddler>,
 }
 
 impl RelayConfig {
     pub fn new(name: &str, tls: Option<Arc<ServerConfig>>, log: Log) -> RelayConfig {
-        RelayConfig { name: name.to_owned(), members: None, on_refused: None, limits: Limits::default(), tls, log, meddle: None }
+        RelayConfig {
+            name: name.to_owned(),
+            members: None,
+            on_refused: None,
+            limits: Limits::default(),
+            tls,
+            log,
+            owner: None,
+            meddle: None,
+        }
     }
 }
 
@@ -704,6 +720,7 @@ impl RelayServer {
             limits: config.limits,
             tls: config.tls.map(TlsAcceptor::from),
             log: config.log,
+            owner: config.owner,
             meddle: config.meddle,
             state: Mutex::new(state),
             lookups: Arc::new(Semaphore::new(1)),
@@ -1299,7 +1316,13 @@ fn deliver_routed(shared: &Shared, sender: &ClientHandle, message: &Message) {
         sender.deliver(&Message::Error { reason: "you cannot message yourself".into() });
         return;
     }
-    let target = shared.state.lock().unwrap().online.get(peer).cloned();
+    // An inbox carries nothing between two visitors: to them, every other
+    // name looks offline, the same answer as for a name that does not exist.
+    let allowed = match &shared.owner {
+        Some(owner) => sender.username == *owner || peer == owner,
+        None => true,
+    };
+    let target = if allowed { shared.state.lock().unwrap().online.get(peer).cloned() } else { None };
     // The server stamps the authenticated sender, so it cannot be forged.
     let stamped = message.with_peer(&sender.username).expect("a routed message");
     // Nothing is logged for a delivered message, not even with --verbose: a log
