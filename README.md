@@ -504,7 +504,10 @@ before use.
 **Chatty protects against:**
 
 - anyone reading messages in transit, **including the relay operator**;
-- modified, forged, redirected or replayed messages;
+- modified, forged, redirected or replayed messages, and replayed, delayed
+  or moved handshakes: an old handshake message (even one from before a
+  restart, or with a leaked ephemeral key) never starts a session, and one
+  made on another relay or for other usernames is refused;
 - man-in-the-middle key substitution, *if you verified safety numbers*;
 - strangers using your relay (only you and your contacts, or `--members`,
   may log in), or logging in as you, even a malicious relay that forwards
@@ -527,7 +530,14 @@ before use.
   bounce and their senders are told);
 - a relay that deletes messages in the middle of a conversation (you get a
   warning, even if it also forces a re-key), or holds back the last ones
-  (your messages stay "not confirmed delivered");
+  (your messages stay "not confirmed delivered"). Its claim that a friend
+  went offline is only believed so far as to stop sending: it cannot erase
+  the evidence of what it withheld;
+- a relay that floods your Chatty with forged messages (at most 64 wait to
+  be handled, then Chatty stops reading; one warning per friend every 10
+  seconds), or stops reading what you send (the connection is given up
+  after 30 seconds instead of freezing Chatty). What a relay says in an
+  error is shown as its unverified word;
 - someone who can write your files but does not know your passphrase and
   tries to swap a friend's key or replace your whole contact list (the store
   refuses to unlock, and `invite` never shows a key that is not yours), or,
