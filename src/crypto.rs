@@ -12,7 +12,11 @@
 //!
 //! Every secret (private keys, chain keys, message keys, derived passphrase
 //! keys) is wiped from memory when it is dropped (`zeroize`), something the
-//! Python version of Chatty could not do.
+//! Python version of Chatty could not do. This is best effort: secrets are
+//! kept behind a pointer or in `Zeroizing` so that moving them leaves no
+//! copy behind, but the HMAC and HKDF state the RustCrypto crates keep
+//! (keyed hash blocks) is not wiped by them, and the compiler may leave
+//! copies in registers or on the stack.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -23,6 +27,8 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
+use hmac::digest::generic_array::GenericArray;
+use hmac::digest::FixedOutput;
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
@@ -162,12 +168,14 @@ impl fmt::Debug for PublicIdentity {
 /// Your own long-term identity. The private half never leaves this object
 /// except in passphrase-encrypted form, and is wiped from memory when dropped.
 pub struct Identity {
-    key: SigningKey,
+    /// Behind a pointer, so moving an `Identity` leaves no copy of the key behind.
+    key: Box<SigningKey>,
     public: PublicIdentity,
 }
 
 impl Identity {
-    fn from_signing_key(key: SigningKey) -> Result<Self, CryptoError> {
+    fn from_seed(seed: &Zeroizing<[u8; 32]>) -> Result<Self, CryptoError> {
+        let key = Box::new(SigningKey::from_bytes(seed));
         let public = PublicIdentity::from_raw(key.verifying_key().as_bytes())?;
         Ok(Identity { key, public })
     }
@@ -176,8 +184,9 @@ impl Identity {
         loop {
             // A weak public key from a random seed is astronomically unlikely; never accept one.
             // A random 32-byte seed, exactly as ed25519's own key generation makes one.
-            let seed = Zeroizing::new(random_bytes::<32>());
-            if let Ok(identity) = Self::from_signing_key(SigningKey::from_bytes(&seed)) {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(seed.as_mut_slice());
+            if let Ok(identity) = Self::from_seed(&seed) {
                 return identity;
             }
         }
@@ -207,10 +216,10 @@ impl Identity {
         let nonce: [u8; 12] = random_bytes();
         let n: u64 = 1 << log_n;
         let key = passphrase_key(passphrase, &salt, log_n)?;
-        let seed = Zeroizing::new(self.key.to_bytes());
+        let seed = self.key.as_bytes();
         let header = keyfile_header(n);
         let sealed = ChaCha20Poly1305::new(key.as_ref().into())
-            .encrypt((&nonce).into(), Payload { msg: seed.as_ref(), aad: &header })
+            .encrypt((&nonce).into(), Payload { msg: seed, aad: &header })
             .map_err(|_| CryptoError::new("cannot seal the key"))?;
         let file = Value::object([
             ("format", Value::str(KEYFILE_FORMAT)),
@@ -250,8 +259,12 @@ impl Identity {
         let seed = Zeroizing::new(
             ChaCha20Poly1305::new(key.as_ref().into()).decrypt((&nonce).into(), Payload { msg: &sealed, aad: &header }).map_err(|_| ())?,
         );
-        let seed: Zeroizing<[u8; 32]> = Zeroizing::new(seed.as_slice().try_into().map_err(|_| ())?);
-        Self::from_signing_key(SigningKey::from_bytes(&seed)).map_err(|_| ())
+        if seed.len() != 32 {
+            return Err(());
+        }
+        let mut exact = Zeroizing::new([0u8; 32]);
+        exact.copy_from_slice(&seed);
+        Self::from_seed(&exact).map_err(|_| ())
     }
 }
 
@@ -623,7 +636,10 @@ impl Session {
         let derive = |label: u8| {
             let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(chain).expect("HMAC takes any key size");
             mac.update(&[label]);
-            Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()))
+            // Written straight into memory that is wiped, not returned by value (a copy that is not).
+            let mut key = Zeroizing::new([0u8; 32]);
+            FixedOutput::finalize_into(mac, GenericArray::from_mut_slice(key.as_mut_slice()));
+            key
         };
         (derive(1), derive(2))
     }
@@ -694,7 +710,7 @@ mod tests {
     #[test]
     fn standard_test_vectors() {
         let seed = bytes32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
-        let identity = Identity::from_signing_key(SigningKey::from_bytes(&seed)).unwrap();
+        let identity = Identity::from_seed(&Zeroizing::new(seed)).unwrap();
         assert_eq!(identity.public().hex().replace(' ', ""), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
         let signature = identity.sign(b"");
         assert_eq!(
