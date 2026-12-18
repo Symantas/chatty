@@ -999,3 +999,88 @@ fn a_file_travels_whole_and_is_checked() {
         net.close().await;
     });
 }
+
+// --- a relay that claims a peer went offline -------------------------------------
+
+fn offer_from_alice(offer: &HandshakeOffer) -> Message {
+    Message::Offer { peer: "alice".into(), ephemeral: offer.ephemeral, signature: offer.signature, reply: offer.reply }
+}
+
+fn cipher_from_alice(session: &mut Session, body: &ChatBody) -> Message {
+    let (counter, ciphertext) = session.encrypt(&pad(&body.encode().unwrap()).unwrap(), &ad("alice", "bob")).unwrap();
+    Message::Cipher { peer: "alice".into(), counter, ciphertext }
+}
+
+async fn bob_on_a_fake_relay(alice: &Identity, options: Options) -> FakeRelay {
+    FakeRelay::start("bob", Arc::new(Identity::generate()), &[("alice", *alice.public())], options).await
+}
+
+#[test]
+fn a_forged_undeliverable_does_not_reenable_handshake_replay() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let bob_key = relay.key();
+        let offer = Handshake::new(&alice, bob_key, false).unwrap().offer(&alice).unwrap();
+        relay.send(&offer_from_alice(&offer)).await;
+        assert!(matches!(relay.next().await, Some(Message::Offer { reply: true, .. })), "bob answers");
+        // The relay claims alice went offline, then replays the same old offer.
+        relay.send(&Message::Undeliverable { peer: "alice".into() }).await;
+        relay.send(&offer_from_alice(&offer)).await;
+        assert_eq!(relay.next().await, None, "bob answered a replayed handshake");
+    });
+}
+
+/// What bob is told when alice re-keys after the relay withheld her third
+/// message, with or without a forged "alice went offline" in between.
+fn notices_after_a_withheld_tail(forge: bool) -> Vec<String> {
+    let mut notices = vec![];
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let bob_key = relay.key();
+        let mut first = Handshake::new(&alice, bob_key, false).unwrap();
+        relay.send(&offer_from_alice(&first.offer(&alice).unwrap())).await;
+        let Some(Message::Offer { ephemeral, signature, reply: true, .. }) = relay.next().await else { panic!("no reply") };
+        let mut session = first.complete(&HandshakeOffer { ephemeral, signature, reply: true }).unwrap();
+        for i in 0..3 {
+            let message = cipher_from_alice(&mut session, &ChatBody::text(&format!("m{i}"), None).unwrap());
+            if i < 2 {
+                relay.send(&message).await; // the third is withheld
+            }
+        }
+        relay.recorder.next_text().await;
+        relay.recorder.next_text().await;
+        if forge {
+            relay.send(&Message::Undeliverable { peer: "alice".into() }).await;
+        }
+        // Alice re-keys; her first message in the new session says she sent 3 in the previous one.
+        let mut second = Handshake::new(&alice, bob_key, false).unwrap();
+        relay.send(&offer_from_alice(&second.offer(&alice).unwrap())).await;
+        let reply = loop {
+            match relay.next().await {
+                Some(Message::Offer { ephemeral, signature, reply: true, .. }) => {
+                    break HandshakeOffer { ephemeral, signature, reply: true }
+                }
+                Some(_) => continue,
+                None => panic!("no reply"),
+            }
+        };
+        let mut session = second.complete(&reply).unwrap();
+        let mut body = ChatBody::text("hello again", None).unwrap();
+        (body.prev_sent, body.acked) = (Some(3), Some(1));
+        relay.send(&cipher_from_alice(&mut session, &body)).await;
+        assert_eq!(relay.recorder.next_text().await, "hello again");
+        sleep(Duration::from_millis(100)).await;
+        notices = relay.recorder.notices();
+    });
+    notices
+}
+
+#[test]
+fn a_forged_undeliverable_does_not_hide_withheld_messages() {
+    for forge in [false, true] {
+        let notices = notices_after_a_withheld_tail(forge);
+        assert!(notices.iter().any(|n| n.contains("1 message(s) from alice in the previous session were never delivered")), "{notices:?}");
+    }
+}

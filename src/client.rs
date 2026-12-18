@@ -508,6 +508,11 @@ struct Link {
     previous_until: Instant,
     /// Unconfirmed texts of the replaced session that nothing can confirm now.
     stranded: usize,
+    /// The relay said the peer went offline. Only the relay's word, so the
+    /// session and its accounting are kept (a lying relay must not be able
+    /// to erase them), but nothing new is sent on it: the next message
+    /// starts a handshake, and the new session replaces this one as in a re-key.
+    stale: bool,
 }
 
 impl Link {
@@ -529,6 +534,7 @@ impl Link {
             previous: None,
             previous_until: started,
             stranded: 0,
+            stale: false,
         };
         if let Some(replaced) = replaced {
             link.prev_sent = Some(replaced.session.next_send_counter());
@@ -789,6 +795,11 @@ impl Actor {
         }
     }
 
+    /// Whether new messages to `peer` can go out on the session we have.
+    fn usable(&self, peer: &str) -> bool {
+        self.links.get(peer).is_some_and(|link| !link.stale)
+    }
+
     /// Messages to `peer` that are queued or not yet confirmed.
     fn in_flight(&self, peer: &str) -> usize {
         let queued = self.outbox.get(peer).map_or(0, Vec::len);
@@ -796,11 +807,8 @@ impl Actor {
     }
 
     async fn file_part(&mut self, recipients: &[String], body: ChatBody, index: u64) -> Result<(), ClientError> {
-        let gone: Vec<&str> = recipients
-            .iter()
-            .filter(|r| index > 0 && !self.links.contains_key(*r) && !self.pending.contains_key(*r))
-            .map(String::as_str)
-            .collect();
+        let gone: Vec<&str> =
+            recipients.iter().filter(|r| index > 0 && !self.usable(r) && !self.pending.contains_key(*r)).map(String::as_str).collect();
         if !gone.is_empty() {
             // The relay said they went offline, or they never answered.
             return Err(ClientError(format!("{} cannot be reached any more", gone.join(", "))));
@@ -824,7 +832,7 @@ impl Actor {
     }
 
     async fn send_body(&mut self, peer: &str, body: ChatBody) -> Result<(), ClientError> {
-        if self.links.contains_key(peer) {
+        if self.usable(peer) {
             return self.transmit(peer, body).await;
         }
         let outbox = self.outbox.entry(peer.to_owned()).or_default();
@@ -913,7 +921,7 @@ impl Actor {
     fn current_key(&mut self, peer: &str) -> Option<PublicIdentity> {
         let key = self.contacts.get(peer);
         if self.keys.get(peer) != key.as_ref() {
-            let lost = self.forget(peer, "their key was removed or changed in your contacts");
+            let lost = self.forget_key(peer, "their key was removed or changed in your contacts");
             if lost > 0 {
                 // The user thinks these went out.
                 self.listener.on_notice(&format!(
@@ -927,15 +935,35 @@ impl Actor {
         key
     }
 
-    /// Drop all state for `peer`; returns how many queued messages were lost.
-    fn forget(&mut self, peer: &str, reason: &str) -> usize {
+    /// The peer's key was removed or replaced: drop everything made with the
+    /// old one. Returns how many queued messages were lost.
+    fn forget_key(&mut self, peer: &str, reason: &str) -> usize {
         self.links.remove(peer); // its timers find it gone, and do nothing
+        self.keys.remove(peer);
+        self.seen_offers.remove(peer);
+        self.peer_offline(peer, reason)
+    }
+
+    /// The relay says the peer went offline: give up what waits on them (the
+    /// handshake, queued messages, file transfers), so the user hears at once
+    /// that it did not go out. Returns how many queued messages were lost.
+    ///
+    /// The relay's word is not proof, so everything that protects the user
+    /// stays: the session's delivery accounting (a relay could otherwise
+    /// erase the evidence of messages it withheld) and the record of
+    /// handshakes already used. The session is only marked stale, so the next
+    /// message re-keys and the new session is checked against this one.
+    fn peer_offline(&mut self, peer: &str, reason: &str) -> usize {
+        if let Some(link) = self.links.get_mut(peer) {
+            link.stale = true;
+            link.unconfirmed.clear(); // reported by the caller
+            link.confirm_generation += 1; // cancels the confirmation timer
+            link.ack_due = false; // an ack would only bounce
+        }
         if let Some(inbox) = self.inbox.as_mut() {
             inbox.discard(reason, Some(peer));
         }
         self.pending.remove(peer);
-        self.keys.remove(peer);
-        self.seen_offers.remove(peer);
         self.outbox.remove(peer).map_or(0, |queued| queued.len())
     }
 
@@ -1099,7 +1127,7 @@ impl Actor {
     fn on_undeliverable(&mut self, peer: &str) {
         // They will come back with fresh keys, so start over next time.
         let unconfirmed = self.links.get(peer).map_or(0, |link| link.unconfirmed.len());
-        let lost = self.forget(peer, &format!("{peer} went offline"));
+        let lost = self.peer_offline(peer, &format!("{peer} went offline"));
         let mut notice = format!("{peer} is not online");
         // The relay does not say which message bounced. A text of ours is always
         // queued or unconfirmed, so if neither holds one, only an automatic ack
@@ -1188,7 +1216,7 @@ impl Actor {
         }
         self.pending.remove(peer);
         let seconds = fmt_seconds(self.options.confirm_timeout);
-        if self.links.contains_key(peer) {
+        if self.usable(peer) {
             self.listener.on_notice(&format!(
                 "WARNING: could not renew the session keys with {peer}: no answer for {seconds} s, so messages still use \
                  the old keys. {peer} may be offline, or the relay may be blocking the renewal."
