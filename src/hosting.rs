@@ -730,7 +730,7 @@ impl<S: Read> Capped<S> {
                 return Err(other("the answer is not valid HTTP"));
             }
             let size = usize::from_str_radix(size, 16).map_err(|_| other("the answer is not valid HTTP"))?;
-            if body.len() + size > MAX_RESPONSE as usize {
+            if body.len().saturating_add(size) > MAX_RESPONSE as usize {
                 return Err(other("the answer is too large"));
             }
             if size == 0 {
@@ -1258,6 +1258,61 @@ mod tests {
         let few = [b"HTTP/1.1 200 OK\r\n".as_slice(), &headers[17..17 + 8 * 100], b"\r\nok"].concat();
         let (url, _) = raw_server(few, Duration::ZERO);
         assert!(get(&url).unwrap_err().to_string().contains("too many headers"));
+    }
+
+    /// A stream that reads from canned bytes and swallows writes.
+    struct Canned(std::io::Cursor<Vec<u8>>);
+
+    impl Read for Canned {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Write for Canned {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mangled_answers_never_panic() {
+        let seeds: [&[u8]; 4] = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nffffffff\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.0 500 X\r\nContent-Length: 999999999999\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: http://x/\r\n\r\n",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let rounds: usize = std::env::var("CHATTY_FUZZ_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3000);
+        for round in 0..rounds {
+            let mut input = seeds[round % seeds.len()].to_vec();
+            for _ in 0..1 + next() % 8 {
+                let at = (next() as usize) % (input.len() + 1);
+                match next() % 4 {
+                    0 if at < input.len() => input[at] = next() as u8,
+                    1 => {
+                        let alphabet = b"\r\n:;0123456789abcdefHTTP/1.1 ";
+                        input.insert(at, alphabet[next() as usize % alphabet.len()]);
+                    }
+                    2 if at < input.len() => {
+                        input.remove(at);
+                    }
+                    _ => input.truncate(at),
+                }
+            }
+            let _ = exchange(Canned(std::io::Cursor::new(input)), b"GET / HTTP/1.1\r\n\r\n");
+        }
     }
 
     #[test]
