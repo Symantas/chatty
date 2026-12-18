@@ -1,6 +1,10 @@
 //! Chatty: end-to-end encrypted command-line messaging for a small circle of friends.
+//!
+//! `unsafe` code is denied (see `[lints]` in Cargo.toml) except in `alloc`,
+//! `hardening` and `files::mark`, where every block says why it is sound.
 #![deny(unsafe_code)]
 #![allow(clippy::type_complexity)]
+pub mod alloc;
 pub mod app;
 pub mod chats;
 pub mod cli;
@@ -17,3 +21,8 @@ pub mod protocol;
 pub mod screen;
 pub mod server;
 pub mod tls;
+
+/// Every program built with this library (the `chatty` binary and the test
+/// programs) wipes the memory it frees: see `alloc`.
+#[global_allocator]
+static ALLOCATOR: alloc::ZeroizingAlloc = alloc::ZeroizingAlloc(std::alloc::System);

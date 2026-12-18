@@ -59,6 +59,14 @@ libc = "0.2"
 
 [dev-dependencies]
 
+[lints.rust]
+# unsafe code only where a module allows it (alloc, hardening, files::mark), each block justified.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [profile.release]
 overflow-checks = true
 lto = "thin"
