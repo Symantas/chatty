@@ -107,6 +107,7 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | `reports/Rust port security review - handover.md` | That review's working notes: what was checked, file by file (its line numbers are for `b7dd17b`). |
 | `reports/Rust port security fixes.md` | What was fixed for each finding and in the second pass, with the test that proves each fix, and what is still open. |
 | `reports/Chatty remaining security gaps.md` | An earlier report (from the Python era) on the design's remaining gaps and the best-value changes to close them. |
+| `reports/Relay-free mode - design.md` | The plan for relay-free mode: every person's Chatty an onion inbox, friends connected directly over Tor (not built yet). |
 | `reports/Handoff - repository map and state.md` | This file. |
 | `research_notes/Chatty remaining security gaps/endpoint_compromise.md` | Research: defending against malware or theft on the user's device. |
 | `research_notes/Chatty remaining security gaps/local_state_rollback.md` | Research: detecting an old contact list put back (the keyring anchor's background). |

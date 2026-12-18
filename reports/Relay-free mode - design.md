@@ -1,0 +1,125 @@
+# Relay-free mode: friends connect directly, over Tor
+
+Status: **design, not built yet.** Branch `claude/exciting-goldberg-8he0ar`, after onion relays
+(`chatty host --onion`) and Tor for clients (`chatty tor on`).
+
+## The goal in one paragraph
+
+Today one friend runs a relay, and that relay sees who talks to whom, when and how much. In relay-free
+mode **every person's Chatty is its own small onion relay, an "inbox" that only its owner reads**, and
+friends reach each other's inboxes through Tor. There is no third party in the middle: Bob's inbox is Bob's
+own computer, so the only one who sees "Alice talks to Bob" is Bob. Tor carries the traffic, and no single Tor
+node knows both ends.
+
+## What it hides, and what it doesn't
+
+| Who | Learns today (shared relay) | Learns in relay-free mode |
+|---|---|---|
+| The relay's host | who talks to whom, when, how much, everyone's online times | there is no shared relay |
+| Your friend | what you send them; when you're online (on the same relay) | the same: what you send them, and when you're online |
+| A stranger with your invite code | your host's home IP (unless onion relay) | whether you're online right now (they can try to connect: see "Later") |
+| Your network / internet provider | that you connect to the relay's IP | that you use Tor |
+| Tor nodes | (with `chatty tor on`) one end each | one end each |
+| Someone watching the whole internet | timing correlation (Tor's own limit) | timing correlation (Tor's own limit) |
+
+Not hidden, by design or by Tor's limits: that you use Tor; when you are online, from your contacts; timing,
+from an adversary who watches both ends at once.
+
+## How it works, step by step
+
+1. **Everyone has an inbox.** Your Chatty runs the relay it already has (`server.rs`) as an onion service
+   (`tor::OnionService`, from onion relays), on this computer only. Your invite carries its `.onion` address.
+2. **An inbox only carries messages to and from its owner.** Bob's inbox admits Bob's contacts (the rule
+   relays already use, `LiveMembers`), but a visitor may only message Bob, and Bob anyone connected. So Bob's
+   inbox can never become a hub where Carol and Alice talk past Bob (which would show Bob their metadata).
+   New: `RelayConfig::owner`.
+3. **Whoever comes online dials.** When you start Chatty, it tries each contact's inbox once. Those online
+   accept, and you are linked. Those offline will dial *you* when they start. So nobody polls, and you see a
+   friend come online the moment they do.
+4. **One link per pair.** If two friends start at the same moment, both dial and both succeed: the link at
+   the inbox of the lower identity key is kept, the other closed (the same tie-break handshakes already use).
+5. **On a link, everything works as today.** A link is an ordinary Chatty connection to a relay (the
+   contact's inbox, or yours, if they dialed you), so the existing `Client` runs on it unchanged: the signed
+   three-message handshake, the ratchet, padding, acknowledgements, re-keys, files. Your own Chatty is logged
+   in to your own inbox too (over 127.0.0.1, as a host is today), and that one connection serves every friend
+   who dialed you.
+6. **Groups** send one encrypted copy per member already; each copy goes over that member's link.
+7. **One Tor, Chatty's own.** The Tor that runs your inbox also gives Chatty a SOCKS port for dialing, so you
+   install Tor and nothing else: no system Tor, no `chatty tor on`.
+
+### Why a forged inbox address gets an attacker nothing
+
+An invite's address is not covered by the safety number (the key is). Suppose someone hands you a code with
+Bob's real key but their own `.onion`:
+
+1. You dial their onion. Your Chatty logs in only if the relay there calls itself by that onion's name, and
+   it signs the login for that name only.
+2. Every handshake signs the relay's name, and you check Bob's signature against the key you verified.
+   Bob's Chatty signs only for *his* inbox, so nothing at the attacker's onion can produce a valid handshake
+   from Bob, and they can't pass your login on to Bob's inbox (it is signed for the wrong name).
+3. So no session starts, and nothing you write is sent: it stays "not sent yet", and you are told. The
+   attacker learns that you tried to reach "Bob", and when.
+
+The later step "signed inbox address" makes this fail at `chatty add` already, instead of at the first message.
+
+## What changes, where
+
+| Part | Change | Size |
+|---|---|---|
+| `server.rs` | `RelayConfig::owner`: route only to or from the owner; refuse anything else as undeliverable | small |
+| `tor.rs` | `OnionService` also opens a SOCKS port (a free port on 127.0.0.1) and reports it | small |
+| `invite.rs` | a flag in the relay part: "this is my inbox" vs "this is our relay". Old Chatty refuses the flag (it is a new invite version, `chatty2.`), never misreads it | small |
+| `keystore.rs` | signed per-contact inbox addresses (`inboxes: {name: Relay}`), and the mode; added to `NEWER_FIELDS`, so an older Chatty refuses the file instead of ignoring them | small |
+| `mesh.rs` (new) | the coordinator: your inbox and its onion service; one `Client` per link; dial-on-start, accept, tie-break, redial a few times after a dropped link; which link a contact's messages go over; one stream of events for the screen | **large: the core** |
+| `cli.rs`, `app.rs` | `chatty direct on` (makes your inbox, as `host --onion` does) and `off`; the chat opens a mesh instead of one client; who is online, in the chat list | medium |
+| docs | README section, how-it-works (protocol and threat model), handoff map | small |
+
+`client.rs` needs no change in principle: a link *is* a client connection. That is why most of the work
+is one new module, not a new protocol.
+
+### Shared relay and direct friends together
+
+The mesh holds several `Client`s anyway, so a shared relay is just one more link, one that carries many
+contacts. A contact with an inbox is reached directly; one without, over the shared relay, as today. This
+lets a group move over one friend at a time.
+
+## How it will be tested
+
+- **A stand-in Tor that knows several onions**, extending `tests/tor.rs`: its SOCKS port maps each test
+  `.onion` to a local inbox, with PROXY headers. Three or four people, each with an inbox, all in one test.
+- Cases: two friends chat; a third joins later and is dialed by nobody (they dial); both start at once (one
+  link survives, no message lost); a dropped link is redialled; a friend restarts (fresh session, unconfirmed
+  messages reported); a removed contact is disconnected from your inbox; **Carol cannot message Alice through
+  Bob's inbox**; a group message reaches every member over their own link; a forged inbox address never gets a
+  message delivered.
+- The real `chatty` program end to end through pipes, as `tests/cli.rs` does today.
+- With a real `tor` (installed in CI on Linux): the inbox's Tor starts, keeps its address, and its SOCKS port
+  answers. A real chat over the Tor network can only be tried by hand, on two machines with internet.
+
+## The order of work
+
+1. `RelayConfig::owner` and its tests: useful on its own (a relay just for yourself).
+2. Chatty's own Tor as the SOCKS port too.
+3. Store and invite: inbox addresses, the mode, `chatty2.` codes.
+4. The mesh, with the stand-in-Tor tests above. Most of the time goes here.
+5. The chat and commands: `chatty direct on/off`, online status in the chat list.
+6. Docs; then by hand, with two real machines.
+
+## Later
+
+- **Hide from strangers that you're online.** Anyone with your invite can try your inbox and see it answer.
+  Tor's client authorization ("restricted discovery") fixes that: your inbox's descriptor can only be read by
+  keys you authorised, one per contact, so to everyone else it does not exist. Chatty's own Tor makes this
+  automatic (each invite carries a client-authorization key, and `chatty add` authorises it).
+- **Signed inbox address.** Sign the inbox address with your identity key inside the invite, so a forged
+  address is refused at `chatty add`.
+- **The inbox key at rest.** Tor needs the onion key as a plain file (`relay/onion/hs_ed25519_secret_key`).
+  Whoever copies it can pose as your inbox: they then see who tries to reach you, never what they send (see
+  above). Encrypting it, and handing it to Tor only while Chatty runs (through Tor's control port), would
+  close that.
+
+## Decisions for you
+
+1. **Keep the shared relay alongside?** Recommended: yes, as one more link (above). The alternative, direct
+   only, is a little simpler, but makes the whole group switch at once.
+2. **Name.** `chatty direct on` (my suggestion), or another name you prefer.
