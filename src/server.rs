@@ -325,7 +325,8 @@ impl ClientHandle {
         if let Some(sender) = sender {
             if !self.reserve_for(sender, size) {
                 self.queued.fetch_sub(size, Ordering::SeqCst);
-                (self.log)(Level::Debug, &format!("{sender} has filled its share of {}'s queue: bouncing", self.username));
+                // The sender is not named: the log never pairs who writes to whom.
+                (self.log)(Level::Debug, &format!("a sender has filled its share of {}'s queue: bouncing", self.username));
                 return false;
             }
         }
@@ -1013,10 +1014,12 @@ async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<
     let mut writing = Some(tokio::spawn(write_loop(writer, queue_rx, handle.clone(), killed.clone())));
     if let Some(old) = old {
         // Same user reconnecting: the newest connection wins.
-        (shared.log)(Level::Info, &format!("{username} reconnected; closing the old connection"));
+        (shared.log)(Level::Debug, &format!("{username} reconnected; closing the old connection"));
         old.close_now();
     }
-    (shared.log)(Level::Info, &format!("{username} is online"));
+    // Presence is logged only with --verbose: a default log kept for months
+    // (a journal, say) would otherwise be a record of when each friend was online.
+    (shared.log)(Level::Debug, &format!("{username} is online"));
 
     let ended = tokio::select! {
         _ = until_set(&mut stopping) => None,
@@ -1035,7 +1038,7 @@ async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<
                 user.offline_since = Some(Instant::now());
             }
             drop(state);
-            (shared.log)(Level::Info, &format!("{username} is offline"));
+            (shared.log)(Level::Debug, &format!("{username} is offline"));
         }
     }
     let flush = if *stopping.borrow() { Duration::ZERO } else { Duration::from_secs(1) };
@@ -1212,13 +1215,11 @@ fn deliver_routed(shared: &Shared, sender: &ClientHandle, message: &Message) {
     let target = shared.state.lock().unwrap().online.get(peer).cloned();
     // The server stamps the authenticated sender, so it cannot be forged.
     let stamped = message.with_peer(&sender.username).expect("a routed message");
-    match target {
-        Some(target) if target.deliver_from(&sender.username, &stamped) => {
-            (shared.log)(Level::Debug, &format!("{} -> {peer}: {}", sender.username, message.type_name()));
-        }
-        _ => {
-            sender.deliver(&Message::Undeliverable { peer: peer.to_owned() });
-        }
+    // Nothing is logged for a delivered message, not even with --verbose: a log
+    // of who wrote to whom, and when, is the relay's social graph on disk.
+    let delivered = target.is_some_and(|target| target.deliver_from(&sender.username, &stamped));
+    if !delivered {
+        sender.deliver(&Message::Undeliverable { peer: peer.to_owned() });
     }
 }
 

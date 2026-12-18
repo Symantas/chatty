@@ -12,6 +12,7 @@ use chatty::client::{Client, LoginFailure, Options, Security, Target};
 use chatty::crypto::{
     handshake_payload, Confirm, Context, Handshake, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage, TAG_SIZE,
 };
+use chatty::logging::Level;
 use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, PROTOCOL_VERSION};
 use chatty::server::Limits;
 use common::*;
@@ -195,6 +196,34 @@ fn a_group_message_reaches_every_member_and_the_relay_sees_no_plaintext() {
             assert!(!wire.contains("swordfish") && !wire.contains("secretclub"));
         }
         net.close().await;
+    });
+}
+
+#[test]
+fn the_relay_log_never_pairs_who_writes_to_whom() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let (alice, _) = net.join("alice", fast()).await;
+        let (_bob, bob_events) = net.join("bob", fast()).await;
+        let (_carol, carol_events) = net.join("carol", fast()).await;
+        alice.send(&direct("bob"), "hi bob").await.unwrap();
+        assert_eq!(bob_events.next_text().await, "hi bob");
+        alice.send(&group("friends", &["bob", "carol"]), "hi all").await.unwrap();
+        assert_eq!(bob_events.next_text().await, "hi all");
+        assert_eq!(carol_events.next_text().await, "hi all");
+        sleep(10 * fast().ack_delay).await; // the acks go back too
+        let relay_log = net.relay_log.clone();
+        net.close().await; // offline is logged too
+
+        let log = relay_log.lock().unwrap().clone();
+        assert!(log.iter().any(|(_, line)| line.contains("alice")), "the test should see the relay log: {log:?}");
+        let names = ["alice", "bob", "carol"];
+        for (level, line) in &log {
+            let named = names.iter().filter(|name| line.contains(*name)).count();
+            assert!(named <= 1, "a log line pairs two users: {line}");
+            // Without --verbose, not even presence is recorded.
+            assert!(*level == Level::Debug || named == 0, "a default log line names a user: {line}");
+        }
     });
 }
 

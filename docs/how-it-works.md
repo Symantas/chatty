@@ -271,6 +271,10 @@ before use.
   itself. A file shows as a run of full-size messages, so the relay sees
   that a large transfer happens and roughly how large it is (to within
   252 KiB), though not the file's name, type or content.
+  An honest relay does not *keep* this: its log never records who wrote to
+  whom, not even with `--verbose`, and records who comes online or goes
+  offline only with `--verbose`. A malicious relay can of course record
+  whatever it sees.
 - **What a friend sends you.** Chatty checks that a file comes from your
   friend and arrived exactly as sent, not that it is harmless: a friend
   whose computer is infected can send you malware. Chatty never opens it;

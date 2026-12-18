@@ -132,6 +132,8 @@ pub struct Network {
     pub identities: HashMap<String, Arc<Identity>>,
     pub clients: HashMap<String, Client>,
     pub listeners: HashMap<String, Arc<Recorder>>,
+    /// Everything the relay logged, at every level (`--verbose` included).
+    pub relay_log: Arc<Mutex<Vec<(logging::Level, String)>>>,
 }
 
 impl Network {
@@ -149,13 +151,16 @@ impl Network {
                 None => Some(message),
             }
         });
-        let mut config = RelayConfig::new(HOST, None, logging::silent());
+        let relay_log = Arc::new(Mutex::new(Vec::new()));
+        let record = relay_log.clone();
+        let log: logging::Log = Arc::new(move |level, text: &str| record.lock().unwrap().push((level, text.to_owned())));
+        let mut config = RelayConfig::new(HOST, None, log);
         config.limits = limits;
         config.members = members;
         config.meddle = Some(meddler);
         let server = RelayServer::start(config, HOST, 0).await.unwrap();
         let identities = names.iter().map(|n| (n.to_string(), Arc::new(Identity::generate()))).collect();
-        Network { server, spy, identities, clients: HashMap::new(), listeners: HashMap::new() }
+        Network { server, spy, identities, clients: HashMap::new(), listeners: HashMap::new(), relay_log }
     }
 
     pub fn target(&self) -> Target {
