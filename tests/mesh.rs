@@ -1,0 +1,505 @@
+//! Relay-free mode: each person's inbox, friends linked through Tor.
+//!
+//! A stand-in Tor knows several onion addresses: each leads to that person's
+//! inbox, with Tor's PROXY header, as the real Tor does. Taking an address
+//! away is that person going offline; cutting it drops the links through it.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chatty::client::Contacts;
+use chatty::crypto::{Identity, PublicIdentity};
+use chatty::files::{FileInbox, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
+use chatty::keystore::Relay;
+use chatty::logging;
+use chatty::mesh::{Inbox, Mesh, MeshConfig, Timing};
+use chatty::server::{Limits, RelayConfig};
+use chatty::tls::{certificate_fingerprint, ensure_certificate, server_config};
+use common::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
+
+/// A Tor that knows each person's onion address, and nothing else.
+#[derive(Clone, Default)]
+struct FakeTor {
+    address: Arc<Mutex<Option<SocketAddr>>>,
+    /// onion -> the inbox's port for Tor
+    onions: Arc<Mutex<HashMap<String, u16>>>,
+    /// onion -> the connections made to it, to cut
+    open: Arc<Mutex<HashMap<String, Vec<AbortHandle>>>>,
+    /// every name asked for
+    asked: Arc<Mutex<Vec<String>>>,
+    /// names asked for that were not there (offline)
+    missed: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeTor {
+    async fn start() -> FakeTor {
+        let tor = FakeTor::default();
+        let listener = TcpListener::bind((HOST, 0)).await.unwrap();
+        *tor.address.lock().unwrap() = Some(listener.local_addr().unwrap());
+        let serving = tor.clone();
+        tokio::spawn(async move {
+            let mut circuit: u32 = 0;
+            while let Ok((client, _)) = listener.accept().await {
+                circuit += 1;
+                let tor = serving.clone();
+                tokio::spawn(async move { tor.serve(client, circuit).await });
+            }
+        });
+        tor
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.address.lock().unwrap().unwrap()
+    }
+
+    /// Wait until someone has asked for `onion` and found it offline.
+    async fn missed(&self, onion: &str) {
+        assert!(until(|| self.missed.lock().unwrap().iter().any(|n| n == onion)).await, "nobody dialed {onion}");
+    }
+
+    fn publish(&self, onion: &str, port: u16) {
+        self.onions.lock().unwrap().insert(onion.to_owned(), port);
+    }
+
+    fn withdraw(&self, onion: &str) {
+        self.onions.lock().unwrap().remove(onion);
+    }
+
+    /// Drop every connection to `onion` (it stays published).
+    fn cut(&self, onion: &str) {
+        for task in self.open.lock().unwrap().remove(onion).unwrap_or_default() {
+            task.abort();
+        }
+    }
+
+    async fn serve(&self, mut client: TcpStream, circuit: u32) {
+        let mut greeting = [0u8; 3];
+        client.read_exact(&mut greeting).await.unwrap();
+        client.write_all(&[5, 2]).await.unwrap();
+        let mut head = [0u8; 2];
+        client.read_exact(&mut head).await.unwrap();
+        let mut skip = vec![0u8; head[1] as usize];
+        client.read_exact(&mut skip).await.unwrap();
+        let mut length = [0u8; 1];
+        client.read_exact(&mut length).await.unwrap();
+        let mut skip = vec![0u8; length[0] as usize];
+        client.read_exact(&mut skip).await.unwrap();
+        client.write_all(&[1, 0]).await.unwrap();
+        let mut request = [0u8; 4];
+        client.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [5, 1, 0, 3], "a name, never an address looked up outside Tor");
+        client.read_exact(&mut length).await.unwrap();
+        let mut name = vec![0u8; length[0] as usize];
+        client.read_exact(&mut name).await.unwrap();
+        let name = String::from_utf8(name).unwrap();
+        let mut port = [0u8; 2];
+        client.read_exact(&mut port).await.unwrap();
+        self.asked.lock().unwrap().push(name.clone());
+        let Some(inbox) = self.onions.lock().unwrap().get(&name).copied() else {
+            self.missed.lock().unwrap().push(name);
+            let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await; // host unreachable
+            return;
+        };
+        let Ok(mut relay) = TcpStream::connect((HOST, inbox)).await else { return };
+        let header =
+            format!("PROXY TCP6 fc00:dead:beef:4dad::{:x}:{:x} ::1 {} 7878\r\n", circuit >> 16, circuit & 0xffff, circuit & 0xffff);
+        relay.write_all(header.as_bytes()).await.unwrap();
+        client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+        let carrying = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
+        });
+        self.open.lock().unwrap().entry(name).or_default().push(carrying.abort_handle());
+    }
+}
+
+/// A valid v3 onion address for a test name.
+fn onion(name: &str) -> String {
+    format!("{name:a<54}id.onion")
+}
+
+/// One person's contacts and their inboxes, changeable while they chat.
+#[derive(Default)]
+struct Book {
+    keys: Mutex<HashMap<String, PublicIdentity>>,
+    inboxes: Mutex<BTreeMap<String, Relay>>,
+}
+
+impl Contacts for Book {
+    fn get(&self, name: &str) -> Option<PublicIdentity> {
+        self.keys.lock().unwrap().get(name).copied()
+    }
+}
+
+/// Who may log in to an inbox: its owner and their contacts.
+struct Members {
+    me: (String, PublicIdentity),
+    book: Arc<Book>,
+}
+
+impl Contacts for Members {
+    fn get(&self, name: &str) -> Option<PublicIdentity> {
+        if name == self.me.0 {
+            Some(self.me.1)
+        } else {
+            self.book.get(name)
+        }
+    }
+}
+
+struct Inboxes(Arc<Book>);
+
+impl chatty::mesh::Inboxes for Inboxes {
+    fn all(&self) -> BTreeMap<String, Relay> {
+        self.0.inboxes.lock().unwrap().clone()
+    }
+}
+
+struct Person {
+    name: String,
+    identity: Arc<Identity>,
+    book: Arc<Book>,
+    own: Relay,
+    tls: Arc<rustls::ServerConfig>,
+    recorder: Arc<Recorder>,
+    mesh: Option<Mesh>,
+    _dir: tempfile::TempDir,
+}
+
+impl Person {
+    fn new(name: &str) -> Person {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = ensure_certificate(dir.path(), &onion(name)).unwrap();
+        let own = Relay::new(&onion(name), 7878, Some(certificate_fingerprint(&cert).unwrap())).unwrap();
+        Person {
+            name: name.into(),
+            identity: Arc::new(Identity::generate()),
+            book: Arc::default(),
+            own,
+            tls: server_config(&cert, &key).unwrap(),
+            recorder: Arc::default(),
+            mesh: None,
+            _dir: dir,
+        }
+    }
+
+    /// Each link saves files in this person's downloads folder.
+    fn files(&self) -> chatty::mesh::FileInboxes {
+        let (folder, listener) = (self._dir.path().join("downloads"), self.recorder.clone());
+        std::fs::create_dir_all(&folder).unwrap();
+        Arc::new(move || Some(FileInbox::new(&folder, listener.clone(), InboxLimits::default())))
+    }
+
+    fn key(&self) -> PublicIdentity {
+        *self.identity.public()
+    }
+
+    /// Add `other` (their key and inbox), as `chatty add` with their code does.
+    fn add(&self, other: &Person) {
+        self.add_as(&other.name, other.key(), other.own.clone());
+    }
+
+    fn add_as(&self, name: &str, key: PublicIdentity, inbox: Relay) {
+        self.book.keys.lock().unwrap().insert(name.into(), key);
+        self.book.inboxes.lock().unwrap().insert(name.into(), inbox);
+    }
+
+    fn remove(&self, name: &str) {
+        self.book.keys.lock().unwrap().remove(name);
+        self.book.inboxes.lock().unwrap().remove(name);
+    }
+
+    async fn start(&mut self, tor: &FakeTor) {
+        let mut relay = RelayConfig::new(&self.own.host, Some(self.tls.clone()), logging::silent());
+        relay.members = Some(Arc::new(Members { me: (self.name.clone(), self.key()), book: self.book.clone() }));
+        relay.limits = Limits { member_recheck: Duration::from_millis(100), ..Limits::default() };
+        let inbox = Inbox::start(relay, &self.name, 0).await.unwrap();
+        tor.publish(&self.own.host, inbox.tor_port());
+        let config = MeshConfig {
+            username: self.name.clone(),
+            identity: self.identity.clone(),
+            contacts: self.book.clone(),
+            inboxes: Arc::new(Inboxes(self.book.clone())),
+            listener: self.recorder.clone(),
+            files: self.files(),
+            options: fast(),
+            timing: Timing {
+                redial: vec![Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(1000)],
+                retire_after: Duration::from_millis(300),
+                check_every: Duration::from_millis(100),
+                dial_timeout: Duration::from_secs(3),
+            },
+            own: self.own.clone(),
+            proxy: tor.address(),
+        };
+        self.mesh = Some(Mesh::start(config, inbox).await.unwrap());
+    }
+
+    async fn stop(&mut self, tor: &FakeTor) {
+        tor.withdraw(&self.own.host);
+        if let Some(mesh) = self.mesh.take() {
+            mesh.close().await;
+        }
+    }
+
+    fn mesh(&self) -> &Mesh {
+        self.mesh.as_ref().expect("started")
+    }
+
+    fn linked(&self) -> BTreeSet<String> {
+        self.mesh().linked()
+    }
+
+    async fn linked_with(&self, names: &[&str]) {
+        let wanted: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
+        assert!(until(|| self.linked() == wanted).await, "{} is linked with {:?}, not {wanted:?}", self.name, self.linked());
+    }
+
+    async fn say(&self, to: &str, text: &str) {
+        self.mesh().send(&direct(to), text).await.unwrap();
+    }
+}
+
+fn friends(people: &[&Person]) {
+    for a in people {
+        for b in people {
+            if a.name != b.name {
+                a.add(b);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_one_who_comes_online_dials_and_both_chat() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.start(&tor).await;
+        alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await;
+        // alice found bob offline; bob, coming online, dialed her
+        assert_eq!((alice.mesh().dialed(), bob.mesh().dialed()), (BTreeSet::new(), BTreeSet::from(["alice".to_string()])));
+
+        bob.say("alice", "hi alice").await;
+        assert_eq!(alice.recorder.next_text().await, "hi alice");
+        alice.say("bob", "hi bob").await;
+        assert_eq!(bob.recorder.next_text().await, "hi bob");
+        // only onion names went to Tor: nothing was looked up here
+        assert!(tor.asked.lock().unwrap().iter().all(|n| n.ends_with(".onion")));
+
+        // bob leaves: alice sees it; he comes back and is linked again
+        bob.stop(&tor).await;
+        alice.linked_with(&[]).await;
+        bob.start(&tor).await;
+        alice.linked_with(&["bob"]).await;
+        bob.say("alice", "back").await;
+        assert_eq!(alice.recorder.next_text().await, "back");
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        // both are online before either dials
+        let (a, b) = (Inbox::start(config(&alice), "alice", 0).await.unwrap(), Inbox::start(config(&bob), "bob", 0).await.unwrap());
+        tor.publish(&alice.own.host, a.tor_port());
+        tor.publish(&bob.own.host, b.tor_port());
+        let (ma, mb) = tokio::join!(Mesh::start(mesh_config(&alice, &tor), a), Mesh::start(mesh_config(&bob, &tor), b));
+        (alice.mesh, bob.mesh) = (Some(ma.unwrap()), Some(mb.unwrap()));
+        alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await;
+        // both dials got through: there were two links
+        let connected: BTreeSet<String> = tor.open.lock().unwrap().keys().cloned().collect();
+        assert_eq!(connected, BTreeSet::from([alice.own.host.clone(), bob.own.host.clone()]));
+        // messages right away, while both links may still be up
+        alice.say("bob", "one").await;
+        bob.say("alice", "two").await;
+        assert_eq!(bob.recorder.next_text().await, "one");
+        assert_eq!(alice.recorder.next_text().await, "two");
+
+        let (lower, higher) = if alice.key().raw() < bob.key().raw() { (&alice, &bob) } else { (&bob, &alice) };
+        assert!(until(|| lower.mesh().dialed().is_empty()).await, "the lower key closes the link it dialed");
+        assert_eq!(higher.mesh().dialed(), BTreeSet::from([lower.name.clone()]), "the higher key's link stays");
+        tokio::time::sleep(Duration::from_millis(600)).await; // the closed link's grace period is over
+        lower.say(&higher.name, "three").await;
+        higher.say(&lower.name, "four").await;
+        assert_eq!(higher.recorder.next_text().await, "three");
+        assert_eq!(lower.recorder.next_text().await, "four");
+        for person in [&alice, &bob] {
+            assert!(person.recorder.accounting().is_empty(), "nothing lost: {:?}", person.recorder.accounting());
+        }
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+fn config(person: &Person) -> RelayConfig {
+    let mut relay = RelayConfig::new(&person.own.host, Some(person.tls.clone()), logging::silent());
+    relay.members = Some(Arc::new(Members { me: (person.name.clone(), person.key()), book: person.book.clone() }));
+    relay
+}
+
+fn mesh_config(person: &Person, tor: &FakeTor) -> MeshConfig {
+    MeshConfig {
+        username: person.name.clone(),
+        identity: person.identity.clone(),
+        contacts: person.book.clone(),
+        inboxes: Arc::new(Inboxes(person.book.clone())),
+        listener: person.recorder.clone(),
+        files: Arc::new(|| None),
+        options: fast(),
+        timing: Timing { retire_after: Duration::from_millis(300), check_every: Duration::from_millis(100), ..Timing::default() },
+        own: person.own.clone(),
+        proxy: tor.address(),
+    }
+}
+
+#[test]
+fn a_dropped_link_is_dialed_again_by_the_one_who_dialed_it() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.start(&tor).await;
+        bob.linked_with(&["alice"]).await;
+        assert_eq!(bob.mesh().dialed(), BTreeSet::from(["alice".to_string()]));
+        let dials = tor.asked.lock().unwrap().iter().filter(|n| **n == alice.own.host).count();
+        tor.cut(&alice.own.host);
+        // bob dialed: bob dials again, and they chat as before
+        assert!(until(|| tor.asked.lock().unwrap().iter().filter(|n| **n == alice.own.host).count() > dials).await);
+        bob.linked_with(&["alice"]).await;
+        alice.linked_with(&["bob"]).await;
+        bob.say("alice", "still here").await;
+        assert_eq!(alice.recorder.next_text().await, "still here");
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn a_group_message_goes_to_each_member_over_their_own_link() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob, mut carol) = (Person::new("alice"), Person::new("bob"), Person::new("carol"));
+        friends(&[&alice, &bob, &carol]);
+        bob.start(&tor).await;
+        tor.missed(&carol.own.host).await;
+        carol.start(&tor).await;
+        bob.linked_with(&["carol"]).await;
+        alice.start(&tor).await; // dials both: two links of her own
+        alice.linked_with(&["bob", "carol"]).await;
+        assert!(until(|| alice.mesh().dialed().len() == 2).await);
+        alice.mesh().send(&group("friends", &["bob", "carol"]), "to you both").await.unwrap();
+        for member in [&bob, &carol] {
+            assert_eq!(member.recorder.next_message().await, ("alice".into(), "to you both".into(), Some("friends".into())));
+        }
+        // a file too: over both links at once
+        let path = alice._dir.path().join("notes.txt");
+        std::fs::write(&path, vec![b'x'; 5_000]).unwrap();
+        let file = OutgoingFile::open(&path, MAX_FILE_SIZE).unwrap();
+        let parts = Arc::new(Mutex::new(0));
+        let counted = parts.clone();
+        let progress = Box::new(move |_: &chatty::files::FilePart| *counted.lock().unwrap() += 1);
+        alice.mesh().send_file(&group("friends", &["bob", "carol"]), &file, progress).await.unwrap();
+        for member in [&bob, &carol] {
+            assert!(until(|| !member.recorder.files.lock().unwrap().is_empty()).await, "{:?}", member.recorder.notices());
+            let (sender, name, size, path, group) = member.recorder.files.lock().unwrap()[0].clone();
+            assert_eq!((sender.as_str(), name.as_str(), size, group.as_deref()), ("alice", "notes.txt", 5_000, Some("friends")));
+            assert_eq!(std::fs::read(path).unwrap(), vec![b'x'; 5_000]);
+        }
+        // progress is told once per part, not once per link
+        assert_eq!(*parts.lock().unwrap(), file.parts().unwrap().count());
+        // and back, each over theirs
+        bob.say("alice", "from bob").await;
+        carol.say("alice", "from carol").await;
+        let mut got = BTreeSet::new();
+        got.insert(alice.recorder.next_message().await.1);
+        got.insert(alice.recorder.next_message().await.1);
+        assert_eq!(got, BTreeSet::from(["from bob".to_string(), "from carol".to_string()]));
+        for person in [&mut alice, &mut bob, &mut carol] {
+            person.stop(&tor).await;
+        }
+    });
+}
+
+#[test]
+fn a_removed_contact_is_unlinked_on_both_sides_and_not_let_back_in() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.start(&tor).await;
+        bob.linked_with(&["alice"]).await;
+        // alice removes bob: her inbox puts him out, and he is not let back in
+        alice.remove("bob");
+        alice.linked_with(&[]).await;
+        bob.linked_with(&[]).await;
+        bob.recorder.wait_for_notice(&["alice's inbox did not let you in"]).await;
+        // the other way: bob removes alice, and closes the link he dialed
+        alice.add(&bob);
+        bob.stop(&tor).await;
+        bob.start(&tor).await;
+        bob.linked_with(&["alice"]).await;
+        bob.remove("alice");
+        bob.linked_with(&[]).await;
+        assert!(bob.mesh().dialed().is_empty());
+        alice.linked_with(&[]).await;
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn a_forged_inbox_address_gets_nothing_and_never_wins_over_the_real_friend() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob, mut mallory) = (Person::new("alice"), Person::new("bob"), Person::new("mallory"));
+        // bob's key is the higher: the one-link rule alone would keep the link he dialed
+        while bob.key().raw() < alice.key().raw() {
+            bob.identity = Arc::new(Identity::generate());
+        }
+        alice.add(&bob);
+        // bob has alice's real key, but mallory's inbox for her (a forged invite)
+        bob.add_as("alice", alice.key(), mallory.own.clone());
+        mallory.add_as("bob", bob.key(), bob.own.clone()); // mallory lets bob in
+        mallory.start(&tor).await;
+        bob.start(&tor).await;
+        assert!(until(|| bob.mesh().dialed().contains("alice")).await, "bob reached mallory's inbox");
+        bob.say("alice", "secret").await;
+        // nothing reached anyone: no session starts at mallory's inbox
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(mallory.recorder.no_messages());
+
+        // the real alice comes online and dials bob: she is at his inbox, which
+        // beats the link he dialed, whatever the keys
+        alice.start(&tor).await;
+        assert!(until(|| bob.mesh().linked().contains("alice") && alice.linked().contains("bob")).await);
+        assert!(until(|| tor.asked.lock().unwrap().contains(&bob.own.host)).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        bob.say("alice", "hello, the real alice").await;
+        assert_eq!(alice.recorder.next_text().await, "hello, the real alice");
+        assert!(alice.recorder.no_messages(), "the first message never reached her");
+        for person in [&mut alice, &mut bob, &mut mallory] {
+            person.stop(&tor).await;
+        }
+    });
+}

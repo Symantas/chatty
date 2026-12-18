@@ -38,6 +38,11 @@ from an adversary who watches both ends at once.
    friend come online the moment they do.
 4. **One link per pair.** If two friends start at the same moment, both dial and both succeed: the link at
    the inbox of the lower identity key is kept, the other closed (the same tie-break handshakes already use).
+   Where a message to a friend goes: through your own inbox if they are there (their login there proved
+   their key); else over the link you dialed to their inbox; else through your inbox anyway, which answers
+   that they are offline. So during the moment both links are up each side writes through its own inbox,
+   and nothing is lost; then the lower key closes the link it dialed (after a grace period for
+   acknowledgements still on their way). Each side decides alone, with no message to agree.
 5. **On a link, everything works as today.** A link is an ordinary Chatty connection to a relay (the
    contact's inbox, or yours, if they dialed you), so the existing `Client` runs on it unchanged: the signed
    three-message handshake, the ratchet, padding, acknowledgements, re-keys, files. Your own Chatty is logged
@@ -147,6 +152,20 @@ also less code. The cost: a group moves over together, as it did from 0.2 to 0.3
   `an_inbox_is_an_onion_service_with_its_certificate`, `a_code_from_a_newer_chatty_says_so`,
   `add_saves_an_inbox_and_never_swaps_it_quietly`, `an_inbox_code_saves_the_inbox_and_never_becomes_your_relay`;
   the invite fuzz target has an inbox seed.
-- [ ] 4. The mesh.
+- [x] 4. The mesh (`src/mesh.rs`). `Inbox::start` runs your relay on 127.0.0.1 with you as its owner and
+  a port for Tor, and reports who arrives and leaves (`RelayConfig::on_presence`, new). `Mesh::start` logs
+  you in to it, then dials each contact's inbox once through Tor; a link that drops is redialled by the side
+  that dialed it (three tries, then the friend dials you when back). Every few seconds links are checked
+  against your contacts: a removed contact's link closes, a new contact (or a new address) is dialed.
+  Routing as in "How it works" 4: a friend at your inbox beats a link you dialed. **Changed from the first
+  plan**, which preferred the dialed link: with that, a forged inbox address (with a higher key than the
+  friend's) would have won over the real friend at your inbox. A link to a friend's inbox knows that
+  friend only. `send` splits a group by link; `send_file` sends over each link at once. Tests
+  (`tests/mesh.rs`, a stand-in Tor that knows several onions): `the_one_who_comes_online_dials_and_both_chat`,
+  `starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing`,
+  `a_dropped_link_is_dialed_again_by_the_one_who_dialed_it`, `a_group_message_goes_to_each_member_over_their_own_link`
+  (with a file), `a_removed_contact_is_unlinked_on_both_sides_and_not_let_back_in`,
+  `a_forged_inbox_address_gets_nothing_and_never_wins_over_the_real_friend`; unit test
+  `a_link_to_a_friends_inbox_knows_that_friend_only`. Each rule was broken on purpose once, and its test failed.
 - [ ] 5. The chat and commands.
 - [ ] 6. Docs; by hand on two machines.

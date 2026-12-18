@@ -75,6 +75,10 @@ const KICK_GRACE: Duration = Duration::from_secs(1);
 /// without asking for their invite code.
 pub type OnRefused = Arc<dyn Fn(&str, PublicIdentity) + Send + Sync>;
 
+/// Told when a user comes online (true) or goes offline (false). Called
+/// without the relay's lock held; it must not block.
+pub type OnPresence = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
 /// For tests: a malicious relay. Sees each routed message with its
 /// authenticated sender, and returns what to route instead (None: drop it).
 #[doc(hidden)]
@@ -585,6 +589,7 @@ struct Shared {
     /// None: anyone. May change while the relay runs.
     members: Option<Arc<dyn Contacts>>,
     on_refused: Option<OnRefused>,
+    on_presence: Option<OnPresence>,
     limits: Limits,
     tls: Option<TlsAcceptor>,
     log: Log,
@@ -649,6 +654,8 @@ pub struct RelayConfig {
     /// user it remembers.
     pub members: Option<Arc<dyn Contacts>>,
     pub on_refused: Option<OnRefused>,
+    /// For an inbox's owner (relay-free mode): who arrives and leaves.
+    pub on_presence: Option<OnPresence>,
     pub limits: Limits,
     /// None: no TLS (only for tests on this computer).
     pub tls: Option<Arc<ServerConfig>>,
@@ -668,6 +675,7 @@ impl RelayConfig {
             name: name.to_owned(),
             members: None,
             on_refused: None,
+            on_presence: None,
             limits: Limits::default(),
             tls,
             log,
@@ -717,6 +725,7 @@ impl RelayServer {
             name: config.name.clone(),
             members: config.members,
             on_refused: config.on_refused,
+            on_presence: config.on_presence,
             limits: config.limits,
             tls: config.tls.map(TlsAcceptor::from),
             log: config.log,
@@ -1124,6 +1133,9 @@ async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<
     // Presence is logged only with --verbose: a default log kept for months
     // (a journal, say) would otherwise be a record of when each friend was online.
     (shared.log)(Level::Debug, &format!("{username} is online"));
+    if let Some(on_presence) = &shared.on_presence {
+        on_presence(&username, true);
+    }
 
     let ended = tokio::select! {
         _ = until_set(&mut stopping) => None,
@@ -1143,6 +1155,9 @@ async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<
             }
             drop(state);
             (shared.log)(Level::Debug, &format!("{username} is offline"));
+            if let Some(on_presence) = &shared.on_presence {
+                on_presence(&username, false);
+            }
         }
     }
     let flush = if *stopping.borrow() { Duration::ZERO } else { Duration::from_secs(1) };

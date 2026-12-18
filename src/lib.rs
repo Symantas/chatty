@@ -20,6 +20,7 @@ pub mod json;
 pub mod keystore;
 pub mod locked;
 pub mod logging;
+pub mod mesh;
 pub mod protocol;
 pub mod screen;
 pub mod server;
