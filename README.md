@@ -162,16 +162,20 @@ then warns that it "may be echoed"); there, start it with `winpty chatty`.
 chatting (you can also drop a file onto the terminal after `/send `). A
 file goes as fast as your and your friend's connections to the relay allow,
 up to about 24 MB a second (a 25 MB photo album in a few seconds on a fast
-line). Files your friends send you are saved into `Downloads/chatty` in
-your home folder (or `~/.chatty/received` if you have no `Downloads`),
-readable only by you (see [Your files](#your-files) for Windows):
+line). Files your friends send you are saved into `Downloads/chatty`, in
+a folder per friend, in your home folder (or `~/.chatty/received` if you
+have no `Downloads`), readable only by you (see [Your files](#your-files) for Windows):
 
 ```
-[20:16] bob sent photo.jpg (1.2 MB) → saved to /home/alice/Downloads/chatty/photo.jpg
+[20:16] bob sent photo.jpg (1.2 MB) → saved to /home/alice/Downloads/chatty/bob/photo.jpg
 ```
 
 Chatty never opens or runs what it saves, and never replaces a file (a
-second `photo.jpg` becomes `photo (1).jpg`). Open a file only if you
+second `photo.jpg` becomes `photo (1).jpg`). Saved files are marked as
+downloaded from the internet (Windows' "mark of the web", macOS'
+quarantine), so your system warns before opening them, and a file whose
+type would run something when opened gets `_` added to its name
+(`setup.exe` is saved as `setup.exe_`; Chatty says so). Open a file only if you
 expected it, as with e-mail. To send or accept larger (or only smaller) files, start the
 chat with `chatty chat --max-file-size 4000` (in MB; both of you need it).
 
@@ -321,12 +325,26 @@ would only prompt).
 
 On Linux and macOS, `~/.chatty` and the folder received files go to are
 readable only by you (mode 0700), and so is each file in them (0600).
+Each time you unlock, Chatty checks that `~/.chatty`, your key file and
+`store.json` belong to you and are not symbolic links (it refuses them
+otherwise); if other users could open them, it makes them private again
+and warns you, since your sealed key may have been copied.
 Windows has no such modes: there a file is as private as the folder it is
 in, and your user folder (`C:\Users\you`, where `.chatty` and `Downloads`
 are) is open only to you, Windows itself and the computer's
 administrators. So on Windows keep Chatty's folders in your user folder:
 `--home`, `CHATTY_HOME` or `serve --dir` somewhere else, say `D:\`, may
-be readable by everyone who uses the computer.
+be readable by everyone who uses the computer (Chatty warns when the
+home's access list lets in anyone else, but changes nothing).
+
+`store.json` is encrypted with a key derived from your identity, so even
+someone who can read your files does not learn who your friends are. A
+`store.json` from an earlier Chatty is encrypted the first time you
+unlock, after which earlier versions of Chatty can no longer read it.
+
+Received files stay at most a minute unfinished as hidden
+`.chatty-XXXXXX.part` files; any that a crash left behind are deleted the
+next time a chat starts.
 
 ## How it works
 
@@ -424,10 +442,21 @@ be readable by everyone who uses the computer.
    1 GB free on your disk. The parts must add up to the size the
    first one announced and arrive in order; they are written to a private
    temporary file, not kept in memory, and the file only gets its name
-   once the checksum matches. The name your friend's Chatty sent is reduced
-   to a plain file name: no folders (`../`), no leading dot (hidden
-   files), no control or invisible characters (which could hide the real
-   extension), not too long. An unfinished file is deleted after a minute
+   once the checksum matches, marked as coming from the internet (Windows'
+   Zone.Identifier, macOS' com.apple.quarantine) before it gets its name.
+   The name your friend's Chatty sent is reduced to a plain file name in
+   that friend's own folder: no folders (`../`), no leading dot (hidden
+   files) or `-`, no control or invisible characters (which could hide the
+   real extension or make two names look alike; names are also Unicode
+   normalised), no runs of spaces (which could push `.exe` out of sight),
+   not too long. Types that run something when opened (programs, scripts,
+   shortcuts such as `.lnk`, `.url` or `.library-ms`, installers, disk
+   images, documents with macros) get `_` appended, and names Windows acts
+   on by themselves (`desktop.ini`) a `_` in front. A file is refused unless
+   it fits on the disk with 1 GB to spare, counting what files already on
+   their way will still take, and its space is set aside when it starts;
+   each friend may send at most 500 files or 20 GB an hour, and refusals
+   are told at most five a minute per friend. An unfinished file is deleted after a minute
    without a new part, when its sender goes offline or is removed from
    your contacts, and when you leave the chat. A sender keeps at most 8
    parts to each recipient on their way without confirmation, and the
@@ -443,14 +472,17 @@ be readable by everyone who uses the computer.
    the safety number you compare. The relay part is not covered by the
    safety number, so Chatty shows it, saves it only if you have no relay
    yet, and asks before replacing the one you have (`--yes` never does).
-10. **Your contact list** (`store.json`) is signed with your identity key.
-   Anyone who edits it without your passphrase, for example to swap a
-   friend's key for their own, is detected. The signature is only checked
+10. **Your contact list** (`store.json`) is signed with your identity key,
+   then encrypted (XChaCha20-Poly1305) with a key derived from it, so the
+   file shows nobody's name. Anyone who edits it without your passphrase,
+   for example to swap a friend's key for their own, is detected. The signature is only checked
    against your *decrypted* identity, so every command that reads or changes
    the store (`invite` and `contacts` included) asks for your passphrase.
-   A running chat re-reads the list for every message and command: after
+   A running chat checks the list for every message and command: after
    `chatty remove-contact` in another terminal, nothing more is sent to or
    accepted from that key, and a list tampered with mid-chat counts as empty.
+   (The checked list is kept, and the file read again only when it
+   changed or once a second, so this stays cheap.)
    Your relay (address and pinned certificate) is kept in the same signed
    file, so it gets the same protection: nobody can point your Chatty at
    another relay by editing a file.
@@ -460,10 +492,14 @@ be readable by everyone who uses the computer.
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
    `chatty reanchor` (it asks you to confirm, and for your passphrase).
-   A running chat checks the keyring at every re-read too (a copy put back
-   mid-chat is caught at once), so if your keyring locks, the chat counts
-   the list as empty, or waits for the keyring's unlock prompt, until you
-   unlock it.
+   If the copy is exactly one change behind, the likely cause is a power
+   cut that lost your last change: Chatty says so (reanchor, then redo
+   it); saves now also flush the folder (Unix) or move write-through
+   (Windows), which makes that rare. A running chat checks the keyring
+   whenever the file changes and at least once a second (a copy put back
+   mid-chat is caught at once), and remembers the newest copy it has seen
+   even without a keyring. Only one Chatty changes the store at a time
+   (`store.lock`); a change is refused if that lock cannot be taken.
 
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
@@ -477,8 +513,9 @@ it. Nothing is hand-rolled.
 rewritten in Rust, with the same files, invite codes and protocol. Rust
 rules out whole classes of bugs at compile time (buffer overflows,
 use-after-free, data races between threads), and the crate forbids
-`unsafe` code everywhere but in the few lines that make two system calls
-to harden the process (see Threat model).
+`unsafe` code everywhere but in a few small, commented blocks: the system
+calls that harden the process and mark received files, and the allocator
+that wipes freed memory (see Threat model).
 Integer overflow is checked in release builds too, and a panic aborts
 rather than leave a half-updated state behind. Secret keys, passphrases
 and session keys are overwritten in memory as soon as they are dropped
@@ -585,8 +622,9 @@ before use.
   tells the relay that a message was received about two seconds earlier.
 - **Rolling back your contact list, without a keyring or against malware.**
   Without an OS keyring (you are warned), someone who saved an old copy of
-  your signed `store.json` could put it back, for example to restore a
-  contact you removed. The keyring stops restored backups, sync conflicts
+  your signed `store.json` could put it back while Chatty is not running,
+  for example to restore a contact you removed (a running Chatty remembers
+  the newest copy it has seen). The keyring stops restored backups, sync conflicts
   and old disk images, but malware running as you can usually rewrite the
   keyring as well, and moving `~/.chatty` to another path starts over. Keep
   `~/.chatty` out of shared or synced folders.
@@ -595,7 +633,13 @@ before use.
   Before asking for your passphrase (and a relay, before making or loading
   its TLS key), Chatty turns off core dumps and, on Linux, marks itself non-dumpable (like `ssh-agent`), so a crash does not
   write keys to disk and other programs running as you cannot attach a
-  debugger or read its memory. This is best effort and does nothing against
+  debugger or read its memory; on macOS it denies debuggers
+  (`PT_DENY_ATTACH`). On Linux it also refuses to unlock while a debugger
+  or tracer is already attached (`CHATTY_ALLOW_DEBUGGER=1` allows it, for
+  debugging Chatty). Copies of secrets that libraries make (scrypt's
+  buffers, the input line that held your passphrase) are wiped too: every
+  block of memory Chatty frees is overwritten with zeros first (about 5%
+  more CPU time when sending files). This is best effort and does nothing against
   root, or malware that replaces Chatty or logs your keystrokes. Windows
   offers neither: there other programs running as you can read Chatty's
   memory, and a crash writes a memory dump only where crash dumps were
