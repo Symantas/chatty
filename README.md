@@ -150,12 +150,53 @@ To change the size limit, start the chat with `chatty chat
 | `chatty contacts`, `chatty remove-contact bob` | list or remove contacts |
 | `chatty group create friends bob carol`, `chatty group add friends dave` | groups (each member creates the same group on their side) |
 | `chatty add CODE` | add a friend from the terminal |
-| `chatty host` | make this computer the relay |
+| `chatty host` | make this computer the relay (`--onion`: as a Tor onion service, with no IP address) |
 | `chatty serve` | run the relay on its own, without chatting |
 | `chatty relay` | show your relay; `chatty relay HOST --port N --fingerprint F` sets it |
 | `chatty chat HOST` | chat on another relay once |
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
+| `chatty tor` | reach your relay only through Tor (`tor on`, `tor off`), so it never sees your IP address |
 | `chatty guard` | see how Chatty's memory is protected; `guard install` turns on the kernel guard (Linux) |
+
+## Hiding your IP address with Tor
+
+The relay sees the IP address you connect from. To hide it, install
+[Tor](https://www.torproject.org) (on Linux, the `tor` package; or keep Tor
+Browser open) and run:
+
+```sh
+chatty tor on                         # the tor service, on 127.0.0.1:9050
+chatty tor on --socks 127.0.0.1:9150  # Tor Browser
+```
+
+From then on Chatty reaches the relay only through Tor, and the relay sees
+a Tor exit instead of you. It's never a direct connection: if Tor isn't
+running, Chatty doesn't connect at all. The relay's name is handed to Tor,
+not looked up on your network, and each connection gets its own Tor
+circuit. The setting is kept in your signed `store.json`, so nobody can
+turn it off by editing a file. `chatty tor` shows whether it's on and
+whether Tor answers; `chatty tor off` turns it off.
+
+Tor hides your address, not what the relay sees inside Chatty: it still
+knows your username, who you write to and when. Relays with a `.onion`
+address can only be reached with Tor on.
+
+### A relay with no address: an onion service
+
+If you host the relay, your invite code normally carries your home IP
+address. To keep it out, run the relay as a Tor onion service:
+
+```sh
+chatty host --onion
+```
+
+Your relay then has a `.onion` address instead of an IP address, and
+nothing is opened on your router. Chatty runs a Tor of its own for it (Tor
+must be installed; it needs no administrator rights and leaves your
+system's Tor alone), and keeps its keys in `~/.chatty/relay/onion/`, so
+the address stays the same. Friends need Tor on (`chatty tor on`) to reach
+it, and it takes a minute after you start Chatty before they can.
+`chatty serve --onion` does the same for a relay that runs on its own.
 
 ## Running the relay
 
@@ -296,8 +337,10 @@ The full list, with the reasoning behind each item, is in
 
 - **The relay knowing who talks to whom, and when.** Padding hides how long
   each message is, not that you're talking.
-- **Your IP address.** Everyone with your invite code learns it, if you
-  host the relay.
+- **Your IP address**, unless you use [Tor](#hiding-your-ip-address-with-tor).
+  The relay sees the address you connect from; and if you host the relay
+  (except [as an onion service](#a-relay-with-no-address-an-onion-service)),
+  everyone with your invite code learns yours.
 - **Malware on your computer.** It can log your passphrase as you type it,
   read your screen, or replace Chatty. No app can fully stop that.
 - **What your friends send you.** Chatty proves a file came from your

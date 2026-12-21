@@ -132,6 +132,8 @@ pub struct Network {
     pub identities: HashMap<String, Arc<Identity>>,
     pub clients: HashMap<String, Client>,
     pub listeners: HashMap<String, Arc<Recorder>>,
+    /// Everything the relay logged, at every level (`--verbose` included).
+    pub relay_log: Arc<Mutex<Vec<(logging::Level, String)>>>,
 }
 
 impl Network {
@@ -140,6 +142,15 @@ impl Network {
     }
 
     pub async fn with_limits(names: &[&str], limits: Limits, members: Option<Arc<dyn Contacts>>) -> Network {
+        Network::with_owner(names, limits, members, None).await
+    }
+
+    /// `owner`'s inbox: it carries messages only to and from `owner`.
+    pub async fn inbox(names: &[&str], owner: &str) -> Network {
+        Network::with_owner(names, Limits::default(), None, Some(owner)).await
+    }
+
+    async fn with_owner(names: &[&str], limits: Limits, members: Option<Arc<dyn Contacts>>, owner: Option<&str>) -> Network {
         let spy = Arc::new(Spy::default());
         let seen = spy.clone();
         let meddler: Meddler = Arc::new(move |sender: &str, message: Message| {
@@ -149,13 +160,17 @@ impl Network {
                 None => Some(message),
             }
         });
-        let mut config = RelayConfig::new(HOST, None, logging::silent());
+        let relay_log = Arc::new(Mutex::new(Vec::new()));
+        let record = relay_log.clone();
+        let log: logging::Log = Arc::new(move |level, text: &str| record.lock().unwrap().push((level, text.to_owned())));
+        let mut config = RelayConfig::new(HOST, None, log);
         config.limits = limits;
         config.members = members;
         config.meddle = Some(meddler);
+        config.owner = owner.map(str::to_owned);
         let server = RelayServer::start(config, HOST, 0).await.unwrap();
         let identities = names.iter().map(|n| (n.to_string(), Arc::new(Identity::generate()))).collect();
-        Network { server, spy, identities, clients: HashMap::new(), listeners: HashMap::new() }
+        Network { server, spy, identities, clients: HashMap::new(), listeners: HashMap::new(), relay_log }
     }
 
     pub fn target(&self) -> Target {

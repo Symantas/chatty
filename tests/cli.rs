@@ -225,6 +225,37 @@ fn invite_contacts_and_remove_contact() {
 }
 
 #[test]
+fn an_inbox_code_saves_the_inbox_and_never_becomes_your_relay() {
+    use chatty::invite::Invite;
+    use chatty::keystore::Relay;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let bob_key = Invite::decode(&set_up(&bob, "bob", BOB_PW)).unwrap().key;
+    let inbox = |byte| Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([byte; 32])).unwrap();
+    let code = Invite::with_inbox("bob", bob_key, inbox(1)).encode();
+    assert!(code.starts_with("chatty2."));
+
+    let added = run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n"));
+    let said = text(&added);
+    assert!(added.status.success(), "{said}");
+    assert!(said.contains("Their inbox: 2gzyxa5") && said.contains("Saved bob's inbox"), "{said}");
+    assert!(said.contains("once you do too"), "{said}");
+    // an inbox is never taken for a relay to share
+    let relay = run(&alice, &["relay"], &format!("{ALICE_PW}\n"));
+    assert!(text(&relay).contains("No relay saved yet"), "{}", text(&relay));
+
+    // a different inbox for bob is not taken without asking
+    let other = Invite::with_inbox("bob", bob_key, inbox(2)).encode();
+    let kept = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
+    assert!(kept.status.success() && text(&kept).contains("Kept bob's inbox"), "{}", text(&kept));
+    // removing bob forgets it: added again, it is saved anew
+    assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
+    let again = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
+    assert!(text(&again).contains("Saved bob's inbox"), "{}", text(&again));
+}
+
+#[test]
 fn help_and_version() {
     let dir = tempfile::tempdir().unwrap();
     for word in ["help", "--help", "-h"] {
@@ -331,4 +362,65 @@ fn preloaded_code_is_named_before_keys_are_unlocked() {
     let agreed = preloaded(&format!("y\n{ALICE_PW}\n"));
     assert!(agreed.status.success(), "{}", text(&agreed));
     assert!(text(&agreed).contains("chatty1."));
+}
+
+#[test]
+fn tor_once_on_stays_on_and_never_falls_back_to_a_direct_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    let pass = format!("{ALICE_PW}\n");
+    assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
+
+    // a port nothing listens on: Tor is "not running"
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let on = run(&home, &["tor", "on", "--socks", &closed], &pass);
+    assert!(on.status.success(), "{}", text(&on));
+    assert!(text(&on).contains("nothing answers"), "{}", text(&on));
+    let status = text(&run(&home, &["tor"], &pass));
+    assert!(status.contains("Tor is on") && status.contains("does not answer"), "{status}");
+
+    // a relay only Tor could find: chatting fails on Tor, not on a lookup of its own
+    assert!(run(&home, &["relay", "relay.chatty-test.invalid"], &pass).status.success());
+    let chat = run(&home, &["chat"], &pass);
+    assert!(!chat.status.success());
+    assert!(text(&chat).contains("Is Tor running?"), "{}", text(&chat));
+
+    let off = run(&home, &["tor", "off", "--yes"], &pass);
+    assert!(off.status.success() && text(&off).contains("Tor is off"), "{}", text(&off));
+    assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
+}
+
+/// With a real `tor` (skipped where none is installed; there is no Tor network
+/// here, so only the set-up and this computer's side are checked).
+#[test]
+fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
+    if Command::new("tor").arg("--version").output().is_err() {
+        eprintln!("tor is not installed: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    set_up(&bob, "bob", BOB_PW);
+    let hosted = run(&alice, &["host", "--onion"], &format!("{ALICE_PW}\n"));
+    assert!(hosted.status.success(), "{}", text(&hosted));
+    let onion = text(&hosted).split_whitespace().find(|w| w.contains(".onion:")).expect("an onion address").to_owned();
+    let onion = onion.split(':').next().unwrap().to_owned();
+    assert_eq!(chatty::tor::check_onion(&onion), Ok(()));
+    assert!(!text(&hosted).contains("router now forwards"), "nothing is opened on the router");
+    let code = invite_in(&text(&hosted));
+
+    // a friend without Tor on is told how to reach it
+    let added = run(&bob, &["add", "--yes", &code], &format!("{BOB_PW}\n"));
+    assert!(added.status.success() && text(&added).contains("only Tor reaches it"), "{}", text(&added));
+
+    // serve starts Tor again, and goes on only if its keys give the same address
+    let mut serve = chatty(&alice);
+    serve.arg("serve");
+    let mut relay = Running::start(serve);
+    relay.type_line(ALICE_PW);
+    relay.expect("taking connections from Tor on 127.0.0.1:");
+    let line = relay.expect("Chatty relay");
+    assert!(line.contains(&format!("{onion} on 127.0.0.1:7878")), "{line}");
 }

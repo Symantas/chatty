@@ -223,6 +223,11 @@ fn invites() {
         Invite::new("alice", key, None),
         Invite::new("bob_2", key, Some(Relay::new("relay.example.org", 7878, Some([9; 32])).unwrap())),
         Invite::new("c", key, Some(Relay::new("::1", 1, None).unwrap())),
+        Invite::with_inbox(
+            "dee",
+            key,
+            Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([4; 32])).unwrap(),
+        ),
     ]
     .iter()
     .map(|i| i.encode().into_bytes())
@@ -368,6 +373,54 @@ fn frames_from_a_stream() {
                     break;
                 }
             }
+        }
+    });
+}
+
+/// What a Tor proxy answers, mutated: the whole SOCKS5 conversation (method,
+/// login, CONNECT reply) must end in success or a refusal, never a panic,
+/// and never read past what the answer announced.
+#[test]
+fn tor_proxy_answers() {
+    use chatty::tor;
+    let seeds: Vec<Vec<u8>> = vec![
+        vec![5, 2, 1, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+        vec![5, 2, 1, 0, 5, 0, 0, 3, 3, b'a', b'b', b'c', 0, 80],
+        vec![5, 2, 1, 0, 5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80],
+        vec![5, 2, 1, 0, 5, 0xf0, 0, 1, 0, 0, 0, 0, 0, 0],
+        vec![5, 0xff],
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    fuzz("tor::negotiate", 0x5eed_000a, seeds, |input| {
+        runtime.block_on(async {
+            let mut proxy = tokio::io::join(input, tokio::io::sink());
+            let _ = tor::negotiate(&mut proxy, "isolation", "relay.example.org", 7878).await;
+            let _ = tor::read_reply(&mut &input[..]).await;
+        });
+    });
+    let names = vec![b"2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion".to_vec(), b"x.onion".to_vec()];
+    fuzz("tor::check_onion", 0x5eed_000b, names, |input| {
+        if let Ok(text) = std::str::from_utf8(input) {
+            if tor::is_onion(text) {
+                let _ = tor::check_onion(text);
+            }
+            let _ = Relay::new(text, 7878, None);
+        }
+    });
+}
+
+/// What arrives on a relay's Tor port, mutated: the circuit is read from
+/// Tor's PROXY header or the connection is refused, never a panic.
+#[test]
+fn tor_proxy_headers() {
+    let seeds = vec![
+        b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 7878\r\n".to_vec(),
+        b"PROXY TCP6 fc00:dead:beef:4dad::ffff:ffff ::1 65535 7878\r\n".to_vec(),
+    ];
+    fuzz("server::parse_proxy_header", 0x5eed_000c, seeds, |input| {
+        // (any spelling of an address in Tor's range is accepted: only Tor reaches that port)
+        if let Some(circuit) = chatty::server::parse_proxy_header(input) {
+            assert!(input.starts_with(b"PROXY TCP6 ") && input.ends_with(b"\r\n"), "{circuit}");
         }
     });
 }

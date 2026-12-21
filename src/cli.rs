@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,12 +20,15 @@ use crate::guard;
 use crate::hardening::harden_process;
 use crate::hosting::{self, Address};
 use crate::invite::Invite;
-use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay};
+use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay, TorSetting};
 use crate::logging::{self, Level, Log};
 use crate::protocol::{self, check_server_name, valid_username};
 use crate::screen::{chat_key, notice, BoxFuture, Line, PlainScreen, Screen, SimpleScreen, Style, YES_OR_NO};
 use crate::server::{OnRefused, RelayConfig, RelayServer};
-use crate::tls::{certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, server_config, CERT_FILE};
+use crate::tls::{
+    certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, prepare_relay_directory, server_config, CERT_FILE,
+};
+use crate::tor;
 
 pub const DEFAULT_PORT: u16 = 7878;
 pub const MIN_PASSPHRASE: usize = 8;
@@ -463,6 +466,31 @@ fn host_relay(store: &KeyStore, port: u16, find: Option<Finder>, directory: Opti
     Ok(relay)
 }
 
+/// Make this computer the relay, as a Tor onion service: friends reach it at
+/// a `.onion` address through Tor, so it has no IP address to learn, and
+/// nothing is opened on the router. `store` must be unlocked.
+fn host_onion_relay(store: &KeyStore, port: u16, directory: Option<&Path>) -> Result<Relay> {
+    harden_process(); // before the relay's private keys are made
+    if directory.is_none() {
+        make_private_dir(&store.home)?;
+    }
+    let directory = directory.map(Path::to_owned).unwrap_or_else(|| store.home.join("relay"));
+    prepare_relay_directory(&directory)?; // before Tor writes anything there
+    println!("Setting up your relay as a Tor onion service (Tor runs for a moment to make its address)...");
+    let service = tor::OnionService::start(&directory, port, port, false, logging::silent()).map_err(CliError::Message)?;
+    let address = service.address.clone();
+    drop(service);
+    let (cert, _) = ensure_certificate(&directory, &address)?;
+    let relay = Relay::new(&address, port, Some(certificate_fingerprint(&cert)?)).map_err(CliError::Message)?;
+    store.set_relay(Some(relay.clone()))?;
+    println!("Your relay: {}. Your invite code now includes it.", describe_relay(&relay));
+    println!(
+        "It has no IP address: nobody with your invite code learns yours, and nothing is opened on your router. \
+         Friends reach it through Tor, so they need Tor too ('chatty tor on')."
+    );
+    Ok(relay)
+}
+
 fn show_address(address: &Address, port: u16) {
     if address.forwarded {
         println!("Your router now forwards port {port} to this computer ({}).", address.local.as_deref().unwrap_or("?"));
@@ -487,10 +515,10 @@ fn own_relay(store: &KeyStore, directory: &Path) -> Result<Option<Relay>> {
     Ok((relay.fingerprint == Some(certificate_fingerprint(&cert)?)).then_some(relay))
 }
 
-fn cmd_host(port: u16, store: &Arc<KeyStore>) -> Result<()> {
+fn cmd_host(port: u16, onion: bool, store: &Arc<KeyStore>) -> Result<()> {
     let identity = unlock(store, false)?;
     let before = store.relay()?;
-    let relay = host_relay(store, port, None, None)?;
+    let relay = if onion { host_onion_relay(store, port, None)? } else { host_relay(store, port, None, None)? };
     if let Some(before) = before.filter(|b| *b != relay) {
         println!(
             "It replaces your relay before, {}: friends who chat there need your new invite, or: {}",
@@ -594,9 +622,18 @@ pub fn username_from(typed: &str) -> Result<String> {
     Ok(name)
 }
 
+/// Your invite: with your inbox in relay-free mode, else with your relay.
+fn own_invite(store: &KeyStore, key: PublicIdentity) -> std::result::Result<Invite, KeyStoreError> {
+    let snapshot = store.snapshot()?;
+    Ok(match &snapshot.direct {
+        Some(inbox) => Invite::with_inbox(&snapshot.username, key, inbox.clone()),
+        None => Invite::new(&snapshot.username, key, snapshot.relay.clone()),
+    })
+}
+
 fn cmd_invite(store: &Arc<KeyStore>) -> Result<()> {
     let identity = unlock(store, false)?; // the key you really hold, not what a file claims
-    println!("{}", Invite::new(&store.username()?, *identity.public(), store.relay()?).encode());
+    println!("{}", own_invite(store, *identity.public())?.encode());
     println!(
         "Send this line to your friends: they add you with 'chatty add <code>'. It is not secret. Then compare your \
          safety number, {}, on a call or in person.",
@@ -613,17 +650,24 @@ fn cmd_add(code: &str, yes: bool, store: &Arc<KeyStore>) -> Result<()> {
 }
 
 fn verify_invite(invite: &Invite, yes: bool) -> Result<()> {
-    if let Some(relay) = &invite.relay {
+    if let Some(relay) = invite.relay() {
         println!("{} chats on relay {}", invite.username, describe_relay(relay));
+    }
+    if let Some(inbox) = invite.inbox() {
+        println!("{} chats without a relay, over Tor. Their inbox: {}", invite.username, describe_relay(inbox));
     }
     confirm_safety_number(&invite.username, &invite.key, yes)
 }
 
-/// Add a verified invite's contact, and learn its relay if you have none.
+/// Add a verified invite's contact, and learn its relay if you have none, or
+/// its inbox.
 fn add_invited(store: &KeyStore, invite: &Invite, ask_first: bool) -> Result<()> {
     store.add_contact(&invite.username, invite.key)?;
     println!("Added {}.", invite.username);
-    let (Some(relay), current) = (&invite.relay, store.relay()?) else { return Ok(()) };
+    if let Some(inbox) = invite.inbox() {
+        return save_inbox(store, &invite.username, inbox, ask_first);
+    }
+    let (Some(relay), current) = (invite.relay(), store.relay()?) else { return Ok(()) };
     if Some(relay) == current.as_ref() {
         return Ok(());
     }
@@ -637,6 +681,38 @@ fn add_invited(store: &KeyStore, invite: &Invite, ask_first: bool) -> Result<()>
     }
     store.set_relay(Some(relay.clone()))?;
     println!("Your relay is now {}.", describe_relay(relay));
+    tor_hint(store, relay)
+}
+
+/// Save a contact's inbox, asking before replacing a different one.
+fn save_inbox(store: &KeyStore, name: &str, inbox: &Relay, ask_first: bool) -> Result<()> {
+    match store.inbox(name)? {
+        Some(current) if current == *inbox => {}
+        Some(current) => {
+            println!("{name}'s inbox was {}.", describe_relay(&current));
+            if !(ask_first && confirm(&format!("Replace it with {}?", describe_relay(inbox)))?) {
+                println!("Kept {name}'s inbox. To take the new one, add their invite code again: chatty add <code>");
+                return Ok(());
+            }
+            store.set_inbox(name, Some(inbox.clone()))?;
+            println!("{name}'s inbox is now {}.", describe_relay(inbox));
+        }
+        None => {
+            store.set_inbox(name, Some(inbox.clone()))?;
+            println!("Saved {name}'s inbox.");
+        }
+    }
+    if store.direct()?.is_none() {
+        println!("{name} chats without a relay, over Tor: you can write to them once you do too.");
+    }
+    Ok(())
+}
+
+/// An onion relay can only be reached through Tor: say how, if Tor is off.
+fn tor_hint(store: &KeyStore, relay: &Relay) -> Result<()> {
+    if tor::is_onion(&relay.host) && store.tor()?.is_none() {
+        println!("It is a Tor onion service: only Tor reaches it. Install Tor, then run 'chatty tor on'.");
+    }
     Ok(())
 }
 
@@ -652,7 +728,7 @@ fn cmd_relay(args: &RelayArgs, store: &Arc<KeyStore>) -> Result<()> {
     let relay = Relay::new(host, args.port, args.fingerprint).map_err(CliError::Message)?;
     store.set_relay(Some(relay.clone()))?;
     println!("Your relay is now {}.", describe_relay(&relay));
-    Ok(())
+    tor_hint(store, &relay)
 }
 
 fn cmd_remove_contact(name: &str, store: &Arc<KeyStore>) -> Result<()> {
@@ -747,12 +823,20 @@ fn cmd_serve(args: &ServeArgs, store: &Arc<KeyStore>) -> Result<()> {
         None => "for you and your contacts (checked at every login, so 'chatty add' takes effect at once)".to_owned(),
         Some(path) => format!("for {} members from {}", load_members(path)?.len(), path.display()),
     };
+    // An onion relay is reached only through its Tor: it listens on this computer alone.
+    let onion = tor::is_onion(&name);
+    let listen = if onion { "127.0.0.1".to_owned() } else { args.host.clone() };
+    let directory = args.dir.clone().unwrap_or_else(|| store.home.join("relay"));
     runtime()?.block_on(async move {
         let mut config = RelayConfig::new(&name, Some(tls), log.clone());
         config.members = Some(members);
-        let mut server = RelayServer::start(config, &args.host, port).await.map_err(|e| CliError::Message(e.to_string()))?;
+        let mut server = RelayServer::start(config, &listen, port).await.map_err(|e| CliError::Message(e.to_string()))?;
+        let _service = match onion {
+            true => Some(start_onion_service(&mut server, &directory, &name, port, log.clone()).await?),
+            false => None,
+        };
         let renewing = address.filter(|a| a.lease > 0).map(|a| tokio::spawn(keep_forwarding(a, port, log.clone())));
-        println!("Chatty relay {name} on {}:{}, TLS, {access}", args.host, server.port());
+        println!("Chatty relay {name} on {listen}:{}, TLS, {access}", server.port());
         announce(&Relay::new(&name, server.port(), fingerprint).map_err(CliError::Message)?, operator.as_deref())?;
         if let Some(operator) = &operator {
             operator.drop_private_key(); // from now on the relay only checks the contact list
@@ -777,12 +861,29 @@ fn serve_here(args: &mut ServeArgs, operator: Option<&KeyStore>) -> Result<Optio
         return fail("give the address friends connect to with --name (only your own relay, with its own certificate, is found by itself)");
     };
     let directory = args.dir.clone().unwrap_or_else(|| operator.home.join("relay"));
-    let Some(relay) = own_relay(operator, &directory)? else {
-        let relay = host_relay(operator, args.port.unwrap_or(DEFAULT_PORT), None, args.dir.as_deref())?;
+    let relay = own_relay(operator, &directory)?;
+    let set_up = match &relay {
+        None => true,
+        Some(relay) => args.onion && !tor::is_onion(&relay.host),
+    };
+    if set_up {
+        let port = args.port.or(relay.as_ref().map(|r| r.port)).unwrap_or(DEFAULT_PORT);
+        let relay = if args.onion {
+            host_onion_relay(operator, port, args.dir.as_deref())?
+        } else {
+            host_relay(operator, port, None, args.dir.as_deref())?
+        };
         args.name = Some(relay.host);
         args.port = Some(relay.port);
         return Ok(None);
-    };
+    }
+    let relay = relay.expect("set up above");
+    if tor::is_onion(&relay.host) {
+        // reached through Tor: no address to find, nothing to open on the router
+        args.name = Some(relay.host.clone());
+        args.port = Some(args.port.unwrap_or(relay.port));
+        return Ok(None);
+    }
     let port = args.port.unwrap_or(relay.port);
     args.port = Some(port);
     let (name, address) = recheck_address(operator, &relay, port)?;
@@ -866,19 +967,53 @@ fn announce(relay: &Relay, operator: Option<&KeyStore>) -> Result<()> {
     Ok(())
 }
 
+/// Put `server` behind its Tor onion service `name`, whose keys are in
+/// `directory`: start a Tor of Chatty's own, sending connections to the relay.
+async fn start_onion_service(server: &mut RelayServer, directory: &Path, name: &str, port: u16, log: Log) -> Result<tor::OnionService> {
+    let tor_port = server.accept_from_tor().await?;
+    let directory = directory.to_owned();
+    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&directory, port, tor_port, false, log))
+        .await
+        .map_err(|e| CliError::Message(e.to_string()))?
+        .map_err(CliError::Message)?;
+    if service.address != name {
+        return fail(format!(
+            "the onion service's keys are for {}, not {name}; did they change? Set the relay up again: chatty host --onion",
+            service.address
+        ));
+    }
+    Ok(service)
+}
+
+/// Your relay, running in this chat, and its onion service if it is one.
+type RelayHere = (RelayServer, Option<tor::OnionService>);
+
 /// Run your relay inside the chat, for you and your contacts, as 'chatty serve' would.
 /// None if one runs already (say, 'chatty serve' in another terminal): the chat uses that one.
-async fn start_relay_here(store: &Arc<KeyStore>, relay: &Relay, on_refused: Option<OnRefused>, log: Log) -> Result<Option<RelayServer>> {
+async fn start_relay_here(store: &Arc<KeyStore>, relay: &Relay, on_refused: Option<OnRefused>, log: Log) -> Result<Option<RelayHere>> {
     harden_process(); // before the relay's private key is read
-    let (cert, key) = ensure_certificate(&store.home.join("relay"), &relay.host)?;
+    let directory = store.home.join("relay");
+    let (cert, key) = ensure_certificate(&directory, &relay.host)?;
     if Some(certificate_fingerprint(&cert)?) != relay.fingerprint {
         return fail("the relay certificate in your Chatty home is not the one your relay uses");
     }
     let mut config = RelayConfig::new(&relay.host, Some(server_config(&cert, &key)?), log.clone());
-    config.members = Some(Arc::new(LiveMembers { store: store.clone(), log }));
+    config.members = Some(Arc::new(LiveMembers { store: store.clone(), log: log.clone() }));
     config.on_refused = on_refused;
-    match RelayServer::start(config, "0.0.0.0", relay.port).await {
-        Ok(server) => Ok(Some(server)),
+    // An onion relay is reached only through its Tor: it listens on this computer alone.
+    let onion = tor::is_onion(&relay.host);
+    match RelayServer::start(config, if onion { "127.0.0.1" } else { "0.0.0.0" }, relay.port).await {
+        Ok(mut server) if onion => {
+            let service = start_onion_service(&mut server, &directory, &relay.host, relay.port, log).await;
+            match service {
+                Ok(service) => Ok(Some((server, Some(service)))),
+                Err(e) => {
+                    server.stop().await;
+                    Err(e)
+                }
+            }
+        }
+        Ok(server) => Ok(Some((server, None))),
         Err(e) => {
             println!(
                 "Your relay is not started here: port {} is in use ({e}). If 'chatty serve' runs on this computer, the chat uses that one.",
@@ -1480,7 +1615,7 @@ impl ChatShell {
     fn show_invite(&self) {
         let shown = (|| -> std::result::Result<_, KeyStoreError> {
             let key = self.store().public_key()?;
-            Ok((Invite::new(&self.store().username()?, key, self.store().relay()?).encode(), key.fingerprint()))
+            Ok((own_invite(self.store(), key)?.encode(), key.fingerprint()))
         })();
         match shown {
             Err(e) => self.say(&format!("cannot use your contact list: {e}")),
@@ -1510,7 +1645,7 @@ impl ChatShell {
     /// Returns Ok(false) when you left the chat instead of answering.
     async fn add(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
         if rest.is_empty() {
-            self.say("usage: /add <invite code>   (the chatty1.... line a friend sent you)");
+            self.say("usage: /add <invite code>   (the chatty1.... or chatty2.... line a friend sent you)");
             return Ok(true);
         }
         let invite = match Invite::decode(rest) {
@@ -1524,14 +1659,24 @@ impl ChatShell {
             self.say("not added: that is your own invite code. Send it to friends, and add theirs");
             return Ok(true);
         }
+        let known = self.store().contact(&invite.username)? == Some(invite.key);
         match self.verify_and_add(&invite.username, invite.key, "chatty add <code>").await? {
             Some(true) => {}
-            Some(false) => return Ok(true),
+            Some(false) => {
+                if known {
+                    self.note_inbox(&invite)?;
+                }
+                return Ok(true);
+            }
             None => return Ok(false),
         }
         self.say("they need your invite code too, if they do not have it yet (/invite)");
+        if invite.inbox().is_some() {
+            self.note_inbox(&invite)?;
+            return Ok(true);
+        }
         let current = self.store().relay()?;
-        match (&invite.relay, &current) {
+        match (invite.relay(), &current) {
             (Some(relay), None) => {
                 self.store().set_relay(Some(relay.clone()))?;
                 self.say(&format!("your relay is now {}", describe_relay(relay)));
@@ -1545,6 +1690,25 @@ impl ChatShell {
             _ => {}
         }
         Ok(true)
+    }
+
+    /// Save the inbox in a contact's invite if they have none, else say it is
+    /// new (replacing one asks, which `chatty add` in a terminal does).
+    fn note_inbox(&self, invite: &Invite) -> std::result::Result<(), KeyStoreError> {
+        let (Some(inbox), name) = (invite.inbox(), &invite.username) else { return Ok(()) };
+        match self.store().inbox(name)? {
+            None => {
+                self.store().set_inbox(name, Some(inbox.clone()))?;
+                self.say(&format!("{name} chats without a relay, over Tor: saved their inbox, {}", describe_relay(inbox)));
+            }
+            Some(current) if current != *inbox => self.say(&format!(
+                "{name} has a new inbox, {}; you keep the one you had. To take the new one, add their code again in a \
+                 terminal: chatty add <code>",
+                describe_relay(inbox)
+            )),
+            Some(_) => {}
+        }
+        Ok(())
     }
 
     async fn accept(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
@@ -1764,7 +1928,13 @@ fn chat_destination(args: &ChatArgs, store: &KeyStore) -> Result<Target> {
         Some(pin) => Security::Pinned(pin),
         None => Security::System,
     };
-    Ok(Target::new(&relay.host, relay.port, security))
+    let mut target = Target::new(&relay.host, relay.port, security);
+    // trusted: from your signed store, so nobody can quietly turn it off
+    if let Some(setting) = store.tor()? {
+        target.proxy = Some(setting.socks);
+        target.timeout = tor::CONNECT_TIMEOUT;
+    }
+    Ok(target)
 }
 
 /// What to do about a failed login, when there is something to do.
@@ -1847,8 +2017,9 @@ async fn chat(
     if let Some(renewing) = renewing {
         renewing.abort();
     }
-    if let Some(mut relay) = relay {
+    if let Some((mut relay, service)) = relay {
         relay.stop().await;
+        drop(service); // and its Tor
     }
     result
 }
@@ -1998,6 +2169,63 @@ With --boot, Chatty also installs a system service (/etc/systemd/system/chatty-g
 that loads the guard at every start-up, until 'chatty guard remove'.";
 
 const BOOT_UNIT: &str = "/etc/systemd/system/chatty-guard.service";
+
+fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
+    match action {
+        TorAction::Status => {
+            unlock(store, true)?;
+            let Some(setting) = store.tor()? else {
+                println!("Tor is off: your relay sees your IP address. Turn it on with 'chatty tor on' (Tor must be installed).");
+                return Ok(());
+            };
+            println!("Tor is on: relays are reached only through Tor at {}.", setting.socks);
+            match runtime()?.block_on(tor::probe(setting.socks)) {
+                Ok(()) => println!("Tor answers."),
+                Err(e) => println!("Tor does not answer right now, so Chatty cannot connect: {e}"),
+            }
+        }
+        TorAction::On { socks } => {
+            unlock(store, true)?;
+            let setting = TorSetting { socks: *socks };
+            if let Err(e) = runtime()?.block_on(tor::probe(*socks)) {
+                println!("Note: {e}");
+                println!("Chatty will not connect until Tor answers there.");
+            }
+            if !socks.ip().is_loopback() {
+                println!(
+                    "Note: {} is another computer. The way from here to it is not protected by Tor: use it only \
+                     if it is your own Tor gateway on a network you trust.",
+                    socks.ip()
+                );
+            }
+            store.set_tor(Some(setting))?;
+            println!("Tor is on: from now on Chatty reaches relays only through Tor at {socks}, never directly.");
+            println!("Relays see a Tor exit (or nothing, for a .onion relay), not your IP address.");
+            if own_relay(store, &store.home.join("relay"))?.is_some() {
+                println!(
+                    "Your own relay runs on this computer, though: friends still reach it at your address. \
+                     To hide that too, run the relay as an onion service."
+                );
+            }
+        }
+        TorAction::Off { yes } => {
+            unlock(store, true)?;
+            if store.tor()?.is_none() {
+                println!("Tor is already off.");
+                return Ok(());
+            }
+            if !yes && !confirm("Your relay will then see your IP address. Turn Tor off?")? {
+                return fail("nothing changed");
+            }
+            store.set_tor(None)?;
+            println!("Tor is off: Chatty reaches relays directly, and they see your IP address.");
+            if store.relay()?.is_some_and(|relay| tor::is_onion(&relay.host)) {
+                println!("Your relay is an onion service, which only Tor can reach: turn Tor on again to chat there.");
+            }
+        }
+    }
+    Ok(())
+}
 
 fn cmd_guard(action: &GuardAction) -> Result<()> {
     match action {
@@ -2253,7 +2481,7 @@ enum Command {
         /// Skip the verification question (for scripts; never switches relays)
         #[arg(long)]
         yes: bool,
-        /// Their invite code (chatty1....)
+        /// Their invite code (chatty1.... or chatty2....)
         code: String,
     },
     /// Show or set the relay you chat on
@@ -2273,15 +2501,41 @@ enum Command {
     Host {
         #[arg(long, value_parser = port_number, default_value_t = DEFAULT_PORT)]
         port: u16,
+        /// As a Tor onion service: no IP address in your invite, nothing opened on your router (needs Tor installed; friends need Tor on)
+        #[arg(long)]
+        onion: bool,
     },
     /// Run a relay server
     Serve(ServeArgs),
     /// Connect to a relay and chat (default: your saved relay)
     Chat(ChatArgs),
+    /// Reach your relay only through Tor, so it never learns your IP address
+    Tor {
+        #[command(subcommand)]
+        action: Option<TorAction>,
+    },
     /// How Chatty's memory is protected; turn on the kernel guard (ring 0)
     Guard {
         #[command(subcommand)]
         action: Option<GuardAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TorAction {
+    /// Show whether Tor is on, and check that Tor answers (the default)
+    Status,
+    /// From now on, reach relays only through Tor: never directly, not even while Tor is not running
+    On {
+        /// Where Tor listens (SOCKS5). Tor Browser: 127.0.0.1:9150
+        #[arg(long, default_value = tor::DEFAULT_SOCKS)]
+        socks: SocketAddr,
+    },
+    /// Reach relays directly again: they then see your IP address
+    Off {
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2352,6 +2606,9 @@ struct ServeArgs {
     /// TLS private key (PEM) of --tls-cert
     #[arg(long)]
     tls_key: Option<PathBuf>,
+    /// Set your relay up as a Tor onion service (if it is not one yet): see 'chatty host --onion'
+    #[arg(long)]
+    onion: bool,
     #[arg(short, long)]
     verbose: bool,
 }
@@ -2406,9 +2663,10 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Contacts => cmd_contacts(&store),
         Command::Reanchor => cmd_reanchor(&store),
         Command::Group { action } => cmd_group(action, &store),
-        Command::Host { port } => cmd_host(*port, &store),
+        Command::Host { port, onion } => cmd_host(*port, *onion, &store),
         Command::Serve(args) => cmd_serve(args, &store),
         Command::Chat(args) => cmd_chat(args, &store, None),
+        Command::Tor { action } => cmd_tor(action.as_ref().unwrap_or(&TorAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status)),
     };
     match result {

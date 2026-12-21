@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -46,8 +47,12 @@ use crate::protocol::{check_server_name, check_username};
 
 const STORE_DOMAIN: &[u8] = b"chatty/store/v1";
 const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups", "signature"];
-/// Missing from files written by older versions: no version means 0, no relay means none.
-const NEWER_FIELDS: [&str; 2] = ["version", "relay"];
+/// Missing from files written by older versions: no version means 0, no relay
+/// means none, no tor means off, no inboxes none, no direct means relay-free
+/// mode is off. A version of Chatty that does not know a field refuses the
+/// file, so an older Chatty never connects without Tor, or through a relay, by
+/// mistake.
+const NEWER_FIELDS: [&str; 5] = ["version", "relay", "tor", "inboxes", "direct"];
 const IDENTITY: &str = "identity.key";
 const STORE: &str = "store.json";
 const LOCK: &str = "store.lock";
@@ -120,6 +125,9 @@ impl Relay {
         if check_server_name("host", host).is_err() {
             return Err(format!("{host:?} is not a lowercase hostname or IP address"));
         }
+        if crate::tor::is_onion(host) {
+            crate::tor::check_onion(host)?;
+        }
         if port == 0 {
             return Err("invalid port 0".into());
         }
@@ -156,11 +164,61 @@ impl Relay {
         };
         Relay::new(host, port, fingerprint)
     }
+
+    /// Whether this can be someone's inbox, for relay-free mode: an onion
+    /// service (so nobody learns its owner's IP address) with its own
+    /// certificate (which is how an inbox is made: `chatty direct on`).
+    pub fn check_inbox(&self) -> Result<(), String> {
+        if !crate::tor::is_onion(&self.host) {
+            return Err(format!("an inbox is a Tor onion service, not {}", self.host));
+        }
+        if self.fingerprint.is_none() {
+            return Err("an inbox comes with its certificate's fingerprint".into());
+        }
+        Ok(())
+    }
+
+    fn inbox_from_value(data: &Value) -> Result<Relay, String> {
+        let relay = Relay::from_value(data)?;
+        relay.check_inbox()?;
+        Ok(relay)
+    }
 }
 
 impl fmt::Display for Relay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+// --- Tor ------------------------------------------------------------------------------
+
+/// Reach relays only through Tor, at this SOCKS5 address.
+///
+/// Kept in the signed store, like the relay: someone who can only write your
+/// files cannot turn Tor off and so learn your IP address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TorSetting {
+    pub socks: SocketAddr,
+}
+
+impl TorSetting {
+    fn to_value(self) -> Value {
+        Value::object([("socks", Value::str(self.socks.to_string()))])
+    }
+
+    fn from_value(data: &Value) -> Result<TorSetting, String> {
+        let members = data.as_object().ok_or("not a Tor setting")?;
+        let socks = match members {
+            [(key, Value::Str(text))] if key == "socks" => text,
+            _ => return Err("not a Tor setting".into()),
+        };
+        let parsed: SocketAddr = socks.parse().map_err(|_| "invalid SOCKS address")?;
+        // one spelling only, as written
+        if parsed.to_string() != *socks {
+            return Err("invalid SOCKS address".into());
+        }
+        Ok(TorSetting { socks: parsed })
     }
 }
 
@@ -174,6 +232,15 @@ struct State {
     contacts: BTreeMap<String, PublicIdentity>,
     groups: BTreeMap<String, Vec<String>>,
     relay: Option<Relay>,
+    /// Only through Tor, if set. Left out of the file when not set, so a store
+    /// without it reads (and is signed) exactly as before.
+    tor: Option<TorSetting>,
+    /// Contacts' inboxes, for relay-free mode: each one a contact's. Left out
+    /// of the file when empty.
+    inboxes: BTreeMap<String, Relay>,
+    /// Relay-free mode is on, with your own inbox here, if set. Left out of
+    /// the file when not set.
+    direct: Option<Relay>,
     /// Incremented by every save.
     version: u64,
 }
@@ -181,14 +248,24 @@ struct State {
 impl State {
     /// The signed part of the file.
     fn payload(&self) -> Value {
-        Value::object([
+        let mut fields = vec![
             ("username", Value::str(&self.username)),
             ("public_key", Value::str(self.public_key.hex())),
             ("contacts", Value::object(self.contacts.iter().map(|(n, k)| (n.clone(), Value::str(k.hex()))))),
             ("groups", Value::object(self.groups.iter().map(|(n, m)| (n.clone(), Value::Array(m.iter().map(Value::str).collect()))))),
             ("relay", self.relay.as_ref().map(Relay::to_value).unwrap_or(Value::Null)),
-            ("version", Value::int(self.version)),
-        ])
+        ];
+        if let Some(tor) = self.tor {
+            fields.push(("tor", tor.to_value()));
+        }
+        if !self.inboxes.is_empty() {
+            fields.push(("inboxes", Value::object(self.inboxes.iter().map(|(n, r)| (n.clone(), r.to_value())))));
+        }
+        if let Some(inbox) = &self.direct {
+            fields.push(("direct", Value::object([("inbox", inbox.to_value())])));
+        }
+        fields.push(("version", Value::int(self.version)));
+        Value::object(fields)
     }
 
     fn parse(data: &Value) -> Result<State, KeyStoreError> {
@@ -226,8 +303,36 @@ impl State {
             None | Some(Value::Null) => None,
             Some(value) => Some(Relay::from_value(value).map_err(|_| KeyStoreError::refused("store.json is corrupt: invalid relay"))?),
         };
+        let tor = match data.get("tor") {
+            None => None,
+            Some(value) => {
+                Some(TorSetting::from_value(value).map_err(|_| KeyStoreError::refused("store.json is corrupt: invalid Tor setting"))?)
+            }
+        };
+        let mut inboxes = BTreeMap::new();
+        if let Some(value) = data.get("inboxes") {
+            let bad = || KeyStoreError::refused("store.json is corrupt: invalid inbox");
+            // written only when there is one, so an empty list is not ours
+            let members = value.as_object().filter(|m| !m.is_empty()).ok_or_else(bad)?;
+            for (name, relay) in members {
+                if !contacts.contains_key(name) {
+                    return Err(bad());
+                }
+                inboxes.insert(name.clone(), Relay::inbox_from_value(relay).map_err(|_| bad())?);
+            }
+        }
+        let direct = match data.get("direct") {
+            None => None,
+            Some(value) => {
+                let bad = || KeyStoreError::refused("store.json is corrupt: invalid relay-free setting");
+                match value.as_object().ok_or_else(bad)? {
+                    [(key, inbox)] if key == "inbox" => Some(Relay::inbox_from_value(inbox).map_err(|_| bad())?),
+                    _ => return Err(bad()),
+                }
+            }
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
-        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, version })
+        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, tor, inboxes, direct, version })
     }
 }
 
@@ -405,6 +510,11 @@ pub struct Snapshot {
     pub contacts: BTreeMap<String, PublicIdentity>,
     pub groups: BTreeMap<String, Vec<String>>,
     pub relay: Option<Relay>,
+    pub tor: Option<TorSetting>,
+    /// Contacts' inboxes (relay-free mode), by contact name.
+    pub inboxes: BTreeMap<String, Relay>,
+    /// Your own inbox, when relay-free mode is on.
+    pub direct: Option<Relay>,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -417,6 +527,9 @@ impl Snapshot {
             contacts: state.contacts.clone(),
             groups: state.groups.clone(),
             relay: state.relay.clone(),
+            tor: state.tor,
+            inboxes: state.inboxes.clone(),
+            direct: state.direct.clone(),
             version: state.version,
         }
     }
@@ -560,6 +673,9 @@ impl KeyStore {
             contacts: BTreeMap::new(),
             groups: BTreeMap::new(),
             relay: None,
+            tor: None,
+            inboxes: BTreeMap::new(),
+            direct: None,
             version: 0,
         };
         let created = self.save(state).and_then(|()| {
@@ -691,6 +807,7 @@ impl KeyStore {
         if state.contacts.remove(name).is_none() {
             return err(format!("no contact named {name:?}"));
         }
+        state.inboxes.remove(name);
         for members in state.groups.values_mut() {
             members.retain(|m| m != name);
         }
@@ -744,6 +861,66 @@ impl KeyStore {
         let _lock = self.lock(true)?;
         let mut state = self.load_locked()?;
         state.relay = relay;
+        self.save(state)
+    }
+
+    // --- relay-free mode ----------------------------------------------------------
+
+    /// Contacts' inboxes, by contact name.
+    pub fn inboxes(&self) -> Result<BTreeMap<String, Relay>, KeyStoreError> {
+        Ok(self.snapshot()?.inboxes.clone())
+    }
+
+    pub fn inbox(&self, name: &str) -> Result<Option<Relay>, KeyStoreError> {
+        Ok(self.snapshot()?.inboxes.get(name).cloned())
+    }
+
+    /// Save (or with None forget) a contact's inbox: they must be a contact,
+    /// and it must be an onion service with its certificate.
+    pub fn set_inbox(&self, name: &str, inbox: Option<Relay>) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        if !state.contacts.contains_key(name) {
+            return err(format!("no contact named {name:?}"));
+        }
+        match inbox {
+            Some(inbox) => {
+                inbox.check_inbox().map_err(KeyStoreError::refused)?;
+                state.inboxes.insert(name.to_owned(), inbox);
+            }
+            None => {
+                state.inboxes.remove(name);
+            }
+        }
+        self.save(state)
+    }
+
+    /// Your own inbox, if relay-free mode is on.
+    pub fn direct(&self) -> Result<Option<Relay>, KeyStoreError> {
+        Ok(self.snapshot()?.direct.clone())
+    }
+
+    pub fn set_direct(&self, inbox: Option<Relay>) -> Result<(), KeyStoreError> {
+        if let Some(inbox) = &inbox {
+            inbox.check_inbox().map_err(KeyStoreError::refused)?;
+        }
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.direct = inbox;
+        self.save(state)
+    }
+
+    // --- Tor ---------------------------------------------------------------------
+
+    /// Whether relays are reached only through Tor, and where Tor listens.
+    pub fn tor(&self) -> Result<Option<TorSetting>, KeyStoreError> {
+        Ok(self.snapshot()?.tor)
+    }
+
+    pub fn set_tor(&self, tor: Option<TorSetting>) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.tor = tor;
         self.save(state)
     }
 
@@ -1714,6 +1891,126 @@ pub(crate) mod tests {
         assert!(store.relay().is_err());
         assert!(Relay::new("Relay.org", 1, None).is_err());
         assert!(Relay::new("relay.org", 0, None).is_err());
+    }
+
+    #[test]
+    fn the_tor_setting_is_signed_and_left_out_when_off() {
+        let (_d, anchor, store) = setup();
+        assert_eq!(store.tor().unwrap(), None);
+        // off: the file holds no "tor" at all, so it reads as before
+        assert!(!inner(&store).0.iter().any(|(k, _)| k == "tor"));
+        let setting = TorSetting { socks: "127.0.0.1:9050".parse().unwrap() };
+        store.set_tor(Some(setting)).unwrap();
+        assert_eq!(reopen(&store, &anchor).tor().unwrap(), Some(setting));
+        // someone who can write the file but not sign it cannot turn Tor off
+        edit_store(&store, |members| members.retain(|(k, _)| k != "tor"));
+        assert!(store.tor().is_err());
+        assert!(reopen_fails(&store, &anchor));
+    }
+
+    fn reopen_fails(store: &KeyStore, anchor: &MemoryAnchor) -> bool {
+        let fresh = store_at(&store.home, anchor);
+        fresh.unlock(b"secret passphrase").is_err() || fresh.tor().is_err()
+    }
+
+    #[test]
+    fn tor_settings_are_read_strictly() {
+        let good = Value::object([("socks", Value::str("127.0.0.1:9050"))]);
+        assert!(TorSetting::from_value(&good).is_ok());
+        assert!(TorSetting::from_value(&Value::object([("socks", Value::str("[::1]:9150"))])).is_ok());
+        for bad in [
+            Value::object([("socks", Value::str("127.0.0.1"))]),
+            Value::object([("socks", Value::str("localhost:9050"))]),
+            Value::object([("socks", Value::str("127.000.0.1:9050"))]),
+            Value::object([("socks", Value::str("127.0.0.1:9050")), ("extra", Value::Null)]),
+            Value::object([("socks", Value::int(9050))]),
+            Value::Null,
+        ] {
+            assert!(TorSetting::from_value(&bad).is_err(), "{bad:?}");
+        }
+        assert!(Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, None).is_ok());
+        assert!(Relay::new("expyuzz4wqqyqhjn.onion", 7878, None).is_err()); // version 2, switched off in 2021
+    }
+
+    const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+
+    fn inbox() -> Relay {
+        Relay::new(ONION, 7878, Some([7; 32])).unwrap()
+    }
+
+    #[test]
+    fn inboxes_are_signed_belong_to_contacts_and_are_left_out_when_none() {
+        let (_d, anchor, store) = setup();
+        assert!(store.inboxes().unwrap().is_empty() && store.direct().unwrap().is_none());
+        // none: the file holds neither field, so it reads as before
+        assert!(!inner(&store).0.iter().any(|(k, _)| k == "inboxes" || k == "direct"));
+        // only a contact's, and only an onion service with its certificate
+        assert!(store.set_inbox("bob", Some(inbox())).is_err());
+        store.add_contact("bob", key()).unwrap();
+        for bad in [Relay::new(ONION, 7878, None).unwrap(), Relay::new("relay.example.org", 7878, Some([7; 32])).unwrap()] {
+            assert!(store.set_inbox("bob", Some(bad.clone())).is_err());
+            assert!(store.set_direct(Some(bad)).is_err());
+        }
+        store.set_inbox("bob", Some(inbox())).unwrap();
+        store.set_direct(Some(inbox())).unwrap();
+        let fresh = reopen(&store, &anchor);
+        assert_eq!(fresh.inbox("bob").unwrap(), Some(inbox()));
+        assert_eq!(fresh.direct().unwrap(), Some(inbox()));
+        // someone who can write the file but not sign it cannot take relay-free mode away
+        edit_store(&store, |members| members.retain(|(k, _)| k != "direct"));
+        assert!(reopen_fails(&store, &anchor));
+    }
+
+    #[test]
+    fn removing_a_contact_forgets_their_inbox() {
+        let (_d, anchor, store) = setup();
+        store.add_contact("bob", key()).unwrap();
+        store.set_inbox("bob", Some(inbox())).unwrap();
+        store.remove_contact("bob").unwrap();
+        assert!(store.inboxes().unwrap().is_empty());
+        assert!(!inner(&store).0.iter().any(|(k, _)| k == "inboxes"));
+        // forgetting one, as setting one, is saved
+        store.add_contact("bob", key()).unwrap();
+        store.set_inbox("bob", Some(inbox())).unwrap();
+        store.set_inbox("bob", None).unwrap();
+        assert!(reopen(&store, &anchor).inboxes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inboxes_and_the_mode_are_read_strictly() {
+        let bob = key();
+        let base = |extra: Vec<(&str, Value)>| {
+            let mut fields = vec![
+                ("username", Value::str("alice")),
+                ("public_key", Value::str(key().hex())),
+                ("contacts", Value::object([("bob", Value::str(bob.hex()))])),
+                ("groups", Value::object::<[(&str, Value); 0], &str>([])),
+                ("relay", Value::Null),
+            ];
+            fields.extend(extra);
+            Value::object(fields)
+        };
+        let good = base(vec![
+            ("inboxes", Value::object([("bob", inbox().to_value())])),
+            ("direct", Value::object([("inbox", inbox().to_value())])),
+        ]);
+        let state = State::parse(&good).unwrap();
+        assert_eq!(state.inboxes.get("bob"), Some(&inbox()));
+        assert_eq!(state.payload(), Value::object(good.as_object().unwrap().iter().cloned().chain([("version".into(), Value::int(0))])));
+        let not_inbox = Relay::new("relay.example.org", 7878, Some([7; 32])).unwrap().to_value();
+        for bad in [
+            ("inboxes", Value::object::<[(&str, Value); 0], &str>([])),
+            ("inboxes", Value::object([("carol", inbox().to_value())])),
+            ("inboxes", Value::object([("bob", not_inbox.clone())])),
+            ("inboxes", Value::object([("bob", Relay::new(ONION, 7878, None).unwrap().to_value())])),
+            ("inboxes", Value::Null),
+            ("direct", Value::Null),
+            ("direct", inbox().to_value()),
+            ("direct", Value::object([("inbox", not_inbox.clone())])),
+            ("direct", Value::object([("inbox", inbox().to_value()), ("extra", Value::Null)])),
+        ] {
+            assert!(State::parse(&base(vec![bad.clone()])).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

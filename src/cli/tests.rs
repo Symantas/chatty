@@ -278,6 +278,19 @@ fn greeting_with_no_contacts_shows_your_invite_code() {
 }
 
 #[test]
+fn in_relay_free_mode_your_invite_carries_your_inbox_and_no_relay() {
+    let mut sh = Shell::new();
+    let inbox = Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([3; 32])).unwrap();
+    sh.store.set_relay(Some(Relay::new("relay.example.org", 7878, None).unwrap())).unwrap();
+    sh.store.set_direct(Some(inbox.clone())).unwrap();
+    sh.feed(&["/invite"]);
+    let code = sh.screen.texts().into_iter().find(|l| l.starts_with("chatty2.")).unwrap();
+    let invite = Invite::decode(&code).unwrap();
+    assert_eq!((invite.inbox(), invite.relay()), (Some(&inbox), None));
+    assert_eq!(invite.key, sh.store.public_key().unwrap());
+}
+
+#[test]
 fn greeting_with_several_contacts_says_how_to_pick() {
     let sh = Shell::new();
     sh.shell.greet();
@@ -325,6 +338,23 @@ fn add_a_friend_after_comparing_safety_numbers() {
     let text = sh.screen.texts().join("\n");
     assert!(text.contains(&dave.fingerprint()) && text.contains("talking to dave"));
     assert_eq!(sh.shell.prompt(), "to dave> ");
+}
+
+#[test]
+fn add_saves_an_inbox_and_never_swaps_it_quietly() {
+    let mut sh = Shell::new();
+    let relay_before = sh.store.relay().unwrap();
+    let dave = *Identity::generate().public();
+    let inbox = |byte| Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([byte; 32])).unwrap();
+    sh.screen.reply("yes");
+    sh.feed(&[&format!("/add {}", Invite::with_inbox("dave", dave, inbox(1)).encode())]);
+    assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
+    assert!(sh.screen.last().contains("saved their inbox"));
+    // an inbox is never taken for a relay
+    assert_eq!(sh.store.relay().unwrap(), relay_before);
+    sh.feed(&[&format!("/add {}", Invite::with_inbox("dave", dave, inbox(2)).encode())]);
+    assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
+    assert!(sh.screen.last().contains("you keep the one you had"), "{:?}", sh.screen.texts());
 }
 
 #[test]

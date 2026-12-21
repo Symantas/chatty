@@ -143,6 +143,15 @@ version.
    the safety number you compare. The relay part is not covered by the
    safety number, so Chatty shows it, saves it only if you have no relay
    yet, and asks before replacing the one you have (`--yes` never does).
+   Someone in relay-free mode sends a `chatty2.` code instead: the same,
+   but with their **inbox** (always a `.onion` address and its certificate's
+   fingerprint) where the relay was, and a checksum of its own, so no code
+   reads as both versions. It is a new version on purpose: a Chatty from
+   before relay-free mode refuses it, instead of taking the inbox for a
+   relay to share. Chatty saves the inbox with that contact (never as your
+   relay), and asks before replacing a different one; removing the contact
+   forgets it. A code from a later version (`chatty3.` and on) is refused
+   with a note to update Chatty.
 10. **Your contact list** (`store.json`) is signed with your identity key,
    then encrypted (XChaCha20-Poly1305) with a key derived from it, so the
    file shows nobody's name. Anyone who edits it without your passphrase,
@@ -156,7 +165,10 @@ version.
    changed or once a second, so this stays cheap.)
    Your relay (address and pinned certificate) is kept in the same signed
    file, so it gets the same protection: nobody can point your Chatty at
-   another relay by editing a file.
+   another relay by editing a file. So are your contacts' inboxes and your
+   own (relay-free mode): the mode cannot be switched off, nor an inbox
+   swapped, by editing the file. A Chatty that does not know these fields
+   refuses the file rather than ignore them.
    Every save also increments a **version** inside the signed file, and the
    newest version and file hash are remembered in your **OS keyring**
    (where there is one, see [Install details](../README.md#install-details)). A signed but older copy of `store.json`, or a
@@ -171,6 +183,41 @@ version.
    mid-chat is caught at once), and remembers the newest copy it has seen
    even without a keyring. Only one Chatty changes the store at a time
    (`store.lock`); a change is refused if that lock cannot be taken.
+
+11. **Tor** (optional, `chatty tor on`). Chatty does not bundle Tor; it
+   uses the Tor running on your computer, through its SOCKS5 port. Every
+   connection to a relay then goes through Tor, except to a relay on this
+   computer (which learns nothing from it), and never directly: if Tor
+   does not answer, Chatty does not connect. The relay's name goes to Tor
+   as a name (SOCKS5 "domain"), so it is never looked up on your network
+   (no DNS query to leak which relay you use). Each connection logs in to
+   Tor with a fresh random username and password, which Tor keeps on a
+   circuit of its own (`IsolateSOCKSAuth`, its default). TLS and the pinned
+   certificate work as before, inside Tor. The setting lives in the signed
+   `store.json`, like the relay: removing it breaks the signature, and a
+   Chatty that predates it refuses the file rather than connect without
+   Tor. A relay named `….onion` (a Tor onion service, version 3) is only
+   ever reached through Tor: without Tor on, Chatty refuses to connect
+   rather than look the name up.
+   **Onion relays** (`chatty host --onion`, `chatty serve --onion`). The
+   relay then has no IP address at all: Chatty starts a Tor of its own
+   (its own settings and data, never the system's `torrc`; no
+   administrator rights), whose onion service sends each connection to the
+   relay on this computer. The relay listens on 127.0.0.1 only, and nothing
+   is opened on the router. The service's keys stay in
+   `~/.chatty/relay/onion/`, so the address does too; the relay refuses to
+   start if they no longer give the address in your invite. That Tor stops
+   with Chatty, and by itself if Chatty is killed (it watches Chatty's
+   process). Flood limits: every connection from Tor comes from 127.0.0.1,
+   so counting them per network would let one stranger use up everyone's
+   share. Tor instead starts each connection with a PROXY header naming its
+   circuit (`HiddenServiceExportCircuitID haproxy`), and the relay counts
+   its limits per circuit, on a port of its own that refuses any connection
+   without that header. Tor itself closes a circuit that opens more than 16
+   connections at once, and defends the service's introductions
+   (`HiddenServiceEnableIntroDoSDefense`, and proof of work where the Tor
+   supports it), so each new circuit costs a stranger real work, as a new
+   address would.
 
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
@@ -261,16 +308,27 @@ before use.
 
 **Chatty does not protect against:**
 
-- **Your home address.** A relay on your computer is reached at your
-  public IP address, so everyone with your invite code learns it (roughly
-  where you are, and your internet provider). The port it opens on your
-  router lets anyone on the internet knock; only your contacts can log in.
+- **Your home address, unless the relay is an onion service.** A relay on
+  your computer is reached at your public IP address, so everyone with your
+  invite code learns it (roughly where you are, and your internet
+  provider). The port it opens on your router lets anyone on the internet
+  knock; only your contacts can log in. `chatty host --onion` avoids both.
+  An onion relay still learns everything listed under "Metadata" except
+  the addresses of friends who use Tor (which they must, to reach it).
+- **Your IP address, without Tor.** The relay sees the address each friend
+  connects from. With `chatty tor on` it sees a Tor exit instead (see
+  "Tor" above), but still your username and everything else listed under
+  "Metadata".
 - **Metadata.** The relay knows who talks to whom, when, and how many
   messages. Padding hides a message's exact length, but not its size bucket.
   TLS (on by default) hides this from the network, but not from the relay
   itself. A file shows as a run of full-size messages, so the relay sees
   that a large transfer happens and roughly how large it is (to within
   252 KiB), though not the file's name, type or content.
+  An honest relay does not *keep* this: its log never records who wrote to
+  whom, not even with `--verbose`, and records who comes online or goes
+  offline only with `--verbose`. A malicious relay can of course record
+  whatever it sees.
 - **What a friend sends you.** Chatty checks that a file comes from your
   friend and arrived exactly as sent, not that it is harmless: a friend
   whose computer is infected can send you malware. Chatty never opens it;

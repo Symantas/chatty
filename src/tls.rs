@@ -85,8 +85,22 @@ pub fn parse_fingerprint(text: &str) -> Result<[u8; 32], String> {
 /// must not do that to your home directory.
 pub fn ensure_certificate(directory: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
     let (cert_path, key_path) = (directory.join(CERT_FILE), directory.join(KEY_FILE));
+    prepare_relay_directory(directory)?;
+    if cert_path.exists() && key_path.exists() {
+        return Ok((cert_path, key_path));
+    }
+    let (cert_pem, key_pem) = self_signed(name).map_err(|e| io::Error::other(format!("cannot make a certificate: {e}")))?;
+    write_private(&key_path, key_pem.as_bytes())?;
+    write_private(&cert_path, cert_pem.as_bytes())?;
+    Ok((cert_path, key_path))
+}
+
+/// Make the relay's directory (private), refusing one that holds anything but
+/// the relay's own files: its certificate and key, and for an onion service
+/// the keys and data of its Tor (`onion/`, `tor/`).
+pub fn prepare_relay_directory(directory: &Path) -> io::Result<()> {
     fs::create_dir_all(directory)?;
-    let ours = [CERT_FILE, KEY_FILE, "relay.crt.tmp", "relay.key.tmp"];
+    let ours = [CERT_FILE, KEY_FILE, "relay.crt.tmp", "relay.key.tmp", "onion", "tor"];
     for entry in fs::read_dir(directory)? {
         if !ours.contains(&entry?.file_name().to_string_lossy().as_ref()) {
             return Err(io::Error::new(
@@ -99,14 +113,7 @@ pub fn ensure_certificate(directory: &Path, name: &str) -> io::Result<(PathBuf, 
             ));
         }
     }
-    make_private_dir(directory)?;
-    if cert_path.exists() && key_path.exists() {
-        return Ok((cert_path, key_path));
-    }
-    let (cert_pem, key_pem) = self_signed(name).map_err(|e| io::Error::other(format!("cannot make a certificate: {e}")))?;
-    write_private(&key_path, key_pem.as_bytes())?;
-    write_private(&cert_path, cert_pem.as_bytes())?;
-    Ok((cert_path, key_path))
+    make_private_dir(directory)
 }
 
 /// A self-signed ECDSA P-256 certificate for `name` (a DNS name or an IP address), and its key, in PEM.
