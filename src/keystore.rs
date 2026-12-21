@@ -43,16 +43,18 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, Identity, PublicIdentity, PRODUCTION_SCRYPT_LOG_N};
 use crate::json::{self, Value};
+use crate::locked::Locked;
 use crate::protocol::{check_server_name, check_username};
 
 const STORE_DOMAIN: &[u8] = b"chatty/store/v1";
 const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups", "signature"];
 /// Missing from files written by older versions: no version means 0, no relay
 /// means none, no tor means off, no inboxes none, no direct means relay-free
-/// mode is off, no watch means that Chatty may look for spy tools. A version of Chatty that does not know a field refuses the
+/// mode is off, no watch means that Chatty may look for spy tools, no devices
+/// that it may not look at devices. A version of Chatty that does not know a field refuses the
 /// file, so an older Chatty never connects without Tor, or through a relay, by
 /// mistake.
-const NEWER_FIELDS: [&str; 6] = ["version", "relay", "tor", "inboxes", "direct", "watch"];
+const NEWER_FIELDS: [&str; 7] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices"];
 const IDENTITY: &str = "identity.key";
 const STORE: &str = "store.json";
 const LOCK: &str = "store.lock";
@@ -244,6 +246,9 @@ struct State {
     /// You let Chatty look at the other programs on this computer for spy
     /// tools (see `integrity`). In the file only as `false`.
     watch: bool,
+    /// You let Chatty look at this computer's devices (see `hardware`). In the
+    /// file only as `true`: nobody was asked before.
+    devices: bool,
     /// Incremented by every save.
     version: u64,
 }
@@ -269,6 +274,9 @@ impl State {
         }
         if !self.watch {
             fields.push(("watch", Value::Bool(false)));
+        }
+        if self.devices {
+            fields.push(("devices", Value::Bool(true)));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -342,8 +350,13 @@ impl State {
             Some(Value::Bool(false)) => false, // written only when off
             Some(_) => return err("store.json is corrupt: invalid watch setting"),
         };
+        let devices = match data.get("devices") {
+            None => false,
+            Some(Value::Bool(true)) => true, // written only when on
+            Some(_) => return err("store.json is corrupt: invalid devices setting"),
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
-        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, tor, inboxes, direct, watch, version })
+        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, tor, inboxes, direct, watch, devices, version })
     }
 }
 
@@ -528,6 +541,8 @@ pub struct Snapshot {
     pub direct: Option<Relay>,
     /// Chatty may look at the other programs on this computer for spy tools.
     pub watch: bool,
+    /// Chatty may look at this computer's devices.
+    pub devices: bool,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -544,6 +559,7 @@ impl Snapshot {
             inboxes: state.inboxes.clone(),
             direct: state.direct.clone(),
             watch: state.watch,
+            devices: state.devices,
             version: state.version,
         }
     }
@@ -565,7 +581,7 @@ struct Unlocked {
     /// Its public key; checks the store.
     own_key: Option<PublicIdentity>,
     /// Seals and opens store.json; kept after `drop_private_key`.
-    store_key: Option<Zeroizing<[u8; 32]>>,
+    store_key: Option<Arc<Locked<32>>>,
 }
 
 /// The last verified store, and what the file looked like then.
@@ -691,6 +707,7 @@ impl KeyStore {
             inboxes: BTreeMap::new(),
             direct: None,
             watch: true,
+            devices: false,
             version: 0,
         };
         let created = self.save(state).and_then(|()| {
@@ -754,7 +771,7 @@ impl KeyStore {
     fn set_unlocked(&self, identity: Option<Arc<Identity>>) {
         let mut unlocked = self.unlocked.lock().unwrap();
         unlocked.own_key = identity.as_ref().map(|i| *i.public());
-        unlocked.store_key = identity.as_ref().map(|i| store_key(i));
+        unlocked.store_key = identity.as_ref().map(|i| Arc::new(store_key(i)));
         unlocked.identity = identity;
         *self.cache.lock().unwrap() = None;
     }
@@ -953,6 +970,18 @@ impl KeyStore {
         self.save(state)
     }
 
+    /// Whether Chatty may look at this computer's devices (`hardware`).
+    pub fn devices(&self) -> Result<bool, KeyStoreError> {
+        Ok(self.snapshot()?.devices)
+    }
+
+    pub fn set_devices(&self, devices: bool) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.devices = devices;
+        self.save(state)
+    }
+
     // --- reading, cached ---------------------------------------------------------
 
     /// The whole store, verified: one read for a username, key, contacts,
@@ -1082,7 +1111,7 @@ impl KeyStore {
         };
         let data = json::parse(raw).map_err(|_| KeyStoreError::refused("store.json is corrupt"))?;
         let (document, plain) = match data.get("sealed") {
-            Some(_) => (Zeroizing::new(unseal(&data, &store_key)?), false),
+            Some(_) => (Zeroizing::new(store_key.with(|key| unseal(&data, key))?), false),
             None => (Zeroizing::new(raw.to_vec()), true),
         };
         let state = verify_signed(&document, &own_key)?;
@@ -1128,7 +1157,7 @@ impl KeyStore {
         let Value::Object(mut members) = payload else { unreachable!() };
         members.push(("signature".into(), Value::str(hex::encode(signature))));
         let document = Zeroizing::new(json::dumps_pretty(&Value::Object(members)).map_err(|e| KeyStoreError::refused(e.0))?);
-        let blob = seal(document.as_bytes(), state.version, &store_key)?;
+        let blob = store_key.with(|key| seal(document.as_bytes(), state.version, key))?;
         self.write(STORE, blob.as_bytes())?;
         *self.cache.lock().unwrap() = None;
         let digest = hex::encode(crypto::sha256(blob.as_bytes()));
@@ -1242,11 +1271,11 @@ fn verify_signed(raw: &[u8], own_key: &PublicIdentity) -> Result<State, KeyStore
 /// signed for anything else, so the signature is a secret only the identity
 /// can make, the same every time: HKDF turns it into the key. (crypto.rs does
 /// not give out the private key itself.)
-fn store_key(identity: &Identity) -> Zeroizing<[u8; 32]> {
+fn store_key(identity: &Identity) -> Locked<32> {
     let secret = Zeroizing::new(identity.sign(STORE_KEY_MESSAGE));
-    let mut key = Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<sha2::Sha256>::new(None, secret.as_ref()).expand(SEAL_DOMAIN, key.as_mut()).expect("32 bytes is a valid HKDF length");
-    key
+    Locked::new(|key| {
+        hkdf::Hkdf::<sha2::Sha256>::new(None, secret.as_ref()).expand(SEAL_DOMAIN, key).expect("32 bytes is a valid HKDF length")
+    })
 }
 
 const SEAL_DOMAIN: &[u8] = b"chatty/store-enc/v1";
@@ -1676,7 +1705,7 @@ pub(crate) mod tests {
     }
 
     fn sealing_key(store: &KeyStore) -> Zeroizing<[u8; 32]> {
-        store.unlocked.lock().unwrap().store_key.clone().unwrap()
+        store.unlocked.lock().unwrap().store_key.as_ref().unwrap().with(|key| Zeroizing::new(*key))
     }
 
     /// The signed document inside store.json, and the version outside.
@@ -1987,6 +2016,19 @@ pub(crate) mod tests {
         assert_eq!(fresh.direct().unwrap(), Some(inbox()));
         // someone who can write the file but not sign it cannot take relay-free mode away
         edit_store(&store, |members| members.retain(|(k, _)| k != "direct"));
+        assert!(reopen_fails(&store, &anchor));
+    }
+
+    #[test]
+    fn looking_at_devices_is_off_until_allowed_and_signed() {
+        let (_d, anchor, store) = setup();
+        assert!(!store.devices().unwrap() && !inner(&store).0.iter().any(|(k, _)| k == "devices"));
+        store.set_devices(true).unwrap();
+        assert!(reopen(&store, &anchor).devices().unwrap());
+        store.set_devices(false).unwrap();
+        assert!(!reopen(&store, &anchor).devices().unwrap() && !inner(&store).0.iter().any(|(k, _)| k == "devices"));
+        // nobody else can switch it on
+        edit_store(&store, |members| members.push(("devices".into(), Value::Bool(true))));
         assert!(reopen_fails(&store, &anchor));
     }
 

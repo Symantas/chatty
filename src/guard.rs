@@ -17,8 +17,16 @@
 //!   It is off again at the next restart, unless you ask for `--boot`, or
 //!   with `chatty guard remove`.
 //! * It does one thing: it stops other processes from debugging Chatty or
-//!   reading or writing its memory (see `bpf/chatty_guard.bpf.c`). It does not
+//!   reading or writing its memory (see `bpf/chatty_guard.bpf.c`). Newer
+//!   kernels still show an administrator which addresses are in use, not what
+//!   is in them. It does not
 //!   scan your files or other programs, and sends nothing anywhere.
+//!
+//! Once installed, it is hard to switch off while it matters. Its lists are
+//! frozen, so not even an administrator can strike Chatty off them, and every
+//! Chatty that starts while the guard is loaded [holds](hold) it: removing the
+//! guard then takes effect only when that Chatty closes and its keys are gone.
+//! An administrator who loads kernel code of their own is still not stopped.
 //!
 //! Linux only, on kernels with BPF LSM enabled (`bpf` in
 //! /sys/kernel/security/lsm). On Windows the same needs a kernel driver signed
@@ -120,6 +128,17 @@ pub fn install(pin_dir: &Path) -> Result<(), GuardError> {
 /// Unload the guard pinned under `pin_dir`. Returns whether one was there.
 pub fn remove(pin_dir: &Path) -> Result<bool, GuardError> {
     imp::remove(pin_dir)
+}
+
+/// Keep the installed guard loaded for as long as this process runs, whoever
+/// removes it. Returns whether it is held. Needs no rights.
+pub fn hold() -> bool {
+    imp::hold(Path::new(PIN_DIR))
+}
+
+/// Whether this process holds the guard.
+pub fn held() -> bool {
+    imp::held()
 }
 
 /// The refusals a pinned guard recorded. Needs administrator rights.
@@ -264,6 +283,21 @@ mod imp {
             Ok(())
         }
 
+        /// From now on, only the guard itself changes its maps: system calls
+        /// cannot, root's included.
+        fn freeze(&mut self) -> Result<(), GuardError> {
+            use std::os::fd::{AsFd, AsRawFd};
+            const BPF_MAP_FREEZE: libc::c_int = 22;
+            for name in MAPS {
+                let fd = match self.map(name) {
+                    Map::Array(data) | Map::HashMap(data) => data.fd().as_fd().as_raw_fd(),
+                    _ => return err(format!("the guard's {name} map is not what was built")),
+                };
+                bpf(BPF_MAP_FREEZE, &(fd as u32)).map_err(|e| GuardError(format!("cannot freeze the guard's {name} map: {e}")))?;
+            }
+            Ok(())
+        }
+
         /// Keep the guard loaded after this process exits.
         pub fn pin(mut self, dir: &Path) -> Result<(), GuardError> {
             fs::create_dir_all(dir).map_err(|e| GuardError(format!("cannot create {}: {e}", dir.display())))?;
@@ -275,6 +309,73 @@ mod imp {
             }
             Ok(())
         }
+    }
+
+    /// The bpf(2) system call for the two commands aya does not offer.
+    fn bpf<T>(command: libc::c_int, attributes: &T) -> std::io::Result<libc::c_int> {
+        // SAFETY: the kernel reads `size_of::<T>()` bytes of plain data that outlives the call.
+        let rc = unsafe { libc::syscall(libc::SYS_bpf, command, attributes as *const T, std::mem::size_of::<T>()) };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as libc::c_int)
+        }
+    }
+
+    /// Where any user can reach the guard's attachments, to hold them:
+    /// /sys/fs/bpf itself is usually closed to all but root.
+    fn hold_dir(pin_dir: &Path) -> PathBuf {
+        Path::new("/run").join(pin_dir.file_name().unwrap_or_default())
+    }
+
+    fn c_path(path: &Path) -> std::ffi::CString {
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap_or_default()
+    }
+
+    /// Show the attachments in `hold_dir`. An open one keeps the guard loaded
+    /// and allows nothing else: LSM attachments cannot be changed or detached.
+    fn offer_to_hold(pin_dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for (_, hook) in PROGRAMS {
+            fs::set_permissions(pin_dir.join(hook), fs::Permissions::from_mode(0o666))?;
+        }
+        fs::set_permissions(pin_dir, fs::Permissions::from_mode(0o755))?;
+        let to = hold_dir(pin_dir);
+        fs::create_dir_all(&to)?;
+        let (from, to) = (c_path(pin_dir), c_path(&to));
+        // SAFETY: a bind mount between two NUL-terminated paths.
+        if unsafe { libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    static HELD: std::sync::OnceLock<Vec<std::os::fd::OwnedFd>> = std::sync::OnceLock::new();
+
+    pub fn hold(pin_dir: &Path) -> bool {
+        use std::os::fd::FromRawFd;
+        const BPF_OBJ_GET: libc::c_int = 7;
+        #[repr(C)]
+        struct Attributes {
+            path: u64,
+            fd: u32,
+            flags: u32,
+        }
+        HELD.get_or_init(|| {
+            let mut held = Vec::new();
+            for (_, hook) in PROGRAMS {
+                let path = c_path(&hold_dir(pin_dir).join(hook));
+                let Ok(fd) = bpf(BPF_OBJ_GET, &Attributes { path: path.as_ptr() as u64, fd: 0, flags: 0 }) else { return Vec::new() };
+                // SAFETY: a new file descriptor that nothing else owns (close-on-exec, as all bpf ones).
+                held.push(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+            }
+            held
+        });
+        held()
+    }
+
+    pub fn held() -> bool {
+        HELD.get().is_some_and(|held| !held.is_empty())
     }
 
     fn map_error(e: aya::maps::MapError) -> GuardError {
@@ -337,10 +438,14 @@ mod imp {
         earlier.truncate(12); // the map holds 16; stale entries only cost a slot
         loaded.protect(&earlier)?;
         loaded.enroll_self()?;
+        loaded.freeze()?;
         // The new guard is attached alongside the old; swap the pins, then the
         // old one detaches when its last pin goes. There is no gap without one.
         remove(dir)?;
-        loaded.pin(dir)
+        loaded.pin(dir)?;
+        // Where this fails (some containers) the guard works all the same; it can only be removed at any time.
+        let _ = offer_to_hold(dir);
+        Ok(())
     }
 
     pub fn remove(dir: &Path) -> Result<bool, GuardError> {
@@ -350,6 +455,10 @@ mod imp {
         if !is_root() {
             return err("removing the kernel guard needs administrator rights");
         }
+        let to = hold_dir(dir);
+        // SAFETY: unmounts what offer_to_hold mounted, by its NUL-terminated path; nothing there is fine.
+        unsafe { libc::umount2(c_path(&to).as_ptr(), libc::MNT_DETACH) };
+        let _ = fs::remove_dir(&to);
         let mut found = false;
         for (_, hook) in PROGRAMS {
             let path = dir.join(hook);
@@ -429,6 +538,14 @@ mod imp {
 
     pub fn remove(_: &Path) -> Result<bool, GuardError> {
         Ok(false)
+    }
+
+    pub fn hold(_: &Path) -> bool {
+        false
+    }
+
+    pub fn held() -> bool {
+        false
     }
 
     pub fn report(_: &Path) -> Result<Report, GuardError> {

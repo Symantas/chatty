@@ -286,7 +286,7 @@ fn await_permission(store: &KeyStore) {
     }
 }
 
-/// Look at other programs for spy tools, or do not, as your (unlocked) store says.
+/// Look at other programs for spy tools, and at devices, or do not, as your (unlocked) store says.
 fn follow_permission(store: &KeyStore) -> Result<()> {
     let watch = store.watch()?;
     let note = store.home.join(NOT_WATCHING);
@@ -296,7 +296,9 @@ fn follow_permission(store: &KeyStore) -> Result<()> {
         crate::keystore::write_private(&note, b"Chatty may not look at other programs (chatty guard watch on changes it).\n")?;
     }
     crate::integrity::watch_others(watch);
-    if watch && crate::integrity::watching() {
+    let devices = store.devices()?;
+    crate::hardware::watch(devices);
+    if (watch || devices) && crate::integrity::watching() {
         if let Err(finding) = crate::integrity::check_now() {
             crate::integrity::tamper(finding);
         }
@@ -488,6 +490,9 @@ impl Pages {
         }
         if store.watch()? != allowed.watch {
             store.set_watch(allowed.watch)?;
+        }
+        if store.devices()? != allowed.watch {
+            store.set_devices(allowed.watch)?; // the page asks about both at once
         }
         follow_permission(store)?;
         let mut troubles = Vec::new();
@@ -2533,10 +2538,23 @@ async fn chat_until_done(
         }
     }
     shell.greet();
+    let devices = tokio::spawn(tell_about_devices(screen.clone()));
     converse(&screen, &mut shell, &connection).await;
+    devices.abort();
     shell.close().await;
     connection.close().await;
     screen.close().await;
+}
+
+/// Show what the watchdog noticed about this computer's devices.
+async fn tell_about_devices(screen: Arc<dyn Screen>) {
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        every.tick().await;
+        for text in crate::hardware::take_notices() {
+            screen.show(notice(&text));
+        }
+    }
 }
 
 /// Handle what you type until you leave, or until the connection ends.
@@ -2744,11 +2762,31 @@ fn cmd_guard_watch(on: bool, store: &Arc<KeyStore>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_guard_devices(on: bool, store: &Arc<KeyStore>) -> Result<()> {
+    if on && !crate::hardware::supported() {
+        return fail("Chatty cannot see this system's devices; it can on Windows and Linux");
+    }
+    unlock(store, true)?;
+    store.set_devices(on)?;
+    follow_permission(store)?;
+    if on {
+        println!("From now on, while it is open, Chatty looks at the devices connected to this computer.");
+        println!(
+            "It tells you about a new keyboard. If a device that can read this computer's memory appears, it wipes its keys and closes."
+        );
+        println!("What it sees stays on this computer. 'chatty guard' shows how well this computer is protected against such devices.");
+    } else {
+        println!("Chatty no longer looks at the devices connected to this computer.");
+    }
+    Ok(())
+}
+
 fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<()> {
     match action {
         GuardAction::Status => guard_status(store),
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
+        GuardAction::Devices { state } => cmd_guard_devices(state == "on", store),
         GuardAction::Remove { yes } => guard_remove(*yes),
     }
 }
@@ -2759,6 +2797,9 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     println!("Kernel guard (ring 0): {}", guard::status());
     if let Some(reason) = guard::unsupported_reason() {
         println!("  {reason}");
+    }
+    if guard::held() {
+        println!("  each Chatty holds on to it: removed by someone, it still protects that Chatty until it closes");
     }
     println!("Inside Chatty:");
     if crate::integrity::watching() {
@@ -2796,16 +2837,31 @@ fn guard_status(store: &KeyStore) -> Result<()> {
         println!("  tamper watchdog: checks the keys only on this system");
     }
     if crate::locked::guarded() {
-        println!("  your identity key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
+        println!("  your identity key, chat keys and contact list key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
+        if let Some(extra) = crate::locked::extra_protection() {
+            println!("  those keys, too: {extra}");
+        }
     } else {
         println!("  your identity key: tamper-checked (no page protection on this system)");
     }
     if cfg!(target_os = "linux") {
         println!("  other programs of yours: cannot debug Chatty or read its memory; no core dumps");
     } else if cfg!(windows) {
-        println!("  other programs of yours: may not open Chatty's memory or inject threads; no generated or hook code");
+        println!("  other programs of yours: may not open Chatty's memory or threads; no generated or hook code");
+        println!("  DLLs: once Chatty runs, only those signed by Microsoft are loaded");
     } else if cfg!(unix) {
         println!("  core dumps: off");
+    }
+    if crate::hardware::supported() {
+        println!("This computer:");
+        println!("  its devices: looked at only if you allow it ('chatty guard devices on')");
+        for safeguard in crate::hardware::safeguards() {
+            match safeguard.on {
+                Some(true) => println!("  {}: on. It {}", safeguard.name, safeguard.why),
+                Some(false) => println!("  {}: OFF. When on, it {}. To turn it on: {}", safeguard.name, safeguard.why, safeguard.how),
+                None => println!("  {}: this system does not say", safeguard.name),
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     if is_root() && Path::new(guard::PIN_DIR).exists() {
@@ -2885,6 +2941,9 @@ fn guard_remove(yes: bool) -> Result<()> {
             (false, false) => "The kernel guard was not loaded.",
         }
     );
+    if removed {
+        println!("A Chatty that is open now stays protected until it closes.");
+    }
     Ok(())
 }
 
@@ -3099,6 +3158,11 @@ enum GuardAction {
     },
     /// Whether Chatty may look at the programs running on this computer for ones that try to read it
     Watch {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Whether Chatty may look at the devices connected to this computer for ones that can read its memory or type for you
+    Devices {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },

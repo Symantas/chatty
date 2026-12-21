@@ -75,9 +75,10 @@ Open Chatty. It asks for everything it needs once, on five pages:
    - *Connect privately* reaches your friends directly, through Tor. If you
      have no Tor, Chatty gets the Tor Project's own build and checks it
      against a fingerprint built into Chatty.
-   - *Watch for spy tools* lets Chatty look at the programs running on your
-     computer for ones that try to read it. If it finds one, it wipes your
-     keys from memory and closes. What it sees never leaves your computer.
+   - *Watch for spy tools* lets Chatty look at the programs and devices of
+     your computer for ones that could read it. If it finds one, it wipes your
+     keys from memory and closes. It also tells you when a new keyboard is
+     connected. What it sees never leaves your computer.
 2. **Your name and passphrase.** The passphrase locks your keys, and nobody
    can recover it for you.
 3. **Swap codes.** Copy your code (it starts with `chatty2.`) and send it to
@@ -180,7 +181,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 | `chatty tor` | reach your relay only through Tor (`tor on`, `tor off`), so it never sees your IP address |
 | `chatty direct` | chat without a relay (`direct on`, `direct off`): you and your friends connect straight to each other, over Tor |
-| `chatty guard` | see how Chatty's memory is protected; `guard watch on` or `off`: whether Chatty may look at other programs for spy tools; `guard install` turns on the kernel guard (Linux) |
+| `chatty guard` | see how Chatty's memory is protected; `guard watch on` or `off`: whether Chatty may look at other programs for spy tools; `guard devices on` or `off`: the same for connected devices; `guard install` turns on the kernel guard (Linux) |
 
 ## Hiding your IP address with Tor
 
@@ -420,9 +421,14 @@ other programs out. `chatty guard` shows what's on.
 1. **Locked down.** Chatty turns off core dumps, and on Linux makes itself
    impossible for your other programs to debug or read. On Windows it
    narrows who may open its process, and blocks run-time code generation
-   and hook DLLs. On Linux it won't unlock while a debugger is attached. Your identity key sits on its
-   own memory page, locked in RAM, and readable only for the moment Chatty
-   signs with it. Freed memory is wiped.
+   and hook DLLs; other programs can't take over its threads, and only DLLs
+   signed by Microsoft load after it starts. On Linux it won't unlock while a debugger is attached.
+   Your identity key, the keys of your chats and the key to your contact
+   list each sit on their own memory page, locked in RAM, and readable only
+   for the moment Chatty uses them. In between, they are encrypted on Windows,
+   and out of the kernel's own view on Linux (5.14 or later, where enabled;
+   the computer then doesn't hibernate while Chatty is open). Freed memory is
+   wiped.
 2. **Watching for tampering.** Every two seconds, Chatty checks itself for
    debuggers, injected code, and changes to its own code or your key. If
    you allow it (the first run asks, `chatty guard watch on` or `off`
@@ -432,17 +438,28 @@ other programs out. `chatty guard` shows what's on.
    and exits with status 70. That includes a memory tool you started for
    something else. Add names with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`.
    To debug Chatty on purpose, set `CHATTY_ALLOW_DEBUGGING=1`.
-3. **The kernel guard** (Linux, optional). The first two layers run as
+3. **Watching for spying devices** (if you allow it: the first
+   run asks, `chatty guard devices on` or `off` changes it).
+   A card in a PCI Express or Thunderbolt slot can read all your computer's
+   memory without any program, and a gadget can pose as a keyboard. While
+   Chatty is open, it tells you about a new keyboard or device, and wipes its
+   keys and closes for a known memory-reading board, or for any new device
+   your computer can't confine. `chatty guard` shows whether your computer's
+   own protections (Kernel DMA Protection, Secure Boot, Memory integrity) are
+   on, and how to turn them on. Those matter more than this check: a
+   disguised card put in while the computer was off looks like any other.
+4. **The kernel guard** (Linux, optional). Layers 1 and 2 run as
    you, so root could still get in. `chatty guard install` loads a small
    eBPF program into the kernel that stops every other process, root
    included, from reading Chatty's memory. It asks before loading, uses
    `sudo` for the password, and is gone after a reboot unless you pass
-   `--boot`. Your kernel needs BPF LSM enabled (`bpf` in
+   `--boot`. While a Chatty is open, nobody can switch it off for that Chatty.
+   Your kernel needs BPF LSM enabled (`bpf` in
    `/sys/kernel/security/lsm`). Windows would need a driver signed by
    Microsoft, which Chatty doesn't have.
 
 None of this is bulletproof. A renamed tool gets past the name list, root
-can unload the guard, and on Windows an administrator can read Chatty's
+can load kernel code of its own, and on Windows an administrator can read Chatty's
 memory. Antivirus or overlay software that injects into every program, or
 Task Manager run as administrator, can trigger a false alarm.
 
@@ -487,7 +504,7 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
-| `src/integrity.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, kernel guard |
+| `src/integrity.rs`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
 
 `tests/` holds the integration tests: the quick start run for real
 (`cli.rs`), clients against real and malicious relays (`client.rs`), and

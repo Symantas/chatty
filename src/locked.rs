@@ -20,6 +20,17 @@
 //!   changed the secret behind Chatty's back (another process writing its
 //!   memory, a fault-injection attack), and Chatty wipes its keys and stops.
 //!
+//! * **out of the kernel's own reach** on Linux where the kernel offers it
+//!   (memfd_secret, on by default since 6.5): the page is taken out of the
+//!   kernel's map of memory, so `/proc/<pid>/mem`, ptrace and most kernel bugs
+//!   that read memory cannot get it, administrator or not. (An administrator who
+//!   makes Chatty itself run other code still can.) While such a page
+//!   exists the computer does not hibernate, so it never reaches the disk;
+//! * **encrypted between uses** on Windows (CryptProtectMemory), under a key
+//!   that only the Windows kernel holds: a copy of Chatty's memory (a dump, a
+//!   device reading RAM) holds only ciphertext unless it was taken during a
+//!   use, or includes the kernel's memory too.
+//!
 //! The tag stops blind changes, not an attacker who can read all of Chatty's
 //! memory: they could recompute it. That reader is what the kernel guard
 //! (`guard`) and `hardening` are for.
@@ -45,7 +56,7 @@ impl<const N: usize> Locked<N> {
     /// never exists anywhere else.
     pub fn new(fill: impl FnOnce(&mut [u8; N])) -> Self {
         assert!(TAG_KEY + N <= pages::page_size(), "a Locked secret must fit on one page");
-        let pages = pages::Pages::new();
+        let pages = pages::Pages::new(TAG_KEY + N);
         let region = Region { pages, len: N, tag: Mutex::new([0; 32]) };
         {
             let data = region.data_mut();
@@ -54,7 +65,7 @@ impl<const N: usize> Locked<N> {
             fill(secret);
         }
         *region.tag.lock().unwrap_or_else(|e| e.into_inner()) = region.compute_tag();
-        region.pages.protect(pages::Access::None);
+        region.pages.shut();
         let region = Arc::new(region);
         register(&region);
         Locked { region }
@@ -77,6 +88,22 @@ impl<const N: usize> Locked<N> {
         }
         let secret: &[u8; N] = region.data()[TAG_KEY..TAG_KEY + N].try_into().expect("N bytes");
         f(secret)
+    }
+
+    /// Change the secret in place. As in [`with`](Self::with), the page is open
+    /// only while `f` runs, and a secret changed by someone else stops Chatty.
+    pub fn update<R>(&mut self, f: impl FnOnce(&mut [u8; N]) -> R) -> R {
+        let region = &*self.region;
+        let mut tag = region.tag.lock().unwrap_or_else(|e| e.into_inner());
+        let open = region.pages.open(pages::Access::ReadWrite);
+        if !constant_time_eq(&region.compute_tag(), &*tag) {
+            drop(open);
+            crate::integrity::tamper(crate::integrity::Finding::SecretModified);
+        }
+        let secret: &mut [u8; N] = (&mut region.data_mut()[TAG_KEY..TAG_KEY + N]).try_into().expect("N bytes");
+        let result = f(secret);
+        *tag = region.compute_tag();
+        result
     }
 
     /// Overwrite one byte without updating the tag, as an attacker would.
@@ -170,6 +197,12 @@ pub fn guarded() -> bool {
     pages::GUARDED
 }
 
+/// What else keeps the secrets' pages from being read here, for `chatty guard`.
+pub fn extra_protection() -> Option<&'static str> {
+    let probe = Locked::<32>::new(|_| ());
+    probe.region.pages.extra_protection()
+}
+
 /// Wipe every live secret, for a process about to stop because of tampering.
 pub(crate) fn wipe_all() {
     // try_lock: never wait on a lock the tampering thread may hold.
@@ -195,14 +228,23 @@ mod pages {
 
     impl Drop for Open<'_> {
         fn drop(&mut self) {
-            self.0.protect(Access::None);
+            self.0.shut();
         }
     }
 
     impl Pages {
         pub fn open(&self, access: Access) -> Open<'_> {
+            #[cfg(windows)]
+            self.decrypt();
             self.protect(access);
             Open(self)
+        }
+
+        /// Make the page inaccessible (and on Windows, encrypted) until the next use.
+        pub fn shut(&self) {
+            #[cfg(windows)]
+            self.encrypt();
+            self.protect(Access::None);
         }
 
         pub fn slice(&self, len: usize) -> &[u8] {
@@ -235,11 +277,39 @@ mod pages {
     pub struct Pages {
         base: *mut u8,
         page: usize,
+        /// The page is a memfd_secret one: the kernel itself cannot read it.
+        hidden: bool,
+    }
+
+    /// Put a memfd_secret page at `at` (Linux 5.14 and later, where allowed). Such pages are
+    /// locked in RAM, never dumped, and refused to ptrace and /proc/<pid>/mem.
+    #[cfg(target_os = "linux")]
+    fn map_hidden(at: *mut u8, page: usize) -> bool {
+        // SAFETY: a new file descriptor, sized, mapped over a page of our own
+        // reservation and closed (the mapping keeps the memory). If mmap fails,
+        // the caller maps an ordinary page there.
+        unsafe {
+            let fd = libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC as libc::c_ulong) as libc::c_int;
+            if fd < 0 {
+                return false;
+            }
+            let mapped = libc::ftruncate(fd, page as libc::off_t) == 0
+                && libc::mmap(at.cast(), page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0)
+                    != libc::MAP_FAILED;
+            libc::close(fd);
+            // Shared memory cannot be wiped in a child process; leave it out of the child instead.
+            mapped && libc::madvise(at.cast(), page, libc::MADV_DONTFORK) == 0
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn map_hidden(_: *mut u8, _: usize) -> bool {
+        false
     }
 
     #[cfg(unix)]
     impl Pages {
-        pub fn new() -> Pages {
+        pub fn new(_used: usize) -> Pages {
             let page = page_size();
             // SAFETY: an anonymous private mapping of three pages, all inaccessible;
             // the middle one is then opened for writing. Failure aborts: Chatty
@@ -248,6 +318,12 @@ mod pages {
                 let base = libc::mmap(std::ptr::null_mut(), 3 * page, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
                 assert!(base != libc::MAP_FAILED, "cannot map a page for a secret: {}", std::io::Error::last_os_error());
                 let data = (base as *mut u8).add(page);
+                if map_hidden(data, page) {
+                    return Pages { base: base as *mut u8, page, hidden: true };
+                }
+                // A failed attempt may have left something there: start from a clean page.
+                let fixed = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
+                assert!(libc::mmap(data.cast(), page, libc::PROT_NONE, fixed, -1, 0) != libc::MAP_FAILED);
                 assert_eq!(libc::mprotect(data.cast(), page, libc::PROT_READ | libc::PROT_WRITE), 0);
                 libc::mlock(data.cast(), page); // best effort: RLIMIT_MEMLOCK may refuse
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -255,8 +331,14 @@ mod pages {
                     libc::madvise(data.cast(), page, libc::MADV_DONTDUMP);
                     libc::madvise(data.cast(), page, libc::MADV_WIPEONFORK);
                 }
-                Pages { base: base as *mut u8, page }
+                Pages { base: base as *mut u8, page, hidden: false }
             }
+        }
+
+        pub fn extra_protection(&self) -> Option<&'static str> {
+            self.hidden.then_some(
+                "taken out of the kernel's own view of memory, so ptrace and /proc cannot copy them, not even for an administrator",
+            )
         }
 
         pub fn data_ptr(&self) -> *mut u8 {
@@ -303,11 +385,15 @@ mod pages {
     #[cfg(windows)]
     pub struct Pages {
         base: *mut u8,
+        /// How much of the page is in use, in whole blocks of CryptProtectMemory.
+        used: u32,
+        /// Whether that part is encrypted now. Changes only under the region's lock.
+        encrypted: std::sync::atomic::AtomicBool,
     }
 
     #[cfg(windows)]
     impl Pages {
-        pub fn new() -> Pages {
+        pub fn new(used: usize) -> Pages {
             use crate::winapi::*;
             let page = page_size();
             // SAFETY: reserve and commit three inaccessible pages; open the middle one.
@@ -318,8 +404,30 @@ mod pages {
                 let mut old = 0;
                 assert!(VirtualProtect(data.cast(), page, PAGE_READWRITE, &mut old) != 0);
                 VirtualLock(data.cast(), page); // best effort
-                Pages { base: base as *mut u8 }
+                Pages { base: base as *mut u8, used: used.next_multiple_of(16) as u32, encrypted: false.into() }
             }
+        }
+
+        pub fn extra_protection(&self) -> Option<&'static str> {
+            self.encrypted.load(std::sync::atomic::Ordering::SeqCst).then_some("encrypted between uses, with a key only Windows holds")
+        }
+
+        /// Encrypt the secret where it is. If Windows cannot, it stays as it
+        /// was: the page is still shut, as before.
+        pub fn encrypt(&self) {
+            self.protect(Access::ReadWrite);
+            // SAFETY: `used` bytes of our own page, writable now, a multiple of the block size.
+            let done = unsafe { crate::winapi::CryptProtectMemory(self.data_ptr().cast(), self.used, 0) } != 0;
+            self.encrypted.store(done, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        pub fn decrypt(&self) {
+            if !self.encrypted.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            self.protect(Access::ReadWrite);
+            // SAFETY: as in `encrypt`. If it fails the tag will not match, and Chatty stops.
+            unsafe { crate::winapi::CryptUnprotectMemory(self.data_ptr().cast(), self.used, 0) };
         }
 
         pub fn data_ptr(&self) -> *mut u8 {
@@ -372,8 +480,12 @@ mod pages {
 
     #[cfg(not(any(unix, windows)))]
     impl Pages {
-        pub fn new() -> Pages {
+        pub fn new(_used: usize) -> Pages {
             Pages { data: Box::new(std::cell::UnsafeCell::new([0; 4096])) }
+        }
+
+        pub fn extra_protection(&self) -> Option<&'static str> {
+            None
         }
 
         pub fn data_ptr(&self) -> *mut u8 {
@@ -433,6 +545,48 @@ mod tests {
         }
         let status = in_child("locked::tests::a_changed_secret_stops_the_process");
         assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT));
+    }
+
+    #[test]
+    fn a_secret_changed_on_purpose_keeps_its_tag() {
+        let mut secret = Locked::<32>::from_bytes(&[3; 32]);
+        secret.update(|s| s[0] = 9);
+        assert!(secret.with(|s| s[0] == 9 && s[1] == 3));
+        assert!(verify_all());
+    }
+
+    /// What reads another process's memory (/proc/<pid>/mem, as a debugger or
+    /// an administrator would) gets nothing from a hidden page, even an open one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_hidden_page_cannot_be_read_through_the_kernel() {
+        use std::os::unix::fs::FileExt;
+        if extra_protection().is_none() {
+            eprintln!("skipped: no memfd_secret here");
+            return;
+        }
+        let secret = Locked::<32>::from_bytes(&[5; 32]);
+        let ordinary = [5u8; 32];
+        let mem = std::fs::File::open("/proc/self/mem").unwrap();
+        let mut copy = [0u8; 32];
+        mem.read_exact_at(&mut copy, ordinary.as_ptr() as u64).unwrap(); // this way of reading works
+        assert_eq!(copy, ordinary);
+        secret.with(|s| assert!(mem.read_exact_at(&mut copy, s.as_ptr() as u64).is_err()));
+    }
+
+    /// Between uses the page holds ciphertext, not the secret.
+    #[test]
+    #[cfg(windows)]
+    fn the_page_is_encrypted_between_uses() {
+        let secret = Locked::<32>::from_bytes(&[5; 32]);
+        assert!(extra_protection().is_some());
+        {
+            let _tag = secret.region.tag.lock().unwrap(); // the watchdog of another test stays out
+            secret.region.pages.protect(pages::Access::Read); // opened without decrypting
+            assert!(!secret.region.data().windows(8).any(|w| w == [5; 8]));
+            secret.region.pages.protect(pages::Access::None);
+        }
+        assert_eq!(secret.with(|s| *s), [5; 32]);
     }
 
     #[test]

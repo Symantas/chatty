@@ -215,6 +215,59 @@ Each in a child process, so a finding ends only that child:
   seconds may not be seen; on Windows the access list (layer 1) is what stops
   it opening Chatty in the first place.
 
+## Devices, and more keys in guarded memory
+
+Added 2026-12-21, without a driver, after the request to go further in the
+direction of Riot Vanguard.
+
+- **More in guarded memory.** Before, only the identity key was. Now each
+  session's two chain keys and the key that seals `store.json` are too. Message
+  keys still pass through ordinary memory for one message, and chain keys
+  derived ahead for skipped messages stay on the heap (normally none).
+- **`memfd_secret` (Linux 5.14+).** The secret's page is removed from the
+  kernel's direct map; `ptrace` and `/proc/<pid>/mem` are refused it, tested
+  here. Where the kernel does not offer it, the page is an ordinary locked one.
+  Side effect: no hibernation while such a page exists.
+- **`CryptProtectMemory` (Windows).** The page is encrypted between uses. A
+  copy of Chatty's own memory then holds ciphertext; someone who can copy all
+  of RAM can still find the kernel's key, with more work.
+- **Crash reports (Windows).** Asked to leave out the heap.
+- **`hardware.rs`.** See the module's text for what is noticed and what stops
+  Chatty. It has a permission of its own because the first run only asked about
+  programs. A device that comes back after being unplugged is not news.
+
+## Threads, DLLs and a guard that stays
+
+- **Threads (Windows).** Each thread gets the process's narrow access list, at
+  the start and every two seconds for new ones, which closes the
+  `SetThreadContext` gap named under Limits. An administrator with
+  `SeDebugPrivilege` still gets past it.
+- **DLLs (Windows).** `ProcessSignaturePolicy` with `MicrosoftSignedOnly`: a
+  local rule, no service is contacted. DLLs loaded before it was set stay.
+  Third-party network add-ons that load a DLL into every program do not load.
+- **Guard self-protection (Linux).** The guard's maps are frozen after
+  enrolment, so system calls cannot change them, root's included. Its
+  attachments are shown, openable by anyone, under `/run/chatty-guard`, and
+  every Chatty opens them as it starts: the guard then stays loaded until that
+  Chatty exits, whoever unpins it. This replaces the idea under Limits of
+  refusing `unlink`, and cannot lock anyone out: nothing refuses the removal.
+- **The guard was run for real at last** (2026-12-21), on Ubuntu's 6.17 kernel
+  in a virtual machine with `lsm=lockdown,capability,yama,bpf`, also with
+  lockdown at `integrity` and `confidentiality`. Its test had a bug that made
+  it hang wherever the guard can load, so it had never passed anywhere. One
+  finding: on newer kernels an administrator can still see *which* addresses
+  Chatty uses (`/proc/<pid>/maps`, and `environ`), because the kernel lets
+  `CAP_PERFMON` do that without asking LSMs. Reading what is there is refused.
+- Lockdown matters: without it, or signed modules, root can load a kernel
+  module that reads anything.
+
+### Compared with Vanguard
+
+What Vanguard does that this does not: it starts with Windows, in the kernel,
+and can refuse to go on before anything else runs. Chatty sees what the system
+lists, while it is open. The IDs of a DMA board are easily changed, so the list
+of known boards catches only undisguised ones.
+
 ## What was tested, and where
 
 | Test | Where it ran | Result |
@@ -222,7 +275,7 @@ Each in a child process, so a finding ends only that child:
 | `locked` tests: read back, 8 threads × 200 uses, changed key → exit 70, page unreadable between uses (SIGSEGV) | here (Linux) | pass |
 | `integrity` tests, each in a child process: patched code → exit 70; anonymous executable memory → 70; changed key noticed by the watchdog alone → 70; traced from start (`PTRACE_TRACEME`, as `gdb chatty`) → 70; `CHATTY_ALLOW_DEBUGGING` honoured; no false alarm in a normal process for 3 s; `/proc/self/maps` and `TracerPid` parsing | here | pass |
 | CLI: `chatty guard` status; install answered "no" changes nothing; as a non-root user, consent then `sudo -- <exe> guard remove --yes` (stand-in sudo; also run as `nobody` here); `LD_PRELOAD` named before unlocking, "n" keeps keys locked, "y" goes on | here | pass |
-| Kernel guard, real enforcement (`guard::tests`): loads, enrols, a second process is protected; root's `/proc/<pid>/maps`, `/proc/<pid>/mem`, `process_vm_readv` and `PTRACE_SEIZE` refused; an unprotected `sleep` still readable; unloaded, all work again; pinned install, refusal log, reinstall, remove | **skipped here**: this sandbox's kernel refuses every LSM, fentry and fmod_ret program even to root (`EPERM`, no verifier log). Runs as root on any kernel with BPF LSM | not run |
+| Kernel guard, real enforcement (`guard::tests`): loads, enrols, a second process is protected; root's `/proc/<pid>/maps`, `/proc/<pid>/mem`, `process_vm_readv` and `PTRACE_SEIZE` refused; an unprotected `sleep` still readable; unloaded, all work again; pinned install, refusal log, reinstall, remove | Ubuntu's 6.17 kernel in a virtual machine, 2026-12-21 (this sandbox's own kernel refuses every LSM program). `/proc/<pid>/maps` is readable there, see "Threads, DLLs and a guard that stays" | pass |
 | Kernel guard logic in this kernel (`sudo bpf/check.sh`): the same decision functions, run by a `tp_btf/sys_enter` program on real `ptrace`, `process_vm_readv` and `prctl` calls, record verdicts instead of enforcing: verifier accepts, CO-RE relocates, enrolment only inside the window, a new process of the same program protected from its first instruction, root's read and attach refused, self and unprotected processes allowed, refusals counted and attributed (16 checks) | here | pass |
 | Driverless checks: known tool by name (unit) and a running stand-in tool → 70; Linux `/proc/<pid>/mem` held by the parent → 70; code patched before the watch → 70; Windows handle holder found, unbacked executable memory → 70, hashing sees a change | here (Linux and shared tests); Windows tests run first in GitHub Actions' Windows job | pass here; Windows: CI |
 | `cargo check` / `clippy -D warnings` for `x86_64-pc-windows-gnu`; `cargo check` for `x86_64-unknown-linux-musl` | here (cross) | pass |
@@ -231,7 +284,6 @@ Each in a child process, so a finding ends only that child:
 
 **Still to verify:**
 
-- **A real load of the LSM guard:** run `sudo cargo test guard` on a Linux machine where `/sys/kernel/security/lsm` lists `bpf` (for example Fedora, Arch, or Ubuntu booted with `lsm=...,bpf`).
 - **Windows:** watch the first CI run.
 
 ## Limits (also in the README)
@@ -239,10 +291,10 @@ Each in a child process, so a finding ends only that child:
 - **Keyloggers, screen readers, a replaced binary:** none of this stops them. The guard protects the process, not what you type or see, and it trusts whichever file it enrolled.
 - **Root can still switch the guard off:** by unpinning it or `bpftool link detach`, or by loading its own kernel code (a module, or eBPF tracing with `bpf_probe_read_user`). The guard records what it refused, not its own removal.
 
-  The next step would be **guard self-protection**: refuse `unlink` in its pin directory and `BPF_LINK_DETACH` of its links, except from an enrolled Chatty. It is left out on purpose: a stale binary could then be locked out of removing it until a reboot.
+  Unpinning it does not take it from a Chatty that is already open (see "Threads, DLLs and a guard that stays").
 - **The watchdog runs inside Chatty:** an attacker who controls the process could stop it before its next look. It raises the cost and catches automated or clumsy tampering; the kernel guard prevents the access in the first place.
 - **Known-tool and handle checks:** renamed tools escape the list; root or an administrator can hide from every user-mode check; security software and overlays can raise false alarms (see "Driverless interference checks").
-- **Windows gaps:** an administrator with `SeDebugPrivilege` bypasses the access list. Thread objects keep default access lists, so `SetThreadContext` from the same user is not closed off. A signed kernel driver would be needed for more.
+- **Windows gaps:** an administrator with `SeDebugPrivilege` bypasses the access list. New threads keep the default access list for up to two seconds. A signed kernel driver would be needed for more.
 - **macOS:** only guarded memory and the key-tag checks apply.
 - **Hosts the guard can't load on:** kernels without BPF LSM report "not available" and say how to enable it. Kernels that refuse LSM programs to root (some sandboxes, like this one) say so plainly.
 

@@ -222,6 +222,10 @@ fn every_page_fits_the_smallest_window_and_others() {
                 .filter(|l| ["Continue", "Try again", "Not now", "Yes, it matches", "Start chatting", "Open"].iter().any(|b| l.contains(b)))
                 .count();
             assert!(buttons >= 1, "{page:?} at {width}x{height}:\n{text}");
+            if page == Page::Allow {
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words.contains("leaves this computer."), "the last permission is cut off at {width}x{height}:\n{text}");
+            }
         }
     }
 }

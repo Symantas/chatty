@@ -22,7 +22,9 @@
 //! With your permission (you are asked as you set Chatty up, and `chatty guard
 //! watch on` or `off` changes it), it also looks at the other programs on this
 //! computer: is a known debugger, memory editor or injector running, and does
-//! another program hold access to Chatty's memory?
+//! another program hold access to Chatty's memory? And with a permission of its
+//! own (`chatty guard devices on`), at devices that can read memory without any
+//! program: see `hardware`.
 //!
 //! On any of these, Chatty wipes the keys in guarded memory, says what it saw
 //! and exits with status 70 (`tamper`). To debug Chatty on purpose, set
@@ -59,6 +61,8 @@ pub enum Finding {
     Interference(String),
     /// Another process holds something that reads or writes Chatty's memory.
     ForeignAccess(String),
+    /// A device that can read all of this computer's memory (see `hardware`).
+    Hardware(String),
 }
 
 impl fmt::Display for Finding {
@@ -71,7 +75,7 @@ impl fmt::Display for Finding {
             Finding::Interference(what) => {
                 write!(f, "{what} is running on this computer: a tool that reads or changes other programs' memory")
             }
-            Finding::ForeignAccess(what) => f.write_str(what),
+            Finding::ForeignAccess(what) | Finding::Hardware(what) => f.write_str(what),
         }
     }
 }
@@ -254,6 +258,7 @@ pub(crate) fn start() {
     }
     let _ = std::thread::Builder::new().name("chatty-watchdog".into()).spawn(|| loop {
         std::thread::sleep(INTERVAL);
+        crate::hardening::protect_threads(); // those started since
         if let Err(finding) = check_now() {
             tamper(finding);
         }
@@ -328,6 +333,9 @@ pub fn check_now() -> Result<(), Finding> {
     }
     if !crate::locked::verify_all() {
         return Err(Finding::SecretModified);
+    }
+    if !debugging {
+        crate::hardware::check()?;
     }
     Ok(())
 }
