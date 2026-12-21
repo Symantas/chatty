@@ -31,33 +31,33 @@
 //!
 //! Security is as on the other screens: what a friend writes is plain text
 //! (control characters were refused already), and only Chatty's own
-//! formatting has colours. Mouse support stays off, so your terminal's own
-//! selection works for copying an invite code or a safety number.
+//! formatting has colours. The mouse clicks and scrolls here; to select text,
+//! hold Shift while you drag, which leaves it to your terminal.
 
 use std::collections::HashMap;
-use std::io::Stdout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::backend::CrosstermBackend;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style as Look;
+use ratatui::style::{Color, Style as Look};
 use ratatui::text::{Line as Row, Span};
-use ratatui::Terminal;
 use tokio::sync::{mpsc, Notify};
 use unicode_width::UnicodeWidthChar;
 
 use crate::chats::Conversation;
 use crate::crypto::PublicIdentity;
 use crate::look::{
-    bold, color, columns, finish, ink, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME, PANEL, VIOLET,
+    bold, color, columns, finish, ink, mix, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, HOVER, INK, LIME, PANEL,
+    VIOLET,
 };
-use crate::rings::{cast, seal, seed, Gallery, Scene, SEAL};
+use crate::motion::{self, Glide, Melt, FRAME, QUICK};
+use crate::rings::{cast, seal, seed, Gallery, Moving, Place, Scene, SEAL};
 use crate::screen::{chat_key, notice, BoxFuture, Line, Screen, Style, YES_OR_NO};
+use crate::window::{self, gather, Window};
 
 pub const HOME: &str = "Home";
 /// Per chat: the oldest go first (memory only, never on disk).
@@ -65,11 +65,16 @@ pub const KEEP_LINES: usize = 2000;
 /// How often the list of chats is read again (changes made in another terminal).
 pub const REFRESH: Duration = Duration::from_secs(3);
 
-const KEYS: &str = "F1 menu   ↑ ↓ friends   PgUp read back   Ctrl-Q quit";
+const MENU_KEY: &str = "F1 menu";
+const KEYS: &str = "   ↑ ↓ friends   PgUp read back   Ctrl-Q quit";
 /// The longest line you can type or paste, in characters: well over what a
 /// message or an invite code can be (longer ones are refused when sent).
 pub const MAX_INPUT: usize = 64 * 1024;
 const MENU_KEYS: &str = "↑ ↓ choose   Enter pick   Esc close";
+/// How fast a new message appears (see `motion::Glide`).
+const ARRIVING: f32 = 18.0;
+/// Rows a turn of the mouse wheel goes.
+const WHEEL: isize = 3;
 
 /// What the app needs from the chat (`cli::ChatShell`): the chats there are,
 /// which one is open, and opening another.
@@ -190,6 +195,71 @@ impl Input {
     }
 }
 
+/// Something in the window to click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spot {
+    /// A chat, by its place in the list.
+    Chat(usize),
+    /// A choice of the menu.
+    Choice(usize),
+    /// The menu itself, between its choices.
+    Panel,
+    /// The box you type in.
+    Typing,
+    /// "F1 menu".
+    Menu,
+}
+
+/// How the window moves.
+#[derive(Default)]
+struct Motion {
+    still: bool,
+    /// The bar beside the open chat, in pixels from the top.
+    marker: Option<Glide>,
+    /// The light on the menu's choices, counted in choices.
+    light: Option<Glide>,
+    /// Rows below the window: 0 with the newest at the bottom.
+    below: Option<Glide>,
+    /// How far the newest lines have appeared, and how many they are.
+    arrived: Option<(Glide, usize)>,
+    rings: Moving,
+    /// The open chat and the menu as they were, melting away.
+    page: Option<Melt>,
+    menu: Option<Melt>,
+}
+
+impl Motion {
+    fn step(&mut self, dt: f32) -> bool {
+        let glides = [&mut self.marker, &mut self.light, &mut self.below].into_iter().flatten();
+        let mut moving = glides.fold(false, |moving, glide| glide.step(dt) | moving);
+        if let Some((glide, _)) = &mut self.arrived {
+            moving |= glide.step(dt);
+            if !glide.moving() {
+                self.arrived = None;
+            }
+        }
+        for melt in [&mut self.page, &mut self.menu] {
+            if let Some(on) = melt {
+                moving = true;
+                if !on.step(dt) {
+                    *melt = None;
+                }
+            }
+        }
+        self.rings.step(dt) | moving
+    }
+}
+
+/// A light that is at `goal` the first time, and glides there after that.
+fn sent(glide: &mut Option<Glide>, goal: f32, still: bool) -> f32 {
+    let glide = glide.get_or_insert_with(|| Glide::new(goal, QUICK));
+    glide.goal = goal;
+    if still {
+        glide.rest();
+    }
+    glide.at
+}
+
 struct State {
     title: String,
     connection: String,
@@ -199,8 +269,10 @@ struct State {
     lines: HashMap<Option<String>, Vec<Line>>,
     /// Chat key -> lines not seen, in the order they came.
     unread: Vec<(String, usize)>,
-    /// Lines above the newest, while you read back.
+    /// Rows below the window, while you read back.
     scrolled: usize,
+    /// How wide and high the messages were drawn last.
+    room: (i32, usize),
     /// The latest security warning, in the status bar until you open another chat.
     warning: String,
     prompt: String,
@@ -215,6 +287,16 @@ struct State {
     page: usize,
     ability: Ability,
     gallery: Gallery,
+    motion: Motion,
+    /// What can be clicked, as last drawn (the topmost first), and what the mouse is over.
+    spots: Vec<(Rect, Spot)>,
+    over: Option<Spot>,
+    /// The window before this one, as it was left.
+    before: Option<window::Last>,
+    /// The window as last drawn.
+    shown: Option<Buffer>,
+    /// Where something pasted with the mouse is heard.
+    events: Option<mpsc::UnboundedSender<Event>>,
 }
 
 impl State {
@@ -236,9 +318,29 @@ impl State {
             let extra = lines.len() - KEEP_LINES;
             lines.drain(..extra);
         }
-        if chat == open && self.scrolled > 0 {
-            self.scrolled += 1; // stay where you were reading
+        if chat == open {
+            self.arrive();
         }
+    }
+
+    /// The open chat has a new line at its end: what is above it moves up, softly.
+    fn arrive(&mut self) {
+        let (width, height) = self.room;
+        if width == 0 {
+            return; // not drawn yet
+        }
+        let lines = self.lines.get(&self.open_key()).map_or(&[][..], Vec::as_slice);
+        let rows = lay_out(lines, width, usize::MAX, 1).len();
+        let full = lay_out(lines, width, height + rows, usize::MAX).len() > height;
+        if self.scrolled > 0 {
+            self.scrolled += rows; // stay where you were reading
+        }
+        if let Some(below) = self.motion.below.as_mut().filter(|_| full) {
+            below.at += rows as f32;
+            below.goal = self.scrolled as f32;
+        }
+        let count = self.motion.arrived.as_ref().map_or(0, |(_, count)| *count) + 1;
+        self.motion.arrived = Some((Glide::from_to(0.0, 1.0, ARRIVING), count));
     }
 
     fn show(&mut self, line: Line) {
@@ -290,6 +392,16 @@ impl State {
             self.warning.clear(); // seen: it stays in its chat, and in Home
         }
         self.scrolled = 0;
+        // Another chat: the one you leave melts into it.
+        (self.motion.below, self.motion.arrived) = (None, None);
+        if let (Some(shown), false) = (&self.shown, self.motion.still) {
+            let area = Rect { x: self.typing_x(), width: self.room.0.max(0) as u16, ..shown.area };
+            self.motion.page = Some(Melt::new(shown, area, true));
+        }
+    }
+
+    fn typing_x(&self) -> u16 {
+        self.spots.iter().find(|(_, spot)| *spot == Spot::Typing).map_or(0, |(area, _)| area.x)
     }
 
     /// Open the next (1) or previous (-1) chat in the list.
@@ -304,14 +416,38 @@ impl State {
         self.select(entries[next].clone());
     }
 
-    fn scroll(&mut self, lines: isize) {
-        let shown = self.lines.get(&self.open_key()).map_or(0, Vec::len);
-        self.scrolled = (self.scrolled as isize + lines).clamp(0, shown.saturating_sub(1) as isize) as usize;
+    fn scroll(&mut self, rows: isize) {
+        let (width, height) = self.room;
+        let lines = self.lines.get(&self.open_key()).map_or(&[][..], Vec::as_slice);
+        let all = lay_out(lines, width.max(1), usize::MAX, usize::MAX).len();
+        self.scrolled = (self.scrolled as isize + rows).clamp(0, all.saturating_sub(height) as isize) as usize;
     }
 
     fn visible(&self) -> &[Line] {
-        let lines = self.lines.get(&self.open_key()).map_or(&[][..], Vec::as_slice);
-        &lines[..lines.len() - self.scrolled.min(lines.len())]
+        self.lines.get(&self.open_key()).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// The menu opens, changes or closes: what was there melts away.
+    fn set_menu(&mut self, menu: Option<Menu>) {
+        let area = |spots: &[(Rect, Spot)]| spots.iter().find(|(_, spot)| *spot == Spot::Panel).map(|(area, _)| *area);
+        self.motion.light = None;
+        if self.menu.is_some() || menu.is_some() {
+            let before = area(&self.spots);
+            self.motion.menu = match &self.shown {
+                Some(shown) if !self.motion.still => {
+                    let at = menu.as_ref().and_then(|menu| self.typing_box().map(|at| menu_area(menu, shown.area, at)));
+                    let both = before.into_iter().chain(at).reduce(|a, b| a.union(b));
+                    both.map(|area| Melt::new(shown, area, false))
+                }
+                _ => None,
+            };
+        }
+        self.menu = menu;
+    }
+
+    fn typing_box(&self) -> Option<(i32, i32)> {
+        let (area, _) = self.spots.iter().find(|(_, spot)| *spot == Spot::Typing)?;
+        Some((area.x.into(), i32::from(area.y) + 1))
     }
 
     /// Everything Chatty does, to pick from: no commands to remember.
@@ -367,7 +503,7 @@ impl State {
         }
         choices.push(("All commands (help)".into(), Action::Run("/help".into())));
         choices.push(("Quit Chatty".into(), Action::Quit));
-        self.menu = Some(Menu::new("Chatty", choices));
+        self.set_menu(Some(Menu::new("Chatty", choices)));
     }
 
     /// Complete the command or name before the cursor, as far as it is certain.
@@ -491,6 +627,13 @@ impl ChatApp {
                 let redraw = redraw.clone();
                 move || redraw.notify_one()
             }),
+            room: (0, 0),
+            motion: Motion { still: motion::still() || Ability::here().depth == Depth::None, ..Motion::default() },
+            spots: Vec::new(),
+            over: None,
+            before: None,
+            shown: None,
+            events: None,
         };
         ChatApp {
             state: Arc::new(Mutex::new(state)),
@@ -518,7 +661,8 @@ impl ChatApp {
         self.redraw.notify_one();
     }
 
-    fn start(&self) {
+    /// Open the window, if it is not open yet.
+    pub fn start(&self) {
         let mut running = self.running.lock().unwrap();
         if running.is_some() {
             return;
@@ -555,7 +699,8 @@ impl Screen for ChatApp {
                 // The usual prompt follows the chat you open; a question stays as asked.
                 state.question = state.chats.as_ref().is_none_or(|chats| prompt != chats.prompt());
                 if prompt == YES_OR_NO {
-                    state.menu = Some(state.yes_or_no());
+                    let menu = state.yes_or_no();
+                    state.set_menu(Some(menu));
                 }
                 state.prompt = prompt;
             }
@@ -605,10 +750,13 @@ async fn run(
     redraw: Arc<Notify>,
     leaving: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    let mut terminal = ratatui::try_init()?; // restores the terminal on a panic too
-    terminal.clear()?; // whatever was printed before must not show through
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+    let mut window = Window::open()?;
     let (events_tx, mut events) = mpsc::unbounded_channel();
+    {
+        let mut state = state.lock().unwrap();
+        state.events = Some(events_tx.clone());
+        state.before = window::left();
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let reading = stop.clone();
     let reader = std::thread::spawn(move || {
@@ -626,39 +774,105 @@ async fn run(
         }
     });
     let mut refresh = tokio::time::interval(REFRESH);
+    let (mut last, mut moved, mut changed) = (Instant::now(), false, true);
     let result = loop {
         if leaving.load(Ordering::SeqCst) {
             break Ok(());
         }
-        if let Err(e) = draw(&mut terminal, &state) {
+        let start = Instant::now();
+        let moving = {
+            let mut state = state.lock().unwrap();
+            // What was at rest starts to move with this frame, however long ago the last one was.
+            let dt = if moved { last.elapsed() } else { Duration::ZERO };
+            last = start;
+            state.motion.step(dt.as_secs_f32())
+        };
+        if let Err(e) = window.draw(|buf| {
+            let mut state = state.lock().unwrap();
+            render(buf, &mut state);
+            state.shown = Some(buf.clone());
+        }) {
             break Err(e);
         }
+        // What was drawn may have sent something on its way: look once more after a change.
+        let next = tokio::time::sleep_until((start + FRAME).into());
+        let again = moving || changed;
+        moved = again;
+        changed = true;
         tokio::select! {
             event = events.recv() => match event {
                 Some(event) => {
+                    let mut together = vec![event];
+                    // Something pasted comes in many events: take them as one.
+                    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(if together.len() > 3 { 5 } else { 0 }), events.recv()).await {
+                        together.push(event);
+                        if together.len() >= 2 * MAX_INPUT {
+                            break;
+                        }
+                    }
                     let mut state = state.lock().unwrap();
-                    handle(&mut state, event, &typed);
+                    for event in gather(together) {
+                        handle(&mut state, event, &typed);
+                    }
                 }
                 None => break Ok(()),
             },
             _ = redraw.notified() => {}
             _ = refresh.tick() => state.lock().unwrap().refresh(),
+            _ = next, if again => changed = false,
         }
     };
     stop.store(true, Ordering::SeqCst);
     let _ = tokio::task::spawn_blocking(move || reader.join()).await;
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
-    ratatui::restore();
+    window.close(false);
     result
 }
 
 fn handle(state: &mut State, event: Event, typed: &mpsc::UnboundedSender<Option<String>>) {
     match event {
         Event::Key(key) if key.kind != KeyEventKind::Release => handle_key(state, key, typed),
+        Event::Mouse(mouse) => handle_mouse(state, mouse, typed),
         Event::Paste(text) => {
-            state.menu = None; // typing instead of picking
+            if state.menu.is_some() {
+                state.set_menu(None); // typing instead of picking
+            }
             state.input.insert(&text.replace(['\r', '\n'], " "));
         }
+        _ => {}
+    }
+}
+
+fn handle_mouse(state: &mut State, mouse: MouseEvent, typed: &mpsc::UnboundedSender<Option<String>>) {
+    let at = (mouse.column, mouse.row).into();
+    let over = state.spots.iter().find(|(area, _)| area.contains(at)).map(|(_, spot)| *spot);
+    // Under an open menu, only the menu is there.
+    state.over = over.filter(|spot| state.menu.is_none() || matches!(spot, Spot::Choice(_) | Spot::Panel));
+    match mouse.kind {
+        MouseEventKind::ScrollUp => state.scroll(WHEEL),
+        MouseEventKind::ScrollDown => state.scroll(-WHEEL),
+        // As terminals do, when they have the mouse to themselves.
+        MouseEventKind::Down(MouseButton::Right) => {
+            if let Some(events) = state.events.clone() {
+                std::thread::spawn(move || events.send(Event::Paste(crate::install::paste().to_string())));
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => match state.over {
+            Some(Spot::Choice(i)) => {
+                if let Some(action) = state.menu.as_ref().and_then(|menu| menu.choices.get(i)).map(|(_, action)| action.clone()) {
+                    state.set_menu(None);
+                    act(state, action, typed);
+                }
+            }
+            Some(Spot::Chat(i)) => {
+                if let Some(chat) = state.entries().get(i).cloned() {
+                    state.select(chat);
+                }
+            }
+            Some(Spot::Menu) if !state.question => state.open_menu(),
+            // Beside a menu: it closes. A question waits for its answer.
+            None if state.menu.is_some() && !state.question => state.set_menu(None),
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -674,7 +888,7 @@ fn act(state: &mut State, action: Action, typed: &mpsc::UnboundedSender<Option<S
             state.show(notice(&hint));
         }
         Action::Select(conversation) => state.select(conversation),
-        Action::Open(menu) => state.menu = Some(menu),
+        Action::Open(menu) => state.set_menu(Some(menu)),
         Action::CopyInvite => match state.chats.as_ref().and_then(|chats| chats.invite()) {
             Some(code) if crate::install::copy(&code) => state.show(notice("your invite code is copied: paste it to your friend")),
             // no clipboard here: show it, to copy with the mouse
@@ -697,7 +911,7 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &mpsc::UnboundedSender<Op
         match key.code {
             KeyCode::Enter if typed_nothing => {
                 let action = menu.choices[menu.chosen].1.clone();
-                state.menu = None;
+                state.set_menu(None);
                 return act(state, action, typed);
             }
             KeyCode::Up => {
@@ -709,7 +923,7 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &mpsc::UnboundedSender<Op
                 return;
             }
             KeyCode::Esc => {
-                state.menu = None;
+                state.set_menu(None);
                 return;
             }
             _ => {}
@@ -766,7 +980,9 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &mpsc::UnboundedSender<Op
             state.input.text.remove(at);
         }
         KeyCode::Char(c) if !control && !alt => {
-            state.menu = None; // typing instead of picking
+            if state.menu.is_some() {
+                state.set_menu(None); // typing instead of picking
+            }
             state.input.insert(&c.to_string());
         }
         _ => {}
@@ -818,6 +1034,8 @@ impl Places {
 struct Shown {
     row: Row<'static>,
     from: i32,
+    /// The line it is of, counted from the newest.
+    line: usize,
 }
 
 /// A line of a chat, taken apart: who, when, and what.
@@ -850,10 +1068,10 @@ impl Said<'_> {
     }
 }
 
-/// The last `height` rows of `lines`, `width` columns wide.
-fn lay_out(lines: &[Line], width: i32, height: usize) -> Vec<Shown> {
+/// The last `height` rows of `lines`, `width` columns wide, of at most the last `count` lines.
+fn lay_out(lines: &[Line], width: i32, height: usize, count: usize) -> Vec<Shown> {
     let mut rows: Vec<Shown> = Vec::new(); // the last first
-    for (i, line) in lines.iter().enumerate().rev() {
+    for (n, (i, line)) in lines.iter().enumerate().rev().take(count).enumerate() {
         if rows.len() >= height {
             break;
         }
@@ -864,7 +1082,7 @@ fn lay_out(lines: &[Line], width: i32, height: usize) -> Vec<Shown> {
         let most = if said.by.is_some() { (width * 9 / 10).max(10) } else { width };
         let text = wrap_words(&crate::screen::displayable(&said.text), most as usize);
         let from = if own { width - text.iter().map(|t| columns(t)).max().unwrap_or(0) as i32 } else { 0 };
-        rows.extend(text.into_iter().rev().map(|t| Shown { row: Row::from(Span::styled(t, said.style)), from }));
+        rows.extend(text.into_iter().rev().map(|t| Shown { row: Row::from(Span::styled(t, said.style)), from, line: n }));
         let goes_on = before
             .as_ref()
             .is_some_and(|b| b.by == said.by && b.unconfirmed == said.unconfirmed && (said.by.is_some() || b.style == ink(BONE)));
@@ -879,10 +1097,10 @@ fn lay_out(lines: &[Line], width: i32, height: usize) -> Vec<Shown> {
             spans.push(Span::styled(format!(" {time}"), ink(ASH)));
             let row = Row::from(spans);
             let from = if own { width - row.width() as i32 } else { 0 };
-            rows.push(Shown { row, from });
+            rows.push(Shown { row, from, line: n });
         }
         if i > 0 {
-            rows.push(Shown { row: Row::default(), from: 0 });
+            rows.push(Shown { row: Row::default(), from: 0, line: n });
         }
     }
     rows.truncate(height);
@@ -906,49 +1124,61 @@ fn cut(text: &str, width: usize) -> String {
     kept + "…"
 }
 
-fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, state: &Mutex<State>) -> std::io::Result<()> {
-    terminal.draw(|frame| {
-        let mut state = state.lock().unwrap();
-        render(frame.buffer_mut(), &mut state);
-    })?;
-    Ok(())
-}
-
 fn render(buf: &mut Buffer, state: &mut State) {
     let entries = state.entries();
     let widest = entries.iter().map(|c| label(c.as_ref()).chars().count()).max().unwrap_or(4);
     let area = buf.area;
     let at = Places::new(area, state.ability, entries.len(), widest);
     let current = state.chats.as_ref().and_then(|chats| chats.current());
+    state.spots.clear();
     let mut canvas = Canvas { buf };
     canvas.clear();
+    if let Some(before) = state.before.take().filter(|before| before.shown.area == area) {
+        // The page before melts into the chat, and its rings glide over here.
+        state.motion.page = Some(Melt::new(&before.shown, area, true));
+        if let Some(space) = at.beside {
+            state.motion.rings = before.rings;
+            state.motion.rings.carry(f32::from(before.left) - f32::from(space.x), space.width, space.height);
+        }
+    }
     draw_beside(&mut canvas, state, &at, current.as_ref());
     draw_chats(&mut canvas, state, &at, &entries);
     draw_messages(&mut canvas, state, &at, current.as_ref());
     draw_typing(&mut canvas, state, &at, current.as_ref());
     draw_foot(&mut canvas, state, &at, area.width);
-    if let Some(menu) = &state.menu {
-        draw_menu(&mut canvas, menu, &at);
+    if let Some(melt) = &state.motion.page {
+        melt.lay(canvas.buf);
+    }
+    draw_menu(&mut canvas, state, &at);
+    if let Some(melt) = &state.motion.menu {
+        melt.lay(canvas.buf);
     }
     finish(buf, state.ability.depth);
 }
 
 /// Your ring and your friend's, linked, at the edge of the window.
-fn draw_beside(canvas: &mut Canvas, state: &State, at: &Places, current: Option<&Conversation>) {
-    let (Some(space), Some(chats)) = (at.beside, &state.chats) else { return };
-    let Some(mine) = chats.key(None).as_ref().map(seed) else { return };
+fn draw_beside(canvas: &mut Canvas, state: &mut State, at: &Places, current: Option<&Conversation>) {
+    let Some(space) = at.beside else { return };
+    // Until the chats are here, the rings stay as they were.
+    if let Some(places) = beside(state, space, current) {
+        state.motion.rings.show(&places, space.width, space.height, state.motion.still);
+    }
+    let rings = state.motion.rings.now(&state.gallery);
+    // They dissolve towards the messages.
+    cast(canvas, space, &rings, state.ability.braille, &|x| (x + 1.0) / 20.0);
+}
+
+fn beside(state: &State, space: Rect, current: Option<&Conversation>) -> Option<Vec<Place>> {
+    let chats = state.chats.as_ref()?;
+    let mine = chats.key(None).as_ref().map(seed)?;
     let friend =
         current.and_then(|c| c.recipients().into_iter().find_map(|name| Some((chats.online(&name), seed(&chats.key(Some(&name))?)))));
-    let (scene, away) = match friend {
-        Some((online, theirs)) => (Scene::Beside(mine, theirs), online == Some(false)),
-        None => (Scene::One(mine), false),
-    };
-    if let Some(sculpture) = state.gallery.get(scene, space.width, space.height) {
-        // It dissolves towards the messages; and a friend who is away is only dust.
-        cast(canvas, space, &sculpture, state.ability.braille, &|x, _, friend| {
-            ((x + 1.0) / 20.0).clamp(0.0, if friend && away { 0.24 } else { 1.1 })
-        });
+    let Some((online, theirs)) = friend else { return Some(Scene::One(mine).places(space.width, space.height)) };
+    let mut places = Scene::Beside(mine, theirs).places(space.width, space.height);
+    if online == Some(false) {
+        places[1].solid = 0.24; // a friend who is away is only dust
     }
+    Some(places)
 }
 
 /// Who is online, or how many of a group are, where that is known.
@@ -966,13 +1196,16 @@ fn presence(chats: &dyn ChatList, chat: &Conversation) -> (String, Option<bool>)
     }
 }
 
-fn draw_chats(canvas: &mut Canvas, state: &State, at: &Places, entries: &[Option<Conversation>]) {
+fn draw_chats(canvas: &mut Canvas, state: &mut State, at: &Places, entries: &[Option<Conversation>]) {
     let here = state.open_key();
     let chosen = entries.iter().position(|e| key_of(e.as_ref()) == here).unwrap_or(0);
     let each = if at.rings { CHAT_ROWS } else { 1 };
     let fit = ((at.foot - at.margin) / each).max(1) as usize;
     let first = (chosen + 1).saturating_sub(fit);
     let room = (at.left - if at.rings { 18 } else { 3 }).max(1) as usize;
+    let tall = if at.rings { 4 } else { 1 };
+    let bar = sent(&mut state.motion.marker, ((at.margin + (chosen - first) as i32 * each) * 2) as f32, state.motion.still);
+    canvas.block(if at.rings { 3 } else { 0 }, bar.round() as i32, 1, tall * 2, LIME);
     for (i, entry) in entries.iter().enumerate().skip(first).take(fit) {
         let y = at.margin + (i - first) as i32 * each;
         let key = key_of(entry.as_ref());
@@ -983,13 +1216,18 @@ fn draw_chats(canvas: &mut Canvas, state: &State, at: &Places, entries: &[Option
         };
         let away = online == Some(false);
         let name = label(entry.as_ref());
-        let style = if i == chosen || unread > 0 { bold(BONE) } else { ink(if away { ASH } else { BONE }) };
+        let spot = Spot::Chat(i);
+        state.spots.push((cells(0, y, at.left - 2, tall), spot));
+        let style = if state.over == Some(spot) && i != chosen {
+            bold(LIME)
+        } else if i == chosen || unread > 0 {
+            bold(BONE)
+        } else {
+            ink(if away { ASH } else { BONE })
+        };
         let words = if unread > 0 { (format!("{unread} new"), bold(VIOLET)) } else { (words, ink(ASH)) };
         let words = if entry.is_none() && state.connection == "disconnected" { (words.0, ink(ALARM)) } else { words };
         if !at.rings {
-            if i == chosen {
-                canvas.marker(0, y, 1);
-            }
             let mark = match (unread, online) {
                 (1.., _) => format!("{unread} new"),
                 (_, Some(true)) => "●".into(),
@@ -1001,15 +1239,18 @@ fn draw_chats(canvas: &mut Canvas, state: &State, at: &Places, entries: &[Option
             canvas.text(after + 1, y, &mark, mark_style);
             continue;
         }
-        if i == chosen {
-            canvas.marker(3, y, 4);
-        }
-        if let Some(sculpture) = small_ring(state, entry.as_ref()).and_then(|scene| state.gallery.get(scene, SEAL.0, SEAL.1)) {
-            seal(canvas, 5, y, &sculpture, !away, state.ability.braille);
+        if let Some(scene) = small_ring(state, entry.as_ref()) {
+            seal(canvas, 5, y, &state.gallery.placed(scene, SEAL.0, SEAL.1), !away, state.ability.braille);
         }
         canvas.text(17, y + 1, &cut(&name, room), style);
         canvas.text(17, y + 2, &cut(&words.0, room), words.1);
     }
+}
+
+/// A part of the window, in cells; what is outside is left out.
+fn cells(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    let cell = |v: i32| v.clamp(0, u16::MAX.into()) as u16;
+    Rect::new(cell(x), cell(y), cell(width), cell(height))
 }
 
 fn small_ring(state: &State, entry: Option<&Conversation>) -> Option<Scene> {
@@ -1042,23 +1283,33 @@ fn draw_messages(canvas: &mut Canvas, state: &mut State, at: &Places, current: O
     let first = top + if at.margin >= 2 { 3 } else { 2 };
     let height = (at.typing - 1 - first).max(1) as usize;
     state.page = (height / 2).max(1);
-    let rows = lay_out(state.visible(), at.right - at.left, height);
-    let mut y = at.typing - 1 - rows.len() as i32;
-    if !state.lines.get(&state.open_key()).is_some_and(|lines| lines.len() > height) && rows.len() < height {
-        y = first; // a chat that has just begun starts at the top
-    }
-    for shown in rows {
+    let width = at.right - at.left;
+    state.room = (width, height);
+    let below = sent(&mut state.motion.below, state.scrolled as f32, state.motion.still).round().max(0.0) as usize;
+    let mut rows = lay_out(state.visible(), width, height + below, usize::MAX);
+    // A chat that does not fill the window starts at the top.
+    let full = rows.len() >= height;
+    rows.truncate(rows.len().saturating_sub(below).max(height.min(rows.len())));
+    let rows = &rows[rows.len().saturating_sub(height)..];
+    let top = if full { at.typing - 1 - rows.len() as i32 } else { first };
+    let arriving = state.motion.arrived.as_ref().map(|(glide, count)| (glide.at, *count));
+    for (y, shown) in (top..).zip(rows) {
         let mut x = at.left + shown.from;
+        let there = arriving.filter(|(_, count)| shown.line < *count).map_or(1.0, |(there, _)| there);
         for span in &shown.row.spans {
-            x = canvas.text(x, y, &span.content, span.style);
+            let style = match span.style.fg {
+                Some(Color::Rgb(r, g, b)) if there < 1.0 => span.style.fg(color(mix(INK, (r, g, b), there))),
+                _ => span.style,
+            };
+            x = canvas.text(x, y, &span.content, style);
         }
-        y += 1;
     }
 }
 
-fn draw_typing(canvas: &mut Canvas, state: &State, at: &Places, current: Option<&Conversation>) {
+fn draw_typing(canvas: &mut Canvas, state: &mut State, at: &Places, current: Option<&Conversation>) {
     let width = at.right - at.left;
     canvas.field(at.left, at.typing, width);
+    state.spots.push((cells(at.left, at.typing - 1, width, 3), Spot::Typing));
     let room = (width - 4).max(1) as usize;
     let style = |c| ink(c).bg(color(FIELD));
     canvas.text(at.left + 2, at.typing, &" ".repeat(room), style(BONE));
@@ -1079,17 +1330,20 @@ fn draw_typing(canvas: &mut Canvas, state: &State, at: &Places, current: Option<
     }
 }
 
-fn draw_foot(canvas: &mut Canvas, state: &State, at: &Places, width: u16) {
+fn draw_foot(canvas: &mut Canvas, state: &mut State, at: &Places, width: u16) {
     let (text, style) = if state.menu.is_some() {
         (MENU_KEYS.to_owned(), ink(ASH))
     } else if !state.hint.is_empty() {
         (state.hint.clone(), ink(BONE))
     } else if state.scrolled > 0 {
-        (format!("reading back ({} newer below): PgDn to return", state.scrolled), ink(LIME))
+        ("reading back: PgDn to return".to_owned(), ink(LIME))
     } else if !state.warning.is_empty() {
         (state.warning.clone(), bold(ALARM))
     } else {
-        (KEYS.to_owned(), ink(ASH))
+        let after = canvas.text(at.left, at.foot, MENU_KEY, ink(if state.over == Some(Spot::Menu) { LIME } else { BONE }));
+        state.spots.push((cells(at.left, at.foot, after - at.left, 1), Spot::Menu));
+        canvas.text(after, at.foot, &cut(KEYS, (i32::from(width) - after - 1).max(0) as usize), ink(ASH));
+        (String::new(), ink(ASH))
     };
     let room = i32::from(width) - at.left - 1;
     canvas.text(at.left, at.foot, &cut(&text, room.max(0) as usize), style);
@@ -1099,18 +1353,31 @@ fn draw_foot(canvas: &mut Canvas, state: &State, at: &Places, width: u16) {
     }
 }
 
-/// The choices, over the messages; the one Enter picks is lime.
-fn draw_menu(canvas: &mut Canvas, menu: &Menu, at: &Places) {
-    let area = canvas.buf.area;
-    let most = (i32::from(area.width) - 6).clamp(10, 66) as usize;
+/// A menu's title in rows, how wide its text is, and how many of its choices there is room for.
+fn menu_size(menu: &Menu, window: Rect) -> (Vec<String>, usize, usize) {
+    let most = (i32::from(window.width) - 6).clamp(10, 66) as usize;
     let widest = menu.choices.iter().map(|(text, _)| columns(text)).chain([columns(&menu.title)]).max().unwrap_or(10).min(most);
     let title = wrap_words(&crate::screen::displayable(&menu.title), widest);
-    let width = widest as i32 + 6;
-    let fit = (i32::from(area.height) - 4 - title.len() as i32).max(1) as usize;
-    let shown = menu.choices.len().min(fit);
-    let height = title.len() as i32 + 1 + shown as i32;
-    let x = at.left.min(i32::from(area.width) - width).max(0);
-    let mut y = (at.typing - 2 - height).max(1);
+    let fit = (i32::from(window.height) - 4 - title.len() as i32).max(1) as usize;
+    (title, widest, menu.choices.len().min(fit))
+}
+
+/// Where the menu goes, above the box you type in, whose text is at `typing`.
+fn menu_area(menu: &Menu, window: Rect, (left, typing): (i32, i32)) -> Rect {
+    let (title, widest, shown) = menu_size(menu, window);
+    let (width, height) = (widest as i32 + 6, (title.len() + 1 + shown) as i32);
+    let (x, y) = (left.min(i32::from(window.width) - width).max(0), (typing - 2 - height).max(1));
+    cells(x, y - 1, width, height + 2)
+}
+
+/// The choices, over the messages; the one Enter picks is lime, and the light glides between them.
+fn draw_menu(canvas: &mut Canvas, state: &mut State, at: &Places) {
+    let Some(menu) = &state.menu else { return };
+    let window = canvas.buf.area;
+    let area = menu_area(menu, window, (at.left, at.typing));
+    let (title, widest, shown) = menu_size(menu, window);
+    let (x, mut y, width) = (i32::from(area.x), i32::from(area.y) + 1, i32::from(area.width));
+    let height = i32::from(area.height) - 2;
     canvas.block(x, y * 2 - 1, width, height * 2 + 2, PANEL);
     for j in y..y + height {
         canvas.text(x, j, &" ".repeat(width as usize), ink(BONE).bg(color(PANEL)));
@@ -1120,15 +1387,23 @@ fn draw_menu(canvas: &mut Canvas, menu: &Menu, at: &Places) {
         y += 1;
     }
     y += 1;
+    let light = sent(&mut state.motion.light, menu.chosen as f32, state.motion.still);
     let first = (menu.chosen + 1).saturating_sub(shown);
+    let mut spots = Vec::new();
     for (i, (text, _)) in menu.choices.iter().enumerate().skip(first).take(shown) {
-        let style = if i == menu.chosen { bold(INK).bg(color(LIME)) } else { ink(BONE).bg(color(PANEL)) };
-        if i == menu.chosen {
+        let lit = (1.0 - (i as f32 - light).abs()).max(0.0);
+        let back = mix(if state.over == Some(Spot::Choice(i)) { HOVER } else { PANEL }, LIME, lit);
+        let style = if lit > 0.5 { bold(INK) } else { ink(BONE) }.bg(color(back));
+        if back != PANEL {
             canvas.text(x + 1, y, &" ".repeat(width as usize - 2), style);
         }
         canvas.text(x + 3, y, &cut(text, widest), style);
+        spots.push((cells(x, y, width, 1), Spot::Choice(i)));
         y += 1;
     }
+    spots.push((area, Spot::Panel));
+    spots.append(&mut state.spots);
+    state.spots = spots;
 }
 
 #[cfg(test)]
@@ -1199,6 +1474,7 @@ mod tests {
         {
             let mut state = app.state.lock().unwrap();
             state.gallery = Gallery::patient();
+            state.motion.still = true;
             state.ability = Ability { depth: Depth::Few, braille: true };
         }
         app.attach(chats.clone());
@@ -1346,7 +1622,7 @@ mod tests {
             notice("sent menu.pdf to bob"),
         ];
         let rows = |height| {
-            lay_out(&lines, 30, height)
+            lay_out(&lines, 30, height, usize::MAX)
                 .into_iter()
                 .map(|s| format!("{}{}", " ".repeat(s.from as usize), s.row.spans.iter().map(|p| p.content.as_ref()).collect::<String>()))
                 .collect::<Vec<_>>()
@@ -1432,6 +1708,84 @@ mod tests {
         assert_eq!(blocks(&drawn(&mut state, 120, 30)), 0, "not in 256 colours");
         state.ability.depth = Depth::Full;
         assert!(blocks(&drawn(&mut state, 120, 30)) > 150);
+    }
+
+    fn mouse(state: &mut State, kind: MouseEventKind, text: &str, typed: &mpsc::UnboundedSender<Option<String>>) {
+        let screen = text_of(&drawn(state, 90, 24));
+        let (row, line) = screen.lines().enumerate().find(|(_, l)| l.contains(text)).unwrap_or_else(|| panic!("no {text} in {screen}"));
+        let column = line[..line.find(text).unwrap()].chars().count() as u16;
+        handle(state, Event::Mouse(MouseEvent { kind, column, row: row as u16, modifiers: KeyModifiers::NONE }), typed);
+    }
+
+    #[test]
+    fn the_mouse_opens_chats_and_picks_from_the_menu() {
+        const CLICK: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+        let (app, chats) = app();
+        let (typed, mut received) = mpsc::unbounded_channel();
+        let mut state = app.state.lock().unwrap();
+        mouse(&mut state, CLICK, "carol", &typed);
+        assert_eq!(chats.current().unwrap().name(), "carol");
+        mouse(&mut state, CLICK, "F1 menu", &typed);
+        assert!(state.menu.is_some());
+        mouse(&mut state, MouseEventKind::Moved, "Show my invite", &typed);
+        assert_eq!(state.menu.as_ref().unwrap().chosen, 0, "the mouse passing over chooses nothing: Enter is not for it");
+        mouse(&mut state, CLICK, "Show my invite", &typed);
+        assert_eq!((received.try_recv().unwrap(), state.menu.is_none()), (Some("/invite".into()), true));
+        // beside the menu closes it, and does nothing else
+        mouse(&mut state, CLICK, "F1 menu", &typed);
+        mouse(&mut state, CLICK, "Home", &typed);
+        assert!(state.menu.is_none() && chats.current().unwrap().name() == "carol");
+        // a question stays until it is answered
+        state.question = true;
+        let menu = state.yes_or_no();
+        state.set_menu(Some(menu));
+        mouse(&mut state, CLICK, "Home", &typed);
+        assert!(state.menu.is_some() && received.try_recv().is_err());
+        mouse(&mut state, CLICK, "Yes", &typed);
+        assert_eq!(received.try_recv().unwrap(), Some("yes".into()));
+    }
+
+    #[test]
+    fn the_wheel_reads_back_as_far_as_there_is_something() {
+        let (app, chats) = app();
+        chats.open(Some(Conversation::Direct("bob".into())));
+        (0..30).for_each(|i| app.show(incoming("bob", &format!("message {i}."))));
+        let (typed, _received) = mpsc::unbounded_channel();
+        let mut state = app.state.lock().unwrap();
+        mouse(&mut state, MouseEventKind::ScrollUp, "message 29.", &typed);
+        assert_eq!(state.scrolled, WHEEL as usize);
+        (0..50).for_each(|_| state.scroll(WHEEL));
+        let screen = text_of(&drawn(&mut state, 90, 24));
+        assert!(screen.contains("message 0."), "{screen}");
+        (0..50).for_each(|_| state.scroll(-WHEEL));
+        assert!(text_of(&drawn(&mut state, 90, 24)).contains("message 29."));
+    }
+
+    #[test]
+    fn a_new_message_moves_the_others_up_softly() {
+        let (app, chats) = app();
+        chats.open(Some(Conversation::Direct("bob".into())));
+        (0..30).for_each(|i| app.show(incoming("bob", &format!("message {i}."))));
+        let row = |state: &mut State| {
+            let screen = text_of(&drawn(state, 90, 24));
+            screen.lines().position(|l| l.contains("message 29.")).unwrap()
+        };
+        let before = {
+            let mut state = app.state.lock().unwrap();
+            state.motion.still = false;
+            row(&mut state)
+        };
+        app.show(incoming("bob", "one more"));
+        let mut state = app.state.lock().unwrap();
+        assert_eq!(row(&mut state), before, "it starts from where it was");
+        let mut last = before;
+        while state.motion.step(0.016) {
+            let now = row(&mut state);
+            assert!(now == last || now + 1 == last, "a row at a time: {last} to {now}");
+            last = now;
+        }
+        assert!(last < before && text_of(&drawn(&mut state, 90, 24)).contains("one more"));
+        assert!(!state.motion.step(0.016), "and then nothing moves");
     }
 
     /// The chat as cells, for looking at (see `look::save`).

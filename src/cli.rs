@@ -305,13 +305,19 @@ fn follow_permission(store: &KeyStore) -> Result<()> {
 }
 
 fn warn_if_unanchored(store: &KeyStore) {
-    if !store.rollback_protected() {
-        eprintln!(
+    if let Some(warning) = unanchored(store) {
+        eprintln!("{warning}");
+    }
+}
+
+fn unanchored(store: &KeyStore) -> Option<String> {
+    (!store.rollback_protected()).then(|| {
+        format!(
             "warning: rollback protection is off (no OS keyring found). An old copy of store.json put back into {} \
              would not be noticed. It turns on by itself where one runs (on Linux: GNOME Keyring or KWallet, as on most desktops).",
             store.home.display()
-        );
-    }
+        )
+    })
 }
 
 fn confirm_safety_number(name: &str, key: &PublicIdentity, yes: bool) -> Result<()> {
@@ -566,7 +572,6 @@ fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>> {
     }
     let identity = host.identity.lock().unwrap().take();
     follow_permission(store)?;
-    warn_if_unanchored(store);
     Ok(identity)
 }
 
@@ -2150,6 +2155,10 @@ fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<Arc<Identit
         }
         return runtime()?.block_on(chat_direct(own, store.clone(), identity, args.max_file_size * (1 << 20), args.simple));
     }
+    crate::window::release(); // from here on, there may be something to say or ask first
+    if full_screen && !set_up_now {
+        warn_if_unanchored(store);
+    }
     if args.host.is_none() && store.relay()?.is_none() && interactive() {
         println!("You have no relay yet: the server you and your friends chat through.");
         choose_relay(store)?;
@@ -2260,15 +2269,40 @@ impl mesh::Inboxes for LiveInboxes {
 
 /// Chat without a relay: run your inbox behind Tor, and link up with each friend online.
 async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, max_file_size: u64, simple: bool) -> Result<()> {
+    let (screen, app) = open_screen(simple, &format!("Chatty · {} · direct, over Tor", store.username()?));
+    // The window is there at once, and says what it waits for; the other screens say it in words.
+    let doing: Box<dyn Fn(&str) + Send + Sync> = match app.clone() {
+        Some(app) => {
+            app.start();
+            Box::new(move |what| app.set_connection(what))
+        }
+        None => Box::new(|what| println!("{what}...")),
+    };
+    let result = chat_direct_on(&screen, app, own, store, identity, max_file_size, &*doing).await;
+    if result.is_err() {
+        screen.close().await; // before saying why
+    }
+    result
+}
+
+async fn chat_direct_on(
+    screen: &Arc<dyn Screen>,
+    app: Option<Arc<ChatApp>>,
+    own: Relay,
+    store: Arc<KeyStore>,
+    identity: Arc<Identity>,
+    max_file_size: u64,
+    doing: &(dyn Fn(&str) + Send + Sync),
+) -> Result<()> {
     let me = store.username()?;
     if tor_bundle::outdated() {
-        println!("Getting the new version of Tor...");
+        doing("Getting the new Tor");
         let got = tokio::task::spawn_blocking(|| tor_bundle::get(&|_| {})).await;
         if let Ok(Err(e)) = got {
-            println!("{e}; going on with the one you have.");
+            screen.show(notice(&format!("{e}; going on with the Tor you have")));
         }
     }
-    println!("Starting Tor...");
+    doing("Starting Tor");
     harden_process(); // before the inbox's private key is read
     let directory = store.home.join(INBOX_DIR);
     let (cert, key) = ensure_certificate(&directory, &own.host)?;
@@ -2277,7 +2311,6 @@ async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, 
             "your inbox's certificate is not the one in your invite code; make it again: chatty direct off, then chatty direct on",
         );
     }
-    let (screen, app) = open_screen(simple, &format!("Chatty · {me} · direct, over Tor"));
     let notices = Arc::new(RelayNotices::new(screen.clone()));
     let (knocked, log) = watch_relay(&notices, &me, *identity.public());
     let mut config = RelayConfig::new(&own.host, Some(server_config(&cert, &key)?), log.clone());
@@ -2309,12 +2342,15 @@ async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, 
     };
     let mesh = Mesh::start(config, inbox).await.map_err(|e| CliError::Message(e.message))?;
     let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
-    let hello = vec![
+    let mut hello = vec![
         format!("chatting without a relay, over Tor, as {me}. Tor can take a few minutes to connect you with friends who are online"),
         "friends can reach you while this chat is open. When someone with your invite code connects, you are asked here to let them in"
             .into(),
     ];
-    chat_until_done(screen, app, Connection::Direct(mesh), &store, max_file_size, hello, Some(notices)).await;
+    if app.is_some() {
+        hello.extend(unanchored(&store)); // the command line said it before, but not the pages
+    }
+    chat_until_done(screen.clone(), app, Connection::Direct(mesh), &store, max_file_size, hello, Some(notices)).await;
     watching.abort();
     drop(service); // and its Tor
     Ok(())
@@ -3185,6 +3221,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
     };
+    crate::window::release();
     match result {
         Ok(()) => 0,
         Err(CliError::Interrupted) => {
