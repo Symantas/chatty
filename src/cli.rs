@@ -491,6 +491,9 @@ impl Pages {
         if store.watch()? != allowed.watch {
             store.set_watch(allowed.watch)?;
         }
+        if store.devices()? != allowed.watch {
+            store.set_devices(allowed.watch)?; // the page asks about both at once
+        }
         follow_permission(store)?;
         let mut troubles = Vec::new();
         if allowed.install == Some(true) && !install::installed() {

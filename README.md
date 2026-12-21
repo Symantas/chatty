@@ -75,9 +75,10 @@ Open Chatty. It asks for everything it needs once, on five pages:
    - *Connect privately* reaches your friends directly, through Tor. If you
      have no Tor, Chatty gets the Tor Project's own build and checks it
      against a fingerprint built into Chatty.
-   - *Watch for spy tools* lets Chatty look at the programs running on your
-     computer for ones that try to read it. If it finds one, it wipes your
-     keys from memory and closes. What it sees never leaves your computer.
+   - *Watch for spy tools* lets Chatty look at the programs and devices of
+     your computer for ones that could read it. If it finds one, it wipes your
+     keys from memory and closes. It also tells you when a new keyboard is
+     connected. What it sees never leaves your computer.
 2. **Your name and passphrase.** The passphrase locks your keys, and nobody
    can recover it for you.
 3. **Swap codes.** Copy your code (it starts with `chatty2.`) and send it to
@@ -437,7 +438,8 @@ other programs out. `chatty guard` shows what's on.
    and exits with status 70. That includes a memory tool you started for
    something else. Add names with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`.
    To debug Chatty on purpose, set `CHATTY_ALLOW_DEBUGGING=1`.
-3. **Watching for spying devices** (optional, `chatty guard devices on`).
+3. **Watching for spying devices** (if you allow it: the first
+   run asks, `chatty guard devices on` or `off` changes it).
    A card in a PCI Express or Thunderbolt slot can read all your computer's
    memory without any program, and a gadget can pose as a keyboard. While
    Chatty is open, it tells you about a new keyboard or device, and wipes its

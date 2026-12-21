@@ -10,7 +10,7 @@
 //! both. It starts on the next step; where agreeing matters (do the numbers
 //! match?), it starts on "No", so Enter alone never agrees. Chatty asks here,
 //! once and in plain words, for what it does to this computer: installing
-//! itself, connecting through Tor, and looking at other programs for spy tools.
+//! itself, connecting through Tor, and looking at other programs and devices for spy tools.
 //!
 //! The pages only ask and show: what they lead to (making keys, installing,
 //! adding a friend) is done by a [`Host`], in a thread of its own so the window
@@ -51,7 +51,7 @@ pub struct Allowed {
     pub install: Option<bool>,
     /// Reach friends directly through Tor, without a relay.
     pub private: bool,
-    /// Look at the other programs on this computer for spy tools.
+    /// Look at the other programs and the devices of this computer for spy tools.
     pub watch: bool,
 }
 
@@ -439,7 +439,7 @@ impl Pages {
         ));
         shown.push((
             "Watch for spy tools",
-            "Looks at the programs running here for ones that try to read Chatty. If it finds one, Chatty locks and closes. Nothing leaves this computer.",
+            "Looks for programs and devices that could read Chatty, and closes if it finds one. Tells you of a new keyboard. Nothing leaves this computer.",
             self.allowed.watch,
         ));
         shown

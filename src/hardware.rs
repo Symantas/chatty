@@ -4,7 +4,7 @@
 //! Express or Thunderbolt slot can read all of the computer's memory by itself
 //! (DMA, "direct memory access"), Chatty's keys included, and a gadget that
 //! says it is a keyboard can type commands as if it were you. Once you allow
-//! it (`chatty guard devices on`), the watchdog (`integrity`) also asks the
+//! it (the first run asks, `chatty guard devices on` or `off` changes it), the watchdog (`integrity`) also asks the
 //! system which such devices there are, every two seconds while Chatty is open:
 //!
 //! * **a known memory-reading board**, there from the start or plugged in: one
