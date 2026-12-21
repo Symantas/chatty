@@ -413,7 +413,8 @@ other programs out. `chatty guard` shows what's on.
 1. **Locked down.** Chatty turns off core dumps, and on Linux makes itself
    impossible for your other programs to debug or read. On Windows it
    narrows who may open its process, and blocks run-time code generation
-   and hook DLLs. On Linux it won't unlock while a debugger is attached.
+   and hook DLLs; other programs can't take over its threads, and only DLLs
+   signed by Microsoft load after it starts. On Linux it won't unlock while a debugger is attached.
    Your identity key, the keys of your chats and the key to your contact
    list each sit on their own memory page, locked in RAM, and readable only
    for the moment Chatty uses them. In between, they are encrypted on Windows,
@@ -443,12 +444,13 @@ other programs out. `chatty guard` shows what's on.
    eBPF program into the kernel that stops every other process, root
    included, from reading Chatty's memory. It asks before loading, uses
    `sudo` for the password, and is gone after a reboot unless you pass
-   `--boot`. Your kernel needs BPF LSM enabled (`bpf` in
+   `--boot`. While a Chatty is open, nobody can switch it off for that Chatty.
+   Your kernel needs BPF LSM enabled (`bpf` in
    `/sys/kernel/security/lsm`). Windows would need a driver signed by
    Microsoft, which Chatty doesn't have.
 
 None of this is bulletproof. A renamed tool gets past the name list, root
-can unload the guard, and on Windows an administrator can read Chatty's
+can load kernel code of its own, and on Windows an administrator can read Chatty's
 memory. Antivirus or overlay software that injects into every program, or
 Task Manager run as administrator, can trigger a false alarm.
 

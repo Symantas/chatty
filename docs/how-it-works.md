@@ -423,7 +423,10 @@ before use.
      or read its memory. On Windows it narrows its own access list instead
      (other programs of yours may only see, wait for and end it, as KeePassXC
      does), forbids code generated at run time (Arbitrary Code Guard) and
-     refuses hook and AppInit DLLs and DLLs from network shares; on macOS it
+     refuses hook and AppInit DLLs and DLLs from network shares, and, once
+     started, every DLL Microsoft did not sign (a rule Windows checks by
+     itself, without contacting anyone). Its threads are closed to your other
+     programs too, new ones within two seconds; on macOS it
      denies debuggers (`PT_DENY_ATTACH`). On Linux it also refuses to unlock
      while a debugger or tracer is already attached. Your identity
      key sits on a page of its own between two guard pages, locked in RAM (never
@@ -503,7 +506,10 @@ before use.
      says what the guard does and asks before loading it; it then asks for
      administrator rights through `sudo`, so you type your password into sudo,
      not Chatty. It changes no files and is gone at the next restart
-     (`--boot` keeps it, with a systemd service, and only for a Chatty that only
+     (a Chatty that is open holds on to it, so it stays on until that Chatty
+     closes even if an administrator removes it, and its list of protected
+     programs is frozen;
+     `--boot` keeps it, with a systemd service, and only for a Chatty that only
      root can change), or with `chatty guard remove`. It needs a kernel with
      BPF LSM on (`bpf` in `/sys/kernel/security/lsm`; many distributions
      need `lsm=...,bpf` added to the kernel command line). Windows would need

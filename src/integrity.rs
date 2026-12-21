@@ -253,6 +253,7 @@ pub(crate) fn start() {
     }
     let _ = std::thread::Builder::new().name("chatty-watchdog".into()).spawn(|| loop {
         std::thread::sleep(INTERVAL);
+        crate::hardening::protect_threads(); // those started since
         if let Err(finding) = check_now() {
             tamper(finding);
         }

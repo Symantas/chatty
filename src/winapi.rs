@@ -17,6 +17,7 @@ pub const PAGE_READWRITE: u32 = 0x04;
 /// PROCESS_MITIGATION_POLICY values.
 pub const PROCESS_DYNAMIC_CODE_POLICY: i32 = 2;
 pub const PROCESS_EXTENSION_POINT_DISABLE_POLICY: i32 = 6;
+pub const PROCESS_SIGNATURE_POLICY: i32 = 8;
 pub const PROCESS_IMAGE_LOAD_POLICY: i32 = 10;
 
 pub const SE_KERNEL_OBJECT: u32 = 6;
@@ -110,6 +111,7 @@ pub const PROCESS_CREATE_THREAD: u32 = 0x2;
 pub const PROCESS_DUP_HANDLE: u32 = 0x40;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 pub const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+pub const WRITE_DAC: u32 = 0x4_0000;
 pub const DUPLICATE_SAME_ACCESS: u32 = 0x2;
 pub const TOKEN_QUERY: u32 = 0x8;
 pub const TOKEN_USER: i32 = 1;
@@ -218,6 +220,7 @@ extern "system" {
 extern "system" {
     pub fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
     pub fn GetTokenInformation(token: HANDLE, class: i32, info: *mut c_void, length: u32, returned: *mut u32) -> BOOL;
+    pub fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut c_void) -> BOOL;
     pub fn EqualSid(a: *mut c_void, b: *mut c_void) -> BOOL;
 }
 

@@ -2759,6 +2759,9 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     if let Some(reason) = guard::unsupported_reason() {
         println!("  {reason}");
     }
+    if guard::held() {
+        println!("  each Chatty holds on to it: removed by someone, it still protects that Chatty until it closes");
+    }
     println!("Inside Chatty:");
     if crate::integrity::watching() {
         let debugging = if crate::integrity::allow_debugging() {
@@ -2805,7 +2808,8 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     if cfg!(target_os = "linux") {
         println!("  other programs of yours: cannot debug Chatty or read its memory; no core dumps");
     } else if cfg!(windows) {
-        println!("  other programs of yours: may not open Chatty's memory or inject threads; no generated or hook code");
+        println!("  other programs of yours: may not open Chatty's memory or threads; no generated or hook code");
+        println!("  DLLs: once Chatty runs, only those signed by Microsoft are loaded");
     } else if cfg!(unix) {
         println!("  core dumps: off");
     }
@@ -2898,6 +2902,9 @@ fn guard_remove(yes: bool) -> Result<()> {
             (false, false) => "The kernel guard was not loaded.",
         }
     );
+    if removed {
+        println!("A Chatty that is open now stays protected until it closes.");
+    }
     Ok(())
 }
 
