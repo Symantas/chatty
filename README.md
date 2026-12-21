@@ -156,6 +156,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty chat HOST` | chat on another relay once |
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 | `chatty tor` | reach your relay only through Tor (`tor on`, `tor off`), so it never sees your IP address |
+| `chatty direct` | chat without a relay (`direct on`, `direct off`): you and your friends connect straight to each other, over Tor |
 | `chatty guard` | see how Chatty's memory is protected; `guard install` turns on the kernel guard (Linux) |
 
 ## Hiding your IP address with Tor
@@ -197,6 +198,39 @@ system's Tor alone), and keeps its keys in `~/.chatty/relay/onion/`, so
 the address stays the same. Friends need Tor on (`chatty tor on`) to reach
 it, and it takes a minute after you start Chatty before they can.
 `chatty serve --onion` does the same for a relay that runs on its own.
+
+## Chatting without a relay
+
+A relay can't read your messages, but it sees who writes to whom, and when.
+In relay-free mode there isn't one: you and your friends connect straight
+to each other, over Tor. Each of you installs Tor (on Linux, the `tor`
+package; on Windows, the Tor Expert Bundle, with `CHATTY_TOR` set to its
+`tor.exe`) and runs:
+
+```sh
+chatty direct on
+```
+
+This makes your own `.onion` address, your *inbox*, and prints a new invite
+code that starts with `chatty2.`. Send it to every friend, also those who
+have you already. They add it with `chatty add CODE`, and you add theirs.
+Then everyone runs `chatty` as before. Nothing is opened on your router,
+and nobody learns your IP address.
+
+In the list of chats, `●` marks friends who are online and `○` those who
+aren't. After you start Chatty it can take a few minutes before you see
+who's online, because Tor has to connect first.
+
+- You can only chat while both of you are online, as with a relay.
+- Everyone in the group has to switch. Chatty never falls back to a relay
+  for a friend who hasn't, because that relay would see what you wanted to
+  hide.
+- Anyone who has your invite code can tell whether you're online, though
+  only your contacts get in.
+
+`chatty direct` shows whether it's on, and `chatty direct off` goes back to
+your relay. Your inbox's keys stay in `~/.chatty/inbox/`, so the address is
+the same if you turn it on again.
 
 ## Running the relay
 
@@ -335,7 +369,8 @@ The full list, with the reasoning behind each item, is in
 
 **It doesn't protect you from:**
 
-- **The relay knowing who talks to whom, and when.** Padding hides how long
+- **The relay knowing who talks to whom, and when**, unless you
+  [chat without one](#chatting-without-a-relay). Padding hides how long
   each message is, not that you're talking.
 - **Your IP address**, unless you use [Tor](#hiding-your-ip-address-with-tor).
   The relay sees the address you connect from; and if you host the relay
@@ -418,6 +453,7 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 | `src/keystore.rs` | contacts, groups and relay on disk, signed; rollback protection |
 | `src/server.rs` | the relay |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
+| `src/tor.rs`, `src/mesh.rs` | Tor and onion services, chatting without a relay |
 | `src/chats.rs`, `src/files.rs` | conversations, file transfer, safe file names |
 | `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
 | `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, setup, the chat UI |

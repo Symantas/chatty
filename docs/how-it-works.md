@@ -218,6 +218,23 @@ version.
    (`HiddenServiceEnableIntroDoSDefense`, and proof of work where the Tor
    supports it), so each new circuit costs a stranger real work, as a new
    address would.
+12. **Relay-free mode** (optional, `chatty direct on`). There is no shared
+   relay. Everyone's Chatty runs an **inbox**: a relay of their own, on
+   127.0.0.1, behind an onion service of its own (keys in
+   `~/.chatty/inbox/`), which carries messages only to and from its owner.
+   A visitor who asks it for anyone else gets the same answer as for a name
+   nobody has. When you come online, Chatty dials each contact's inbox
+   through the same Tor; whoever is offline dials you when they start. A
+   dial that fails is tried again for about ten minutes, because Tor needs
+   time to connect and to publish a new inbox, and then no more. If two
+   friends dial each other at once, the link at the inbox of the lower
+   identity key is kept. On a link everything works as with a relay: login,
+   handshake, ratchet, acknowledgements and files. An inbox's address is
+   not covered by the safety number, but every login and handshake signs
+   its name, so a forged address gets no session and no message. A contact
+   whose inbox you do not know cannot be dialed, and Chatty never falls
+   back to a shared relay for them: otherwise someone who strips the inbox
+   from an invite could move your chat back to a relay that sees it.
 
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
@@ -319,8 +336,11 @@ before use.
   connects from. With `chatty tor on` it sees a Tor exit instead (see
   "Tor" above), but still your username and everything else listed under
   "Metadata".
-- **Metadata.** The relay knows who talks to whom, when, and how many
-  messages. Padding hides a message's exact length, but not its size bucket.
+- **Metadata, unless you chat without a relay.** The relay knows who talks
+  to whom, when, and how many messages. In relay-free mode only the friend
+  you write to sees that; still visible are, to anyone with your invite
+  code, whether you are online, to your network, that you use Tor, and to
+  someone who watches both ends, the timing. Padding hides a message's exact length, but not its size bucket.
   TLS (on by default) hides this from the network, but not from the relay
   itself. A file shows as a run of full-size messages, so the relay sees
   that a large transfer happens and roughly how large it is (to within
