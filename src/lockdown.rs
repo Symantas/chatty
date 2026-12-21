@@ -52,11 +52,21 @@ pub fn put(source: &Path, target: &Path, hash: &str) -> Result<(), String> {
         return Err(format!("{} changed since you agreed: nothing was copied", source.display()));
     }
     let folder = target.parent().ok_or("no folder to install to")?;
+    #[cfg(unix)]
+    only_root(folder.parent().ok_or("no folder to install to")?)?; // before anything is made there
     make_folder(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
     #[cfg(unix)]
     only_root(folder)?;
-    crate::install::put(&bytes, folder, target)
-        .map_err(|e| format!("cannot write {}: {e}. If Chatty is open, close it and try again", target.display()))
+    // Windows (or an antivirus) can hold a program for a moment after it ends.
+    let mut tries = if cfg!(windows) { 10 } else { 1 };
+    let written = loop {
+        tries -= 1;
+        match crate::install::put(&bytes, folder, target) {
+            Err(_) if tries > 0 => std::thread::sleep(std::time::Duration::from_millis(300)),
+            result => break result,
+        }
+    };
+    written.map_err(|e| format!("cannot write {}: {e}. If Chatty is open, close it and try again", target.display()))
 }
 
 #[cfg(unix)]

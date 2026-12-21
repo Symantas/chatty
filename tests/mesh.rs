@@ -206,6 +206,7 @@ fn the_one_who_comes_online_dials_and_both_chat() {
         alice.linked_with(&[]).await;
         bob.start(&tor).await;
         alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await; // she can see his link before he does; until then he cannot write
         bob.say("alice", "back").await;
         assert_eq!(alice.recorder.next_text().await, "back");
         alice.stop(&tor).await;

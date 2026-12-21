@@ -120,7 +120,9 @@ jobs:
           $writers | Format-Table IdentityReference, FileSystemRights
           Check 'ordinary users cannot write to it' (-not ($writers | Where-Object { $_.IdentityReference -match 'Users|Everyone|INTERACTIVE' }))
           Check 'it says so' ((& $locked guard) -match 'Program file: locked')
-          Set-Content -Path $locked -Value 'old'
+          for ($try = 1; ; $try++) { # Windows can hold a program for a moment after it ends
+            try { Set-Content -Path $locked -Value 'old' -ErrorAction Stop; break } catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
+          }
           & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet
           Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
           Check 'and upgrades the locked one' ((& $locked guard) -match 'Program file: locked')
@@ -160,10 +162,15 @@ jobs:
       - name: chatty guard lock moves it where only root can change it, an upgrade keeps it there, and --undo moves it back
         run: |
           set -x
+          # GitHub's machines let everyone write to /opt: Chatty must refuse that, then work once it is as usual.
+          sudo chmod 777 /opt
+          if ~/.local/bin/chatty guard lock --yes; then exit 1; fi
+          test ! -e /opt/chatty
+          sudo chmod 755 /opt
           ~/.local/bin/chatty guard lock --yes
           test "$(readlink ~/.local/bin/chatty)" = /opt/chatty/chatty
           test "$(stat -c '%U %a' /opt/chatty/chatty)" = "root 755"
-          ! touch /opt/chatty/chatty
+          if touch /opt/chatty/chatty; then exit 1; fi
           ~/.local/bin/chatty guard | grep "Program file: locked"
           sudo sh -c 'echo old >/opt/chatty/chatty'
           sh "$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl/install.sh"
