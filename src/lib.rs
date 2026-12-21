@@ -23,6 +23,7 @@ pub mod locked;
 pub mod logging;
 pub mod look;
 pub mod mesh;
+pub mod motion;
 pub mod protocol;
 pub mod rings;
 pub mod screen;
@@ -33,6 +34,7 @@ pub mod tor_bundle;
 pub mod welcome;
 #[cfg(windows)]
 pub(crate) mod winapi;
+pub mod window;
 
 /// Every program built with this library (the `chatty` binary and the test
 /// programs) wipes the memory it frees: see `alloc`.

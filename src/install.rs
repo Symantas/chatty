@@ -8,6 +8,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use zeroize::Zeroizing;
+
+/// Programs Chatty starts on Windows flash no window of their own.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Where an installed Chatty is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
@@ -50,7 +56,6 @@ impl Place {
     #[cfg(windows)]
     fn add_entry(&self) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // The paths go in as variables, never as part of the script.
         const SCRIPT: &str = "$ErrorActionPreference = 'Stop'
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:CHATTY_ENTRY)
@@ -194,6 +199,38 @@ pub fn copy(text: &str) -> bool {
         programs
     };
     programs.iter().any(|(program, args)| pipe(program, args, text).unwrap_or(false))
+}
+
+/// What text is on the clipboard, or nothing. (Pasting with the terminal's own keys does not come here.)
+pub fn paste() -> Zeroizing<String> {
+    #[cfg(windows)]
+    let programs = {
+        use std::os::windows::process::CommandExt;
+        let mut shell = Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
+        shell.creation_flags(CREATE_NO_WINDOW).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; [Console]::Out.Write((Get-Clipboard -Raw))",
+        ]);
+        [shell]
+    };
+    #[cfg(not(windows))]
+    let programs = [("pbpaste", &[][..]), ("wl-paste", &["-n"]), ("xclip", &["-selection", "clipboard", "-o"]), ("xsel", &["-b", "-o"])]
+        .map(|(program, args)| {
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        });
+    for mut program in programs {
+        if let Ok(output) = program.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+            let bytes = Zeroizing::new(output.stdout);
+            if output.status.success() {
+                return Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    Zeroizing::default()
 }
 
 fn pipe(program: &OsString, args: &[&str], text: &str) -> std::io::Result<bool> {

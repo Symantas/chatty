@@ -59,7 +59,9 @@ const ALLOWED: Allowed = Allowed { install: Some(true), private: true, watch: fa
 
 fn pages(page: Page) -> (Pages, Arc<Stub>) {
     let host = Arc::new(Stub::default());
-    (Pages::new(host.clone(), page, false, ALLOWED), host)
+    let mut pages = Pages::new(host.clone(), page, false, ALLOWED);
+    pages.motion.still = true;
+    (pages, host)
 }
 
 fn press(pages: &mut Pages, code: KeyCode) {
@@ -79,7 +81,7 @@ fn type_in(pages: &mut Pages, text: &str) {
 }
 
 /// The page as text, in a window without room for a ring.
-fn shown(pages: &Pages, width: u16, height: u16) -> String {
+fn shown(pages: &mut Pages, width: u16, height: u16) -> String {
     let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
     pages.render(&mut buf, &Gallery::patient(), Ability { depth: Depth::Few, braille: true });
     (0..height).map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_owned()).collect::<Vec<_>>().join("\n")
@@ -88,13 +90,13 @@ fn shown(pages: &Pages, width: u16, height: u16) -> String {
 #[test]
 fn from_opening_chatty_to_chatting() {
     let (mut p, host) = pages(Page::Allow);
-    let text = shown(&p, 80, 24);
+    let text = shown(&mut p, 80, 24);
     assert!(text.contains("Install for me") && text.contains("Connect privately") && text.contains("Watch for spy tools"), "{text}");
     press(&mut p, KeyCode::Enter);
     type_in(&mut p, "Alice");
     press(&mut p, KeyCode::Enter);
     type_in(&mut p, "a long passphrase");
-    assert!(!shown(&p, 80, 24).contains("a long"), "a passphrase is never shown");
+    assert!(!shown(&mut p, 80, 24).contains("a long"), "a passphrase is never shown");
     press(&mut p, KeyCode::Enter);
     type_in(&mut p, "a long passphrase");
     press(&mut p, KeyCode::Enter);
@@ -103,13 +105,13 @@ fn from_opening_chatty_to_chatting() {
     // Your code is on the clipboard already.
     assert_eq!(p.page, Page::Friend);
     assert_eq!(*host.copied.lock().unwrap(), vec![p.me.as_ref().unwrap().code.clone()]);
-    assert!(shown(&p, 80, 24).contains("copied"));
+    assert!(shown(&mut p, 80, 24).contains("copied"));
     // A code cut by lines, as a mail program does.
     let bob = friend("bob");
     let code = bob.encode();
     p.paste(Zeroizing::new(format!("  {}\n{}\n", &code[..40], &code[40..])));
     assert_eq!(p.page, Page::Compare);
-    let text = shown(&p, 80, 24);
+    let text = shown(&mut p, 80, 24);
     assert!(text.contains("Call bob") && text.contains(&p.me.as_ref().unwrap().key.fingerprint()), "{text}");
     press(&mut p, KeyCode::Right);
     press(&mut p, KeyCode::Enter);
@@ -123,10 +125,11 @@ fn enter_alone_never_says_that_numbers_match() {
     let (mut p, host) = pages(Page::Friend);
     p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: "chatty2.x".into() });
     p.paste(Zeroizing::new(friend("bob").encode()));
+    p.pasted = None; // some time later
     press(&mut p, KeyCode::Enter);
     assert!(host.added.lock().unwrap().is_empty());
     assert_eq!(p.page, Page::Friend);
-    assert!(shown(&p, 80, 24).contains("bob was not added"));
+    assert!(shown(&mut p, 80, 24).contains("bob was not added"));
     // your own code, and half a code, are refused with a reason
     p.paste(Zeroizing::new(friend("alice").encode()));
     assert!(p.page == Page::Friend && p.said.contains("own code"));
@@ -138,16 +141,19 @@ fn enter_alone_never_says_that_numbers_match() {
 #[test]
 fn permissions_are_as_you_switch_them() {
     let (mut p, _) = pages(Page::Allow);
+    // It starts on Continue; Enter does what is lit.
+    press(&mut p, KeyCode::Up);
+    press(&mut p, KeyCode::Enter);
+    press(&mut p, KeyCode::Down);
+    press(&mut p, KeyCode::Down); // around to the first
     press(&mut p, KeyCode::Char(' '));
-    press(&mut p, KeyCode::Up); // around to the last
-    press(&mut p, KeyCode::Char(' '));
-    assert_eq!(p.allowed, Allowed { install: Some(false), private: true, watch: true });
+    assert_eq!((p.page, p.allowed), (Page::Allow, Allowed { install: Some(false), private: true, watch: true }));
     // Installed already: not asked, and the rows still switch what they say.
     p.allowed = Allowed { install: None, private: true, watch: false };
     p.chosen = 0;
     press(&mut p, KeyCode::Char(' '));
     assert_eq!(p.allowed, Allowed { install: None, private: false, watch: false });
-    assert!(!shown(&p, 80, 24).contains("Install for me"));
+    assert!(!shown(&mut p, 80, 24).contains("Install for me"));
 }
 
 #[test]
@@ -175,9 +181,9 @@ fn what_did_not_work_can_be_tried_again_or_left() {
     host.troubles.lock().unwrap().extend([vec!["Tor is not installed.".to_owned()], vec!["Still not.".to_owned()]]);
     press(&mut p, KeyCode::Enter);
     assert_eq!(p.page, Page::Making);
-    assert!(shown(&p, 80, 24).contains("Tor is not installed."));
+    assert!(shown(&mut p, 80, 24).contains("Tor is not installed."));
     press(&mut p, KeyCode::Enter);
-    assert!(shown(&p, 80, 24).contains("Still not."));
+    assert!(shown(&mut p, 80, 24).contains("Still not."));
     assert!(host.made.lock().unwrap().iter().all(|(you, _)| you.is_none()), "the keys are not made again");
     press(&mut p, KeyCode::Right);
     press(&mut p, KeyCode::Enter);
@@ -192,7 +198,7 @@ fn unlocking_says_what_is_wrong_and_lets_you_try_again() {
     type_in(&mut p, "wrong one");
     press(&mut p, KeyCode::Enter);
     assert!(p.end.is_none() && p.secret.is_empty());
-    assert!(shown(&p, 64, 22).contains("wrong passphrase"));
+    assert!(shown(&mut p, 64, 22).contains("wrong passphrase"));
     type_in(&mut p, "right one");
     press(&mut p, KeyCode::Enter);
     assert_eq!(p.end, Some(End::Done));
@@ -210,7 +216,7 @@ fn every_page_fits_the_smallest_window_and_others() {
             if page == Page::Making {
                 p.troubles = vec!["Your private address could not be made: Tor is not installed.".into()];
             }
-            let text = shown(&p, width, height);
+            let text = shown(&mut p, width, height);
             let buttons = text
                 .lines()
                 .filter(|l| ["Continue", "Try again", "Not now", "Yes, it matches", "Start chatting", "Open"].iter().any(|b| l.contains(b)))
@@ -239,10 +245,86 @@ fn draw_the_pages() {
             if page == Page::Making {
                 p.busy = Some("Making your private address, through Tor".into());
             }
-            p.solid = p.wanted();
             let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
             p.render(&mut buf, &gallery, Ability { depth: Depth::Full, braille: true });
             crate::look::save(&buf, &std::path::Path::new(&folder).join(format!("{page:?}-{width}x{height}.json")));
         }
     }
+}
+
+/// Click where `text` stands.
+fn click(p: &mut Pages, text: &str) {
+    let page = shown(p, 100, 34);
+    let (row, line) = page.lines().enumerate().find(|(_, line)| line.contains(text)).unwrap_or_else(|| panic!("no {text} in\n{page}"));
+    let column = line[..line.find(text).unwrap()].chars().count();
+    p.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: column as u16,
+        row: row as u16,
+        modifiers: KeyModifiers::NONE,
+    });
+    let start = std::time::Instant::now();
+    while p.told.is_some() && start.elapsed() < Duration::from_secs(20) {
+        p.hear();
+    }
+}
+
+#[test]
+fn the_mouse_can_do_all_of_it() {
+    let (mut p, host) = pages(Page::Allow);
+    click(&mut p, "Watch for spy tools");
+    assert!(p.allowed.watch && p.page == Page::Allow);
+    click(&mut p, "Continue");
+    assert_eq!(p.page, Page::You);
+    type_in(&mut p, "alice");
+    click(&mut p, "Continue");
+    type_in(&mut p, "a long passphrase");
+    click(&mut p, "Continue");
+    click(&mut p, "alice"); // back to the name
+    assert!(p.field == 0 && p.again.is_empty());
+    click(&mut p, "Continue");
+    click(&mut p, "Continue");
+    assert!(p.field == 1, "a passphrase is typed twice, or not at all");
+    type_in(&mut p, "a long passphrase");
+    click(&mut p, "Continue");
+    type_in(&mut p, "a long passphrase");
+    click(&mut p, "Continue");
+    assert_eq!(p.page, Page::Friend);
+    click(&mut p, "Copy my code again");
+    assert_eq!(host.copied.lock().unwrap().len(), 2);
+    p.paste(Zeroizing::new(friend("bob").encode()));
+    click(&mut p, "Yes, it matches");
+    click(&mut p, "Start chatting");
+    assert_eq!((p.end, host.added.lock().unwrap().len()), (Some(End::Done), 1));
+}
+
+#[test]
+fn an_enter_at_the_end_of_a_paste_answers_nothing() {
+    let (mut p, host) = pages(Page::Friend);
+    p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: "chatty2.x".into() });
+    p.paste(Zeroizing::new(friend("bob").encode()));
+    press(&mut p, KeyCode::Enter);
+    assert_eq!(p.page, Page::Compare, "not a No");
+    p.pasted = Some(Instant::now() - AFTER_PASTE);
+    press(&mut p, KeyCode::Enter);
+    assert!(p.page == Page::Friend && host.added.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_page_s_lights_glide_and_come_to_rest() {
+    let (mut p, _) = pages(Page::Allow);
+    p.motion.still = false;
+    let knob = |p: &Pages| p.motion.switches[0].at;
+    shown(&mut p, 80, 24);
+    assert!(!p.motion.step(0.016), "nothing moves by itself");
+    press(&mut p, KeyCode::Down);
+    press(&mut p, KeyCode::Enter);
+    shown(&mut p, 80, 24);
+    assert!(p.motion.step(0.03));
+    assert!(knob(&p) > 0.0 && knob(&p) < 1.0);
+    for _ in 0..100 {
+        shown(&mut p, 80, 24);
+        p.motion.step(0.016);
+    }
+    assert!(knob(&p) == 0.0 && !p.motion.step(0.016));
 }
