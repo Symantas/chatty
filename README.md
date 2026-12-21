@@ -68,7 +68,8 @@ over.
 
 Open Chatty. It asks for everything it needs once, on five pages:
 
-1. **What Chatty may do.** Three switches, and you can turn any of them off:
+1. **What Chatty may do.** Three switches: click one, or go to it
+   with the arrows and press Enter:
    - *Install for me* puts Chatty in your Start menu (on Linux, with your
      other programs). It needs no administrator rights.
    - *Connect privately* reaches your friends directly, through Tor. If you
@@ -118,6 +119,10 @@ pressing Enter by accident never agrees to anything.
 | F1 | the menu, with help in it |
 | Ctrl-Q | quit |
 
+The mouse works too: click a chat, a button or a choice in the menu, turn
+the wheel to read back, and right-click to paste. To select text, hold
+Shift while you drag.
+
 If you'd rather type than use the menu:
 
 | Command | |
@@ -136,6 +141,8 @@ If you'd rather type than use the menu:
 Chatty keeps no history. Messages exist only on screen and are gone when
 you quit. Whatever a friend sends is shown as plain text: it can't add
 colours, move the cursor or mess with your terminal.
+
+If you'd rather have nothing move on the screen, set `CHATTY_STILL=1`.
 
 `chatty chat --simple` gives you a plain prompt instead of the full-screen
 view, which works better with screen readers. In Git Bash, start Chatty
@@ -478,6 +485,7 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 | `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
+| `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
 | `src/integrity.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, kernel guard |
 

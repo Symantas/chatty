@@ -89,7 +89,9 @@ CHATTY_FUZZ_ROUNDS=300000 cargo test --locked --release --test fuzz
 | `welcome.rs`, `welcome/tests.rs` | The full-screen pages before the chat: permissions, name and passphrase, swapping codes, comparing numbers, and unlocking. What they do goes through the trait `Host` (`Pages` in `cli.rs`). | Nothing is watched or fetched before it is allowed; passphrases stay in one wiped buffer; "No" is the first answer to "Is this their number?". |
 | `install.rs` | Chatty installing itself for this user (Start menu or `.desktop` entry, PATH) and the clipboard. | No administrator rights; nothing outside the user's own folders. |
 | `look.rs` | The colours, what the terminal can show, and a canvas to draw pixels and text on. | — |
-| `rings.rs` | The rings of light: a shape from a hash of a public key, lit and cast as half blocks or braille. | Decoration only: comparing safety numbers is what proves a key. |
+| `window.rs` | The terminal as a window: opened once and handed from the pages to the chat, with the mouse; keys that come all at once are taken as a paste (Windows). | Gives the terminal back on a panic, on an error and before anything is printed. |
+| `motion.rs` | Values that glide, and pages that melt into the next. By the clock, not by frames; `CHATTY_STILL=1` turns it off. | — |
+| `rings.rs` | The rings of light: a shape from a hash of a public key, lit and cast as half blocks or braille, with its depth so that two can move through each other. | Decoration only: comparing safety numbers is what proves a key. |
 | `app.rs` | The full-screen chat app (ratatui): chats on the left, messages in the middle, rings on the right, menus instead of commands to remember. | Asks yes-or-no questions with "No" first and the real question as the title; caps pasted input. |
 | `logging.rs` | The relay's log: timestamped records to standard error, or silent. | Every record is filtered to one printable line. |
 
