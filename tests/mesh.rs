@@ -8,6 +8,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +37,8 @@ struct FakeTor {
     asked: Arc<Mutex<Vec<String>>>,
     /// names asked for that were not there (offline)
     missed: Arc<Mutex<Vec<String>>>,
+    /// no dial goes through until this many have been made
+    together: Arc<AtomicUsize>,
 }
 
 impl FakeTor {
@@ -102,6 +105,8 @@ impl FakeTor {
         let mut port = [0u8; 2];
         client.read_exact(&mut port).await.unwrap();
         self.asked.lock().unwrap().push(name.clone());
+        let together = self.together.load(Ordering::Relaxed);
+        assert!(until(|| self.asked.lock().unwrap().len() >= together).await, "fewer than {together} dials were made");
         let Some(inbox) = self.onions.lock().unwrap().get(&name).copied() else {
             self.missed.lock().unwrap().push(name);
             let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await; // host unreachable
@@ -315,7 +320,9 @@ fn starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing() 
         let tor = FakeTor::start().await;
         let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
         friends(&[&alice, &bob]);
-        // both are online before either dials
+        // Both are online before either dials, and neither dial arrives before the other is made:
+        // whoever saw the friend arrive first would not dial at all, and there would be one link.
+        tor.together.store(2, Ordering::Relaxed);
         let (a, b) = (Inbox::start(config(&alice), "alice", 0).await.unwrap(), Inbox::start(config(&bob), "bob", 0).await.unwrap());
         tor.publish(&alice.own.host, a.tor_port());
         tor.publish(&bob.own.host, b.tor_port());
@@ -324,8 +331,9 @@ fn starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing() 
         alice.linked_with(&["bob"]).await;
         bob.linked_with(&["alice"]).await;
         // both dials got through: there were two links
-        let connected: BTreeSet<String> = tor.open.lock().unwrap().keys().cloned().collect();
-        assert_eq!(connected, BTreeSet::from([alice.own.host.clone(), bob.own.host.clone()]));
+        let both = BTreeSet::from([alice.own.host.clone(), bob.own.host.clone()]);
+        let connected = || tor.open.lock().unwrap().keys().cloned().collect::<BTreeSet<String>>();
+        assert!(until(|| connected() == both).await, "connected to {:?} only", connected());
         // messages right away, while both links may still be up
         alice.say("bob", "one").await;
         bob.say("alice", "two").await;
@@ -334,8 +342,10 @@ fn starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing() 
 
         let (lower, higher) = if alice.key().raw() < bob.key().raw() { (&alice, &bob) } else { (&bob, &alice) };
         assert!(until(|| lower.mesh().dialed().is_empty()).await, "the lower key closes the link it dialed");
-        assert_eq!(higher.mesh().dialed(), BTreeSet::from([lower.name.clone()]), "the higher key's link stays");
+        let stays = BTreeSet::from([lower.name.clone()]);
+        assert!(until(|| higher.mesh().dialed() == stays).await, "the higher key's link stays");
         tokio::time::sleep(Duration::from_millis(600)).await; // the closed link's grace period is over
+        assert_eq!((lower.mesh().dialed(), higher.mesh().dialed()), (BTreeSet::new(), stays), "one link is left");
         lower.say(&higher.name, "three").await;
         higher.say(&lower.name, "four").await;
         assert_eq!(higher.recorder.next_text().await, "three");
