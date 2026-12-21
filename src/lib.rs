@@ -1,7 +1,7 @@
 //! Chatty: end-to-end encrypted command-line messaging for a small circle of friends.
 //!
 //! `unsafe` code is denied (see `[lints]` in Cargo.toml) except in `alloc`,
-//! `hardening` and `files::mark`, where every block says why it is sound.
+//! `hardening`, `lockdown` and `files::mark`, where every block says why it is sound.
 #![deny(unsafe_code)]
 #![allow(clippy::type_complexity)]
 pub mod alloc;
@@ -19,6 +19,7 @@ pub mod integrity;
 pub mod invite;
 pub mod json;
 pub mod keystore;
+pub mod lockdown;
 pub mod locked;
 pub mod logging;
 pub mod look;

@@ -297,6 +297,39 @@ fn guard_shows_the_protections_and_asks_before_loading() {
     }
 }
 
+/// Answering no locks nothing, and nothing but the agreed program is ever copied.
+#[test]
+fn guard_lock_asks_first_and_copies_only_the_agreed_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let said = text(&run(dir.path(), &["guard"], ""));
+    assert!(said.contains("Program file: "), "{said}");
+    let said = text(&run(dir.path(), &["guard", "lock"], "n\n"));
+    assert!(said.contains("only an administrator can change") && said.contains("Nothing changed."), "{said}");
+    let output = run(dir.path(), &["guard", "lock", "--sha256", &"0".repeat(64)], "");
+    assert!(!output.status.success() && text(&output).contains("changed since you agreed"), "{}", text(&output));
+}
+
+/// Windows takes the DLLs Chatty is linked with from its own folder only: fakes
+/// next to chatty.exe (not even DLLs, so loading one would fail) are not looked at.
+#[test]
+#[cfg(all(windows, target_env = "msvc"))]
+fn dlls_next_to_the_program_are_not_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("chatty.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &program).unwrap();
+    let bytes = std::fs::read(&program).unwrap().to_ascii_lowercase();
+    let linked: Vec<&str> = ["vcruntime140.dll", "bcryptprimitives.dll", "bcrypt.dll", "crypt32.dll", "secur32.dll"]
+        .into_iter()
+        .filter(|name| bytes.windows(name.len()).any(|w| w == name.as_bytes()))
+        .collect();
+    assert!(linked.contains(&"vcruntime140.dll"), "a DLL that Windows would otherwise look for here first: {linked:?}");
+    for name in &linked {
+        std::fs::write(dir.path().join(name), "not a DLL").unwrap();
+    }
+    let output = Command::new(&program).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{linked:?}: {output:?}");
+}
+
 /// An ordinary user is never made administrator silently: Chatty asks, then
 /// hands over to sudo, which asks for the password itself.
 #[test]

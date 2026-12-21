@@ -104,12 +104,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           chatty help
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: chatty guard lock moves it to Program Files, an upgrade keeps it there, and --undo moves it back
+        shell: pwsh
+        run: |
+          function Check($what, $ok) { if (-not $ok) { throw "failed: $what" } else { "ok: $what" } }
+          $bin = Join-Path $env:LOCALAPPDATA 'chatty\bin'
+          $locked = Join-Path $env:ProgramFiles 'Chatty\chatty.exe'
+          function UserPath { @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | ForEach-Object { $_.TrimEnd('\') }) }
+          & (Join-Path $bin 'chatty.exe') guard lock --yes
+          Check 'locks' ($LASTEXITCODE -eq 0 -and (Test-Path $locked))
+          Check 'PATH leads to the locked one only' ((UserPath) -contains (Split-Path $locked) -and (UserPath) -notcontains $bin)
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Chatty.lnk")
+          Check 'the Start menu leads to it' ($link.TargetPath -eq $locked)
+          $writers = (Get-Acl $locked).Access | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -match 'Write|Modify|FullControl' }
+          $writers | Format-Table IdentityReference, FileSystemRights
+          Check 'ordinary users cannot write to it' (-not ($writers | Where-Object { $_.IdentityReference -match 'Users|Everyone|INTERACTIVE' }))
+          Check 'it says so' ((& $locked guard) -match 'Program file: locked')
+          Set-Content -Path $locked -Value 'old'
+          & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet
+          Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
+          Check 'and upgrades the locked one' ((& $locked guard) -match 'Program file: locked')
+          & $locked guard lock --undo --yes
+          Check 'undo' ($LASTEXITCODE -eq 0 -and -not (Test-Path $locked) -and (Test-Path (Join-Path $bin 'chatty.exe')))
+          Check 'PATH leads back' ((UserPath) -contains $bin -and (UserPath) -notcontains (Split-Path $locked))
       - name: A folder name with spaces and Lithuanian letters (as in C:\Users\Šarūnas), for Chatty and its download
         shell: pwsh
         run: |
           $source = Join-Path $env:RUNNER_TEMP 'chatty ąčę download'
           New-Item -ItemType Directory -Path $source | Out-Null
-          Copy-Item -Recurse -Path src, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
+          Copy-Item -Recurse -Path src, build.rs, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
           & (Join-Path $source 'install.bat') /quiet /source
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -133,4 +156,19 @@ jobs:
           archive=$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl
           mkdir "$archive" && cp install.sh ~/.local/bin/chatty "$archive/"
           sh "$archive/install.sh" | grep "ready-made Chatty from"
+          ~/.local/bin/chatty --version
+      - name: chatty guard lock moves it where only root can change it, an upgrade keeps it there, and --undo moves it back
+        run: |
+          set -x
+          ~/.local/bin/chatty guard lock --yes
+          test "$(readlink ~/.local/bin/chatty)" = /opt/chatty/chatty
+          test "$(stat -c '%U %a' /opt/chatty/chatty)" = "root 755"
+          ! touch /opt/chatty/chatty
+          ~/.local/bin/chatty guard | grep "Program file: locked"
+          sudo sh -c 'echo old >/opt/chatty/chatty'
+          sh "$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl/install.sh"
+          test "$(readlink ~/.local/bin/chatty)" = /opt/chatty/chatty
+          ~/.local/bin/chatty guard | grep "Program file: locked"
+          ~/.local/bin/chatty guard lock --undo --yes
+          test ! -L ~/.local/bin/chatty && test ! -e /opt/chatty
           ~/.local/bin/chatty --version

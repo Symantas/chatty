@@ -41,14 +41,51 @@ impl Place {
         let folder = self.program.parent().ok_or("no folder to install to")?;
         std::fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
         if !same_file(source, &self.program) {
-            put(source, folder, &self.program)
+            std::fs::read(source)
+                .and_then(|bytes| put(&bytes, folder, &self.program))
                 .map_err(|e| format!("cannot write {}: {e}. If another Chatty is open, close it and try again", self.program.display()))?;
         }
         self.add_entry()
     }
 
-    #[cfg(windows)]
+    /// Make what starts Chatty start the locked program (see `lockdown`)
+    /// instead of this one: the menu entry, and what a terminal finds.
+    pub fn lead_to(&self, locked: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let folder = self.program.parent().ok_or("no folder to install to")?;
+            let link = || -> std::io::Result<()> {
+                std::fs::create_dir_all(folder)?;
+                let new = tempfile::Builder::new().prefix(".chatty-").tempdir_in(folder)?;
+                let new = new.path().join("chatty");
+                std::os::unix::fs::symlink(locked, &new)?;
+                std::fs::rename(&new, &self.program) // in one step, over the old copy
+            };
+            link().map_err(|e| format!("cannot replace {}: {e}", self.program.display()))?;
+        }
+        // On Windows the old copy stays (it may be the one running), but nothing starts it any more.
+        Place { program: locked.to_path_buf(), entry: self.entry.clone() }.add_entry_instead_of(self.program.parent())
+    }
+
+    /// Undo `lead_to`: this program again, copied from the locked one.
+    pub fn lead_back(&self, locked: &Path) -> Result<(), String> {
+        let folder = self.program.parent().ok_or("no folder to install to")?;
+        std::fs::read(locked)
+            .and_then(|bytes| {
+                std::fs::create_dir_all(folder)?;
+                put(&bytes, folder, &self.program)
+            })
+            .map_err(|e| format!("cannot write {}: {e}", self.program.display()))?;
+        self.add_entry_instead_of(locked.parent())
+    }
+
     fn add_entry(&self) -> Result<(), String> {
+        self.add_entry_instead_of(None)
+    }
+
+    /// Add the menu entry, and on Windows the program's folder to your PATH, in place of the folder `old`.
+    #[cfg(windows)]
+    fn add_entry_instead_of(&self, old: Option<&Path>) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // The paths go in as variables, never as part of the script.
@@ -60,8 +97,9 @@ $link.Save()
 $bin = Split-Path $env:CHATTY_PROGRAM
 $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
 $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-$entries = @($path -split ';' | Where-Object { $_ })
-if (-not ($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -eq $bin })) {
+$all = @($path -split ';' | Where-Object { $_ })
+$entries = @($all | Where-Object { -not $env:CHATTY_OLD_BIN -or [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ne $env:CHATTY_OLD_BIN })
+if ($entries.Count -ne $all.Count -or -not ($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -eq $bin })) {
     $key.SetValue('Path', (($entries + $bin) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
     [Environment]::SetEnvironmentVariable('CHATTY_PATH_CHANGED', '1', 'User')
     [Environment]::SetEnvironmentVariable('CHATTY_PATH_CHANGED', $null, 'User')
@@ -74,6 +112,7 @@ $key.Close()";
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
             .env("CHATTY_ENTRY", &self.entry)
             .env("CHATTY_PROGRAM", &self.program)
+            .env("CHATTY_OLD_BIN", old.unwrap_or(Path::new("")))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .output()
@@ -86,7 +125,7 @@ $key.Close()";
     }
 
     #[cfg(not(windows))]
-    fn add_entry(&self) -> Result<(), String> {
+    fn add_entry_instead_of(&self, _old: Option<&Path>) -> Result<(), String> {
         if cfg!(target_os = "macos") {
             return Ok(()); // no such menu
         }
@@ -101,13 +140,12 @@ $key.Close()";
     }
 }
 
-/// Copy the program into `folder`, then move it into place in one step. Only
+/// Write the program into `folder`, then move it into place in one step. Only
 /// its contents: a copy made by Windows would also carry over the mark of a
 /// download, and you have agreed to run this program already.
-fn put(source: &Path, folder: &Path, target: &Path) -> std::io::Result<()> {
-    let bytes = std::fs::read(source)?;
+pub(crate) fn put(bytes: &[u8], folder: &Path, target: &Path) -> std::io::Result<()> {
     let mut new = tempfile::Builder::new().prefix(".chatty-").tempfile_in(folder)?;
-    new.write_all(&bytes)?;
+    new.write_all(bytes)?;
     new.as_file().sync_all()?;
     #[cfg(unix)]
     std::fs::set_permissions(new.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -154,7 +192,7 @@ pub fn data() -> Option<PathBuf> {
 /// Whether the running program is installed: it is in its place, or in a folder on your PATH.
 pub fn installed() -> bool {
     let Ok(program) = std::env::current_exe() else { return true };
-    if Place::here().is_some_and(|place| same_file(&program, &place.program)) {
+    if crate::lockdown::running_locked() || Place::here().is_some_and(|place| same_file(&program, &place.program)) {
         return true;
     }
     let folder = program.canonicalize().ok().and_then(|p| p.parent().map(Path::to_path_buf));
@@ -248,6 +286,26 @@ mod tests {
         // from its own place there is nothing to copy
         place.install(&place.program).unwrap();
         assert_eq!(std::fs::read_to_string(&place.program).unwrap(), "two");
+        assert_eq!(std::fs::read_dir(dir.path().join("bin")).unwrap().count(), 1, "no leftovers");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_starts_chatty_leads_to_the_locked_program_and_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place { program: dir.path().join("bin/chatty"), entry: dir.path().join("menu/chatty.desktop") };
+        let locked = dir.path().join("locked");
+        std::fs::write(&locked, "new").unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        std::fs::write(&place.program, "old").unwrap();
+        for _ in 0..2 {
+            place.lead_to(&locked).unwrap();
+            assert_eq!(std::fs::read_link(&place.program).unwrap(), locked);
+        }
+        place.lead_back(&locked).unwrap();
+        assert!(!place.program.is_symlink());
+        assert_eq!(std::fs::read_to_string(&place.program).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path().join("bin")).unwrap().count(), 1, "no leftovers");
     }
 

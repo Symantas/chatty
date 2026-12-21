@@ -185,6 +185,10 @@ chmod 755 "$tmp"
 mv -f "$tmp" "$bin/chatty"
 rm -rf "$data/venv" # Chatty 0.1's Python environment, if there is one
 say "installed $("$bin/chatty" --version) as $bin/chatty"
+if [ -e /opt/chatty/chatty ]; then # locked ('chatty guard lock'): the locked program is the one to upgrade
+    "$bin/chatty" guard lock --yes ||
+        say "the locked Chatty could not be upgraded. This one works, but is not locked: run $bin/chatty guard lock"
+fi
 
 # --- PATH ------------------------------------------------------------------------------
 

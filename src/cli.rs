@@ -22,6 +22,7 @@ use crate::hosting::{self, Address};
 use crate::install;
 use crate::invite::Invite;
 use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay, TorSetting};
+use crate::lockdown;
 use crate::logging::{self, Level, Log};
 use crate::mesh::{self, Mesh, MeshConfig};
 use crate::protocol::{self, check_server_name, valid_username};
@@ -2713,6 +2714,7 @@ fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<()> {
         GuardAction::Status => guard_status(store),
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
+        GuardAction::Lock { yes, undo, sha256 } => guard_lock(*yes, *undo, sha256.as_deref()),
         GuardAction::Remove { yes } => guard_remove(*yes),
     }
 }
@@ -2723,6 +2725,13 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     println!("Kernel guard (ring 0): {}", guard::status());
     if let Some(reason) = guard::unsupported_reason() {
         println!("  {reason}");
+    }
+    if lockdown::running_locked() {
+        println!("Program file: locked, only an administrator can change it");
+    } else if let Some(locked) = lockdown::locked() {
+        println!("Program file: this is not the locked Chatty, which is {}", locked.display());
+    } else {
+        println!("Program file: other programs of yours can replace it ('chatty guard lock' stops that)");
     }
     println!("Inside Chatty:");
     if crate::integrity::watching() {
@@ -2787,6 +2796,85 @@ fn guard_status(store: &KeyStore) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const LOCK_EXPLANATION: &str = "\
+Chatty's program is in a folder of yours, where malware running as you could
+replace it with a fake that asks for your passphrase. Locked, it moves to a
+folder that only an administrator can change. You are asked for administrator
+rights now, and again each time you install a new version.
+
+It cannot stop malware from changing your shortcuts, or malware that has
+administrator rights itself. 'chatty guard lock --undo' moves Chatty back.";
+
+/// `chatty guard lock`: see `lockdown`.
+fn guard_lock(yes: bool, undo: bool, agreed: Option<&str>) -> Result<()> {
+    let message = CliError::Message;
+    let target = lockdown::program().ok_or_else(|| message("Chatty cannot be locked on this system".into()))?;
+    let own = guard::current_exe().map_err(|e| message(e.0))?;
+    if let Some(hash) = agreed {
+        // The administrator's part, and nothing else.
+        return if undo { lockdown::remove(&target) } else { lockdown::put(&own, &target, hash) }.map_err(message);
+    }
+    let place = install::Place::here().ok_or_else(|| message("this system does not say where your programs go".into()))?;
+    if undo {
+        if lockdown::locked().is_none() {
+            println!("Chatty is not locked.");
+            return Ok(());
+        }
+        if std::fs::read_to_string(BOOT_UNIT).is_ok_and(|unit| unit.contains(&*target.to_string_lossy())) {
+            return fail("the kernel guard loads from the locked program at every start-up: run 'chatty guard remove' first");
+        }
+        if !yes && !confirm("Move Chatty back into your own folder? Malware running as you could then replace it.")? {
+            println!("Nothing changed.");
+            return Ok(());
+        }
+        place.lead_back(&target).map_err(message)?;
+        as_administrator(&target, &["guard", "lock", "--undo", "--sha256", "-"])?;
+        println!("Chatty is in your own folder again: {}", place.program.display());
+        return Ok(());
+    }
+    let hash = lockdown::hash(&own).map_err(message)?;
+    if lockdown::locked().is_some_and(|locked| lockdown::hash(&locked).is_ok_and(|h| h == hash)) {
+        place.lead_to(&target).map_err(message)?;
+        println!("Chatty is locked: {}", target.display());
+        return Ok(());
+    }
+    if !yes {
+        println!("{LOCK_EXPLANATION}\n");
+        if !confirm("Lock Chatty's program?")? {
+            println!("Nothing changed.");
+            return Ok(());
+        }
+    }
+    as_administrator(&own, &["guard", "lock", "--sha256", &hash])?;
+    if lockdown::hash(&target).map_err(message)? != hash {
+        return fail(format!("{} is not the program you agreed to", target.display()));
+    }
+    place.lead_to(&target).map_err(message)?;
+    println!("Chatty is locked: only an administrator can change {}", target.display());
+    println!("Close this Chatty and open it again (in a new terminal) to use the locked one.");
+    #[cfg(target_os = "linux")]
+    if guard::status() != guard::Status::Off && guard::unsupported_reason().is_none() {
+        println!("The kernel guard protects the old program: run 'chatty guard install' again.");
+    }
+    Ok(())
+}
+
+/// Run `program` (this Chatty, or the locked one) with `args` as administrator.
+fn as_administrator(program: &Path, args: &[&str]) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if !lockdown::is_administrator() {
+            println!("This needs administrator rights; Windows asks you now.");
+            return lockdown::elevate(program, &args.join(" ")).map_err(CliError::Message);
+        }
+    }
+    if cfg!(windows) || is_root() {
+        let status = std::process::Command::new(program).args(args).status()?;
+        return if status.success() { Ok(()) } else { fail("not done (see above)") };
+    }
+    elevate_program(program, args)
 }
 
 fn guard_install(yes: bool, boot: bool) -> Result<()> {
@@ -2864,16 +2952,19 @@ fn is_root() -> bool {
 /// Run this program again with `args` as administrator. sudo (or pkexec)
 /// asks for the password itself: Chatty never sees it.
 fn elevate(args: &[&str]) -> Result<()> {
-    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+    elevate_program(&guard::current_exe().map_err(|e| CliError::Message(e.0))?, args)
+}
+
+fn elevate_program(exe: &Path, args: &[&str]) -> Result<()> {
     let on_path =
         |tool: &str| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
     let mut command = if on_path("sudo") {
         let mut c = std::process::Command::new("sudo");
-        c.arg("--").arg(&exe);
+        c.arg("--").arg(exe);
         c
     } else if on_path("pkexec") {
         let mut c = std::process::Command::new("pkexec");
-        c.arg(&exe);
+        c.arg(exe);
         c
     } else {
         return fail(format!("this needs administrator rights: run 'sudo {} {}' as an administrator", exe.display(), args.join(" ")));
@@ -2899,7 +2990,7 @@ fn boot_safe(exe: &Path) -> Result<()> {
             if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
                 return fail(format!(
                     "--boot would run {} as administrator at every start-up, but {} can be changed by someone other than root. \
-                     Install Chatty where only root can change it (e.g. /usr/local/bin), or leave out --boot",
+                     Install Chatty where only root can change it ('chatty guard lock' does that), or leave out --boot",
                     exe.display(),
                     path.display()
                 ));
@@ -3065,6 +3156,18 @@ enum GuardAction {
     Watch {
         #[arg(value_parser = ["on", "off"])]
         state: String,
+    },
+    /// Move Chatty's program where only an administrator can change it, so malware running as you can't replace it. Asks first; needs administrator rights once, and again for each new version
+    Lock {
+        /// Do not ask (you agree to what 'chatty guard lock' explains)
+        #[arg(long)]
+        yes: bool,
+        /// Move it back into your own folder
+        #[arg(long)]
+        undo: bool,
+        /// Only the part that needs administrator rights, for the program with this SHA-256 (Chatty runs this itself)
+        #[arg(long, hide = true)]
+        sha256: Option<String>,
     },
     /// Unload the kernel guard (and its start-up service)
     Remove {

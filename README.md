@@ -173,7 +173,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 | `chatty tor` | reach your relay only through Tor (`tor on`, `tor off`), so it never sees your IP address |
 | `chatty direct` | chat without a relay (`direct on`, `direct off`): you and your friends connect straight to each other, over Tor |
-| `chatty guard` | see how Chatty's memory is protected; `guard watch on` or `off`: whether Chatty may look at other programs for spy tools; `guard install` turns on the kernel guard (Linux) |
+| `chatty guard` | see how Chatty's memory is protected; `guard watch on` or `off`: whether Chatty may look at other programs for spy tools; `guard lock` moves Chatty's program where only an administrator can change it; `guard install` turns on the kernel guard (Linux) |
 
 ## Hiding your IP address with Tor
 
@@ -307,9 +307,11 @@ Pass options with `sh -s --` when piping:
 | | Windows | Linux |
 |---|---|---|
 | program | `%LOCALAPPDATA%\chatty\bin\chatty.exe` | `~/.local/bin/chatty` |
+| program, after `chatty guard lock` | `C:\Program Files\Chatty\chatty.exe` | `/opt/chatty/chatty` |
 | source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
 | uninstall | delete `%LOCALAPPDATA%\chatty` and remove it from your PATH | delete `~/.local/share/chatty`, `~/.local/bin/chatty` and the "Chatty" line in your shell's startup file |
 
+If you locked Chatty, run `chatty guard lock --undo` before uninstalling.
 Uninstalling leaves your identity and contacts in `~/.chatty`
 (`%USERPROFILE%\.chatty` on Windows).
 
@@ -433,6 +435,15 @@ other programs out. `chatty guard` shows what's on.
    `--boot`. Your kernel needs BPF LSM enabled (`bpf` in
    `/sys/kernel/security/lsm`). Windows would need a driver signed by
    Microsoft, which Chatty doesn't have.
+
+4. **A locked program** (optional). Chatty installs into a folder of
+   yours, where malware running as you could swap it for a fake that asks
+   for your passphrase. `chatty guard lock` moves it to a folder that only
+   an administrator can change. It asks before moving, then your system asks
+   for administrator rights: now, and at each upgrade. Malware can still
+   change your shortcuts or PATH to start something else. On Windows,
+   whether locked or not, the libraries Chatty is linked with load only from
+   Windows' own folder, not from files placed next to `chatty.exe`.
 
 None of this is bulletproof. A renamed tool gets past the name list, root
 can unload the guard, and on Windows an administrator can read Chatty's
