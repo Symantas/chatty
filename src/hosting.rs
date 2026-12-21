@@ -474,6 +474,58 @@ fn fetch_trusting(
     }
 }
 
+/// Download `url`, a file of at most `max` bytes, over HTTPS and within
+/// `timeout`. `progress` hears how much of it is here, in percent.
+pub fn download(url: &str, max: usize, timeout: Duration, progress: &dyn Fn(usize)) -> Result<Vec<u8>, String> {
+    download_trusting(url, max, timeout, progress, crate::tls::system_config).map_err(|e| e.to_string())
+}
+
+fn download_trusting(
+    url: &str,
+    max: usize,
+    timeout: Duration,
+    progress: &dyn Fn(usize),
+    trust: impl FnOnce() -> std::sync::Arc<rustls::ClientConfig>,
+) -> Result<Vec<u8>, FetchError> {
+    let deadline = Instant::now() + timeout;
+    let url = Url::parse(url).map_err(|e| other(format!("invalid address: {e}")))?;
+    let (Some(host), Some(port), "https") = (url.host_str().map(str::to_owned), url.port_or_known_default(), url.scheme()) else {
+        return Err(other("files are only downloaded over HTTPS"));
+    };
+    let request = request_bytes(&url, None)?;
+    let tcp = connect(&host, port, deadline)?;
+    let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| other("invalid host name"))?;
+    let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| other(e.to_string()))?;
+    let mut stream = rustls::StreamOwned::new(connection, Timed { tcp, deadline });
+    let failed = |e: std::io::Error| other(e.to_string());
+    stream.write_all(&request).and_then(|()| stream.flush()).map_err(failed)?;
+    let mut reader = Capped { inner: stream, buffer: Vec::new(), start: 0 };
+    let (status, framing) = parse_head(&reader.head()?)?;
+    if status != 200 {
+        return Err(FetchError::Status(status, String::new()));
+    }
+    let Framing::Length(length) = framing else { return Err(other("the answer does not say how long the file is")) };
+    if length > max {
+        return Err(other("the file is too large"));
+    }
+    let mut file = reader.pending().to_vec();
+    file.truncate(length);
+    let (mut part, mut shown) = (vec![0; 64 * 1024], 101);
+    while file.len() < length {
+        let want = part.len().min(length - file.len());
+        match reader.inner.read(&mut part[..want]).map_err(failed)? {
+            0 => return Err(other("the download broke off")),
+            n => file.extend_from_slice(&part[..n]),
+        }
+        let percent = file.len() * 100 / length;
+        if percent != shown {
+            shown = percent;
+            progress(percent);
+        }
+    }
+    Ok(file)
+}
+
 /// The request, refusing anything that would break out of its line.
 fn request_bytes(url: &Url, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
     let mut target = url.path().to_owned();
@@ -1373,23 +1425,52 @@ mod tests {
         (format!("https://127.0.0.1:{port}/"), der, dir)
     }
 
+    fn trusting(cert: &rustls::pki_types::CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(config)
+    }
+
     #[test]
     fn https_answers_are_checked_against_trusted_certificates() {
         let (url, cert, _dir) = https_server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n84.15.1.2");
-        let trusting = || {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(cert.clone()).unwrap();
-            let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Arc::new(config)
-        };
-        assert_eq!(fetch_trusting(&url, None, Duration::from_secs(2), Reach::Web, trusting).unwrap(), "84.15.1.2");
+        assert_eq!(fetch_trusting(&url, None, Duration::from_secs(2), Reach::Web, || trusting(&cert)).unwrap(), "84.15.1.2");
         // The system's authorities know nothing of it.
         let error = fetch(&url, None, Duration::from_secs(2), Reach::Web).unwrap_err().to_string();
         assert!(error.contains("certificate"), "{error}");
+    }
+
+    #[test]
+    fn a_download_is_whole_or_refused() {
+        let time = Duration::from_secs(2);
+        let get = |answer: &'static [u8], max| {
+            let (url, cert, _dir) = https_server(answer);
+            let shown = std::cell::Cell::new(0);
+            let file = download_trusting(&url, max, time, &|percent| shown.set(percent), || trusting(&cert));
+            file.map(|file| (file, shown.get())).map_err(|e| e.to_string())
+        };
+        let (file, _) = get(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\x1f\x8b\x00\xff", 4).unwrap();
+        assert_eq!(file, b"\x1f\x8b\x00\xff");
+        for (answer, why) in [
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345".as_slice(), "too large"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n12", "broke off"),
+            (b"HTTP/1.1 200 OK\r\n\r\n1234", "how long"),
+            (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "404"),
+        ] {
+            let error = get(answer, 4).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+        let long: &'static [u8] = Vec::leak([b"HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n".as_slice(), &[7; 300_000]].concat());
+        assert_eq!(get(long, 300_000).unwrap(), (vec![7; 300_000], 100));
+
+        let (url, _cert, _dir) = https_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
+        assert!(download(&url, 4, time, &|_| ()).unwrap_err().contains("certificate"));
+        assert!(download(&url.replace("https", "http"), 4, time, &|_| ()).unwrap_err().contains("HTTPS"));
     }
 
     #[test]

@@ -1,20 +1,23 @@
 //! The chat app: a full-screen window for a person at a terminal.
 //!
 //! ```text
-//!  Chatty · alice · relay 84.15.1.2:7878 (on this computer) · connected
-//!  Chats        │ [20:14] bob: pizza at 8?
-//!  ▸ Home       │ [20:15] you: see you there
-//!    bob        │
-//!    carol    2 │
-//!    #friends   │
-//! ──────────────┴─────────────────────────────────────────────────────
-//!  to bob> _
-//!  Enter send · Enter on an empty line: menu · Ctrl-N/Ctrl-P next chat · Ctrl-Q quit
+//!   (o)  Home          bob  ● online
+//!        connected                                              ((
+//! ▌ (o)  bob           bob 20:14                              ((  O
+//! ▌      online        pizza at 8?                           ( (O   ))
+//!   (o)  carol                         you 20:15              ((  O  ))
+//!        2 new                     see you there                ((  ))
+//!   (8)  #friends
+//!        1 online      [ write to bob                   ]
+//!                      F1 menu   ↑ ↓ friends   PgUp read back   Ctrl-Q quit
 //! ```
 //!
 //! On the left, the chats: Home (your invite code, and every notice), each
-//! contact and each group, with the number of messages you have not seen. On
-//! the right, the chat you have open. Enter on an empty line opens the menu:
+//! contact and each group, with the ring of their key (see `rings`) and the
+//! number of messages you have not seen. Then the chat you have open, and, in
+//! a wide window, your ring linked with your friend's. A smaller window, or a
+//! terminal with fewer colours, has the same without the rings. F1, or Enter
+//! on an empty line, opens the menu:
 //! all Chatty does, picked with the arrow keys, so there are no commands to
 //! remember (each choice runs a chat command, so it is checked exactly as typed
 //! ones are). A yes-or-no question offers its two answers the same way, "No"
@@ -40,15 +43,20 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style as Look};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style as Look;
 use ratatui::text::{Line as Row, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use ratatui::{Frame, Terminal};
+use ratatui::Terminal;
 use tokio::sync::{mpsc, Notify};
 use unicode_width::UnicodeWidthChar;
 
 use crate::chats::Conversation;
+use crate::crypto::PublicIdentity;
+use crate::look::{
+    bold, color, columns, finish, ink, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME, PANEL, VIOLET,
+};
+use crate::rings::{cast, seal, seed, Gallery, Scene, SEAL};
 use crate::screen::{chat_key, notice, BoxFuture, Line, Screen, Style, YES_OR_NO};
 
 pub const HOME: &str = "Home";
@@ -57,11 +65,11 @@ pub const KEEP_LINES: usize = 2000;
 /// How often the list of chats is read again (changes made in another terminal).
 pub const REFRESH: Duration = Duration::from_secs(3);
 
-const KEYS: &str = "Enter send · Enter on an empty line: menu · Ctrl-N/Ctrl-P next chat · PgUp/PgDn scroll · Ctrl-Q quit";
+const KEYS: &str = "F1 menu   ↑ ↓ friends   PgUp read back   Ctrl-Q quit";
 /// The longest line you can type or paste, in characters: well over what a
 /// message or an invite code can be (longer ones are refused when sent).
 pub const MAX_INPUT: usize = 64 * 1024;
-const MENU_KEYS: &str = "↑/↓ choose · Enter pick · Esc close";
+const MENU_KEYS: &str = "↑ ↓ choose   Enter pick   Esc close";
 
 /// What the app needs from the chat (`cli::ChatShell`): the chats there are,
 /// which one is open, and opening another.
@@ -77,6 +85,10 @@ pub trait ChatList: Send + Sync {
     fn requests(&self) -> Vec<String>;
     /// Whether a contact is online, where that is known (relay-free mode).
     fn online(&self, name: &str) -> Option<bool>;
+    /// The key of a contact, or (None) yours: their rings are drawn from it.
+    fn key(&self, name: Option<&str>) -> Option<PublicIdentity>;
+    /// Your invite code.
+    fn invite(&self) -> Option<String>;
 }
 
 fn key_of(conversation: Option<&Conversation>) -> Option<String> {
@@ -100,6 +112,8 @@ enum Action {
     Fill(String, String),
     Select(Option<Conversation>),
     Open(Menu),
+    /// Put your invite code on the clipboard.
+    CopyInvite,
     Quit,
 }
 
@@ -199,6 +213,8 @@ struct State {
     /// Tab's choices, while there is more than one.
     hint: String,
     page: usize,
+    ability: Ability,
+    gallery: Gallery,
 }
 
 impl State {
@@ -298,13 +314,6 @@ impl State {
         &lines[..lines.len() - self.scrolled.min(lines.len())]
     }
 
-    fn prompt_text(&self) -> String {
-        match &self.chats {
-            Some(chats) if !self.question => chats.prompt(),
-            _ => self.prompt.clone(),
-        }
-    }
-
     /// Everything Chatty does, to pick from: no commands to remember.
     fn open_menu(&mut self) {
         let Some(chats) = self.chats.clone() else { return };
@@ -330,6 +339,7 @@ impl State {
             "Add a friend (paste their invite code)".into(),
             Action::Fill("/add ".into(), "paste your friend's invite code (chatty1.... or chatty2....) here, then press Enter".into()),
         ));
+        choices.push(("Copy my invite code, to send to a friend".into(), Action::CopyInvite));
         choices.push(("Show my invite code and safety number".into(), Action::Run("/invite".into())));
         if !directs.is_empty() {
             choices.push(("Compare safety numbers with...".into(), pick_contact("Compare safety numbers with", &directs, "/verify")));
@@ -459,6 +469,7 @@ pub struct ChatApp {
 impl ChatApp {
     pub fn new(title: &str) -> ChatApp {
         let (typed, lines) = mpsc::unbounded_channel();
+        let redraw = Arc::new(Notify::new());
         let state = State {
             title: title.to_owned(),
             connection: "connecting".into(),
@@ -475,12 +486,17 @@ impl ChatApp {
             input: Input::default(),
             hint: String::new(),
             page: 10,
+            ability: Ability::here(),
+            gallery: Gallery::new({
+                let redraw = redraw.clone();
+                move || redraw.notify_one()
+            }),
         };
         ChatApp {
             state: Arc::new(Mutex::new(state)),
             typed,
             lines: tokio::sync::Mutex::new(lines),
-            redraw: Arc::new(Notify::new()),
+            redraw,
             leaving: Arc::new(AtomicBool::new(false)),
             running: Mutex::new(None),
         }
@@ -659,6 +675,11 @@ fn act(state: &mut State, action: Action, typed: &mpsc::UnboundedSender<Option<S
         }
         Action::Select(conversation) => state.select(conversation),
         Action::Open(menu) => state.menu = Some(menu),
+        Action::CopyInvite => match state.chats.as_ref().and_then(|chats| chats.invite()) {
+            Some(code) if crate::install::copy(&code) => state.show(notice("your invite code is copied: paste it to your friend")),
+            // no clipboard here: show it, to copy with the mouse
+            _ => drop(typed.send(Some("/invite".into()))),
+        },
         Action::Quit => {
             let _ = typed.send(None);
         }
@@ -724,10 +745,11 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &mpsc::UnboundedSender<Op
         KeyCode::Char('e') if control => state.input.cursor = state.input.text.len(),
         KeyCode::PageUp => state.scroll(state.page as isize),
         KeyCode::PageDown => state.scroll(-(state.page as isize)),
-        KeyCode::F(1) => {
-            let _ = typed.send(Some("/help".into()));
-        }
+        KeyCode::F(1) if !state.question => state.open_menu(),
         KeyCode::Tab => state.complete(),
+        // Nothing typed: the arrows go through your friends.
+        KeyCode::Up if typed_nothing && state.input.browsing.is_none() => state.move_chat(-1),
+        KeyCode::Down if typed_nothing && state.input.browsing.is_none() => state.move_chat(1),
         KeyCode::Up => state.input.back_in_history(-1),
         KeyCode::Down => state.input.back_in_history(1),
         KeyCode::Left => state.input.cursor = state.input.cursor.saturating_sub(1),
@@ -753,195 +775,373 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &mpsc::UnboundedSender<Op
 
 // --- drawing ---------------------------------------------------------------------------
 
-fn look(style: Style) -> Look {
-    match style {
-        Style::Plain => Look::default(),
-        Style::Time => Look::default().fg(Color::DarkGray),
-        Style::Sender => Look::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        Style::Group => Look::default().fg(Color::Magenta),
-        Style::Notice => Look::default().fg(Color::Yellow),
-        Style::Warning => Look::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        Style::Prompt => Look::default().add_modifier(Modifier::BOLD),
-        Style::Own => Look::default().fg(Color::Green),
+/// Where everything goes, for a window of this size.
+struct Places {
+    /// Above and below everything.
+    margin: i32,
+    /// Chats with their rings; otherwise a line for each.
+    rings: bool,
+    /// The messages: from this column, up to that one.
+    left: i32,
+    right: i32,
+    /// The box you type in.
+    typing: i32,
+    /// The last line: what to press, or what is wrong.
+    foot: i32,
+    /// The large rings, where there is room for them.
+    beside: Option<Rect>,
+}
+
+/// Rows each chat takes in the list, with its ring.
+const CHAT_ROWS: i32 = 5;
+
+impl Places {
+    fn new(area: Rect, ability: Ability, chats: usize, widest: usize) -> Places {
+        let (width, height) = (i32::from(area.width), i32::from(area.height));
+        let margin = if height >= 28 { 2 } else { i32::from(height >= 20) };
+        let foot = height - 1 - margin.min(1);
+        let art = ability.depth == Depth::Full;
+        let rings = art && width >= 96 && margin + chats as i32 * CHAT_ROWS < foot;
+        let left = if rings { 33 } else { (widest as i32 + 11).clamp(15, 28).min(width / 2) };
+        let mut right = width - if width >= 60 { 3 } else { 1 };
+        let mut beside = None;
+        if art && width >= 108 {
+            right = left + ((width - left) * 11 / 20).clamp(44, 84);
+            let x = (right + 3) as u16;
+            beside = Some(Rect { x, y: 0, width: area.width - x, height: area.height });
+        }
+        Places { margin, rings, left, right, typing: foot - if height >= 14 { 2 } else { 1 }, foot, beside }
     }
 }
 
-/// `line` broken into rows of at most `width` columns.
-fn wrap(line: &Line, width: usize) -> Vec<Row<'static>> {
-    let width = width.max(1);
-    let mut rows = Vec::new();
-    let mut row: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    for (style, text) in &line.parts {
-        let mut piece = String::new();
-        for c in crate::screen::displayable(text).chars() {
-            let w = c.width().unwrap_or(0);
-            if used + w > width && used > 0 {
-                row.push(Span::styled(std::mem::take(&mut piece), look(*style)));
-                rows.push(Row::from(std::mem::take(&mut row)));
-                used = 0;
-            }
-            piece.push(c);
-            used += w;
+/// One row of a chat: its text, and whether it stands on the right, where yours are.
+struct Shown {
+    row: Row<'static>,
+    from: i32,
+}
+
+/// A line of a chat, taken apart: who, when, and what.
+struct Said<'a> {
+    /// The time, who said it, and whether that was you. None: Chatty itself.
+    by: Option<(&'a str, &'a str, bool)>,
+    /// The group a message claims, which is not one of yours.
+    unconfirmed: Option<&'a str>,
+    text: String,
+    style: Look,
+}
+
+impl Said<'_> {
+    fn of(line: &Line) -> Said<'_> {
+        let part = |style: Style| line.parts.iter().find(|(s, _)| *s == style).map(|(_, text)| text.trim());
+        let time = part(Style::Time).map(|t| t.trim_matches(['[', ']']));
+        let sender = part(Style::Sender).map(|name| (name, false)).or(part(Style::Own).map(|name| (name, true)));
+        if let (Some(time), Some((name, own))) = (time, sender) {
+            let text: String = line.parts.iter().filter(|(s, _)| *s == Style::Plain).map(|(_, text)| text.as_str()).collect();
+            let text = text.strip_prefix(": ").or(text.strip_prefix(' ')).unwrap_or(&text).to_owned();
+            return Said { by: Some((time, name, own)), unconfirmed: part(Style::Warning), text, style: ink(BONE) };
         }
-        if !piece.is_empty() {
-            row.push(Span::styled(piece, look(*style)));
+        let text = line.text();
+        let style = match line.parts.first() {
+            Some((Style::Warning, _)) => ink(ALARM),
+            Some((Style::Notice, _)) => ink(ASH),
+            _ => ink(BONE),
+        };
+        Said { by: None, unconfirmed: None, text: text.strip_prefix("* ").unwrap_or(&text).to_owned(), style }
+    }
+}
+
+/// The last `height` rows of `lines`, `width` columns wide.
+fn lay_out(lines: &[Line], width: i32, height: usize) -> Vec<Shown> {
+    let mut rows: Vec<Shown> = Vec::new(); // the last first
+    for (i, line) in lines.iter().enumerate().rev() {
+        if rows.len() >= height {
+            break;
+        }
+        let said = Said::of(line);
+        let before = i.checked_sub(1).map(|i| Said::of(&lines[i]));
+        let own = said.by.is_some_and(|(_, _, own)| own);
+        // Yours stand on the right, and leave some of the left free, so they are told apart at a glance.
+        let most = if said.by.is_some() { (width * 9 / 10).max(10) } else { width };
+        let text = wrap_words(&crate::screen::displayable(&said.text), most as usize);
+        let from = if own { width - text.iter().map(|t| columns(t)).max().unwrap_or(0) as i32 } else { 0 };
+        rows.extend(text.into_iter().rev().map(|t| Shown { row: Row::from(Span::styled(t, said.style)), from }));
+        let goes_on = before
+            .as_ref()
+            .is_some_and(|b| b.by == said.by && b.unconfirmed == said.unconfirmed && (said.by.is_some() || b.style == ink(BONE)));
+        if goes_on {
+            continue;
+        }
+        if let Some((time, name, own)) = said.by {
+            let mut spans = vec![Span::styled(name.to_owned(), ink(if own { LIME } else { VIOLET }))];
+            if let Some(group) = said.unconfirmed {
+                spans.push(Span::styled(format!(" {group}"), ink(ALARM)));
+            }
+            spans.push(Span::styled(format!(" {time}"), ink(ASH)));
+            let row = Row::from(spans);
+            let from = if own { width - row.width() as i32 } else { 0 };
+            rows.push(Shown { row, from });
+        }
+        if i > 0 {
+            rows.push(Shown { row: Row::default(), from: 0 });
         }
     }
-    rows.push(Row::from(row));
+    rows.truncate(height);
+    rows.reverse();
     rows
+}
+
+/// `text`, cut to `width` columns.
+fn cut(text: &str, width: usize) -> String {
+    if columns(text) <= width {
+        return text.to_owned();
+    }
+    let mut used = 1;
+    let kept: String = text
+        .chars()
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= width
+        })
+        .collect();
+    kept + "…"
 }
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, state: &Mutex<State>) -> std::io::Result<()> {
     terminal.draw(|frame| {
         let mut state = state.lock().unwrap();
-        render(frame, &mut state);
+        render(frame.buffer_mut(), &mut state);
     })?;
     Ok(())
 }
 
-fn render(frame: &mut Frame, state: &mut State) {
-    let rule = Look::default().fg(Color::DarkGray);
-    let reverse = Look::default().add_modifier(Modifier::REVERSED);
-    let [header, body, line, typing, status] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
-            .areas(frame.area());
-
-    let state_look = if state.connection == "connected" {
-        reverse.add_modifier(Modifier::BOLD)
-    } else {
-        reverse.add_modifier(Modifier::BOLD).fg(Color::Red)
-    };
-    frame.render_widget(
-        Paragraph::new(Row::from(vec![
-            Span::styled(format!(" {} · ", state.title), reverse),
-            Span::styled(state.connection.clone(), state_look),
-            Span::styled(" ".repeat(frame.area().width as usize), reverse),
-        ])),
-        header,
-    );
-
-    let widest = std::iter::once(HOME.len()).chain(state.list.iter().map(|c| label(Some(c)).chars().count())).max().unwrap_or(4);
-    let list_width = (widest + 9).clamp(14, 30) as u16;
-    let [chats, bar, messages] =
-        Layout::horizontal([Constraint::Length(list_width), Constraint::Length(1), Constraint::Min(1)]).areas(body);
-    let here = state.open_key();
-    let mut rows = vec![Row::from(Span::styled(" Chats", Look::default().add_modifier(Modifier::BOLD)))];
-    for entry in state.entries() {
-        let key = key_of(entry.as_ref());
-        let name = label(entry.as_ref());
-        let mut spans = if key == here {
-            vec![Span::styled(format!(" ▸ {name} "), reverse.add_modifier(Modifier::BOLD))]
-        } else {
-            vec![Span::raw(format!("   {name} "))]
-        };
-        let direct = entry.as_ref().filter(|c| c.group().is_none());
-        match direct.and_then(|c| state.chats.as_ref()?.online(c.name())) {
-            Some(true) => spans.push(Span::styled("●", Look::default().fg(Color::Green))),
-            Some(false) => spans.push(Span::styled("○", rule)),
-            None => {}
-        }
-        let unread = key.as_ref().and_then(|k| state.unread.iter().find(|(chat, _)| chat == k)).map_or(0, |(_, n)| *n);
-        if unread > 0 {
-            spans.push(Span::styled(format!(" {unread}"), Look::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
-        }
-        rows.push(Row::from(spans));
-    }
-    if state.list.is_empty() {
-        rows.push(Row::from(Span::styled("   (none yet)", look(Style::Notice))));
-    }
-    frame.render_widget(Paragraph::new(rows), chats);
-    frame.render_widget(Paragraph::new(vec![Row::from(Span::styled("│", rule)); bar.height as usize]), bar);
-
-    // The newest lines at the bottom (or where you scrolled back to).
-    let width = messages.width as usize;
-    let height = messages.height as usize;
-    state.page = height.saturating_sub(2).max(1);
-    let mut shown: Vec<Row> = Vec::new();
-    for line in state.visible().iter().rev() {
-        let mut wrapped = wrap(line, width);
-        wrapped.extend(shown);
-        shown = wrapped;
-        if shown.len() >= height {
-            break;
-        }
-    }
-    let skip = shown.len().saturating_sub(height);
-    frame.render_widget(Paragraph::new(shown.split_off(skip)), messages);
-
-    let mut ruled = "─".repeat(list_width as usize);
-    ruled.push('┴');
-    ruled.push_str(&"─".repeat(frame.area().width.saturating_sub(list_width + 1) as usize));
-    frame.render_widget(Paragraph::new(Span::styled(ruled, rule)), line);
-
-    let prompt = state.prompt_text();
-    let prompt_width = prompt.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() as u16;
-    let [prompt_area, input_area] = Layout::horizontal([Constraint::Length(prompt_width), Constraint::Min(1)]).areas(typing);
-    frame.render_widget(Paragraph::new(Span::styled(prompt, look(Style::Prompt))), prompt_area);
-    let before: usize = state.input.text[..state.input.cursor].iter().map(|c| c.width().unwrap_or(0)).sum();
-    let room = input_area.width.max(1) as usize;
-    let offset = before.saturating_sub(room - 1);
-    let mut skipped = 0;
-    let visible: String = state
-        .input
-        .text
-        .iter()
-        .skip_while(|c| {
-            let skip = skipped < offset;
-            skipped += c.width().unwrap_or(0);
-            skip
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(Span::styled(visible, look(Style::Own))), input_area);
-    if state.menu.is_none() {
-        frame.set_cursor_position((input_area.x + (before - offset) as u16, input_area.y));
-    }
-
-    let alert = reverse.fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    let fill = |text: String, style: Look| Span::styled(format!("{text:<width$}", width = frame.area().width as usize), style);
-    let status_row = if state.menu.is_some() {
-        Row::from(fill(format!(" {MENU_KEYS} "), reverse))
-    } else if !state.hint.is_empty() {
-        Row::from(fill(format!(" {} ", state.hint), reverse))
-    } else if state.scrolled > 0 {
-        Row::from(fill(format!(" reading back ({} newer below): PgDn to return ", state.scrolled), alert))
-    } else if !state.warning.is_empty() {
-        Row::from(fill(format!(" {} ", state.warning.chars().take(200).collect::<String>()), alert))
-    } else if !state.unread.is_empty() {
-        let waiting = state.unread.iter().map(|(chat, n)| format!("{chat} ({n})")).collect::<Vec<_>>().join(", ");
-        Row::from(vec![Span::styled(format!(" new: {waiting} "), alert), fill(" · Ctrl-N/Ctrl-P to open ".into(), reverse)])
-    } else {
-        Row::from(fill(format!(" {KEYS} "), reverse))
-    };
-    frame.render_widget(Paragraph::new(status_row), status);
-
+fn render(buf: &mut Buffer, state: &mut State) {
+    let entries = state.entries();
+    let widest = entries.iter().map(|c| label(c.as_ref()).chars().count()).max().unwrap_or(4);
+    let area = buf.area;
+    let at = Places::new(area, state.ability, entries.len(), widest);
+    let current = state.chats.as_ref().and_then(|chats| chats.current());
+    let mut canvas = Canvas { buf };
+    canvas.clear();
+    draw_beside(&mut canvas, state, &at, current.as_ref());
+    draw_chats(&mut canvas, state, &at, &entries);
+    draw_messages(&mut canvas, state, &at, current.as_ref());
+    draw_typing(&mut canvas, state, &at, current.as_ref());
+    draw_foot(&mut canvas, state, &at, area.width);
     if let Some(menu) = &state.menu {
-        let mut rows =
-            vec![Row::from(Span::styled(format!(" {} ", menu.title), Look::default().add_modifier(Modifier::BOLD))), Row::default()];
-        for (number, (text, _)) in menu.choices.iter().enumerate() {
-            let chosen = number == menu.chosen;
-            let style = if chosen { reverse.add_modifier(Modifier::BOLD) } else { Look::default() };
-            rows.push(Row::from(Span::styled(format!(" {} {text} ", if chosen { '▸' } else { ' ' }), style)));
+        draw_menu(&mut canvas, menu, &at);
+    }
+    finish(buf, state.ability.depth);
+}
+
+/// Your ring and your friend's, linked, at the edge of the window.
+fn draw_beside(canvas: &mut Canvas, state: &State, at: &Places, current: Option<&Conversation>) {
+    let (Some(space), Some(chats)) = (at.beside, &state.chats) else { return };
+    let Some(mine) = chats.key(None).as_ref().map(seed) else { return };
+    let friend =
+        current.and_then(|c| c.recipients().into_iter().find_map(|name| Some((chats.online(&name), seed(&chats.key(Some(&name))?)))));
+    let (scene, away) = match friend {
+        Some((online, theirs)) => (Scene::Beside(mine, theirs), online == Some(false)),
+        None => (Scene::One(mine), false),
+    };
+    if let Some(sculpture) = state.gallery.get(scene, space.width, space.height) {
+        // It dissolves towards the messages; and a friend who is away is only dust.
+        cast(canvas, space, &sculpture, state.ability.braille, &|x, _, friend| {
+            ((x + 1.0) / 20.0).clamp(0.0, if friend && away { 0.24 } else { 1.1 })
+        });
+    }
+}
+
+/// Who is online, or how many of a group are, where that is known.
+fn presence(chats: &dyn ChatList, chat: &Conversation) -> (String, Option<bool>) {
+    if chat.group().is_none() {
+        let online = chats.online(chat.name());
+        return (online.map_or("", |on| if on { "online" } else { "offline" }).to_owned(), online);
+    }
+    let known: Vec<bool> = chat.recipients().iter().filter_map(|name| chats.online(name)).collect();
+    let here = known.iter().filter(|on| **on).count();
+    match (known.is_empty(), chat.recipients().len()) {
+        (true, 1) => ("1 friend".into(), None),
+        (true, n) => (format!("{n} friends"), None),
+        (false, _) => (format!("{here} online"), Some(here > 0)),
+    }
+}
+
+fn draw_chats(canvas: &mut Canvas, state: &State, at: &Places, entries: &[Option<Conversation>]) {
+    let here = state.open_key();
+    let chosen = entries.iter().position(|e| key_of(e.as_ref()) == here).unwrap_or(0);
+    let each = if at.rings { CHAT_ROWS } else { 1 };
+    let fit = ((at.foot - at.margin) / each).max(1) as usize;
+    let first = (chosen + 1).saturating_sub(fit);
+    let room = (at.left - if at.rings { 18 } else { 3 }).max(1) as usize;
+    for (i, entry) in entries.iter().enumerate().skip(first).take(fit) {
+        let y = at.margin + (i - first) as i32 * each;
+        let key = key_of(entry.as_ref());
+        let unread = key.as_ref().and_then(|k| state.unread.iter().find(|(chat, _)| chat == k)).map_or(0, |(_, n)| *n);
+        let (words, online) = match (&state.chats, entry) {
+            (Some(chats), Some(chat)) => presence(chats.as_ref(), chat),
+            _ => (state.connection.clone(), None),
+        };
+        let away = online == Some(false);
+        let name = label(entry.as_ref());
+        let style = if i == chosen || unread > 0 { bold(BONE) } else { ink(if away { ASH } else { BONE }) };
+        let words = if unread > 0 { (format!("{unread} new"), bold(VIOLET)) } else { (words, ink(ASH)) };
+        let words = if entry.is_none() && state.connection == "disconnected" { (words.0, ink(ALARM)) } else { words };
+        if !at.rings {
+            if i == chosen {
+                canvas.marker(0, y, 1);
+            }
+            let mark = match (unread, online) {
+                (1.., _) => format!("{unread} new"),
+                (_, Some(true)) => "●".into(),
+                (_, Some(false)) => "○".into(),
+                _ => String::new(),
+            };
+            let after = canvas.text(2, y, &cut(&name, room.saturating_sub(columns(&mark) + 1).max(3)), style);
+            let mark_style = if unread > 0 { bold(VIOLET) } else { ink(if away { ASH } else { VIOLET }) };
+            canvas.text(after + 1, y, &mark, mark_style);
+            continue;
         }
-        let width = (rows.iter().map(Row::width).max().unwrap_or(10) as u16 + 2).min(72).min(frame.area().width);
-        let height = (rows.len() as u16 + 2).min(frame.area().height);
-        let area =
-            Rect { x: (frame.area().width.saturating_sub(width)) / 2, y: (frame.area().height.saturating_sub(height)) / 2, width, height };
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL)), area);
+        if i == chosen {
+            canvas.marker(3, y, 4);
+        }
+        if let Some(sculpture) = small_ring(state, entry.as_ref()).and_then(|scene| state.gallery.get(scene, SEAL.0, SEAL.1)) {
+            seal(canvas, 5, y, &sculpture, !away, state.ability.braille);
+        }
+        canvas.text(17, y + 1, &cut(&name, room), style);
+        canvas.text(17, y + 2, &cut(&words.0, room), words.1);
+    }
+}
+
+fn small_ring(state: &State, entry: Option<&Conversation>) -> Option<Scene> {
+    let chats = state.chats.as_ref()?;
+    let Some(chat) = entry else { return Some(Scene::Small(seed(&chats.key(None)?), false)) };
+    let mut seeds = chat.recipients().into_iter().filter_map(|name| chats.key(Some(&name))).map(|key| seed(&key));
+    let first = seeds.next()?;
+    Some(match (chat.group(), seeds.next()) {
+        (Some(_), Some(second)) => Scene::SmallPair(first, second),
+        _ => Scene::Small(first, true),
+    })
+}
+
+fn draw_messages(canvas: &mut Canvas, state: &mut State, at: &Places, current: Option<&Conversation>) {
+    let top = at.margin;
+    let after = canvas.text(at.left, top, &cut(&label(current), 34), bold(BONE)) + 2;
+    let room = (at.right - after).max(0) as usize;
+    match (current, &state.chats) {
+        (Some(chat), Some(chats)) => {
+            let (words, online) = presence(chats.as_ref(), chat);
+            if !words.is_empty() {
+                let words = if online == Some(false) { format!("○ {words}") } else { format!("● {words}") };
+                canvas.text(after, top, &cut(&words, room), ink(if online == Some(true) { VIOLET } else { ASH }));
+            }
+        }
+        _ => {
+            canvas.text(after, top, &cut(&state.title, room), ink(ASH));
+        }
+    }
+    let first = top + if at.margin >= 2 { 3 } else { 2 };
+    let height = (at.typing - 1 - first).max(1) as usize;
+    state.page = (height / 2).max(1);
+    let rows = lay_out(state.visible(), at.right - at.left, height);
+    let mut y = at.typing - 1 - rows.len() as i32;
+    if !state.lines.get(&state.open_key()).is_some_and(|lines| lines.len() > height) && rows.len() < height {
+        y = first; // a chat that has just begun starts at the top
+    }
+    for shown in rows {
+        let mut x = at.left + shown.from;
+        for span in &shown.row.spans {
+            x = canvas.text(x, y, &span.content, span.style);
+        }
+        y += 1;
+    }
+}
+
+fn draw_typing(canvas: &mut Canvas, state: &State, at: &Places, current: Option<&Conversation>) {
+    let width = at.right - at.left;
+    canvas.field(at.left, at.typing, width);
+    let room = (width - 4).max(1) as usize;
+    let style = |c| ink(c).bg(color(FIELD));
+    canvas.text(at.left + 2, at.typing, &" ".repeat(room), style(BONE));
+    if state.input.text.is_empty() {
+        let hint = match (state.question, current) {
+            (true, _) => state.prompt.trim_end_matches(['>', ' ']).to_owned(),
+            (_, Some(chat)) => format!("write to {}", label(Some(chat))),
+            _ => "press Enter for the menu".to_owned(),
+        };
+        canvas.text(at.left + 4, at.typing, &cut(&hint, room.saturating_sub(2)), style(ASH));
+    }
+    let (shown, cursor) = tail(&state.input.text, state.input.cursor, room);
+    canvas.text(at.left + 2, at.typing, &shown, style(BONE));
+    if state.menu.is_none() {
+        let x = at.left + 2 + cursor as i32;
+        let under = state.input.text.get(state.input.cursor).copied().unwrap_or(' ');
+        canvas.text(x, at.typing, under.encode_utf8(&mut [0; 4]), ink(INK).bg(color(LIME)));
+    }
+}
+
+fn draw_foot(canvas: &mut Canvas, state: &State, at: &Places, width: u16) {
+    let (text, style) = if state.menu.is_some() {
+        (MENU_KEYS.to_owned(), ink(ASH))
+    } else if !state.hint.is_empty() {
+        (state.hint.clone(), ink(BONE))
+    } else if state.scrolled > 0 {
+        (format!("reading back ({} newer below): PgDn to return", state.scrolled), ink(LIME))
+    } else if !state.warning.is_empty() {
+        (state.warning.clone(), bold(ALARM))
+    } else {
+        (KEYS.to_owned(), ink(ASH))
+    };
+    let room = i32::from(width) - at.left - 1;
+    canvas.text(at.left, at.foot, &cut(&text, room.max(0) as usize), style);
+    if !at.rings && at.margin > 0 {
+        let style = ink(if state.connection == "disconnected" { ALARM } else { ASH });
+        canvas.text(2, at.foot, &cut(&state.connection, (at.left - 3).max(0) as usize), style);
+    }
+}
+
+/// The choices, over the messages; the one Enter picks is lime.
+fn draw_menu(canvas: &mut Canvas, menu: &Menu, at: &Places) {
+    let area = canvas.buf.area;
+    let most = (i32::from(area.width) - 6).clamp(10, 66) as usize;
+    let widest = menu.choices.iter().map(|(text, _)| columns(text)).chain([columns(&menu.title)]).max().unwrap_or(10).min(most);
+    let title = wrap_words(&crate::screen::displayable(&menu.title), widest);
+    let width = widest as i32 + 6;
+    let fit = (i32::from(area.height) - 4 - title.len() as i32).max(1) as usize;
+    let shown = menu.choices.len().min(fit);
+    let height = title.len() as i32 + 1 + shown as i32;
+    let x = at.left.min(i32::from(area.width) - width).max(0);
+    let mut y = (at.typing - 2 - height).max(1);
+    canvas.block(x, y * 2 - 1, width, height * 2 + 2, PANEL);
+    for j in y..y + height {
+        canvas.text(x, j, &" ".repeat(width as usize), ink(BONE).bg(color(PANEL)));
+    }
+    for row in title {
+        canvas.text(x + 3, y, &row, bold(BONE).bg(color(PANEL)));
+        y += 1;
+    }
+    y += 1;
+    let first = (menu.chosen + 1).saturating_sub(shown);
+    for (i, (text, _)) in menu.choices.iter().enumerate().skip(first).take(shown) {
+        let style = if i == menu.chosen { bold(INK).bg(color(LIME)) } else { ink(BONE).bg(color(PANEL)) };
+        if i == menu.chosen {
+            canvas.text(x + 1, y, &" ".repeat(width as usize - 2), style);
+        }
+        canvas.text(x + 3, y, &cut(text, widest), style);
+        y += 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Identity;
     use crate::screen::Style;
-    use ratatui::backend::TestBackend;
 
     struct Chats {
         current: Mutex<Option<Conversation>>,
         list: Vec<Conversation>,
         online: Option<Vec<String>>,
+        keys: HashMap<Option<String>, PublicIdentity>,
     }
 
     impl ChatList for Chats {
@@ -969,6 +1169,12 @@ mod tests {
         fn online(&self, name: &str) -> Option<bool> {
             self.online.as_ref().map(|online| online.iter().any(|n| n == name))
         }
+        fn key(&self, name: Option<&str>) -> Option<PublicIdentity> {
+            self.keys.get(&name.map(str::to_owned)).copied()
+        }
+        fn invite(&self) -> Option<String> {
+            None
+        }
     }
 
     fn app() -> (ChatApp, Arc<Chats>) {
@@ -985,7 +1191,16 @@ mod tests {
                 Conversation::group_chat("friends", vec!["bob".into(), "carol".into()]).unwrap(),
             ],
             online,
+            keys: [None, Some("bob"), Some("carol")]
+                .map(|name| (name.map(str::to_owned), *Identity::generate().public()))
+                .into_iter()
+                .collect(),
         });
+        {
+            let mut state = app.state.lock().unwrap();
+            state.gallery = Gallery::patient();
+            state.ability = Ability { depth: Depth::Few, braille: true };
+        }
         app.attach(chats.clone());
         (app, chats)
     }
@@ -1002,14 +1217,21 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
     }
 
-    fn screen_text(state: &mut State) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
-        terminal.draw(|frame| render(frame, state)).unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        (0..buffer.area.height)
-            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_owned())
+    fn drawn(state: &mut State, width: u16, height: u16) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        render(&mut buf, state);
+        buf
+    }
+
+    fn text_of(buf: &Buffer) -> String {
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_owned())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn screen_text(state: &mut State) -> String {
+        text_of(&drawn(state, 90, 16))
     }
 
     #[test]
@@ -1022,14 +1244,13 @@ mod tests {
         assert_eq!(state.unread, vec![("bob".to_string(), 2)]);
         assert_eq!(state.visible().len(), 1); // Home: the notice only
         let screen = screen_text(&mut state);
-        assert!(screen.contains("Chatty · alice · connecting"), "{screen}");
-        assert!(screen.contains("bob  2"), "{screen}");
-        assert!(screen.contains("new: bob (2)"), "{screen}");
+        assert!(screen.contains("Home  Chatty · alice"), "{screen}");
+        assert!(screen.contains("bob 2 new"), "{screen}");
         state.move_chat(1);
         assert_eq!(chats.current(), Some(Conversation::Direct("bob".into())));
         assert!(state.unread.is_empty());
         let screen = screen_text(&mut state);
-        assert!(screen.contains("bob: pizza at 8?") && screen.contains("to bob>"), "{screen}");
+        assert!(screen.contains("pizza at 8?") && screen.contains("write to bob") && !screen.contains("2 new"), "{screen}");
         state.move_chat(-1);
         state.move_chat(-1); // around to the last
         assert_eq!(chats.current().unwrap().name(), "friends");
@@ -1040,8 +1261,8 @@ mod tests {
         let (app, _) = app_with(Some(vec!["bob".into()]));
         app.show(incoming("bob", "hi"));
         let screen = screen_text(&mut app.state.lock().unwrap());
-        assert!(screen.contains("bob ● 1") && screen.contains("carol ○"), "{screen}");
-        assert!(screen.lines().any(|l| l.contains("#friends") && !l.contains(['●', '○'])), "{screen}");
+        assert!(screen.contains("bob 1 new") && screen.contains("carol ○"), "{screen}");
+        assert!(screen.contains("#friends ●"), "one of them is online: {screen}");
         // through a relay nobody is marked: it is not known
         let (app, _) = self::app();
         let screen = screen_text(&mut app.state.lock().unwrap());
@@ -1074,7 +1295,12 @@ mod tests {
         for _ in 0..invite {
             handle(&mut state, key(KeyCode::Down), &typed);
         }
-        assert!(screen_text(&mut state).contains("▸ Show my invite code"));
+        state.ability.depth = Depth::Full;
+        let buf = drawn(&mut state, 90, 24);
+        let text = text_of(&buf);
+        let row = text.lines().position(|l| l.contains("Show my invite code")).unwrap();
+        let chosen = (0..90).filter(|x| buf[(*x, row as u16)].bg == color(LIME)).count();
+        assert!(chosen > 20, "the chosen line stands out: {text}");
         handle(&mut state, key(KeyCode::Enter), &typed);
         assert_eq!(received.try_recv().unwrap(), Some("/invite".into()));
         assert!(state.menu.is_none());
@@ -1106,6 +1332,142 @@ mod tests {
         handle(&mut state, key(KeyCode::Enter), &typed);
         assert_eq!(received.try_recv().unwrap(), Some("no".into()));
         drop(runtime);
+    }
+
+    #[test]
+    fn your_lines_stand_on_the_right_and_one_name_covers_what_follows_it() {
+        let line = |style, name: &str, time: &str, text: &str| {
+            Line::new(vec![(Style::Time, format!("[{time}] ")), (style, name.into()), (Style::Plain, format!(": {text}"))])
+        };
+        let lines = [
+            line(Style::Sender, "bob", "20:14", "pizza at 8?"),
+            line(Style::Sender, "bob", "20:14", "or 9?"),
+            line(Style::Own, "you", "20:15", "yes: 8"),
+            notice("sent menu.pdf to bob"),
+        ];
+        let rows = |height| {
+            lay_out(&lines, 30, height)
+                .into_iter()
+                .map(|s| format!("{}{}", " ".repeat(s.from as usize), s.row.spans.iter().map(|p| p.content.as_ref()).collect::<String>()))
+                .collect::<Vec<_>>()
+        };
+        let all = [
+            "bob 20:14",
+            "pizza at 8?",
+            "or 9?",
+            "",
+            &format!("{:>30}", "you 20:15"),
+            &format!("{:>30}", "yes: 8"),
+            "",
+            "sent menu.pdf to bob",
+        ];
+        assert_eq!(rows(20), all);
+        assert_eq!(rows(3), all[5..], "the newest, when there is no room for all");
+    }
+
+    #[test]
+    fn a_group_that_is_not_yours_is_marked() {
+        let line = Line::new(vec![
+            (Style::Time, "[20:14] ".into()),
+            (Style::Warning, "[work (unconfirmed)] ".into()),
+            (Style::Sender, "bob".into()),
+            (Style::Plain, ": hi".into()),
+        ]);
+        let said = Said::of(&line);
+        assert_eq!((said.by, said.unconfirmed, said.text.as_str()), (Some(("20:14", "bob", false)), Some("[work (unconfirmed)]"), "hi"));
+    }
+
+    #[test]
+    fn a_terminal_escape_that_slipped_through_is_not_drawn() {
+        let (app, chats) = app();
+        chats.open(Some(Conversation::Direct("bob".into())));
+        app.show(incoming("bob", "a\u{1b}[31mb\u{202e}c"));
+        let screen = screen_text(&mut app.state.lock().unwrap());
+        assert!(!screen.contains(['\u{1b}', '\u{202e}']) && screen.contains('\u{fffd}'), "{screen:?}");
+    }
+
+    #[test]
+    fn arrows_go_through_the_chats_while_nothing_is_typed() {
+        let (app, chats) = app();
+        let (typed, _received) = mpsc::unbounded_channel();
+        let mut state = app.state.lock().unwrap();
+        handle(&mut state, key(KeyCode::Down), &typed);
+        assert_eq!(chats.current().unwrap().name(), "bob");
+        state.input.set("hi");
+        handle(&mut state, key(KeyCode::Enter), &typed);
+        state.input.set("half a li");
+        handle(&mut state, key(KeyCode::Up), &typed);
+        assert_eq!(
+            (state.input.value().as_str(), chats.current().unwrap().name()),
+            ("hi", "bob"),
+            "while typing, they go back in what you typed"
+        );
+    }
+
+    #[test]
+    fn every_window_size_is_drawn() {
+        let (app, chats) = app_with(Some(vec!["bob".into()]));
+        app.show(incoming("bob", &"word ".repeat(60)));
+        let mut state = app.state.lock().unwrap();
+        for depth in [Depth::Full, Depth::Few, Depth::None] {
+            state.ability.depth = depth;
+            for current in [None, Some(Conversation::Direct("bob".into()))] {
+                chats.open(current);
+                for (width, height) in [(1, 1), (10, 3), (20, 8), (80, 24), (120, 30), (240, 70)] {
+                    state.menu = None;
+                    drawn(&mut state, width, height);
+                    state.open_menu();
+                    drawn(&mut state, width, height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_window_has_your_ring_and_your_friends() {
+        let (app, chats) = app_with(Some(vec!["bob".into()]));
+        chats.open(Some(Conversation::Direct("bob".into())));
+        let mut state = app.state.lock().unwrap();
+        let blocks = |buf: &Buffer| (92..120).flat_map(|x| (0..20).map(move |y| (x, y))).filter(|at| buf[*at].symbol() == "▀").count();
+        assert_eq!(blocks(&drawn(&mut state, 120, 30)), 0, "not in 256 colours");
+        state.ability.depth = Depth::Full;
+        assert!(blocks(&drawn(&mut state, 120, 30)) > 150);
+    }
+
+    /// The chat as cells, for looking at (see `look::save`).
+    #[test]
+    fn draw_the_chat() {
+        let Some(folder) = std::env::var_os("CHATTY_DRAW") else { return };
+        let (app, chats) = app_with(Some(vec!["bob".into()]));
+        let said = |style, name: &str, time: &str, text: &str| {
+            Line::new(vec![(Style::Time, format!("[{time}] ")), (style, name.into()), (Style::Plain, format!(": {text}"))])
+                .in_chat("bob".into(), style == Style::Sender)
+        };
+        app.show(notice(
+            "chatting without a relay, over Tor, as alice. Tor can take a few minutes to connect you with friends who are online",
+        ));
+        chats.open(Some(Conversation::Direct("bob".into())));
+        app.show(said(Style::Sender, "bob", "20:14", "pizza at 8?"));
+        app.show(said(Style::Own, "you", "20:15", "yes! the usual place"));
+        app.show(said(Style::Sender, "bob", "20:15", "great, I'll ask carol too."));
+        app.show(said(Style::Sender, "bob", "20:15", "she finally has Chatty running, and she says the menu changed since last time"));
+        app.show(notice("sent menu.pdf to bob"));
+        app.show(said(Style::Own, "you", "20:16", "sending you the menu"));
+        app.show(incoming("carol", "hello"));
+        app.set_connection("connected");
+        let mut state = app.state.lock().unwrap();
+        let folder = Path::new(&folder);
+        state.ability.depth = Depth::Full;
+        for (width, height) in [(120, 34), (120, 30), (80, 24), (200, 50)] {
+            crate::look::save(&drawn(&mut state, width, height), &folder.join(format!("chat-{width}x{height}.json")));
+        }
+        state.open_menu();
+        crate::look::save(&drawn(&mut state, 120, 30), &folder.join("menu-120x30.json"));
+        crate::look::save(&drawn(&mut state, 80, 24), &folder.join("menu-80x24.json"));
+        state.menu = None;
+        chats.open(None);
+        crate::look::save(&drawn(&mut state, 120, 30), &folder.join("home-120x30.json"));
+        crate::look::save(&drawn(&mut state, 80, 24), &folder.join("home-80x24.json"));
     }
 
     #[test]

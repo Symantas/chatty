@@ -3,20 +3,25 @@
 End-to-end encrypted chat for you and your friends, in the terminal.
 
 Messages are encrypted on your computer and decrypted on your friends'.
-The relay that passes them along only sees ciphertext. It can't read a
-message, and it can't change or fake one without you finding out.
+Your Chatty connects straight to theirs, through [Tor](https://www.torproject.org):
+no company and no server in between sees what you write, or to whom.
 
 ```
- Chatty · alice · relay 84.15.1.2:7878 (on this computer) · connected
- Chats        │[20:14] bob: pizza at 8?
-   Home       │[20:15] you: see you there
- ▸ bob        │
-   carol  2   │
-   #friends   │
-──────────────┴──────────────────────────────────────────────────────
-to bob> _
- Enter send · Tab complete · Ctrl-N/Ctrl-P next/previous chat · F1 help · Ctrl-Q quit
+  (o)  Home          bob  ● online
+       connected                                              ((
+▌ (o)  bob           bob 20:14                              ((  O
+▌      online        pizza at 8?                           ( (O   ))
+  (o)  carol                         you 20:15              ((  O  ))
+       2 new                     see you there                ((  ))
+  (8)  #friends
+       1 online      [ write to bob                   ]
+                     F1 menu   ↑ ↓ friends   PgUp read back   Ctrl-Q quit
 ```
+
+Everyone has a ring of light, shaped by their key: yours is lime, your
+friends' are violet, and in a chat the two are linked. The rings need a
+terminal with 24-bit colour (Windows Terminal, and most on Linux); others
+get the same window in plainer colours.
 
 > **No outside review yet.** The cryptography comes from well-known,
 > audited Rust libraries, but nobody outside the project has checked how
@@ -42,12 +47,14 @@ irm https://raw.githubusercontent.com/Symantas/chatty/main/install.ps1 | iex
 ```
 
 The installer downloads the release for your computer, checks its SHA-256,
-puts `chatty` on your PATH and starts the setup. Run it again to upgrade.
+puts `chatty` on your PATH and starts it. Run it again to upgrade.
 
 If you'd rather not pipe a script into your shell, download the archive
 from the [latest release](https://github.com/Symantas/chatty/releases/latest),
-unpack it and run `install.sh`. On Windows, double-click `install.bat`; if
-SmartScreen stops it, click "More info", then "Run anyway".
+unpack it and open `chatty.exe` (on Linux, run `./chatty`): it offers to
+install itself, on the first page. Chatty isn't signed with a paid
+certificate, so Windows may stop a downloaded copy; click "More info", then
+"Run anyway".
 
 While the repository is private, downloads need a GitHub login: install
 [`gh`](https://cli.github.com), run `gh auth login` once, and the
@@ -59,47 +66,56 @@ over.
 
 ## Getting started
 
-One of you runs the relay, on a computer the others can reach. Chatty
-sets it up for you.
+Open Chatty. It asks for everything it needs once, on five pages:
 
-1. **The host** runs `chatty` and picks a username and a passphrase. The
-   passphrase locks your keys, and nobody can recover it for you. Press
-   Enter when asked for an invite code, then answer yes to running the
-   relay on this computer. Chatty finds your public address, opens port
-   7878 on your router, and shows your invite code (it starts with
-   `chatty1.`).
-2. **Each friend** gets that invite code from the host, any way you like.
-   It isn't secret. They run `chatty`, answer the same questions, and paste
-   the code.
-3. **Compare safety numbers** on a call or in person. Your friend's Chatty
-   asks whether your number matches theirs. On the host's side, "bob asks
-   to join your relay" appears: press Enter, pick "Let bob in", and answer
-   yes if the numbers match.
+1. **What Chatty may do.** Three switches, and you can turn any of them off:
+   - *Install for me* puts Chatty in your Start menu (on Linux, with your
+     other programs). It needs no administrator rights.
+   - *Connect privately* reaches your friends directly, through Tor. If you
+     have no Tor, Chatty gets the Tor Project's own build and checks it
+     against a fingerprint built into Chatty.
+   - *Watch for spy tools* lets Chatty look at the programs running on your
+     computer for ones that try to read it. If it finds one, it wipes your
+     keys from memory and closes. What it sees never leaves your computer.
+2. **Your name and passphrase.** The passphrase locks your keys, and nobody
+   can recover it for you.
+3. **Swap codes.** Copy your code (it starts with `chatty2.`) and send it to
+   your friend, any way you like. It isn't secret. Paste theirs.
+4. **Compare numbers**, on a call or in person. Your friend reads the number
+   on their screen, and you say whether yours shows the same; then the other
+   way round.
+5. **Chat.** You can write to each other whenever both of you have Chatty
+   open. The first time, it can take a few minutes until you see each other,
+   because Tor has to connect.
 
-Don't skip step 3. It's what protects you: if someone swapped a key on the
+Don't skip step 4. It's what protects you: if someone swapped a key on the
 way, the numbers won't match, and you should answer no.
 
-From then on, everyone just runs `chatty` and types their passphrase.
+From then on, open Chatty and type your passphrase. To add another friend,
+press F1 and pick "Copy my invite code", or "Add a friend" for theirs.
 
-Friends who want to talk to each other directly, and not only with the
-host, swap invite codes (`/invite`, then `/add` the other's) and compare
-safety numbers the same way.
+If you'd rather go through a relay that one of you runs (faster than Tor,
+but it sees who writes to whom), turn *Connect privately* off, and see
+[Running the relay](#running-the-relay). In a window smaller than 64 by 22,
+or without a terminal, Chatty asks three plain questions instead, and sets
+up a relay.
 
 ## Chatting
 
 Your chats are on the left: Home (your invite code and notices), then each
 contact and group, with unread counts. Press **Enter on an empty line** for
-a menu with everything Chatty can do. Yes-or-no questions start on "No", so
+a menu with everything Chatty can do (F1 opens it too). Yes-or-no questions start on "No", so
 pressing Enter by accident never agrees to anything.
 
 | Key | |
 |---|---|
 | Enter | send; on an empty line, open the menu |
-| Ctrl-N / Ctrl-P (or Alt-Down / Alt-Up) | next / previous chat |
+| Up / Down, with nothing typed | previous / next chat |
+| Ctrl-N / Ctrl-P (or Alt-Down / Alt-Up) | next / previous chat, any time |
 | Tab | complete a command, name or file |
 | Page Up / Page Down | scroll back and forward |
-| Up / Down | earlier input |
-| F1 | help |
+| Up / Down, while typing | earlier input |
+| F1 | the menu, with help in it |
 | Ctrl-Q | quit |
 
 If you'd rather type than use the menu:
@@ -157,7 +173,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 | `chatty tor` | reach your relay only through Tor (`tor on`, `tor off`), so it never sees your IP address |
 | `chatty direct` | chat without a relay (`direct on`, `direct off`): you and your friends connect straight to each other, over Tor |
-| `chatty guard` | see how Chatty's memory is protected; `guard install` turns on the kernel guard (Linux) |
+| `chatty guard` | see how Chatty's memory is protected; `guard watch on` or `off`: whether Chatty may look at other programs for spy tools; `guard install` turns on the kernel guard (Linux) |
 
 ## Hiding your IP address with Tor
 
@@ -203,15 +219,16 @@ it, and it takes a minute after you start Chatty before they can.
 
 A relay can't read your messages, but it sees who writes to whom, and when.
 In relay-free mode there isn't one: you and your friends connect straight
-to each other, over Tor. Each of you installs Tor (on Linux, the `tor`
-package; on Windows, the Tor Expert Bundle, with `CHATTY_TOR` set to its
-`tor.exe`) and runs:
+to each other, over Tor. This is what *Connect privately* turns on in the
+first run. If you came from a relay, each of you runs:
 
 ```sh
 chatty direct on
 ```
 
-This makes your own `.onion` address, your *inbox*, and prints a new invite
+If you have no Tor, Chatty offers to get it (from torproject.org, 24 to
+34 MB, checked against a fingerprint built into Chatty; `CHATTY_TOR` picks
+another `tor`). It then makes your own `.onion` address, your *inbox*, and prints a new invite
 code that starts with `chatty2.`. Send it to every friend, also those who
 have you already. They add it with `chatty add CODE`, and you add theirs.
 Then everyone runs `chatty` as before. Nothing is opened on your router,
@@ -399,10 +416,12 @@ other programs out. `chatty guard` shows what's on.
    and hook DLLs. On Linux it won't unlock while a debugger is attached. Your identity key sits on its
    own memory page, locked in RAM, and readable only for the moment Chatty
    signs with it. Freed memory is wiped.
-2. **Watching for tampering.** Every two seconds, Chatty checks for
-   debuggers, memory tools (Cheat Engine, x64dbg, IDA, Frida, GDB and
-   others), other processes holding its memory open, injected code, and
-   changes to its own code or your key. If it finds any, it wipes your keys
+2. **Watching for tampering.** Every two seconds, Chatty checks itself for
+   debuggers, injected code, and changes to its own code or your key. If
+   you allow it (the first run asks, `chatty guard watch on` or `off`
+   changes it), it also looks at the other programs on your computer, for
+   memory tools (Cheat Engine, x64dbg, IDA, Frida, GDB and others) and
+   processes holding its memory open. If it finds any, it wipes your keys
    and exits with status 70. That includes a memory tool you started for
    something else. Add names with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`.
    To debug Chatty on purpose, set `CHATTY_ALLOW_DEBUGGING=1`.
@@ -453,10 +472,12 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 | `src/keystore.rs` | contacts, groups and relay on disk, signed; rollback protection |
 | `src/server.rs` | the relay |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
-| `src/tor.rs`, `src/mesh.rs` | Tor and onion services, chatting without a relay |
+| `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, chatting without a relay |
 | `src/chats.rs`, `src/files.rs` | conversations, file transfer, safe file names |
 | `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
-| `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, setup, the chat UI |
+| `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
+| `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
+| `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
 | `src/integrity.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, kernel guard |
 

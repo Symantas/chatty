@@ -1,0 +1,248 @@
+use super::*;
+use crate::crypto::Identity;
+use crate::keystore::Relay;
+use std::sync::Mutex;
+
+/// A host that does nothing but remember, and answers as told.
+#[derive(Default)]
+struct Stub {
+    made: Mutex<Vec<(Option<(String, String)>, Allowed)>>,
+    troubles: Mutex<Vec<Vec<Trouble>>>,
+    added: Mutex<Vec<String>>,
+    copied: Mutex<Vec<String>>,
+}
+
+fn friend(name: &str) -> Invite {
+    let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+    Invite::with_inbox(name, *Identity::generate().public(), Relay::new(onion, 7878, Some([7; 32])).unwrap())
+}
+
+impl Host for Stub {
+    fn name(&self, typed: &str) -> Result<String, String> {
+        if typed.is_empty() {
+            Err("Use letters.".into())
+        } else {
+            Ok(typed.to_lowercase())
+        }
+    }
+    fn make(&self, you: Option<(String, Zeroizing<String>)>, allowed: Allowed, _: &dyn Fn(&str)) -> Result<(Me, Vec<Trouble>), Trouble> {
+        self.made.lock().unwrap().push((you.map(|(n, p)| (n, p.to_string())), allowed));
+        let me = friend("alice");
+        let mut troubles = self.troubles.lock().unwrap();
+        Ok((Me { name: "alice".into(), key: me.key, code: me.encode() }, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
+    }
+    fn check(&self, invite: &Invite) -> Result<(), Trouble> {
+        if invite.username == "alice" {
+            Err("That is your own code.".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn add(&self, invite: &Invite) -> Result<(), Trouble> {
+        self.added.lock().unwrap().push(invite.username.clone());
+        Ok(())
+    }
+    fn copy(&self, code: &str) -> bool {
+        self.copied.lock().unwrap().push(code.to_owned());
+        true
+    }
+    fn unlock(&self, passphrase: Zeroizing<String>) -> Result<(), Trouble> {
+        if *passphrase == "right one" {
+            Ok(())
+        } else {
+            Err("wrong passphrase".into())
+        }
+    }
+}
+
+const ALLOWED: Allowed = Allowed { install: Some(true), private: true, watch: false };
+
+fn pages(page: Page) -> (Pages, Arc<Stub>) {
+    let host = Arc::new(Stub::default());
+    (Pages::new(host.clone(), page, false, ALLOWED), host)
+}
+
+fn press(pages: &mut Pages, code: KeyCode) {
+    pages.key(KeyEvent::new(code, KeyModifiers::NONE));
+    // what the host was asked is done before the next key
+    let start = std::time::Instant::now();
+    while pages.told.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the host never answered");
+        if !pages.hear() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn type_in(pages: &mut Pages, text: &str) {
+    text.chars().for_each(|c| press(pages, KeyCode::Char(c)));
+}
+
+/// The page as text, in a window without room for a ring.
+fn shown(pages: &Pages, width: u16, height: u16) -> String {
+    let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+    pages.render(&mut buf, &Gallery::patient(), Ability { depth: Depth::Few, braille: true });
+    (0..height).map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_owned()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn from_opening_chatty_to_chatting() {
+    let (mut p, host) = pages(Page::Allow);
+    let text = shown(&p, 80, 24);
+    assert!(text.contains("Install for me") && text.contains("Connect privately") && text.contains("Watch for spy tools"), "{text}");
+    press(&mut p, KeyCode::Enter);
+    type_in(&mut p, "Alice");
+    press(&mut p, KeyCode::Enter);
+    type_in(&mut p, "a long passphrase");
+    assert!(!shown(&p, 80, 24).contains("a long"), "a passphrase is never shown");
+    press(&mut p, KeyCode::Enter);
+    type_in(&mut p, "a long passphrase");
+    press(&mut p, KeyCode::Enter);
+    assert_eq!(*host.made.lock().unwrap(), vec![(Some(("alice".into(), "a long passphrase".into())), ALLOWED)]);
+    assert!(p.secret.is_empty() && p.again.is_empty(), "wiped once used");
+    // Your code is on the clipboard already.
+    assert_eq!(p.page, Page::Friend);
+    assert_eq!(*host.copied.lock().unwrap(), vec![p.me.as_ref().unwrap().code.clone()]);
+    assert!(shown(&p, 80, 24).contains("copied"));
+    // A code cut by lines, as a mail program does.
+    let bob = friend("bob");
+    let code = bob.encode();
+    p.paste(Zeroizing::new(format!("  {}\n{}\n", &code[..40], &code[40..])));
+    assert_eq!(p.page, Page::Compare);
+    let text = shown(&p, 80, 24);
+    assert!(text.contains("Call bob") && text.contains(&p.me.as_ref().unwrap().key.fingerprint()), "{text}");
+    press(&mut p, KeyCode::Right);
+    press(&mut p, KeyCode::Enter);
+    assert_eq!((p.page, host.added.lock().unwrap().clone()), (Page::Joined, vec!["bob".to_owned()]));
+    press(&mut p, KeyCode::Enter);
+    assert_eq!(p.end, Some(End::Done));
+}
+
+#[test]
+fn enter_alone_never_says_that_numbers_match() {
+    let (mut p, host) = pages(Page::Friend);
+    p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: "chatty2.x".into() });
+    p.paste(Zeroizing::new(friend("bob").encode()));
+    press(&mut p, KeyCode::Enter);
+    assert!(host.added.lock().unwrap().is_empty());
+    assert_eq!(p.page, Page::Friend);
+    assert!(shown(&p, 80, 24).contains("bob was not added"));
+    // your own code, and half a code, are refused with a reason
+    p.paste(Zeroizing::new(friend("alice").encode()));
+    assert!(p.page == Page::Friend && p.said.contains("own code"));
+    press(&mut p, KeyCode::Esc);
+    p.paste(Zeroizing::new("chatty2.abc".into()));
+    assert!(p.page == Page::Friend && p.said.contains("not a whole code"));
+}
+
+#[test]
+fn permissions_are_as_you_switch_them() {
+    let (mut p, _) = pages(Page::Allow);
+    press(&mut p, KeyCode::Char(' '));
+    press(&mut p, KeyCode::Up); // around to the last
+    press(&mut p, KeyCode::Char(' '));
+    assert_eq!(p.allowed, Allowed { install: Some(false), private: true, watch: true });
+    // Installed already: not asked, and the rows still switch what they say.
+    p.allowed = Allowed { install: None, private: true, watch: false };
+    p.chosen = 0;
+    press(&mut p, KeyCode::Char(' '));
+    assert_eq!(p.allowed, Allowed { install: None, private: false, watch: false });
+    assert!(!shown(&p, 80, 24).contains("Install for me"));
+}
+
+#[test]
+fn a_passphrase_is_long_enough_and_typed_twice_the_same() {
+    let (mut p, host) = pages(Page::You);
+    press(&mut p, KeyCode::Enter);
+    assert!(p.field == 0 && p.said == "Use letters.");
+    type_in(&mut p, "al");
+    press(&mut p, KeyCode::Enter);
+    type_in(&mut p, "short");
+    press(&mut p, KeyCode::Enter);
+    assert!(p.field == 1 && p.said.contains("at least 8"));
+    type_in(&mut p, "er than");
+    press(&mut p, KeyCode::Enter);
+    type_in(&mut p, "something else");
+    press(&mut p, KeyCode::Enter);
+    assert!(p.field == 1 && p.secret.is_empty() && p.said.contains("not the same"));
+    assert!(host.made.lock().unwrap().is_empty());
+}
+
+#[test]
+fn what_did_not_work_can_be_tried_again_or_left() {
+    let (mut p, host) = pages(Page::Allow);
+    p.known = true;
+    host.troubles.lock().unwrap().extend([vec!["Tor is not installed.".to_owned()], vec!["Still not.".to_owned()]]);
+    press(&mut p, KeyCode::Enter);
+    assert_eq!(p.page, Page::Making);
+    assert!(shown(&p, 80, 24).contains("Tor is not installed."));
+    press(&mut p, KeyCode::Enter);
+    assert!(shown(&p, 80, 24).contains("Still not."));
+    assert!(host.made.lock().unwrap().iter().all(|(you, _)| you.is_none()), "the keys are not made again");
+    press(&mut p, KeyCode::Right);
+    press(&mut p, KeyCode::Enter);
+    assert_eq!(p.page, Page::Friend);
+    press(&mut p, KeyCode::Enter); // Not now
+    assert_eq!(p.end, Some(End::Done));
+}
+
+#[test]
+fn unlocking_says_what_is_wrong_and_lets_you_try_again() {
+    let (mut p, _) = pages(Page::Unlock);
+    type_in(&mut p, "wrong one");
+    press(&mut p, KeyCode::Enter);
+    assert!(p.end.is_none() && p.secret.is_empty());
+    assert!(shown(&p, 64, 22).contains("wrong passphrase"));
+    type_in(&mut p, "right one");
+    press(&mut p, KeyCode::Enter);
+    assert_eq!(p.end, Some(End::Done));
+}
+
+#[test]
+fn every_page_fits_the_smallest_window_and_others() {
+    let bob = friend("a_name_as_long_as_names_can_be_32");
+    for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Joined, Page::Unlock] {
+        for (width, height) in [SMALLEST, (80, 24), (120, 30), (200, 60)] {
+            let (mut p, _) = pages(page);
+            p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: friend("alice").encode() });
+            p.friend = Some(bob.clone());
+            p.field = 2;
+            if page == Page::Making {
+                p.troubles = vec!["Your private address could not be made: Tor is not installed.".into()];
+            }
+            let text = shown(&p, width, height);
+            let buttons = text
+                .lines()
+                .filter(|l| ["Continue", "Try again", "Not now", "Yes, it matches", "Start chatting", "Open"].iter().any(|b| l.contains(b)))
+                .count();
+            assert!(buttons >= 1, "{page:?} at {width}x{height}:\n{text}");
+        }
+    }
+}
+
+/// Every page as cells, for looking at (see `look::save`).
+#[test]
+fn draw_the_pages() {
+    let Some(folder) = std::env::var_os("CHATTY_DRAW") else { return };
+    let gallery = Gallery::patient();
+    for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Joined, Page::Unlock] {
+        for (width, height) in [(120, 34), (120, 30), (80, 24)] {
+            let (mut p, _) = pages(page);
+            if !matches!(page, Page::Allow | Page::You) {
+                p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: friend("alice").encode() });
+            }
+            p.friend = Some(friend("bob"));
+            p.name = "alice".chars().collect();
+            p.field = 1;
+            p.secret.push_str("twelve chars");
+            p.copied = Some(true);
+            if page == Page::Making {
+                p.busy = Some("Making your private address, through Tor".into());
+            }
+            p.solid = p.wanted();
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+            p.render(&mut buf, &gallery, Ability { depth: Depth::Full, braille: true });
+            crate::look::save(&buf, &std::path::Path::new(&folder).join(format!("{page:?}-{width}x{height}.json")));
+        }
+    }
+}

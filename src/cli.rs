@@ -19,6 +19,7 @@ use crate::files::{file_saved, human_size, FileInbox, FilePart, InboxLimits, Out
 use crate::guard;
 use crate::hardening::harden_process;
 use crate::hosting::{self, Address};
+use crate::install;
 use crate::invite::Invite;
 use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay, TorSetting};
 use crate::logging::{self, Level, Log};
@@ -30,6 +31,8 @@ use crate::tls::{
     certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, prepare_relay_directory, server_config, CERT_FILE,
 };
 use crate::tor;
+use crate::tor_bundle;
+use crate::welcome::{self, Allowed, End, Me, Trouble};
 
 pub const DEFAULT_PORT: u16 = 7878;
 pub const MIN_PASSPHRASE: usize = 8;
@@ -260,7 +263,9 @@ fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         // say so before asking for a passphrase that cannot unlock anything
         return fail(format!("no Chatty identity in {}; run 'chatty setup' first", store.home.display()));
     }
+    await_permission(store);
     let identity = store.unlock(&ask_passphrase(false)?)?;
+    follow_permission(store)?;
     if !quiet {
         warn_if_unanchored(store);
     } else if !store.rollback_protected() {
@@ -268,6 +273,35 @@ fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         eprintln!("warning: rollback protection is off (no OS keyring found)");
     }
     Ok(identity)
+}
+
+/// In your Chatty home while you do not let Chatty look at other programs: the
+/// signed setting can only be read once the store is unlocked, and nothing may
+/// be looked at before. It only ever puts the checks off until then.
+const NOT_WATCHING: &str = "not-watching";
+
+fn await_permission(store: &KeyStore) {
+    if store.home.join(NOT_WATCHING).exists() {
+        crate::integrity::watch_others(false);
+    }
+}
+
+/// Look at other programs for spy tools, or do not, as your (unlocked) store says.
+fn follow_permission(store: &KeyStore) -> Result<()> {
+    let watch = store.watch()?;
+    let note = store.home.join(NOT_WATCHING);
+    if watch {
+        let _ = std::fs::remove_file(&note);
+    } else if !note.exists() {
+        crate::keystore::write_private(&note, b"Chatty may not look at other programs (chatty guard watch on changes it).\n")?;
+    }
+    crate::integrity::watch_others(watch);
+    if watch && crate::integrity::watching() {
+        if let Err(finding) = crate::integrity::check_now() {
+            crate::integrity::tamper(finding);
+        }
+    }
+    Ok(())
 }
 
 fn warn_if_unanchored(store: &KeyStore) {
@@ -366,6 +400,12 @@ fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
     if store.exists() {
         return fail(format!("you are already set up in {}. Start chatting with: chatty", store.home.display()));
     }
+    if pages_fit() {
+        return match first_run(store, None)? {
+            Some(identity) => cmd_chat(&ChatArgs::default(), store, Some(identity)),
+            None => Ok(()),
+        };
+    }
     println!("Welcome to Chatty! Three questions and you are ready.\n");
     println!("1/3  Your username: the name your friends see.");
     let username = ask_username()?;
@@ -403,6 +443,131 @@ fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
     }
     println!();
     cmd_chat(&ChatArgs::default(), store, Some(identity)) // unlocked already: no second passphrase
+}
+
+/// A person at a terminal with room for the full-screen pages.
+fn pages_fit() -> bool {
+    interactive() && std::env::var("TERM").as_deref() != Ok("dumb") && welcome::fits()
+}
+
+/// The first run's pages, or, with an `identity` already, those for what is
+/// still missing. None: closed before the end.
+fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Result<Option<Arc<Identity>>> {
+    let known = identity.is_some();
+    if !known {
+        crate::integrity::watch_others(false); // not before you allow it
+    }
+    harden_process();
+    check_startup_risks()?;
+    let host = Arc::new(Pages { store: store.clone(), identity: Mutex::new(identity) });
+    let allowed =
+        Allowed { install: (!install::installed()).then_some(true), private: true, watch: known && store.watch().unwrap_or(false) };
+    let login = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok();
+    let end = welcome::first_run(host.clone(), allowed, suggested_username(login.as_deref()), known)?;
+    let identity = host.identity.lock().unwrap().take();
+    Ok(identity.filter(|_| end == End::Done))
+}
+
+/// What the full-screen pages lead to.
+struct Pages {
+    store: Arc<KeyStore>,
+    identity: Mutex<Option<Arc<Identity>>>,
+}
+
+impl Pages {
+    fn made(&self, you: Option<(String, Zeroizing<String>)>, allowed: Allowed, doing: &dyn Fn(&str)) -> Result<(Me, Vec<Trouble>)> {
+        let store = &self.store;
+        if let Some((name, passphrase)) = you {
+            *self.identity.lock().unwrap() = Some(store.create(&name, passphrase.as_bytes())?);
+        }
+        if store.watch()? != allowed.watch {
+            store.set_watch(allowed.watch)?;
+        }
+        follow_permission(store)?;
+        let mut troubles = Vec::new();
+        if allowed.install == Some(true) && !install::installed() {
+            doing("Installing Chatty");
+            troubles.extend(install::install().err().map(|e| format!("Chatty could not install itself: {e}.")));
+        }
+        if allowed.private && store.direct()?.is_none() && tor_bundle::find().is_none() {
+            doing("Getting Tor");
+            let got = tor_bundle::get(&|percent| doing(&format!("Getting Tor from torproject.org: {percent}%")));
+            troubles.extend(got.err().map(|e| format!("Chatty {e}.")));
+        }
+        let have_tor = tor_bundle::find().is_some();
+        if allowed.private && have_tor && store.direct()?.is_none() {
+            doing("Making your private address, through Tor");
+            troubles.extend(make_inbox(store).err().map(|e| format!("Your private address could not be made: {e}.")));
+        }
+        let key = store.public_key()?;
+        Ok((Me { name: store.username()?, key, code: own_invite(store, key)?.encode() }, troubles))
+    }
+
+    fn refusal(&self, invite: &Invite) -> std::result::Result<Option<String>, KeyStoreError> {
+        let (name, own) = (&invite.username, self.store.snapshot()?);
+        Ok(if *name == own.username || invite.key == own.public_key {
+            Some("That is your own code. Send it to your friend, and paste theirs here.".into())
+        } else if invite.inbox().is_none() {
+            Some(format!("{name}'s Chatty goes through a relay. Ask them to run 'chatty direct on', and to send you the new code."))
+        } else {
+            match own.contacts.get(name) {
+                Some(key) if *key != invite.key => {
+                    Some(format!("You have another {name} already, with a different key. If this one is right, remove the old one first."))
+                }
+                _ => None,
+            }
+        })
+    }
+}
+
+impl welcome::Host for Pages {
+    fn name(&self, typed: &str) -> std::result::Result<String, String> {
+        suggested_username(Some(typed)).ok_or_else(|| "Use letters a to z, digits and _.".into())
+    }
+
+    fn make(
+        &self,
+        you: Option<(String, Zeroizing<String>)>,
+        allowed: Allowed,
+        doing: &dyn Fn(&str),
+    ) -> std::result::Result<(Me, Vec<Trouble>), Trouble> {
+        self.made(you, allowed, doing).map_err(|e| format!("{e}."))
+    }
+
+    fn check(&self, invite: &Invite) -> std::result::Result<(), Trouble> {
+        self.refusal(invite).map_err(|e| e.to_string())?.map_or(Ok(()), Err)
+    }
+
+    fn add(&self, invite: &Invite) -> std::result::Result<(), Trouble> {
+        welcome::Host::check(self, invite)?;
+        self.store.add_contact(&invite.username, invite.key).map_err(|e| e.to_string())?;
+        self.store.set_inbox(&invite.username, invite.inbox().cloned()).map_err(|e| e.to_string())
+    }
+
+    fn copy(&self, code: &str) -> bool {
+        install::copy(code)
+    }
+
+    fn unlock(&self, passphrase: Zeroizing<String>) -> std::result::Result<(), Trouble> {
+        let identity = self.store.unlock(passphrase.as_bytes()).map_err(|e| e.to_string())?;
+        *self.identity.lock().unwrap() = Some(identity);
+        Ok(())
+    }
+}
+
+/// Unlock on a full-screen page. None: closed instead.
+fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>> {
+    await_permission(store);
+    harden_process();
+    check_startup_risks()?;
+    let host = Arc::new(Pages { store: store.clone(), identity: Mutex::new(None) });
+    if welcome::unlock(host.clone())? == End::Left {
+        return Ok(None);
+    }
+    let identity = host.identity.lock().unwrap().take();
+    follow_permission(store)?;
+    warn_if_unanchored(store);
+    Ok(identity)
 }
 
 /// Get a relay: from a friend's invite (adding that friend), or by running one here.
@@ -1336,6 +1501,15 @@ impl ChatList for ChatState {
     fn online(&self, name: &str) -> Option<bool> {
         self.linked.as_ref().map(|linked| linked.borrow().contains(name))
     }
+
+    fn key(&self, name: Option<&str>) -> Option<PublicIdentity> {
+        let snapshot = self.store.snapshot().ok()?;
+        name.map_or(Some(snapshot.public_key), |name| snapshot.member(name))
+    }
+
+    fn invite(&self) -> Option<String> {
+        Some(own_invite(&self.store, self.store.public_key().ok()?).ok()?.encode())
+    }
 }
 
 pub const HELP: &str = "  Talking
@@ -1953,10 +2127,23 @@ fn downloads_folder(home: &Path) -> PathBuf {
 }
 
 fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Result<()> {
+    let set_up_now = identity.is_some();
+    let full_screen = !args.simple && pages_fit();
     let identity = match identity {
         Some(identity) => identity,
+        None if full_screen && store.exists() => match unlock_page(store)? {
+            Some(identity) => identity,
+            None => return Ok(()),
+        },
         None => unlock(store, false)?,
     };
+    if args.host.is_none() && !set_up_now && full_screen && store.direct()?.is_none() && store.relay()?.is_none() {
+        // the first run was left before its end: go on from there
+        match first_run(store, Some(identity))? {
+            Some(identity) => return cmd_chat(args, store, Some(identity)),
+            None => return Ok(()),
+        }
+    }
     if let (None, Some(own)) = (&args.host, store.direct()?) {
         if args.port.is_some() || args.fingerprint.is_some() {
             return fail("--port and --fingerprint need a HOST; without one, you chat without a relay ('chatty direct')");
@@ -2074,6 +2261,13 @@ impl mesh::Inboxes for LiveInboxes {
 /// Chat without a relay: run your inbox behind Tor, and link up with each friend online.
 async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, max_file_size: u64, simple: bool) -> Result<()> {
     let me = store.username()?;
+    if tor_bundle::outdated() {
+        println!("Getting the new version of Tor...");
+        let got = tokio::task::spawn_blocking(|| tor_bundle::get(&|_| {})).await;
+        if let Ok(Err(e)) = got {
+            println!("{e}; going on with the one you have.");
+        }
+    }
     println!("Starting Tor...");
     harden_process(); // before the inbox's private key is read
     let directory = store.home.join(INBOX_DIR);
@@ -2354,7 +2548,9 @@ fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
         TorAction::Status => {
             unlock(store, true)?;
             let Some(setting) = store.tor()? else {
-                println!("Tor is off: your relay sees your IP address. Turn it on with 'chatty tor on' (Tor must be installed).");
+                println!(
+                    "Tor is off: your relay sees your IP address. Turn it on with 'chatty tor on' (it needs Tor, and offers to get it)."
+                );
                 return Ok(());
             };
             println!("Tor is on: relays are reached only through Tor at {}.", setting.socks);
@@ -2415,7 +2611,7 @@ fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
     match action {
         DirectAction::Status => match on {
             None => {
-                println!("Relay-free mode is off: you chat through a relay. Turn it on with 'chatty direct on' (Tor must be installed).")
+                println!("Relay-free mode is off: you chat through a relay. Turn it on with 'chatty direct on' (it needs Tor, and offers to get it).")
             }
             Some(own) => {
                 println!("Relay-free mode is on: you and your friends connect directly, over Tor. Your inbox: {}", describe_relay(&own));
@@ -2428,6 +2624,14 @@ fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
             match on {
                 Some(_) => println!("Relay-free mode is already on."),
                 None => {
+                    if tor_bundle::find().is_none()
+                        && interactive()
+                        && confirm("Tor is not installed. Get it from torproject.org, for Chatty only?")?
+                    {
+                        println!("Getting Tor...");
+                        tor_bundle::get(&|_| {}).map_err(CliError::Message)?;
+                    }
+                    println!("Making your inbox, a Tor onion service (Tor runs for a moment to make its address)...");
                     make_inbox(store)?;
                     println!(
                         "Relay-free mode is on: from now on 'chatty' connects you and your friends directly, over Tor, with no relay."
@@ -2469,7 +2673,6 @@ fn make_inbox(store: &KeyStore) -> Result<Relay> {
     make_private_dir(&store.home)?;
     let directory = store.home.join(INBOX_DIR);
     prepare_relay_directory(&directory)?; // before Tor writes anything there
-    println!("Making your inbox, a Tor onion service (Tor runs for a moment to make its address)...");
     let service = tor::OnionService::start(&directory, DEFAULT_PORT, DEFAULT_PORT, false, logging::silent()).map_err(CliError::Message)?;
     let address = service.address.clone();
     drop(service);
@@ -2492,15 +2695,30 @@ fn without_inbox(store: &KeyStore) -> Option<String> {
     })
 }
 
-fn cmd_guard(action: &GuardAction) -> Result<()> {
+fn cmd_guard_watch(on: bool, store: &Arc<KeyStore>) -> Result<()> {
+    unlock(store, true)?;
+    store.set_watch(on)?;
+    follow_permission(store)?;
+    if on {
+        println!("From now on Chatty looks at the programs running on this computer for ones that try to read it, while it is open.");
+        println!("If it finds one, it wipes its keys from memory and closes. What it sees stays on this computer.");
+    } else {
+        println!("Chatty no longer looks at the other programs on this computer. It still checks itself for debuggers and changed code.");
+    }
+    Ok(())
+}
+
+fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<()> {
     match action {
-        GuardAction::Status => guard_status(),
+        GuardAction::Status => guard_status(store),
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot),
+        GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
         GuardAction::Remove { yes } => guard_remove(*yes),
     }
 }
 
-fn guard_status() -> Result<()> {
+fn guard_status(store: &KeyStore) -> Result<()> {
+    await_permission(store);
     harden_process(); // this process is protected like any other Chatty command
     println!("Kernel guard (ring 0): {}", guard::status());
     if let Some(reason) = guard::unsupported_reason() {
@@ -2517,16 +2735,23 @@ fn guard_status() -> Result<()> {
             "  tamper watchdog: on, every 2 seconds: debuggers, {} regions of code, injected code, keys{debugging}",
             crate::integrity::code_regions()
         );
-        println!(
-            "  known memory tools ({} listed, plus {}): stop Chatty if running anywhere on this computer",
-            crate::integrity::KNOWN_TOOLS.len(),
-            crate::integrity::EXTRA_TOOLS
-        );
+        if crate::integrity::watching_others() {
+            println!(
+                "  known memory tools ({} listed, plus {}): stop Chatty if running anywhere on this computer",
+                crate::integrity::KNOWN_TOOLS.len(),
+                crate::integrity::EXTRA_TOOLS
+            );
+            if cfg!(target_os = "linux") {
+                println!("  other processes holding Chatty's memory open (/proc/<pid>/mem): stop Chatty");
+            } else if cfg!(windows) {
+                println!("  other programs holding a handle to Chatty with memory access: stop Chatty");
+            }
+        } else {
+            println!("  other programs on this computer: not looked at ('chatty guard watch on' allows it)");
+        }
         if cfg!(target_os = "linux") {
-            println!("  other processes holding Chatty's memory open (/proc/<pid>/mem): stop Chatty");
             println!("  Chatty's code in memory: compared with its program and library files on disk");
         } else if cfg!(windows) {
-            println!("  other programs holding a handle to Chatty with memory access: stop Chatty");
             println!("  injected threads, executable memory no file backs, new DLLs: stop Chatty");
             println!("  code of Chatty and every loaded DLL (system DLLs too): hashed, hooks stop Chatty");
         }
@@ -2836,6 +3061,11 @@ enum GuardAction {
         #[arg(long)]
         boot: bool,
     },
+    /// Whether Chatty may look at the programs running on this computer for ones that try to read it
+    Watch {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Unload the kernel guard (and its start-up service)
     Remove {
         /// Do not ask
@@ -2937,6 +3167,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     };
     let store = Arc::new(KeyStore::new(cli.home.clone().unwrap_or_else(default_home)));
+    let opened = cli.command.is_none();
     let command = cli.command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
     let result = match &command {
         Command::Setup => cmd_setup(&store),
@@ -2952,7 +3183,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Chat(args) => cmd_chat(args, &store, None),
         Command::Tor { action } => cmd_tor(action.as_ref().unwrap_or(&TorAction::Status), &store),
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
-        Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status)),
+        Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
     };
     match result {
         Ok(()) => 0,
@@ -2962,6 +3193,10 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
         Err(CliError::Message(e)) => {
             eprintln!("error: {e}");
+            if cfg!(windows) && opened && interactive() {
+                // Opened from the Start menu, the window would close before you can read why.
+                let _ = ask("\nPress Enter to close.");
+            }
             1
         }
     }

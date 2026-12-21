@@ -184,8 +184,8 @@ version.
    even without a keyring. Only one Chatty changes the store at a time
    (`store.lock`); a change is refused if that lock cannot be taken.
 
-11. **Tor** (optional, `chatty tor on`). Chatty does not bundle Tor; it
-   uses the Tor running on your computer, through its SOCKS5 port. Every
+11. **Tor** (optional, `chatty tor on`). For this it uses
+   the Tor running on your computer, through its SOCKS5 port. Every
    connection to a relay then goes through Tor, except to a relay on this
    computer (which learns nothing from it), and never directly: if Tor
    does not answer, Chatty does not connect. The relay's name goes to Tor
@@ -218,8 +218,15 @@ version.
    (`HiddenServiceEnableIntroDoSDefense`, and proof of work where the Tor
    supports it), so each new circuit costs a stranger real work, as a new
    address would.
-12. **Relay-free mode** (optional, `chatty direct on`). There is no shared
-   relay. Everyone's Chatty runs an **inbox**: a relay of their own, on
+   **Where Tor comes from.** For an onion service (this one, or relay-free
+   mode's) Chatty runs `CHATTY_TOR` if set, else the `tor` on your PATH, else
+   its own. It gets its own only after you agree: the Tor Project's Expert
+   Bundle, over HTTPS from torproject.org, in the exact version whose
+   SHA-256 is built into Chatty. Any other file is refused, whoever sent it.
+   It is unpacked into Chatty's own data folder and changes nothing else on
+   the system. A newer Tor comes with a newer Chatty, which replaces it.
+12. **Relay-free mode** ("Connect privately" in the first run, or
+   `chatty direct on`). There is no shared relay. Everyone's Chatty runs an **inbox**: a relay of their own, on
    127.0.0.1, behind an onion service of its own (keys in
    `~/.chatty/inbox/`), which carries messages only to and from its owner.
    A visitor who asks it for anyone else gets the same answer as for a name
@@ -426,7 +433,14 @@ before use.
      too: every block of memory Chatty frees is overwritten with zeros first
      (about 5% more CPU time when sending files).
   2. **Tampering noticed.** A watchdog checks every two seconds, without any
-     driver, for:
+     driver, for what follows. The two checks that look at *other* programs
+     (known memory tools, and processes holding Chatty's memory open) run only
+     with your permission: the first run asks, and `chatty guard watch on` or
+     `off` changes it. The choice is in your signed `store.json`, so another
+     program cannot switch it off there; people who set Chatty up before it
+     asked keep the checks. While it is off, a file `not-watching` next to the
+     store keeps them off until the passphrase is typed. Such a file made by
+     someone else only puts the checks off until then.
      - a debugger attached to Chatty;
      - **known memory tools running anywhere on the computer** (Cheat Engine,
        x64dbg, WinDbg, IDA, ReClass, System Informer, Frida, GDB, strace,
