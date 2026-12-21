@@ -215,6 +215,32 @@ Each in a child process, so a finding ends only that child:
   seconds may not be seen; on Windows the access list (layer 1) is what stops
   it opening Chatty in the first place.
 
+## Devices, and more keys in guarded memory
+
+Added 2026-12-21, without a driver, after the request to go further in the
+direction of Riot Vanguard.
+
+- **More in guarded memory.** Before, only the identity key was. Now each
+  session's two chain keys and the key that seals `store.json` are too. Message
+  keys still pass through ordinary memory for one message, and chain keys
+  derived ahead for skipped messages stay on the heap (normally none).
+- **`memfd_secret` (Linux 5.14+).** The secret's page is removed from the
+  kernel's direct map; `ptrace` and `/proc/<pid>/mem` are refused it, tested
+  here. Where the kernel does not offer it, the page is an ordinary locked one.
+  Side effect: no hibernation while such a page exists.
+- **`CryptProtectMemory` (Windows).** The page is encrypted between uses. A
+  copy of Chatty's own memory then holds ciphertext; someone who can copy all
+  of RAM can still find the kernel's key, with more work.
+- **Crash reports (Windows).** Asked to leave out the heap.
+- **`hardware.rs`.** See the module's text for what is noticed and what stops
+  Chatty. It has a permission of its own because the first run only asked about
+  programs. A device that comes back after being unplugged is not news.
+
+What Vanguard does that this does not: it starts with Windows, in the kernel,
+and can refuse to go on before anything else runs. Chatty sees what the system
+lists, while it is open. The IDs of a DMA board are easily changed, so the list
+of known boards catches only undisguised ones.
+
 ## What was tested, and where
 
 | Test | Where it ran | Result |

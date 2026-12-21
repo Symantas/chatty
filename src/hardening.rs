@@ -27,7 +27,8 @@ pub const ALLOW_DEBUGGER: &str = crate::integrity::ALLOW_DEBUGGING;
 ///   process's access list allows them only to see, wait for and end it, as
 ///   KeePassXC does); no code may be generated at run time (Arbitrary Code
 ///   Guard), no AppInit or hook DLLs loaded, no DLLs from network shares or
-///   low-integrity files, and DLLs come from System32 first.
+///   low-integrity files, and DLLs come from System32 first. A crash report
+///   (Windows Error Reporting) is asked to leave out Chatty's heap.
 /// * macOS `ptrace(PT_DENY_ATTACH)`: debuggers can no longer attach (skipped
 ///   with `CHATTY_ALLOW_DEBUGGING=1`).
 ///
@@ -149,6 +150,11 @@ mod windows {
 
     pub fn harden() {
         restrict_access();
+        // SAFETY: plain flags; both only change what Windows does if Chatty crashes.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+            WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
+        }
         let on: u32 = 1;
         let image_load: u32 = 0b111; // NoRemoteImages, NoLowMandatoryLabelImages, PreferSystem32Images
                                      // SAFETY: each policy is a single DWORD of flags, passed by pointer with its size.

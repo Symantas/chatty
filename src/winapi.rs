@@ -59,6 +59,39 @@ extern "system" {
     ) -> u32;
 }
 
+#[link(name = "crypt32")]
+extern "system" {
+    pub fn CryptProtectMemory(data: *mut c_void, size: u32, flags: u32) -> BOOL;
+    pub fn CryptUnprotectMemory(data: *mut c_void, size: u32, flags: u32) -> BOOL;
+}
+
+// --- crash reports ----------------------------------------------------------------
+
+pub const SEM_FAILCRITICALERRORS: u32 = 0x1;
+pub const SEM_NOGPFAULTERRORBOX: u32 = 0x2;
+pub const WER_FAULT_REPORTING_FLAG_NOHEAP: u32 = 0x1;
+
+// raw-dylib: not in every toolchain's import library.
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    pub fn SetErrorMode(mode: u32) -> u32;
+    pub fn WerSetFlags(flags: u32) -> i32;
+}
+
+// --- which devices there are (see `hardware`) ---------------------------------------
+
+pub const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x1;
+pub const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x100;
+pub const CM_GETIDLIST_FILTER_CLASS: u32 = 0x200;
+pub const CR_SUCCESS: u32 = 0;
+pub const CR_BUFFER_SMALL: u32 = 0x1A;
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    pub fn CM_Get_Device_ID_List_SizeW(length: *mut u32, filter: *const u16, flags: u32) -> u32;
+    pub fn CM_Get_Device_ID_ListW(filter: *const u16, buffer: *mut u16, length: u32, flags: u32) -> u32;
+}
+
 /// A NUL-terminated UTF-16 string.
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()

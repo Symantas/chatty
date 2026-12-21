@@ -606,18 +606,19 @@ impl Responder {
 /// Every message uses a fresh key derived by a one-way hash ratchet, and the
 /// previous chain key is wiped, so compromising the current state does not
 /// expose earlier messages. Counters only move forward, so replays and stale
-/// messages are rejected.
+/// messages are rejected. The chain keys live in guarded memory (`locked`).
 pub struct Session {
-    send_chain: Zeroizing<[u8; KEY_SIZE]>,
+    send_chain: Locked<KEY_SIZE>,
     send_counter: u64,
-    recv_chain: Zeroizing<[u8; KEY_SIZE]>,
+    recv_chain: Locked<KEY_SIZE>,
     recv_counter: u64,
     /// Receiving chain keys already derived past `recv_counter`: `ahead[i]`
     /// is the one for counter `recv_counter + 1 + i`. A message that skips
     /// ahead costs up to [`Session::MAX_SKIP`] steps once; forged messages
     /// that claim far-ahead counters again and again reuse them instead of
     /// costing that much each. Keeping them reveals nothing the current
-    /// chain key does not: each follows from it.
+    /// chain key does not: each follows from it. Usually empty, and on the
+    /// ordinary heap: a guarded page for each would cost too much memory.
     ahead: Vec<Zeroizing<[u8; KEY_SIZE]>>,
 }
 
@@ -627,7 +628,13 @@ impl Session {
     pub const MAX_SKIP: u64 = 1000;
 
     pub fn new(send_chain: Zeroizing<[u8; KEY_SIZE]>, recv_chain: Zeroizing<[u8; KEY_SIZE]>) -> Self {
-        Session { send_chain, send_counter: 0, recv_chain, recv_counter: 0, ahead: Vec::new() }
+        Session {
+            send_chain: Locked::from_bytes(&send_chain),
+            send_counter: 0,
+            recv_chain: Locked::from_bytes(&recv_chain),
+            recv_counter: 0,
+            ahead: Vec::new(),
+        }
     }
 
     /// How many messages were sent in this session.
@@ -662,8 +669,8 @@ impl Session {
             return Err(CryptoError::new("session exhausted; start a new one"));
         }
         let counter = self.send_counter;
-        let (message_key, next) = Self::step(&self.send_chain);
-        self.send_chain = next;
+        let (message_key, next) = self.send_chain.with(Self::step);
+        self.send_chain.update(|chain| *chain = *next);
         self.send_counter += 1;
         let ct = ChaCha20Poly1305::new(message_key.as_ref().into())
             .encrypt((&NONCE).into(), Payload { msg: plaintext, aad: &Self::ad(counter, associated_data) })
@@ -681,27 +688,29 @@ impl Session {
         // Look ahead without moving; only commit once the message is authentic,
         // so forged messages cannot desynchronise the session.
         let skip = (counter - self.recv_counter) as usize;
-        let (message_key, next) = Self::step(self.chain_ahead(skip));
+        let (message_key, next) = self.step_ahead(skip);
         let plaintext = ChaCha20Poly1305::new(message_key.as_ref().into())
             .decrypt((&NONCE).into(), Payload { msg: ciphertext, aad: &Self::ad(counter, associated_data) })
             .map_err(|_| CryptoError::new("message failed authentication"))?;
-        self.recv_chain = next;
+        self.recv_chain.update(|chain| *chain = *next);
         self.recv_counter = counter + 1;
         self.ahead.drain(..(skip + 1).min(self.ahead.len())); // now behind, or the new current one
         Ok(plaintext)
     }
 
-    /// The receiving chain key `skip` messages past the next expected one.
-    fn chain_ahead(&mut self, skip: usize) -> &[u8; KEY_SIZE] {
-        if skip == 0 {
-            return &self.recv_chain;
-        }
+    /// `step` from the receiving chain key `skip` messages past the next expected one.
+    fn step_ahead(&mut self, skip: usize) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
         while self.ahead.len() < skip {
-            let last = self.ahead.last().unwrap_or(&self.recv_chain);
-            let next = Self::step(last).1;
+            let next = match self.ahead.last() {
+                Some(last) => Self::step(last).1,
+                None => self.recv_chain.with(Self::step).1,
+            };
             self.ahead.push(next);
         }
-        &self.ahead[skip - 1]
+        match skip {
+            0 => self.recv_chain.with(Self::step),
+            _ => Self::step(&self.ahead[skip - 1]),
+        }
     }
 }
 
