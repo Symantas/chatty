@@ -221,7 +221,7 @@ esac
 # A terminal to talk to: when piped into sh, the standard input is the script itself.
 if [ -n "$setup" ] && [ ! -e "${CHATTY_HOME:-$HOME/.chatty}/identity.key" ] && (: </dev/tty) 2>/dev/null; then
     echo
-    say "starting Chatty's setup (three questions). From now on, start it with: chatty"
+    say "starting Chatty. From now on, start it with: chatty"
     [ -z "$restart" ] || say "(in a new terminal; in this one: $bin/chatty)"
     echo
     exec "$bin/chatty" </dev/tty

@@ -178,4 +178,6 @@ also less code. The cost: a group moves over together, as it did from 0.2 to 0.3
   `a_friend_let_in_later_gets_in_without_starting_again`, `who_is_online_is_marked_where_it_is_known`,
   `two_friends_chat_without_a_relay` (the real program, with a stand-in `tor`),
   `relay_free_mode_without_tor_installed_says_so_and_stays_off`.
+  Later: new people get relay-free mode from the first run ("Connect privately"), and Chatty gets Tor for those
+  who have none (`tor_bundle.rs`).
 - [ ] 6. Docs: done. Still to do: by hand on two machines, over the real Tor network.
