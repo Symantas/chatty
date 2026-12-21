@@ -13,10 +13,13 @@
 //! - for each friend whose inbox you dialed (through Tor), you have a client
 //!   logged in there, which carries that friend's messages only.
 //!
-//! Who dials: whoever comes online dials each contact's inbox once. Those
-//! online answer, and you are linked; those offline dial you when they start.
-//! Nobody polls. A link that drops is redialled, a few times, by the side that
-//! dialed it.
+//! Who dials: whoever comes online dials each contact's inbox. Those online
+//! answer, and you are linked; those offline dial you when they start. A dial
+//! that fails is tried again for the first ten minutes only: Tor needs a while
+//! to connect and to publish a new inbox (two friends who start together would
+//! else both dial too early, and never meet), and a friend may need a call to
+//! let you in. After that nobody polls. A link that drops is redialled, a few
+//! times, by the side that dialed it.
 //!
 //! Where a message to a friend goes:
 //!
@@ -76,6 +79,9 @@ pub type FileInboxes = Arc<dyn Fn() -> Option<FileInbox> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct Timing {
+    /// After you come online (or add a contact), a dial that fails is tried
+    /// again after each of these in turn.
+    pub first: Vec<Duration>,
     /// After a link you dialed drops, wait each of these in turn and dial
     /// again, until one succeeds or they run out (the friend will dial you
     /// when they are back).
@@ -93,6 +99,7 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Timing {
+            first: [10, 20, 30, 60, 60, 120, 120, 180].map(Duration::from_secs).to_vec(),
             redial: vec![Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)],
             retire_after: Duration::from_secs(30),
             check_every: Duration::from_secs(5),
@@ -151,6 +158,11 @@ impl Inbox {
         self.server.port()
     }
 
+    /// Stop it (when it is not handed to a [`Mesh`]).
+    pub async fn stop(&mut self) {
+        self.server.stop().await;
+    }
+
     /// Where its onion service points.
     pub fn tor_port(&self) -> u16 {
         self.tor_port
@@ -195,9 +207,21 @@ struct Dialed {
 }
 
 enum Event {
-    Dialed { name: String, inbox: Relay, redials: usize, result: Result<Client, LoginError> },
-    Dropped { name: String, id: u64 },
-    Redial { name: String, index: usize },
+    /// `waits`: how long to wait before each further try, if this one failed.
+    Dialed {
+        name: String,
+        inbox: Relay,
+        waits: Vec<Duration>,
+        result: Result<Client, LoginError>,
+    },
+    Dropped {
+        name: String,
+        id: u64,
+    },
+    Redial {
+        name: String,
+        waits: Vec<Duration>,
+    },
     Close(Option<oneshot::Sender<()>>),
 }
 
@@ -390,8 +414,8 @@ struct Coordinator {
     routes: Arc<Mutex<Routes>>,
     events: mpsc::UnboundedSender<Event>,
     dialing: HashSet<String>,
-    /// The address last dialed for each friend: each is dialed once on its
-    /// own (then only redialled after a link drops).
+    /// The address last dialed for each friend: a new one starts the dialing
+    /// (see [`Timing::first`]), then only a link that drops does.
     tried: HashMap<String, Relay>,
     /// Friends whose inbox turned you away, told once.
     told: HashSet<String>,
@@ -411,9 +435,9 @@ impl Coordinator {
             tokio::select! {
                 Some(name) = presence.recv() => self.on_presence(&name),
                 Some(event) = events.recv() => match event {
-                    Event::Dialed { name, inbox, redials, result } => self.on_dialed(name, inbox, redials, result),
+                    Event::Dialed { name, inbox, waits, result } => self.on_dialed(name, inbox, waits, result),
                     Event::Dropped { name, id } => self.on_dropped(&name, id),
-                    Event::Redial { name, index } => self.on_redial(name, index),
+                    Event::Redial { name, waits } => self.on_redial(name, waits),
                     Event::Close(done) => {
                         self.shutdown().await;
                         if let Some(done) = done {
@@ -502,12 +526,12 @@ impl Coordinator {
         for (name, inbox) in inboxes {
             let new_address = self.tried.get(&name) != Some(&inbox);
             if new_address && self.config.contacts.get(&name).is_some() && !self.is_linked(&name) && !self.dialing.contains(&name) {
-                self.dial(name, inbox, 0);
+                self.dial(name, inbox, self.config.timing.first.clone());
             }
         }
     }
 
-    fn dial(&mut self, name: String, inbox: Relay, redials: usize) {
+    fn dial(&mut self, name: String, inbox: Relay, waits: Vec<Duration>) {
         let Some(pin) = inbox.fingerprint else { return };
         self.dialing.insert(name.clone());
         self.tried.insert(name.clone(), inbox.clone());
@@ -522,18 +546,18 @@ impl Coordinator {
         let events = self.events.clone();
         tokio::spawn(async move {
             let result = Client::connect(&username, identity, contacts, listener, files, options, &target).await;
-            let _ = events.send(Event::Dialed { name, inbox, redials, result });
+            let _ = events.send(Event::Dialed { name, inbox, waits, result });
         });
     }
 
-    fn on_dialed(&mut self, name: String, inbox: Relay, redials: usize, result: Result<Client, LoginError>) {
+    fn on_dialed(&mut self, name: String, inbox: Relay, waits: Vec<Duration>, result: Result<Client, LoginError>) {
         self.dialing.remove(&name);
         let client = match result {
             Ok(client) => client,
             Err(error) => {
                 self.dial_failed(&name, &error);
-                if redials > 0 && !self.is_linked(&name) {
-                    self.schedule_redial(name, redials);
+                if !self.is_linked(&name) {
+                    self.schedule_redial(name, waits);
                 }
                 return;
             }
@@ -584,25 +608,29 @@ impl Coordinator {
         };
         // a link closed on purpose was taken out first: only a drop is redialled
         if ours && !self.is_linked(name) {
-            self.schedule_redial(name.to_owned(), 0);
+            self.schedule_redial(name.to_owned(), self.config.timing.redial.clone());
         }
     }
 
-    fn schedule_redial(&mut self, name: String, index: usize) {
-        let Some(wait) = self.config.timing.redial.get(index).copied() else { return };
+    /// Dial again after the first of `waits`; the rest are for if that fails too.
+    fn schedule_redial(&mut self, name: String, mut waits: Vec<Duration>) {
+        if waits.is_empty() {
+            return;
+        }
+        let wait = waits.remove(0);
         let events = self.events.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
-            let _ = events.send(Event::Redial { name, index });
+            let _ = events.send(Event::Redial { name, waits });
         });
     }
 
-    fn on_redial(&mut self, name: String, index: usize) {
+    fn on_redial(&mut self, name: String, waits: Vec<Duration>) {
         if self.is_linked(&name) || self.dialing.contains(&name) || self.config.contacts.get(&name).is_none() {
             return;
         }
         if let Some(inbox) = self.config.inboxes.all().remove(&name) {
-            self.dial(name, inbox, index + 1);
+            self.dial(name, inbox, waits);
         }
     }
 

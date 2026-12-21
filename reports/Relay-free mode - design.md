@@ -33,7 +33,8 @@ from an adversary who watches both ends at once.
    relays already use, `LiveMembers`), but a visitor may only message Bob, and Bob anyone connected. So Bob's
    inbox can never become a hub where Carol and Alice talk past Bob (which would show Bob their metadata).
    New: `RelayConfig::owner`.
-3. **Whoever comes online dials.** When you start Chatty, it tries each contact's inbox once. Those online
+3. **Whoever comes online dials.** When you start Chatty, it tries each contact's inbox (a dial that fails is
+   tried again for about ten minutes: see Progress, step 5). Those online
    accept, and you are linked. Those offline will dial *you* when they start. So nobody polls, and you see a
    friend come online the moment they do.
 4. **One link per pair.** If two friends start at the same moment, both dial and both succeed: the link at
@@ -167,5 +168,14 @@ also less code. The cost: a group moves over together, as it did from 0.2 to 0.3
   (with a file), `a_removed_contact_is_unlinked_on_both_sides_and_not_let_back_in`,
   `a_forged_inbox_address_gets_nothing_and_never_wins_over_the_real_friend`; unit test
   `a_link_to_a_friends_inbox_knows_that_friend_only`. Each rule was broken on purpose once, and its test failed.
-- [ ] 5. The chat and commands.
-- [ ] 6. Docs; by hand on two machines.
+- [x] 5. The chat and commands. `chatty direct` / `on` / `off` (`cmd_direct`); the inbox's keys and certificate
+  are in `~/.chatty/inbox/`, apart from a relay you share. `chat_direct` runs the inbox, its Tor and the mesh;
+  the chat list marks who is online (`ChatList::online`), and the simple screens say so in a line.
+  **Changed from the first plan**, which dialed each contact once: a dial made before Tor has connected, or
+  before the friend's inbox is published, fails, so two friends who start together would never have met. A
+  first dial is now tried again for about ten minutes (`Timing::first`), which also lets in a friend who was
+  accepted meanwhile. Tests: `a_first_dial_that_fails_is_tried_again_until_the_friend_can_be_reached`,
+  `a_friend_let_in_later_gets_in_without_starting_again`, `who_is_online_is_marked_where_it_is_known`,
+  `two_friends_chat_without_a_relay` (the real program, with a stand-in `tor`),
+  `relay_free_mode_without_tor_installed_says_so_and_stays_off`.
+- [ ] 6. Docs: done. Still to do: by hand on two machines, over the real Tor network.
