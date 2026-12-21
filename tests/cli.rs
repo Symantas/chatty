@@ -277,6 +277,20 @@ fn help_and_version() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", windows))]
+fn guard_devices_asks_for_the_passphrase_and_remembers() {
+    let dir = tempfile::tempdir().unwrap();
+    set_up(dir.path(), "alice", ALICE_PW);
+    let output = run(dir.path(), &["guard", "devices", "on"], "wrong passphrase\n");
+    assert!(!output.status.success(), "{}", text(&output));
+    let output = run(dir.path(), &["guard", "devices", "on"], &format!("{ALICE_PW}\n"));
+    assert!(output.status.success() && text(&output).contains("looks at the devices"), "{}", text(&output));
+    // Allowed now, and nothing was plugged in: the next command works as usual.
+    let output = run(dir.path(), &["guard", "devices", "off"], &format!("{ALICE_PW}\n"));
+    assert!(output.status.success() && text(&output).contains("no longer looks"), "{}", text(&output));
+}
+
+#[test]
 fn guard_shows_the_protections_and_asks_before_loading() {
     let dir = tempfile::tempdir().unwrap();
     let output = run(dir.path(), &["guard"], "");

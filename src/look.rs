@@ -10,7 +10,6 @@
 //! end, brought down to what the terminal can show ([`Depth`]).
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthChar;
 
@@ -22,6 +21,8 @@ pub const FIELD: Rgb = (0x14, 0x16, 0x1a);
 pub const PANEL: Rgb = (0x1d, 0x20, 0x26);
 /// What is there to press, but not the next step.
 pub const SLATE: Rgb = (0x2a, 0x2e, 0x34);
+/// The same, with the mouse on it.
+pub const HOVER: Rgb = (0x3d, 0x43, 0x4c);
 pub const ASH: Rgb = (0x86, 0x8b, 0x93);
 pub const BONE: Rgb = (0xec, 0xee, 0xf0);
 pub const LIME: Rgb = (0xc8, 0xff, 0x2e);
@@ -208,23 +209,25 @@ impl Canvas<'_> {
         self.block(x, y * 2 - 1, width, 4, FIELD);
     }
 
-    /// A button; the next step is lime. Returns the column after it.
-    pub fn button(&mut self, x: i32, y: i32, text: &str, chosen: bool) -> i32 {
+    /// A button: `lit` is how much it is the one Enter presses (0 to 1), `over` whether the
+    /// mouse is on it. Returns the column after it.
+    pub fn button(&mut self, x: i32, y: i32, text: &str, lit: f32, over: bool) -> i32 {
         let width = columns(text) as i32 + 6;
-        let (back, front) = if chosen { (LIME, INK) } else { (SLATE, BONE) };
+        let (back, front) = (if over { HOVER } else { SLATE }, if lit > 0.5 { INK } else { BONE });
+        let back = mix(back, if over { mix(LIME, BONE, 0.35) } else { LIME }, lit);
         self.block(x, y * 2 - 1, width, 4, back);
         for i in x..x + width {
             self.text(i, y, " ", Style::default().bg(color(back)));
         }
         let style = Style::default().fg(color(front)).bg(color(back));
-        self.text(x + 3, y, text, if chosen { style.add_modifier(Modifier::BOLD) } else { style });
+        self.text(x + 3, y, text, if lit > 0.5 { style.add_modifier(Modifier::BOLD) } else { style });
         x + width
     }
 
-    /// An on-off switch, and its state in words.
-    pub fn switch(&mut self, x: i32, y: i32, on: bool) {
-        self.block(x, y * 2, 5, 2, if on { LIME } else { SLATE });
-        self.block(if on { x + 3 } else { x }, y * 2, 2, 2, if on { BONE } else { ASH });
+    /// An on-off switch, and its state in words; `slid` is how far its knob is (1: on).
+    pub fn switch(&mut self, x: i32, y: i32, on: bool, slid: f32) {
+        self.block(x, y * 2, 5, 2, mix(SLATE, LIME, slid));
+        self.block(x + (slid * 3.0).round() as i32, y * 2, 2, 2, mix(ASH, BONE, slid));
         self.text(x + 7, y, if on { "on" } else { "off" }, ink(if on { LIME } else { ASH }));
     }
 
@@ -322,12 +325,6 @@ pub fn tail(text: &[char], cursor: usize, width: usize) -> (String, usize) {
     (shown, before - skipped)
 }
 
-/// `area` without `n` rows at its top.
-pub fn below(area: Rect, n: u16) -> Rect {
-    let n = n.min(area.height);
-    Rect { y: area.y + n, height: area.height - n, ..area }
-}
-
 /// Write what was drawn to a file, as JSON: [column, row, text, colour, background, bold] of each cell.
 /// `CHATTY_DRAW=folder cargo test draw_the` draws every window there, to look at.
 #[cfg(test)]
@@ -349,6 +346,7 @@ pub fn save(buf: &Buffer, path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::layout::Rect;
 
     #[test]
     fn what_a_terminal_can_show_is_read_from_its_variables() {
@@ -369,7 +367,7 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 12, 3));
         let mut canvas = Canvas { buf: &mut buf };
         canvas.clear();
-        canvas.button(0, 1, "Go", true);
+        canvas.button(0, 1, "Go", 1.0, false);
         finish(&mut buf, Depth::None);
         assert!(buf.content.iter().all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
         assert!(buf[(3, 1)].modifier.contains(Modifier::REVERSED), "the chosen button still shows");

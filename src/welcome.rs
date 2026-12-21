@@ -5,10 +5,12 @@
 //! friend  ->  compare numbers on a call  ->  the chat
 //! ```
 //!
-//! Each page asks one thing, and Enter is always the next step; where agreeing
-//! matters (do the numbers match?), Enter alone never agrees. Chatty asks here,
+//! Each page asks one thing. One thing on it is lit, and Enter does what it
+//! says; the arrows and Tab move the light, and the mouse does the same as
+//! both. It starts on the next step; where agreeing matters (do the numbers
+//! match?), it starts on "No", so Enter alone never agrees. Chatty asks here,
 //! once and in plain words, for what it does to this computer: installing
-//! itself, connecting through Tor, and looking at other programs for spy tools.
+//! itself, connecting through Tor, and looking at other programs and devices for spy tools.
 //!
 //! The pages only ask and show: what they lead to (making keys, installing,
 //! adding a friend) is done by a [`Host`], in a thread of its own so the window
@@ -17,9 +19,9 @@
 
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use zeroize::Zeroizing;
@@ -28,14 +30,19 @@ use crate::cli::{push_secret, MAX_SECRET_BYTES, MIN_PASSPHRASE};
 use crate::crypto::PublicIdentity;
 use crate::invite::Invite;
 use crate::look::{bold, color, columns, finish, ink, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME};
+use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::protocol::MAX_USERNAME;
-use crate::rings::{self, cast, Gallery, Scene, Seed};
+use crate::rings::{self, cast, Gallery, Moving, Scene, Seed};
+use crate::window::{self, gather, Window};
 
 /// The smallest window the pages fit in.
 pub const SMALLEST: (u16, u16) = (64, 22);
 /// From this width there is room for a ring next to the text.
 const WITH_RING: u16 = 100;
-const FRAME: Duration = Duration::from_millis(50);
+/// While nothing moves, how often the host is listened to.
+const REST: Duration = Duration::from_millis(50);
+/// What is pasted may end in an Enter of its own: right after, it is not an answer.
+const AFTER_PASTE: Duration = Duration::from_millis(400);
 
 /// What you let Chatty do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +51,7 @@ pub struct Allowed {
     pub install: Option<bool>,
     /// Reach friends directly through Tor, without a relay.
     pub private: bool,
-    /// Look at the other programs on this computer for spy tools.
+    /// Look at the other programs and the devices of this computer for spy tools.
     pub watch: bool,
 }
 
@@ -106,6 +113,48 @@ enum Told {
     Copied(bool),
     Added(Result<(), Trouble>),
     Unlocked(Result<(), Trouble>),
+    Pasted(Zeroizing<String>),
+}
+
+/// Something on a page to click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spot {
+    /// A switch or button, as `chosen` counts them.
+    Choice(usize),
+    /// A field on the name's page.
+    Field(usize),
+}
+
+/// How the page moves: where its lights are, on their way to where they belong.
+#[derive(Default)]
+struct Motion {
+    still: bool,
+    /// The bar beside the lit switch, in pixels from the top, and its height.
+    marker: Option<[Glide; 2]>,
+    /// How much each button is lit, and each switch is on.
+    buttons: Vec<Glide>,
+    switches: Vec<Glide>,
+    rings: Moving,
+}
+
+impl Motion {
+    /// `glides[i]`, sent to `goal`; a new one is there already.
+    fn send(glides: &mut Vec<Glide>, i: usize, goal: f32, still: bool) -> f32 {
+        while glides.len() <= i {
+            glides.push(Glide::new(goal, QUICK));
+        }
+        glides[i].goal = goal;
+        if still {
+            glides[i].rest();
+        }
+        glides[i].at
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let lights = self.marker.iter_mut().flatten().chain(&mut self.buttons).chain(&mut self.switches);
+        let moving = lights.fold(false, |moving, glide| glide.step(dt) | moving);
+        self.rings.step(dt) | moving
+    }
 }
 
 fn empty_secret() -> Zeroizing<String> {
@@ -135,8 +184,13 @@ struct Pages {
     friend: Option<Invite>,
     busy: Option<String>,
     told: Option<Receiver<Told>>,
-    /// How much of the ring there is (see `rings::cast`); it follows where you are.
-    solid: f32,
+    motion: Motion,
+    /// What can be clicked, as last drawn, and what the mouse is over.
+    spots: Vec<(Rect, Spot)>,
+    over: Option<Spot>,
+    pasted: Option<Instant>,
+    /// The page as last drawn.
+    shown: Option<Buffer>,
     end: Option<End>,
 }
 
@@ -161,13 +215,26 @@ impl Pages {
             friend: None,
             busy: None,
             told: None,
-            solid: 0.0,
+            motion: Motion::default(),
+            spots: Vec::new(),
+            over: None,
+            pasted: None,
+            shown: None,
             end: None,
         }
+        .at(page)
+    }
+
+    fn at(mut self, page: Page) -> Pages {
+        self.go(page);
+        self
     }
 
     fn go(&mut self, page: Page) {
-        (self.page, self.chosen, self.said) = (page, 0, String::new());
+        (self.page, self.said) = (page, String::new());
+        self.chosen = if page == Page::Allow { self.switches().len() } else { 0 };
+        // The lights of another page are not these.
+        (self.motion.marker, self.motion.buttons, self.over) = (None, Vec::new(), None);
     }
 
     /// Have the host do something; what it says is heard in `hear`.
@@ -229,6 +296,7 @@ impl Pages {
             }
             Told::Unlocked(Ok(())) => self.end = Some(End::Done),
             Told::Unlocked(Err(trouble)) => self.said = trouble,
+            Told::Pasted(text) => self.paste(text),
         }
         true
     }
@@ -260,6 +328,7 @@ impl Pages {
     // --- keys --------------------------------------------------------------------
 
     fn paste(&mut self, text: Zeroizing<String>) {
+        self.pasted = Some(Instant::now());
         match self.page {
             Page::Unlock | Page::You if self.busy.is_none() => {
                 if self.page == Page::You && self.field == 0 {
@@ -269,6 +338,7 @@ impl Pages {
                 }
             }
             Page::Friend => {
+                self.chosen = 0;
                 self.code.extend(text.chars().filter(|c| !c.is_whitespace()).take(4096));
                 self.code.truncate(4096);
                 self.try_code();
@@ -299,15 +369,55 @@ impl Pages {
             self.end = Some(End::Left);
             return;
         }
+        if key.code == KeyCode::Enter
+            && self.page == Page::Compare
+            && self.chosen == 0
+            && self.pasted.is_some_and(|at| at.elapsed() < AFTER_PASTE)
+        {
+            return;
+        }
         match self.page {
             Page::Allow => self.allow_key(key.code),
             Page::You => self.you_key(key.code, control),
             Page::Making => self.making_key(key.code),
             Page::Friend => self.friend_key(key.code, control),
             Page::Compare => self.compare_key(key.code),
-            Page::Joined if key.code == KeyCode::Enter => self.end = Some(End::Done),
+            Page::Joined if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) => self.end = Some(End::Done),
             Page::Joined => {}
             Page::Unlock => self.unlock_key(key.code, control),
+        }
+    }
+
+    /// Move the light among `count` things; whether the key does that.
+    fn choose(&mut self, key: KeyCode, count: usize) -> bool {
+        self.chosen = match key {
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => (self.chosen + count - 1) % count,
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => (self.chosen + 1) % count,
+            _ => return false,
+        };
+        true
+    }
+
+    /// The mouse: over something, or a click, which does what lighting it and Enter would.
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let here = |area: &Rect| area.contains((mouse.column, mouse.row).into());
+        self.over = self.spots.iter().find(|(area, _)| here(area)).map(|(_, spot)| *spot);
+        match (mouse.kind, self.over) {
+            (MouseEventKind::Down(MouseButton::Left), Some(Spot::Choice(i))) => {
+                self.chosen = i;
+                self.pasted = None;
+                self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            (MouseEventKind::Down(MouseButton::Left), Some(Spot::Field(field))) => {
+                while self.field > field {
+                    self.back_a_field();
+                }
+            }
+            // As terminals do, when they have the mouse to themselves.
+            (MouseEventKind::Down(MouseButton::Right), _) if self.told.is_none() => {
+                self.ask("", |_, _| Told::Pasted(crate::install::paste()));
+            }
+            _ => {}
         }
     }
 
@@ -329,12 +439,13 @@ impl Pages {
         ));
         shown.push((
             "Watch for spy tools",
-            "Looks at the programs running here for ones that try to read Chatty. If it finds one, Chatty locks and closes. Nothing leaves this computer.",
+            "Looks for programs and devices that could read Chatty, and closes if it finds one. Tells you of a new keyboard. Nothing leaves this computer.",
             self.allowed.watch,
         ));
         shown
     }
 
+    /// Flip the lit switch.
     fn flip(&mut self) {
         let first = usize::from(self.allowed.install.is_none());
         match self.chosen + first {
@@ -345,11 +456,12 @@ impl Pages {
     }
 
     fn allow_key(&mut self, key: KeyCode) {
-        let count = self.switches().len();
+        let button = self.switches().len();
+        if self.choose(key, button + 1) {
+            return;
+        }
         match key {
-            KeyCode::Up => self.chosen = (self.chosen + count - 1) % count,
-            KeyCode::Down | KeyCode::Tab => self.chosen = (self.chosen + 1) % count,
-            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => self.flip(),
+            KeyCode::Enter | KeyCode::Char(' ') if self.chosen < button => self.flip(),
             KeyCode::Enter if self.known => self.make(),
             KeyCode::Enter => self.go(Page::You),
             KeyCode::Esc => self.end = Some(End::Left),
@@ -360,14 +472,7 @@ impl Pages {
     fn you_key(&mut self, key: KeyCode, control: bool) {
         match key {
             KeyCode::Enter | KeyCode::Tab | KeyCode::Down => self.next_field(key == KeyCode::Enter),
-            KeyCode::Up | KeyCode::BackTab | KeyCode::Esc if self.field > 0 => {
-                if self.field == 2 {
-                    self.secret.clear(); // it is typed twice, or not at all
-                }
-                self.again.clear();
-                self.field -= 1;
-                self.said.clear();
-            }
+            KeyCode::Up | KeyCode::BackTab | KeyCode::Esc if self.field > 0 => self.back_a_field(),
             KeyCode::Esc => self.go(Page::Allow),
             KeyCode::Left if self.field == 0 => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right if self.field == 0 => self.cursor = (self.cursor + 1).min(self.name.len()),
@@ -381,6 +486,15 @@ impl Pages {
             KeyCode::Char(c) if self.field == 0 && !control => self.type_name(c),
             _ => self.secret_key(key, control),
         }
+    }
+
+    fn back_a_field(&mut self) {
+        if self.field == 2 {
+            self.secret.clear(); // it is typed twice, or not at all
+        }
+        self.again.clear();
+        self.field = self.field.saturating_sub(1);
+        self.said.clear();
     }
 
     fn secret_key(&mut self, key: KeyCode, control: bool) {
@@ -435,8 +549,10 @@ impl Pages {
         if self.busy.is_some() || self.troubles.is_empty() {
             return;
         }
+        if self.choose(key, 2) {
+            return;
+        }
         match key {
-            KeyCode::Left | KeyCode::Right | KeyCode::Tab => self.chosen = 1 - self.chosen,
             KeyCode::Enter if self.chosen == 0 => self.make(),
             KeyCode::Enter => self.after_making(),
             _ => {}
@@ -444,16 +560,22 @@ impl Pages {
     }
 
     fn friend_key(&mut self, key: KeyCode, control: bool) {
+        if self.choose(key, 2) {
+            return;
+        }
         match key {
+            KeyCode::Enter if self.chosen == 1 => {
+                if self.busy.is_none() {
+                    self.copied = None;
+                    self.copy();
+                }
+                self.chosen = 0;
+            }
             KeyCode::Enter if self.code.is_empty() => self.end = Some(End::Done),
             KeyCode::Enter => self.try_code(),
             KeyCode::Char('u') if control => self.code.clear(),
             KeyCode::Backspace => {
                 self.code.pop();
-            }
-            KeyCode::F(2) if self.busy.is_none() => {
-                self.copied = None;
-                self.copy();
             }
             KeyCode::Esc => {
                 self.code.clear();
@@ -461,6 +583,7 @@ impl Pages {
             }
             KeyCode::Char(c) if !control && !c.is_whitespace() && self.code.len() < 4096 => {
                 self.code.push(c);
+                self.chosen = 0;
                 self.said.clear();
             }
             _ => {}
@@ -486,8 +609,10 @@ impl Pages {
             return;
         }
         let Some(friend) = self.friend.clone() else { return };
+        if self.choose(key, 2) {
+            return;
+        }
         match key {
-            KeyCode::Left | KeyCode::Right | KeyCode::Tab => self.chosen = 1 - self.chosen,
             KeyCode::Enter if self.chosen == 1 => {
                 self.ask("Adding your friend", move |host, _| Told::Added(host.add(&friend)));
             }
@@ -536,14 +661,9 @@ impl Pages {
         }
     }
 
-    /// A step towards it; whether the ring is still moving.
-    fn settle(&mut self) -> bool {
-        let gap = self.wanted() - self.solid;
-        if gap.abs() < 0.01 {
-            return false;
-        }
-        self.solid += gap * 0.22;
-        true
+    /// What decides how the page looks as a whole: when it changes, the old page melts into the new.
+    fn shape(&self) -> (Page, usize, usize, bool) {
+        (self.page, self.field, self.troubles.len(), self.said.is_empty())
     }
 
     fn scene(&self) -> Scene {
@@ -559,21 +679,22 @@ impl Pages {
         }
     }
 
-    fn render(&self, buf: &mut Buffer, gallery: &Gallery, ability: Ability) {
+    fn render(&mut self, buf: &mut Buffer, gallery: &Gallery, ability: Ability) {
         let area = buf.area;
         let mut canvas = Canvas { buf };
         canvas.clear();
-        let mut width = area.width;
-        if area.width >= WITH_RING && ability.depth == Depth::Full {
-            let left = area.width * 9 / 20 + 6;
-            let space = Rect { x: left, width: area.width - left - 1, ..area };
-            if let Some(sculpture) = gallery.get(self.scene(), space.width, space.height) {
-                let waiting = self.page == Page::Friend;
-                let solid = self.solid;
-                cast(&mut canvas, space, &sculpture, ability.braille, &|_, _, friend| if friend && waiting { 0.24 } else { solid });
+        let width = self.text_width(area, ability);
+        if width < area.width {
+            let space = Rect { x: width, width: area.width - width - 1, ..area };
+            let mut places = self.scene().places(space.width, space.height);
+            let waiting = self.page == Page::Friend;
+            for place in &mut places {
+                place.solid = if place.friend && waiting { 0.24 } else { self.wanted() };
             }
-            width = left;
+            self.motion.rings.show(&places, space.width, space.height, self.motion.still);
+            cast(&mut canvas, space, &self.motion.rings.now(gallery), ability.braille, &|_| 1.1);
         }
+        let mut motion = std::mem::take(&mut self.motion);
         let roomy = area.height >= 30;
         let mut sheet = Sheet {
             x: if area.width >= WITH_RING { 8 } else { 4 },
@@ -583,6 +704,9 @@ impl Pages {
             bottom: i32::from(area.height.min(36)),
             roomy,
             canvas,
+            motion: &mut motion,
+            spots: Vec::new(),
+            over: self.over,
         };
         sheet.width = i32::from(width) - sheet.x - 3;
         match self.page {
@@ -594,30 +718,51 @@ impl Pages {
             Page::Joined => self.draw_joined(&mut sheet),
             Page::Unlock => self.draw_unlock(&mut sheet),
         }
+        self.spots = sheet.spots;
+        self.motion = motion;
         finish(buf, ability.depth);
+    }
+
+    /// How wide the text's side of the window is; the ring has the rest.
+    fn text_width(&self, area: Rect, ability: Ability) -> u16 {
+        if area.width >= WITH_RING && ability.depth == Depth::Full {
+            area.width * 9 / 20 + 6
+        } else {
+            area.width
+        }
     }
 
     fn draw_allow(&self, s: &mut Sheet) {
         s.title("Chatty", "Private chat for you and a few friends.");
-        for (i, (name, what, on)) in self.switches().into_iter().enumerate() {
+        let switches = self.switches();
+        let count = switches.len();
+        for (i, (name, what, on)) in switches.into_iter().enumerate() {
             let rows = wrap_words(what, (s.width - 12).clamp(20, 44) as usize);
+            let height = 1 + rows.len() as i32;
             if i == self.chosen {
-                s.canvas.marker(s.x - 3, s.y, 1 + rows.len() as i32);
+                s.marker(height);
             }
-            s.canvas.switch(s.x, s.y, on);
-            s.canvas.text(s.x + 12, s.y, name, bold(BONE));
+            let slid = Motion::send(&mut s.motion.switches, i, if on { 1.0 } else { 0.0 }, s.motion.still);
+            s.canvas.switch(s.x, s.y, on, slid);
+            let lit = i == self.chosen || s.over == Some(Spot::Choice(i));
+            s.canvas.text(s.x + 12, s.y, name, bold(if lit { LIME } else { BONE }));
             for (j, row) in rows.iter().enumerate() {
                 s.canvas.text(s.x + 12, s.y + 1 + j as i32, row, ink(ASH));
             }
-            s.y += 1 + rows.len() as i32 + if s.roomy { 2 } else { 1 };
+            s.spot(s.x - 3, s.y, s.width.min(56) + 3, height, Spot::Choice(i));
+            s.y += height + if s.roomy { 2 } else { 1 };
         }
-        let after = s.buttons(&["Continue"], 0, "Enter");
-        s.canvas.text(after, s.button_row(), "Space  on or off    ↑ ↓  move", ink(ASH));
+        if self.chosen == count {
+            s.motion.marker = None;
+        }
+        let after = s.buttons(&["Continue"], count, self.chosen);
+        s.hint(after, if self.chosen < count { "Enter switches it" } else { "Enter, or ↑ ↓ to change" });
     }
 
     fn draw_you(&self, s: &mut Sheet) {
         s.title("What should friends call you?", "This is the name they will see.");
         s.y += 1;
+        s.spot(s.x, s.y - 1, s.width.min(46), 3, Spot::Field(0));
         let name = if self.field == 0 { Some(self.cursor) } else { None };
         s.typing(&self.name, name);
         s.y += if s.roomy { 5 } else { 3 };
@@ -630,7 +775,8 @@ impl Pages {
             s.y += 2;
         }
         s.say(&self.said);
-        s.buttons(&["Continue"], 0, "Enter");
+        let after = s.buttons(&["Continue"], 0, 0);
+        s.hint(after, "Enter");
     }
 
     fn draw_making(&self, s: &mut Sheet) {
@@ -646,7 +792,8 @@ impl Pages {
         for trouble in &self.troubles {
             s.y = s.canvas.paragraph(s.x, s.y, s.width.min(60) as usize, trouble, ink(BONE)) + 1;
         }
-        s.buttons(&["Try again", "Go on without it"], self.chosen, "← →  then Enter");
+        let after = s.buttons(&["Try again", "Go on without it"], 0, self.chosen);
+        s.hint(after, "← →  Enter");
     }
 
     fn draw_friend(&self, s: &mut Sheet) {
@@ -668,8 +815,7 @@ impl Pages {
         s.typing(&self.code, Some(self.code.len()));
         s.y += 2;
         s.say(&self.said);
-        let after = s.buttons(&[if self.code.is_empty() { "Not now" } else { "Continue" }], 0, "Enter");
-        s.canvas.text(after, s.button_row(), "F2  copy my code again", ink(ASH));
+        s.buttons(&[if self.code.is_empty() { "Not now" } else { "Continue" }, "Copy my code again"], 0, self.chosen);
     }
 
     fn draw_compare(&self, s: &mut Sheet) {
@@ -699,7 +845,8 @@ impl Pages {
         if !s.roomy {
             s.canvas.text(s.x, s.y, "If someone is in the middle, the numbers won't match.", ink(ASH));
         }
-        s.buttons(&["No", "Yes, it matches"], self.chosen, "← →  then Enter");
+        let after = s.buttons(&["No", "Yes, it matches"], 0, self.chosen);
+        s.hint(after, "← →  Enter");
     }
 
     fn draw_joined(&self, s: &mut Sheet) {
@@ -709,7 +856,8 @@ impl Pages {
         let text =
             format!("Has {name} added your code too? Once they have, you can write to each other whenever you both have Chatty open.");
         s.y = s.canvas.paragraph(s.x, s.y, s.width.min(48) as usize, &text, ink(ASH));
-        s.buttons(&["Start chatting"], 0, "Enter");
+        let after = s.buttons(&["Start chatting"], 0, 0);
+        s.hint(after, "Enter");
     }
 
     fn draw_unlock(&self, s: &mut Sheet) {
@@ -723,7 +871,8 @@ impl Pages {
             }
             None => s.say(&self.said),
         }
-        s.buttons(&["Open"], 0, "Enter");
+        let after = s.buttons(&["Open"], 0, 0);
+        s.hint(after, "Enter");
     }
 }
 
@@ -744,9 +893,32 @@ struct Sheet<'a> {
     width: i32,
     bottom: i32,
     roomy: bool,
+    motion: &'a mut Motion,
+    spots: Vec<(Rect, Spot)>,
+    over: Option<Spot>,
 }
 
 impl Sheet<'_> {
+    /// What is drawn here can be clicked.
+    fn spot(&mut self, x: i32, y: i32, width: i32, height: i32, spot: Spot) {
+        let cell = |v: i32| v.clamp(0, u16::MAX.into()) as u16;
+        self.spots.push((Rect::new(cell(x), cell(y), cell(width), cell(height)), spot));
+    }
+
+    /// The bar beside what is lit, here and `height` rows high: it slides over from where it was.
+    fn marker(&mut self, height: i32) {
+        let goals = [self.y as f32 * 2.0, height as f32 * 2.0];
+        let glides = self.motion.marker.get_or_insert_with(|| goals.map(|goal| Glide::new(goal, QUICK)));
+        for (glide, goal) in glides.iter_mut().zip(goals) {
+            glide.goal = goal;
+            if self.motion.still {
+                glide.rest();
+            }
+        }
+        let [top, tall] = glides.map(|glide| glide.at.round() as i32);
+        self.canvas.block(self.x - 3, top, 1, tall, LIME);
+    }
+
     fn title(&mut self, title: &str, line: &str) {
         self.canvas.text(self.x, self.y, title, bold(BONE));
         let gap = if self.roomy { 2 } else { 1 };
@@ -799,13 +971,22 @@ impl Sheet<'_> {
         }
     }
 
-    /// The buttons at the bottom, and the key that presses the chosen one; returns the column after them.
-    fn buttons(&mut self, buttons: &[&str], chosen: usize, keys: &str) -> i32 {
+    /// The buttons at the bottom, the first of them choice number `first`; returns the column after them.
+    fn buttons(&mut self, buttons: &[&str], first: usize, chosen: usize) -> i32 {
         let (mut x, y) = (self.x, self.button_row());
         for (i, text) in buttons.iter().enumerate() {
-            x = self.canvas.button(x, y, text, i == chosen) + 2;
+            let spot = Spot::Choice(first + i);
+            let lit = Motion::send(&mut self.motion.buttons, i, if first + i == chosen { 1.0 } else { 0.0 }, self.motion.still);
+            let after = self.canvas.button(x, y, text, lit, self.over == Some(spot));
+            self.spot(x, y - 1, after - x, 3, spot);
+            x = after + 2;
         }
-        self.canvas.text(x + 1, y, keys, ink(if buttons.len() > 1 { ASH } else { BONE })) + 4
+        x + 1
+    }
+
+    /// Which keys to press, after the buttons.
+    fn hint(&mut self, x: i32, keys: &str) {
+        self.canvas.text(x, self.button_row(), keys, ink(ASH));
     }
 }
 
@@ -831,37 +1012,80 @@ pub fn unlock(host: Arc<dyn Host>) -> std::io::Result<End> {
 fn show(mut pages: Pages) -> std::io::Result<End> {
     let ability = Ability::here();
     let gallery = Gallery::new(|| {}); // looked at again every frame
-    let mut terminal = ratatui::try_init()?; // restores the terminal on a panic too
-    let _ = crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
-    let mut result = Ok(());
+    pages.motion.still = motion::still() || ability.depth == Depth::None;
+    let mut window = Window::open()?;
+    let result = run(&mut pages, &mut window, &gallery, ability);
+    // On to the chat: it takes over from what is shown.
+    let done = result.is_ok() && pages.end == Some(End::Done);
+    if let Some(shown) = pages.shown.take().filter(|_| done && !pages.motion.still) {
+        let left = pages.text_width(shown.area, ability);
+        window::leave(window::Last { shown, rings: std::mem::take(&mut pages.motion.rings), left });
+    }
+    window.close(done);
+    result.map(|()| pages.end.unwrap_or(End::Left))
+}
+
+fn run(pages: &mut Pages, window: &mut Window, gallery: &Gallery, ability: Ability) -> std::io::Result<()> {
+    let mut melt: Option<Melt> = None;
+    let mut shape = pages.shape();
+    let mut last = Instant::now();
     let mut changed = true;
-    let mut missing = true;
-    while pages.end.is_none() && result.is_ok() {
-        if changed || missing {
-            missing = false;
-            let drawn = terminal.draw(|frame| {
-                pages.render(frame.buffer_mut(), &gallery, ability);
-                missing = gallery.busy();
-            });
-            result = drawn.map(|_| ());
-        }
-        changed = pages.settle() | pages.hear();
-        match event::poll(FRAME).and_then(|ready| ready.then(event::read).transpose()) {
-            Ok(None) => {}
-            Ok(Some(event)) => {
-                changed = true;
-                match event {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => pages.key(key),
-                    Event::Paste(text) => pages.paste(Zeroizing::new(text)),
-                    _ => {}
-                }
+    while pages.end.is_none() {
+        let dt = last.elapsed().as_secs_f32();
+        last = Instant::now();
+        changed |= pages.hear();
+        // Rested until now: what starts to move starts with this frame.
+        let mut moving = pages.motion.step(dt) | gallery.busy();
+        if let Some(on) = &mut melt {
+            moving = true;
+            if !on.step(dt) {
+                melt = None;
             }
-            Err(e) => result = Err(e),
+        }
+        if shape != pages.shape() {
+            shape = pages.shape();
+            melt = pages.shown.as_ref().filter(|_| !pages.motion.still).map(|before| {
+                let width = pages.text_width(before.area, ability);
+                Melt::new(before, Rect { width, ..before.area }, true)
+            });
+        }
+        // While your code is not on the clipboard, the terminal has the mouse, to select it with.
+        window.mouse(!(pages.page == Page::Friend && pages.copied == Some(false)));
+        if changed || moving {
+            window.draw(|buf| {
+                pages.render(buf, gallery, ability);
+                if let Some(melt) = &melt {
+                    melt.lay(buf);
+                }
+                pages.shown = Some(buf.clone());
+            })?;
+        }
+        let wait = if changed || moving { FRAME.saturating_sub(last.elapsed()) } else { REST };
+        changed = false;
+        let mut events = Vec::new();
+        while event::poll(if events.is_empty() { wait } else { Duration::from_millis(u64::from(events.len() > 3) * 5) })? {
+            events.push(event::read()?);
+            if events.len() >= 8192 {
+                break;
+            }
+        }
+        if events.is_empty() {
+            continue;
+        }
+        changed = true;
+        if !moving {
+            last = Instant::now();
+        }
+        for event in gather(events) {
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => pages.key(key),
+                Event::Mouse(mouse) => pages.mouse(mouse),
+                Event::Paste(text) => pages.paste(Zeroizing::new(text)),
+                _ => {}
+            }
         }
     }
-    let _ = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
-    ratatui::restore();
-    result.map(|()| pages.end.unwrap_or(End::Left))
+    Ok(())
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ pub const PAGE_READWRITE: u32 = 0x04;
 /// PROCESS_MITIGATION_POLICY values.
 pub const PROCESS_DYNAMIC_CODE_POLICY: i32 = 2;
 pub const PROCESS_EXTENSION_POINT_DISABLE_POLICY: i32 = 6;
+pub const PROCESS_SIGNATURE_POLICY: i32 = 8;
 pub const PROCESS_IMAGE_LOAD_POLICY: i32 = 10;
 
 pub const SE_KERNEL_OBJECT: u32 = 6;
@@ -59,6 +60,39 @@ extern "system" {
     ) -> u32;
 }
 
+#[link(name = "crypt32")]
+extern "system" {
+    pub fn CryptProtectMemory(data: *mut c_void, size: u32, flags: u32) -> BOOL;
+    pub fn CryptUnprotectMemory(data: *mut c_void, size: u32, flags: u32) -> BOOL;
+}
+
+// --- crash reports ----------------------------------------------------------------
+
+pub const SEM_FAILCRITICALERRORS: u32 = 0x1;
+pub const SEM_NOGPFAULTERRORBOX: u32 = 0x2;
+pub const WER_FAULT_REPORTING_FLAG_NOHEAP: u32 = 0x1;
+
+// raw-dylib: not in every toolchain's import library.
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    pub fn SetErrorMode(mode: u32) -> u32;
+    pub fn WerSetFlags(flags: u32) -> i32;
+}
+
+// --- which devices there are (see `hardware`) ---------------------------------------
+
+pub const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x1;
+pub const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x100;
+pub const CM_GETIDLIST_FILTER_CLASS: u32 = 0x200;
+pub const CR_SUCCESS: u32 = 0;
+pub const CR_BUFFER_SMALL: u32 = 0x1A;
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    pub fn CM_Get_Device_ID_List_SizeW(length: *mut u32, filter: *const u16, flags: u32) -> u32;
+    pub fn CM_Get_Device_ID_ListW(filter: *const u16, buffer: *mut u16, length: u32, flags: u32) -> u32;
+}
+
 /// A NUL-terminated UTF-16 string.
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -77,6 +111,7 @@ pub const PROCESS_CREATE_THREAD: u32 = 0x2;
 pub const PROCESS_DUP_HANDLE: u32 = 0x40;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 pub const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+pub const WRITE_DAC: u32 = 0x4_0000;
 pub const DUPLICATE_SAME_ACCESS: u32 = 0x2;
 pub const TOKEN_QUERY: u32 = 0x8;
 pub const TOKEN_USER: i32 = 1;
@@ -185,6 +220,7 @@ extern "system" {
 extern "system" {
     pub fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
     pub fn GetTokenInformation(token: HANDLE, class: i32, info: *mut c_void, length: u32, returned: *mut u32) -> BOOL;
+    pub fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut c_void) -> BOOL;
     pub fn EqualSid(a: *mut c_void, b: *mut c_void) -> BOOL;
 }
 

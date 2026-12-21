@@ -40,8 +40,12 @@ mod linux {
         Ok(())
     }
 
-    fn spawn_victim() -> (Child, BufReader<std::process::ChildStdout>) {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+    fn spawn_victim(hold: Option<&std::path::Path>) -> (Child, BufReader<std::process::ChildStdout>) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        if let Some(dir) = hold {
+            command.env("CHATTY_GUARD_HOLD", dir);
+        }
+        let mut child = command
             .args(["--exact", "guard::tests::linux::the_kernel_guard_stops_root_reading_chattys_memory", "--nocapture", "--test-threads=1"])
             .env(VICTIM, "1")
             .stdin(Stdio::piped())
@@ -50,11 +54,12 @@ mod linux {
             .unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        while !line.starts_with("victim:") {
+        // The test runner may have begun a line ("test ... ") before ours.
+        while !line.contains("victim:") {
             line.clear();
             assert!(out.read_line(&mut line).unwrap() > 0, "the victim exited early");
         }
-        assert_eq!(line.trim(), "victim: Protected", "the guard did not cover the victim");
+        assert!(line.trim().ends_with("victim: Protected"), "the guard did not cover the victim: {line}");
         (child, out)
     }
 
@@ -70,6 +75,9 @@ mod linux {
     fn the_kernel_guard_stops_root_reading_chattys_memory() {
         if std::env::var_os(VICTIM).is_some() {
             // The victim: a process running Chatty's (here: this test's) program.
+            if let Some(dir) = std::env::var_os("CHATTY_GUARD_HOLD") {
+                assert!(guard::imp::hold(std::path::Path::new(&dir)), "the guard cannot be held");
+            }
             println!("victim: {:?}", guard::status());
             let _ = std::io::stdin().lines().count(); // until the test lets go
             return;
@@ -97,11 +105,15 @@ mod linux {
         };
         loaded.enroll_self().expect("enrol this program");
         assert_eq!(guard::status(), Status::Protected);
-        let (mut victim, _out) = spawn_victim();
+        let (mut victim, _out) = spawn_victim(None);
         let pid = victim.id();
 
         // Root (this test) can no longer look into a protected process.
-        assert!(readable_address(pid).is_err(), "/proc/<pid>/maps of a protected process was readable");
+        // (Its map of addresses is another matter: since Linux 6.14 or so,
+        // CAP_PERFMON is enough for that, and the kernel does not ask the guard.)
+        if let Ok(address) = readable_address(pid) {
+            assert!(read_memory(pid, address).is_err(), "process_vm_readv read a mapped address of a protected process");
+        }
         assert!(std::fs::File::open(format!("/proc/{pid}/mem")).is_err(), "/proc/<pid>/mem opened");
         assert!(read_memory(pid, 0x10000).is_err(), "process_vm_readv read a protected process");
         assert!(attach(pid).is_err(), "a debugger attached to a protected process");
@@ -126,9 +138,28 @@ mod linux {
         // Installing again (an upgrade) keeps it on throughout.
         guard::install(&dir).expect("reinstall the guard");
         assert_eq!(guard::status(), Status::Protected);
+        // Not even root can strike Chatty off the list.
+        let data = aya::maps::MapData::from_pin(dir.join("protected")).unwrap();
+        let mut protected: aya::maps::HashMap<_, [u64; 2], u32> = aya::maps::Map::from_map_data(data).unwrap().try_into().unwrap();
+        let id = protected.keys().next().unwrap().unwrap();
+        assert!(protected.remove(&id).is_err(), "the list of protected programs can be changed");
+        drop(protected);
+
+        // A Chatty that holds the guard keeps it on when it is removed, until it closes.
+        let (mut holder, _holder_out) = spawn_victim(Some(&dir));
         assert!(guard::remove(&dir).unwrap());
         assert!(!guard::remove(&dir).unwrap());
-        assert_eq!(guard::status(), Status::Off);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(guard::status(), Status::Protected, "removing the guard took it from an open Chatty");
+        assert!(read_memory(pid, address).is_err());
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        // The kernel lets go of it a moment later.
+        let start = std::time::Instant::now();
+        while guard::status() != Status::Off {
+            assert!(start.elapsed().as_secs() < 10, "the guard stayed after everyone let go");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         read_memory(pid, address).expect("memory readable after removal");
 
         victim.stdin.take().unwrap().write_all(b"").unwrap();

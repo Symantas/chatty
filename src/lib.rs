@@ -1,7 +1,8 @@
 //! Chatty: end-to-end encrypted command-line messaging for a small circle of friends.
 //!
-//! `unsafe` code is denied (see `[lints]` in Cargo.toml) except in `alloc`,
-//! `hardening`, `lockdown` and `files::mark`, where every block says why it is sound.
+//! `unsafe` code is denied (see `[lints]` in Cargo.toml) except in the few modules
+//! that talk to the system (`alloc`, `locked`, `hardening`, `hardware` and others),
+//! where every block says why it is sound.
 #![deny(unsafe_code)]
 #![allow(clippy::type_complexity)]
 pub mod alloc;
@@ -13,6 +14,7 @@ pub mod crypto;
 pub mod files;
 pub mod guard;
 pub mod hardening;
+pub mod hardware;
 pub mod hosting;
 pub mod install;
 pub mod integrity;
@@ -24,6 +26,7 @@ pub mod locked;
 pub mod logging;
 pub mod look;
 pub mod mesh;
+pub mod motion;
 pub mod protocol;
 pub mod rings;
 pub mod screen;
@@ -34,6 +37,7 @@ pub mod tor_bundle;
 pub mod welcome;
 #[cfg(windows)]
 pub(crate) mod winapi;
+pub mod window;
 
 /// Every program built with this library (the `chatty` binary and the test
 /// programs) wipes the memory it frees: see `alloc`.

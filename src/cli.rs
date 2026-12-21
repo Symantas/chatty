@@ -287,7 +287,7 @@ fn await_permission(store: &KeyStore) {
     }
 }
 
-/// Look at other programs for spy tools, or do not, as your (unlocked) store says.
+/// Look at other programs for spy tools, and at devices, or do not, as your (unlocked) store says.
 fn follow_permission(store: &KeyStore) -> Result<()> {
     let watch = store.watch()?;
     let note = store.home.join(NOT_WATCHING);
@@ -297,7 +297,9 @@ fn follow_permission(store: &KeyStore) -> Result<()> {
         crate::keystore::write_private(&note, b"Chatty may not look at other programs (chatty guard watch on changes it).\n")?;
     }
     crate::integrity::watch_others(watch);
-    if watch && crate::integrity::watching() {
+    let devices = store.devices()?;
+    crate::hardware::watch(devices);
+    if (watch || devices) && crate::integrity::watching() {
         if let Err(finding) = crate::integrity::check_now() {
             crate::integrity::tamper(finding);
         }
@@ -306,13 +308,19 @@ fn follow_permission(store: &KeyStore) -> Result<()> {
 }
 
 fn warn_if_unanchored(store: &KeyStore) {
-    if !store.rollback_protected() {
-        eprintln!(
+    if let Some(warning) = unanchored(store) {
+        eprintln!("{warning}");
+    }
+}
+
+fn unanchored(store: &KeyStore) -> Option<String> {
+    (!store.rollback_protected()).then(|| {
+        format!(
             "warning: rollback protection is off (no OS keyring found). An old copy of store.json put back into {} \
              would not be noticed. It turns on by itself where one runs (on Linux: GNOME Keyring or KWallet, as on most desktops).",
             store.home.display()
-        );
-    }
+        )
+    })
 }
 
 fn confirm_safety_number(name: &str, key: &PublicIdentity, yes: bool) -> Result<()> {
@@ -484,6 +492,9 @@ impl Pages {
         if store.watch()? != allowed.watch {
             store.set_watch(allowed.watch)?;
         }
+        if store.devices()? != allowed.watch {
+            store.set_devices(allowed.watch)?; // the page asks about both at once
+        }
         follow_permission(store)?;
         let mut troubles = Vec::new();
         if allowed.install == Some(true) && !install::installed() {
@@ -567,7 +578,6 @@ fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>> {
     }
     let identity = host.identity.lock().unwrap().take();
     follow_permission(store)?;
-    warn_if_unanchored(store);
     Ok(identity)
 }
 
@@ -2151,6 +2161,10 @@ fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<Arc<Identit
         }
         return runtime()?.block_on(chat_direct(own, store.clone(), identity, args.max_file_size * (1 << 20), args.simple));
     }
+    crate::window::release(); // from here on, there may be something to say or ask first
+    if full_screen && !set_up_now {
+        warn_if_unanchored(store);
+    }
     if args.host.is_none() && store.relay()?.is_none() && interactive() {
         println!("You have no relay yet: the server you and your friends chat through.");
         choose_relay(store)?;
@@ -2261,15 +2275,40 @@ impl mesh::Inboxes for LiveInboxes {
 
 /// Chat without a relay: run your inbox behind Tor, and link up with each friend online.
 async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, max_file_size: u64, simple: bool) -> Result<()> {
+    let (screen, app) = open_screen(simple, &format!("Chatty · {} · direct, over Tor", store.username()?));
+    // The window is there at once, and says what it waits for; the other screens say it in words.
+    let doing: Box<dyn Fn(&str) + Send + Sync> = match app.clone() {
+        Some(app) => {
+            app.start();
+            Box::new(move |what| app.set_connection(what))
+        }
+        None => Box::new(|what| println!("{what}...")),
+    };
+    let result = chat_direct_on(&screen, app, own, store, identity, max_file_size, &*doing).await;
+    if result.is_err() {
+        screen.close().await; // before saying why
+    }
+    result
+}
+
+async fn chat_direct_on(
+    screen: &Arc<dyn Screen>,
+    app: Option<Arc<ChatApp>>,
+    own: Relay,
+    store: Arc<KeyStore>,
+    identity: Arc<Identity>,
+    max_file_size: u64,
+    doing: &(dyn Fn(&str) + Send + Sync),
+) -> Result<()> {
     let me = store.username()?;
     if tor_bundle::outdated() {
-        println!("Getting the new version of Tor...");
+        doing("Getting the new Tor");
         let got = tokio::task::spawn_blocking(|| tor_bundle::get(&|_| {})).await;
         if let Ok(Err(e)) = got {
-            println!("{e}; going on with the one you have.");
+            screen.show(notice(&format!("{e}; going on with the Tor you have")));
         }
     }
-    println!("Starting Tor...");
+    doing("Starting Tor");
     harden_process(); // before the inbox's private key is read
     let directory = store.home.join(INBOX_DIR);
     let (cert, key) = ensure_certificate(&directory, &own.host)?;
@@ -2278,7 +2317,6 @@ async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, 
             "your inbox's certificate is not the one in your invite code; make it again: chatty direct off, then chatty direct on",
         );
     }
-    let (screen, app) = open_screen(simple, &format!("Chatty · {me} · direct, over Tor"));
     let notices = Arc::new(RelayNotices::new(screen.clone()));
     let (knocked, log) = watch_relay(&notices, &me, *identity.public());
     let mut config = RelayConfig::new(&own.host, Some(server_config(&cert, &key)?), log.clone());
@@ -2310,12 +2348,15 @@ async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, 
     };
     let mesh = Mesh::start(config, inbox).await.map_err(|e| CliError::Message(e.message))?;
     let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
-    let hello = vec![
+    let mut hello = vec![
         format!("chatting without a relay, over Tor, as {me}. Tor can take a few minutes to connect you with friends who are online"),
         "friends can reach you while this chat is open. When someone with your invite code connects, you are asked here to let them in"
             .into(),
     ];
-    chat_until_done(screen, app, Connection::Direct(mesh), &store, max_file_size, hello, Some(notices)).await;
+    if app.is_some() {
+        hello.extend(unanchored(&store)); // the command line said it before, but not the pages
+    }
+    chat_until_done(screen.clone(), app, Connection::Direct(mesh), &store, max_file_size, hello, Some(notices)).await;
     watching.abort();
     drop(service); // and its Tor
     Ok(())
@@ -2498,10 +2539,23 @@ async fn chat_until_done(
         }
     }
     shell.greet();
+    let devices = tokio::spawn(tell_about_devices(screen.clone()));
     converse(&screen, &mut shell, &connection).await;
+    devices.abort();
     shell.close().await;
     connection.close().await;
     screen.close().await;
+}
+
+/// Show what the watchdog noticed about this computer's devices.
+async fn tell_about_devices(screen: Arc<dyn Screen>) {
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        every.tick().await;
+        for text in crate::hardware::take_notices() {
+            screen.show(notice(&text));
+        }
+    }
 }
 
 /// Handle what you type until you leave, or until the connection ends.
@@ -2709,12 +2763,32 @@ fn cmd_guard_watch(on: bool, store: &Arc<KeyStore>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_guard_devices(on: bool, store: &Arc<KeyStore>) -> Result<()> {
+    if on && !crate::hardware::supported() {
+        return fail("Chatty cannot see this system's devices; it can on Windows and Linux");
+    }
+    unlock(store, true)?;
+    store.set_devices(on)?;
+    follow_permission(store)?;
+    if on {
+        println!("From now on, while it is open, Chatty looks at the devices connected to this computer.");
+        println!(
+            "It tells you about a new keyboard. If a device that can read this computer's memory appears, it wipes its keys and closes."
+        );
+        println!("What it sees stays on this computer. 'chatty guard' shows how well this computer is protected against such devices.");
+    } else {
+        println!("Chatty no longer looks at the devices connected to this computer.");
+    }
+    Ok(())
+}
+
 fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<()> {
     match action {
         GuardAction::Status => guard_status(store),
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
         GuardAction::Lock { yes, undo, sha256 } => guard_lock(*yes, *undo, sha256.as_deref()),
+        GuardAction::Devices { state } => cmd_guard_devices(state == "on", store),
         GuardAction::Remove { yes } => guard_remove(*yes),
     }
 }
@@ -2725,6 +2799,9 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     println!("Kernel guard (ring 0): {}", guard::status());
     if let Some(reason) = guard::unsupported_reason() {
         println!("  {reason}");
+    }
+    if guard::held() {
+        println!("  each Chatty holds on to it: removed by someone, it still protects that Chatty until it closes");
     }
     if lockdown::running_locked() {
         println!("Program file: locked, only an administrator can change it");
@@ -2769,16 +2846,31 @@ fn guard_status(store: &KeyStore) -> Result<()> {
         println!("  tamper watchdog: checks the keys only on this system");
     }
     if crate::locked::guarded() {
-        println!("  your identity key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
+        println!("  your identity key, chat keys and contact list key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
+        if let Some(extra) = crate::locked::extra_protection() {
+            println!("  those keys, too: {extra}");
+        }
     } else {
         println!("  your identity key: tamper-checked (no page protection on this system)");
     }
     if cfg!(target_os = "linux") {
         println!("  other programs of yours: cannot debug Chatty or read its memory; no core dumps");
     } else if cfg!(windows) {
-        println!("  other programs of yours: may not open Chatty's memory or inject threads; no generated or hook code");
+        println!("  other programs of yours: may not open Chatty's memory or threads; no generated or hook code");
+        println!("  DLLs: once Chatty runs, only those signed by Microsoft are loaded");
     } else if cfg!(unix) {
         println!("  core dumps: off");
+    }
+    if crate::hardware::supported() {
+        println!("This computer:");
+        println!("  its devices: looked at only if you allow it ('chatty guard devices on')");
+        for safeguard in crate::hardware::safeguards() {
+            match safeguard.on {
+                Some(true) => println!("  {}: on. It {}", safeguard.name, safeguard.why),
+                Some(false) => println!("  {}: OFF. When on, it {}. To turn it on: {}", safeguard.name, safeguard.why, safeguard.how),
+                None => println!("  {}: this system does not say", safeguard.name),
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     if is_root() && Path::new(guard::PIN_DIR).exists() {
@@ -2937,6 +3029,9 @@ fn guard_remove(yes: bool) -> Result<()> {
             (false, false) => "The kernel guard was not loaded.",
         }
     );
+    if removed {
+        println!("A Chatty that is open now stays protected until it closes.");
+    }
     Ok(())
 }
 
@@ -3169,6 +3264,11 @@ enum GuardAction {
         #[arg(long, hide = true)]
         sha256: Option<String>,
     },
+    /// Whether Chatty may look at the devices connected to this computer for ones that can read its memory or type for you
+    Devices {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Unload the kernel guard (and its start-up service)
     Remove {
         /// Do not ask
@@ -3288,6 +3388,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
     };
+    crate::window::release();
     match result {
         Ok(()) => 0,
         Err(CliError::Interrupted) => {
