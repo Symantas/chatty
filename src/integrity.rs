@@ -86,7 +86,12 @@ pub fn tamper(finding: Finding) -> ! {
     // The full-screen app may own the terminal: give it back, so this is seen.
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(std::io::stderr(), crossterm::terminal::LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = crossterm::execute!(
+            std::io::stderr(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
     }
     eprintln!(
         "\nchatty: {finding}.\nChatty wiped its keys from memory and stopped, so whoever did this cannot take them.\n\
