@@ -1,6 +1,12 @@
 //! The `chatty` program itself, driven through pipes as a script would:
 //! two friends set up, exchange invites, one runs the relay, and they chat.
 
+#[cfg(unix)]
+mod common;
+#[cfg(unix)]
+#[path = "common/fake_tor.rs"]
+mod fake_tor;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
@@ -423,4 +429,91 @@ fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
     relay.expect("taking connections from Tor on 127.0.0.1:");
     let line = relay.expect("Chatty relay");
     assert!(line.contains(&format!("{onion} on 127.0.0.1:7878")), "{line}");
+}
+
+/// `chatty` with a stand-in `tor` program, whose onion address is `name`'s.
+#[cfg(unix)]
+fn chatty_on_tor(home: &Path, name: &str, tor: &fake_tor::FakeTor, args: &[&str]) -> Command {
+    let mut command = chatty(home);
+    command
+        .args(args)
+        .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
+        .env("CHATTY_TEST_ONION", fake_tor::onion(name))
+        .env("CHATTY_TEST_TOR", tor.folder.lock().unwrap().as_ref().unwrap())
+        .env("CHATTY_TEST_SOCKS", tor.address().port().to_string());
+    command
+}
+
+/// The program end to end without a relay: turn the mode on, exchange codes, chat, turn it off.
+#[cfg(unix)]
+#[test]
+fn two_friends_chat_without_a_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network);
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+
+    let mut codes = vec![];
+    for (home, name, passphrase) in [(&alice, "alice", ALICE_PW), (&bob, "bob", BOB_PW)] {
+        set_up(home, name, passphrase);
+        let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
+        on.type_line(passphrase);
+        codes.push(on.expect("chatty2."));
+        assert!(on.finish().success());
+        assert!(on.seen.iter().any(|l| l.contains("Relay-free mode is on")), "{:?}", on.seen);
+    }
+    for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
+        let added = run(home, &["add", "--yes", code], &format!("{passphrase}\n"));
+        assert!(added.status.success() && text(&added).contains("inbox"), "{}", text(&added));
+    }
+
+    let mut a = Running::start(chatty_on_tor(&alice, "alice", &tor, &["chat"]));
+    a.type_line(ALICE_PW);
+    a.expect("chatting without a relay");
+    let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
+    b.type_line(BOB_PW);
+    a.expect("bob is online");
+    b.expect("alice is online");
+    a.type_line("hi bob, no relay");
+    b.expect("alice: hi bob, no relay");
+    b.type_line("hi alice");
+    a.expect("bob: hi alice");
+    a.type_line("/contacts");
+    assert!(a.expect("  bob  ").ends_with("  online"));
+    b.type_line("/quit");
+    assert!(b.finish().success());
+    a.expect("bob went offline");
+    a.type_line("/quit");
+    assert!(a.finish().success());
+    assert!(tor.asked.lock().unwrap().iter().all(|name| name.ends_with(".onion")));
+
+    // off: only after a yes, and back on it is the same address
+    let pass = format!("{ALICE_PW}\n");
+    assert!(!run(&alice, &["direct", "off"], &format!("{pass}no\n")).status.success());
+    assert!(text(&run(&alice, &["direct"], &pass)).contains("Relay-free mode is on"));
+    assert!(run(&alice, &["direct", "off", "--yes"], &pass).status.success());
+    assert!(text(&run(&alice, &["direct"], &pass)).contains("Relay-free mode is off"));
+    assert!(text(&run(&alice, &["invite"], &pass)).contains("chatty1."));
+    let mut on = Running::start(chatty_on_tor(&alice, "alice", &tor, &["direct", "on"]));
+    on.type_line(ALICE_PW);
+    assert_eq!(on.expect("chatty2."), codes[0]);
+    assert!(on.finish().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn relay_free_mode_without_tor_installed_says_so_and_stays_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    let mut command = chatty(&home);
+    command.args(["direct", "on"]).env("CHATTY_TOR", dir.path().join("no-such-tor"));
+    let mut on = Running::start(command);
+    on.type_line(ALICE_PW);
+    on.expect("Tor is not installed");
+    assert!(!on.finish().success());
+    assert!(text(&run(&home, &["direct"], &format!("{ALICE_PW}\n"))).contains("Relay-free mode is off"));
 }

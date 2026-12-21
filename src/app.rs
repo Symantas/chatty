@@ -75,6 +75,8 @@ pub trait ChatList: Send + Sync {
     fn completions(&self) -> (Vec<String>, Vec<String>, Vec<String>);
     /// Who asks to join your relay (when it runs in this chat).
     fn requests(&self) -> Vec<String>;
+    /// Whether a contact is online, where that is known (relay-free mode).
+    fn online(&self, name: &str) -> Option<bool>;
 }
 
 fn key_of(conversation: Option<&Conversation>) -> Option<String> {
@@ -495,6 +497,11 @@ impl ChatApp {
         self.redraw.notify_one();
     }
 
+    /// Something the window shows has changed.
+    pub fn redraw(&self) {
+        self.redraw.notify_one();
+    }
+
     fn start(&self) {
         let mut running = self.running.lock().unwrap();
         if running.is_some() {
@@ -554,7 +561,7 @@ impl Screen for ChatApp {
                 let mut state = self.state.lock().unwrap();
                 state.connection = "disconnected".into();
                 state.menu = None;
-                state.warning = "Disconnected from the relay: press Enter to leave".into();
+                state.warning = "Disconnected: press Enter to leave".into();
                 state.prompt = "press Enter to leave> ".into();
                 state.question = true;
             }
@@ -828,6 +835,12 @@ fn render(frame: &mut Frame, state: &mut State) {
         } else {
             vec![Span::raw(format!("   {name} "))]
         };
+        let direct = entry.as_ref().filter(|c| c.group().is_none());
+        match direct.and_then(|c| state.chats.as_ref()?.online(c.name())) {
+            Some(true) => spans.push(Span::styled("●", Look::default().fg(Color::Green))),
+            Some(false) => spans.push(Span::styled("○", rule)),
+            None => {}
+        }
         let unread = key.as_ref().and_then(|k| state.unread.iter().find(|(chat, _)| chat == k)).map_or(0, |(_, n)| *n);
         if unread > 0 {
             spans.push(Span::styled(format!(" {unread}"), Look::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
@@ -928,6 +941,7 @@ mod tests {
     struct Chats {
         current: Mutex<Option<Conversation>>,
         list: Vec<Conversation>,
+        online: Option<Vec<String>>,
     }
 
     impl ChatList for Chats {
@@ -952,9 +966,16 @@ mod tests {
         fn requests(&self) -> Vec<String> {
             vec![]
         }
+        fn online(&self, name: &str) -> Option<bool> {
+            self.online.as_ref().map(|online| online.iter().any(|n| n == name))
+        }
     }
 
     fn app() -> (ChatApp, Arc<Chats>) {
+        app_with(None)
+    }
+
+    fn app_with(online: Option<Vec<String>>) -> (ChatApp, Arc<Chats>) {
         let app = ChatApp::new("Chatty · alice");
         let chats = Arc::new(Chats {
             current: Mutex::new(None),
@@ -963,6 +984,7 @@ mod tests {
                 Conversation::Direct("carol".into()),
                 Conversation::group_chat("friends", vec!["bob".into(), "carol".into()]).unwrap(),
             ],
+            online,
         });
         app.attach(chats.clone());
         (app, chats)
@@ -1011,6 +1033,19 @@ mod tests {
         state.move_chat(-1);
         state.move_chat(-1); // around to the last
         assert_eq!(chats.current().unwrap().name(), "friends");
+    }
+
+    #[test]
+    fn who_is_online_is_marked_where_it_is_known() {
+        let (app, _) = app_with(Some(vec!["bob".into()]));
+        app.show(incoming("bob", "hi"));
+        let screen = screen_text(&mut app.state.lock().unwrap());
+        assert!(screen.contains("bob ● 1") && screen.contains("carol ○"), "{screen}");
+        assert!(screen.lines().any(|l| l.contains("#friends") && !l.contains(['●', '○'])), "{screen}");
+        // through a relay nobody is marked: it is not known
+        let (app, _) = self::app();
+        let screen = screen_text(&mut app.state.lock().unwrap());
+        assert!(!screen.contains(['●', '○']), "{screen}");
     }
 
     #[test]

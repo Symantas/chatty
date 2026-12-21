@@ -1,6 +1,6 @@
 //! Command-line interface: `chatty <command>`. Run `chatty --help` for usage.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ use crate::hosting::{self, Address};
 use crate::invite::Invite;
 use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay, TorSetting};
 use crate::logging::{self, Level, Log};
+use crate::mesh::{self, Mesh, MeshConfig};
 use crate::protocol::{self, check_server_name, valid_username};
 use crate::screen::{chat_key, notice, BoxFuture, Line, PlainScreen, Screen, SimpleScreen, Style, YES_OR_NO};
 use crate::server::{OnRefused, RelayConfig, RelayServer};
@@ -703,7 +704,7 @@ fn save_inbox(store: &KeyStore, name: &str, inbox: &Relay, ask_first: bool) -> R
         }
     }
     if store.direct()?.is_none() {
-        println!("{name} chats without a relay, over Tor: you can write to them once you do too.");
+        println!("{name} chats without a relay, over Tor: you can write to them once you do too ('chatty direct on').");
     }
     Ok(())
 }
@@ -967,18 +968,24 @@ fn announce(relay: &Relay, operator: Option<&KeyStore>) -> Result<()> {
     Ok(())
 }
 
-/// Put `server` behind its Tor onion service `name`, whose keys are in
-/// `directory`: start a Tor of Chatty's own, sending connections to the relay.
+/// Put `server` behind its Tor onion service `name`, whose keys are in `directory`.
 async fn start_onion_service(server: &mut RelayServer, directory: &Path, name: &str, port: u16, log: Log) -> Result<tor::OnionService> {
     let tor_port = server.accept_from_tor().await?;
-    let directory = directory.to_owned();
-    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&directory, port, tor_port, false, log))
+    run_onion_service(directory, name, port, tor_port, false, log).await
+}
+
+/// Start a Tor of Chatty's own for the onion service `name`, whose keys are in
+/// `directory`, sending connections to `tor_port` (with `socks`, for reaching others too).
+async fn run_onion_service(directory: &Path, name: &str, port: u16, tor_port: u16, socks: bool, log: Log) -> Result<tor::OnionService> {
+    let owned = directory.to_owned();
+    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&owned, port, tor_port, socks, log))
         .await
         .map_err(|e| CliError::Message(e.to_string()))?
         .map_err(CliError::Message)?;
     if service.address != name {
+        let again = if socks { "chatty direct off, then chatty direct on" } else { "chatty host --onion" };
         return fail(format!(
-            "the onion service's keys are for {}, not {name}; did they change? Set the relay up again: chatty host --onion",
+            "the onion service's keys are for {}, not {name}; did they change? Set it up again: {again}",
             service.address
         ));
     }
@@ -1208,12 +1215,60 @@ impl Messenger for Client {
     }
 }
 
+impl Messenger for Mesh {
+    fn send<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
+        Box::pin(Mesh::send(self, conversation, text))
+    }
+
+    fn send_file(
+        &self,
+        conversation: Conversation,
+        file: OutgoingFile,
+        progress: Box<dyn FnMut(&FilePart) + Send>,
+    ) -> BoxFuture<'static, std::result::Result<(), ClientError>> {
+        let mesh = self.clone();
+        Box::pin(async move { Mesh::send_file(&mesh, &conversation, &file, progress).await })
+    }
+}
+
+/// How this chat reaches your friends: through a relay, or straight to each one.
+#[derive(Clone)]
+enum Connection {
+    Relay(Client),
+    Direct(Mesh),
+}
+
+impl Connection {
+    fn messenger(&self) -> Arc<dyn Messenger> {
+        match self {
+            Connection::Relay(client) => Arc::new(client.clone()),
+            Connection::Direct(mesh) => Arc::new(mesh.clone()),
+        }
+    }
+
+    async fn closed(&self) {
+        match self {
+            Connection::Relay(client) => client.closed().await,
+            Connection::Direct(mesh) => mesh.closed().await,
+        }
+    }
+
+    async fn close(&self) {
+        match self {
+            Connection::Relay(client) => client.close().await,
+            Connection::Direct(mesh) => mesh.close().await,
+        }
+    }
+}
+
 /// What the chat shell shares with the app: who you talk to, and who knocks.
 pub struct ChatState {
     pub store: Arc<KeyStore>,
     pub current: Mutex<Option<Conversation>>,
     /// The friends your relay turned away (when it runs in this chat), for /accept.
     pub requests: Option<Arc<Mutex<Vec<(String, PublicIdentity)>>>>,
+    /// The friends you are linked with now, in relay-free mode (a relay does not say who is online).
+    pub linked: Option<watch::Receiver<BTreeSet<String>>>,
 }
 
 impl ChatState {
@@ -1276,6 +1331,10 @@ impl ChatList for ChatState {
 
     fn requests(&self) -> Vec<String> {
         self.requests.as_ref().map(|r| r.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()).unwrap_or_default()
+    }
+
+    fn online(&self, name: &str) -> Option<bool> {
+        self.linked.as_ref().map(|linked| linked.borrow().contains(name))
     }
 }
 
@@ -1602,7 +1661,12 @@ impl ChatShell {
             self.say("no contacts yet: add a friend with /add <their invite code>");
         }
         for (name, key) in contacts {
-            self.out(format!("  {name:<16} {}", key.fingerprint()));
+            let online = match self.state.online(&name) {
+                Some(true) => "  online",
+                Some(false) => "  offline",
+                None => "",
+            };
+            self.out(format!("  {name:<16} {}{online}", key.fingerprint()));
         }
         for (name, members) in groups {
             self.out(format!("  [{name}] {}", members.join(", ")));
@@ -1737,7 +1801,14 @@ impl ChatShell {
             if let Some(requests) = &self.state.requests {
                 requests.lock().unwrap().retain(|(name, _)| *name != rest);
             }
-            self.say(&format!("{rest} gets in at their next try, in a few seconds"));
+            if self.store().direct()?.is_some() && self.store().inbox(&rest)?.is_none() {
+                self.say(&format!(
+                    "{rest} gets in at their next try, in a few minutes at most. Ask for their invite code too, and add it with /add: \
+                     without it, only {rest} can start the connection"
+                ));
+            } else {
+                self.say(&format!("{rest} gets in at their next try, in a few seconds"));
+            }
         }
         Ok(added.is_some())
     }
@@ -1886,6 +1957,12 @@ fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<Arc<Identit
         Some(identity) => identity,
         None => unlock(store, false)?,
     };
+    if let (None, Some(own)) = (&args.host, store.direct()?) {
+        if args.port.is_some() || args.fingerprint.is_some() {
+            return fail("--port and --fingerprint need a HOST; without one, you chat without a relay ('chatty direct')");
+        }
+        return runtime()?.block_on(chat_direct(own, store.clone(), identity, args.max_file_size * (1 << 20), args.simple));
+    }
     if args.host.is_none() && store.relay()?.is_none() && interactive() {
         println!("You have no relay yet: the server you and your friends chat through.");
         choose_relay(store)?;
@@ -1973,6 +2050,101 @@ fn open_screen(simple: bool, title: &str) -> (Arc<dyn Screen>, Option<Arc<ChatAp
     (Arc::new(PlainScreen::default()), None)
 }
 
+/// What your relay (or inbox), running in this chat, tells `told`: who it turned away, and its log.
+fn watch_relay(told: &Arc<RelayNotices>, me: &str, own_key: PublicIdentity) -> (OnRefused, Log) {
+    let (knocks, logged, own_name) = (told.clone(), told.clone(), me.to_owned());
+    let knocked: OnRefused = Arc::new(move |username: &str, key: PublicIdentity| {
+        if username != own_name && key != own_key {
+            // not you, turned away while your list is untrusted
+            knocks.knock(username, key);
+        }
+    });
+    (knocked, Arc::new(move |level, text: &str| logged.log(level, text)))
+}
+
+/// Your contacts' inboxes, re-read on every access. Fails closed, as [`LiveContacts`] does.
+struct LiveInboxes(Arc<KeyStore>);
+
+impl mesh::Inboxes for LiveInboxes {
+    fn all(&self) -> std::collections::BTreeMap<String, Relay> {
+        self.0.inboxes().unwrap_or_default()
+    }
+}
+
+/// Chat without a relay: run your inbox behind Tor, and link up with each friend online.
+async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, max_file_size: u64, simple: bool) -> Result<()> {
+    let me = store.username()?;
+    println!("Starting Tor...");
+    harden_process(); // before the inbox's private key is read
+    let directory = store.home.join(INBOX_DIR);
+    let (cert, key) = ensure_certificate(&directory, &own.host)?;
+    if Some(certificate_fingerprint(&cert)?) != own.fingerprint {
+        return fail(
+            "your inbox's certificate is not the one in your invite code; make it again: chatty direct off, then chatty direct on",
+        );
+    }
+    let (screen, app) = open_screen(simple, &format!("Chatty · {me} · direct, over Tor"));
+    let notices = Arc::new(RelayNotices::new(screen.clone()));
+    let (knocked, log) = watch_relay(&notices, &me, *identity.public());
+    let mut config = RelayConfig::new(&own.host, Some(server_config(&cert, &key)?), log.clone());
+    config.members = Some(Arc::new(LiveMembers { store: store.clone(), log: log.clone() }));
+    config.on_refused = Some(knocked);
+    let mut inbox = mesh::Inbox::start(config, &me, 0).await.map_err(|e| CliError::Message(e.to_string()))?;
+    let service = match run_onion_service(&directory, &own.host, own.port, inbox.tor_port(), true, log).await {
+        Ok(service) => service,
+        Err(e) => {
+            inbox.stop().await;
+            return Err(e);
+        }
+    };
+    let listener = Arc::new(TerminalListener::new(screen.clone(), store.clone()));
+    let (folder, saves) = (downloads_folder(&store.home), listener.clone());
+    let config = MeshConfig {
+        username: me.clone(),
+        identity,
+        contacts: Arc::new(LiveContacts(store.clone())),
+        inboxes: Arc::new(LiveInboxes(store.clone())),
+        listener,
+        files: Arc::new(move || {
+            Some(FileInbox::new(folder.clone(), saves.clone(), InboxLimits { max_size: max_file_size, ..InboxLimits::default() }))
+        }),
+        options: Options::default(),
+        timing: mesh::Timing::default(),
+        own,
+        proxy: service.socks.expect("asked for"),
+    };
+    let mesh = Mesh::start(config, inbox).await.map_err(|e| CliError::Message(e.message))?;
+    let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
+    let hello = vec![
+        format!("chatting without a relay, over Tor, as {me}. Tor can take a few minutes to connect you with friends who are online"),
+        "friends can reach you while this chat is open. When someone with your invite code connects, you are asked here to let them in"
+            .into(),
+    ];
+    chat_until_done(screen, app, Connection::Direct(mesh), &store, max_file_size, hello, Some(notices)).await;
+    watching.abort();
+    drop(service); // and its Tor
+    Ok(())
+}
+
+/// Follow who is online: the app marks them in its list; the other screens get a line.
+async fn tell_who_is_online(mut linked: watch::Receiver<BTreeSet<String>>, screen: Arc<dyn Screen>, app: Option<Arc<ChatApp>>) {
+    let mut before = BTreeSet::new();
+    loop {
+        let now = linked.borrow_and_update().clone();
+        match &app {
+            Some(app) => app.redraw(),
+            None => {
+                now.difference(&before).for_each(|name| screen.show(notice(&format!("{name} is online"))));
+                before.difference(&now).for_each(|name| screen.show(notice(&format!("{name} went offline"))));
+            }
+        }
+        before = now;
+        if linked.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn chat(
     target: Target,
     store: Arc<KeyStore>,
@@ -1990,15 +2162,7 @@ async fn chat(
     let mut renewing = None;
     if let Some(own) = &here {
         let told = Arc::new(RelayNotices::new(screen.clone()));
-        let (knocks, own_key, own_name) = (told.clone(), *identity.public(), me.clone());
-        let knocked: OnRefused = Arc::new(move |username: &str, key: PublicIdentity| {
-            if username != own_name && key != own_key {
-                // not you, turned away while your list is untrusted
-                knocks.knock(username, key);
-            }
-        });
-        let logged = told.clone();
-        let log: Log = Arc::new(move |level, text: &str| logged.log(level, text));
+        let (knocked, log) = watch_relay(&told, &me, *identity.public());
         relay = start_relay_here(&store, own, Some(knocked), log.clone()).await?;
         if relay.is_some() {
             notices = Some(told); // else another relay serves the port: nobody knocks here
@@ -2010,7 +2174,14 @@ async fn chat(
     let listener = Arc::new(TerminalListener::new(screen.clone(), store.clone()));
     let result = async {
         let client = connect(&target, &store, &identity, &listener, max_file_size, here.as_ref()).await?;
-        chat_until_done(screen.clone(), app, client, &store, max_file_size, &target, notices).await;
+        let mut hello = vec![format!("connected to {}:{} as {me}", target.host, target.port)];
+        if notices.is_some() {
+            hello.push(
+                "your relay runs in this chat: friends can chat while it is open. When a friend with your invite code connects, you are asked here to let them in"
+                    .into(),
+            );
+        }
+        chat_until_done(screen.clone(), app, Connection::Relay(client), &store, max_file_size, hello, notices).await;
         Ok(())
     }
     .await;
@@ -2103,39 +2274,47 @@ fn waiting_to_be_let_in(store: &KeyStore) -> String {
 async fn chat_until_done(
     screen: Arc<dyn Screen>,
     app: Option<Arc<ChatApp>>,
-    client: Client,
+    connection: Connection,
     store: &Arc<KeyStore>,
     max_file_size: u64,
-    target: &Target,
+    hello: Vec<String>,
     notices: Option<Arc<RelayNotices>>,
 ) {
-    let state =
-        Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests: notices.as_ref().map(|n| n.requests.clone()) });
-    let mut shell = ChatShell::new(Arc::new(client.clone()), state.clone(), screen.clone(), max_file_size).for_app(app.is_some());
+    let state = Arc::new(ChatState {
+        store: store.clone(),
+        current: Mutex::new(None),
+        requests: notices.as_ref().map(|n| n.requests.clone()),
+        linked: match &connection {
+            Connection::Relay(_) => None,
+            Connection::Direct(mesh) => Some(mesh.watch_linked()),
+        },
+    });
+    let mut shell = ChatShell::new(connection.messenger(), state.clone(), screen.clone(), max_file_size).for_app(app.is_some());
     if let Some(app) = &app {
         app.attach(state);
         app.set_connection("connected");
     }
-    let name = store.username().unwrap_or_default();
-    screen.show(notice(&format!("connected to {}:{} as {name}", target.host, target.port)));
-    if notices.is_some() {
-        screen.show(notice(
-            "your relay runs in this chat: friends can chat while it is open. When a friend with your invite code connects, you are asked here to let them in",
-        ));
+    for line in hello {
+        screen.show(notice(&line));
+    }
+    if matches!(connection, Connection::Direct(_)) {
+        if let Some(text) = without_inbox(store) {
+            screen.show(notice(&text));
+        }
     }
     shell.greet();
-    converse(&screen, &mut shell, &client).await;
+    converse(&screen, &mut shell, &connection).await;
     shell.close().await;
-    client.close().await;
+    connection.close().await;
     screen.close().await;
 }
 
 /// Handle what you type until you leave, or until the connection ends.
-async fn converse(screen: &Arc<dyn Screen>, shell: &mut ChatShell, client: &Client) {
+async fn converse(screen: &Arc<dyn Screen>, shell: &mut ChatShell, connection: &Connection) {
     loop {
         let line = tokio::select! {
             line = screen.read_line(shell.prompt()) => line,
-            _ = client.closed() => {
+            _ = connection.closed() => {
                 screen.connection_lost().await;
                 return;
             }
@@ -2225,6 +2404,92 @@ fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Your inbox's certificate and onion keys, in your Chatty home: apart from `relay/`, a relay you share.
+const INBOX_DIR: &str = "inbox";
+
+fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
+    let identity = unlock(store, false)?;
+    let on = store.direct()?;
+    match action {
+        DirectAction::Status => match on {
+            None => {
+                println!("Relay-free mode is off: you chat through a relay. Turn it on with 'chatty direct on' (Tor must be installed).")
+            }
+            Some(own) => {
+                println!("Relay-free mode is on: you and your friends connect directly, over Tor. Your inbox: {}", describe_relay(&own));
+                if let Some(text) = without_inbox(store) {
+                    println!("{text}");
+                }
+            }
+        },
+        DirectAction::On => {
+            match on {
+                Some(_) => println!("Relay-free mode is already on."),
+                None => {
+                    make_inbox(store)?;
+                    println!(
+                        "Relay-free mode is on: from now on 'chatty' connects you and your friends directly, over Tor, with no relay."
+                    );
+                    println!("Nobody in between sees who you write to or when. Friends reach you while your chat is open.");
+                }
+            }
+            if let Some(text) = without_inbox(store) {
+                println!("{text}");
+            }
+            println!(
+                "Your new invite code. Send it to every friend, also those who have you already: they add it with 'chatty add <code>'."
+            );
+            println!("{}", own_invite(store, *identity.public())?.encode());
+        }
+        DirectAction::Off { yes } => {
+            if on.is_none() {
+                println!("Relay-free mode is already off.");
+                return Ok(());
+            }
+            if !yes && !confirm("You will chat through a relay again, which sees who you write to and when. Turn relay-free mode off?")? {
+                return fail("nothing changed");
+            }
+            store.set_direct(None)?;
+            println!("Relay-free mode is off. Friends who use it cannot reach you now.");
+            match store.relay()? {
+                Some(relay) => println!("You chat on your relay again: {}", describe_relay(&relay)),
+                None => println!("You have no relay saved: add a friend's invite with 'chatty add <code>', or run one with 'chatty host'."),
+            }
+            println!("Your inbox's keys are kept, so turning it on again gives the same address.");
+        }
+    }
+    Ok(())
+}
+
+/// Make your inbox (or find the one you had: its keys are kept) and turn relay-free mode on.
+fn make_inbox(store: &KeyStore) -> Result<Relay> {
+    harden_process(); // before the inbox's private keys are made
+    make_private_dir(&store.home)?;
+    let directory = store.home.join(INBOX_DIR);
+    prepare_relay_directory(&directory)?; // before Tor writes anything there
+    println!("Making your inbox, a Tor onion service (Tor runs for a moment to make its address)...");
+    let service = tor::OnionService::start(&directory, DEFAULT_PORT, DEFAULT_PORT, false, logging::silent()).map_err(CliError::Message)?;
+    let address = service.address.clone();
+    drop(service);
+    let (cert, _) = ensure_certificate(&directory, &address)?;
+    let own = Relay::new(&address, DEFAULT_PORT, Some(certificate_fingerprint(&cert)?)).map_err(CliError::Message)?;
+    store.set_direct(Some(own.clone()))?;
+    Ok(own)
+}
+
+/// In relay-free mode: the contacts whose inbox you do not know, if any, and what to do.
+fn without_inbox(store: &KeyStore) -> Option<String> {
+    let snapshot = store.snapshot().ok()?;
+    let missing: Vec<&str> = snapshot.contacts.keys().filter(|name| !snapshot.inboxes.contains_key(*name)).map(String::as_str).collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "you have no inbox yet for {}: until they run 'chatty direct on' and you add their new invite code, \
+             you can only chat if they connect to you",
+            missing.join(", ")
+        )
+    })
 }
 
 fn cmd_guard(action: &GuardAction) -> Result<()> {
@@ -2514,6 +2779,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<TorAction>,
     },
+    /// Chat without a relay: you and your friends connect directly, over Tor
+    Direct {
+        #[command(subcommand)]
+        action: Option<DirectAction>,
+    },
     /// How Chatty's memory is protected; turn on the kernel guard (ring 0)
     Guard {
         #[command(subcommand)]
@@ -2532,6 +2802,20 @@ enum TorAction {
         socks: SocketAddr,
     },
     /// Reach relays directly again: they then see your IP address
+    Off {
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DirectAction {
+    /// Show whether relay-free mode is on (the default)
+    Status,
+    /// From now on, chat without a relay, and make your inbox (needs Tor installed)
+    On,
+    /// Chat through a relay again
     Off {
         /// Do not ask
         #[arg(long)]
@@ -2667,6 +2951,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Serve(args) => cmd_serve(args, &store),
         Command::Chat(args) => cmd_chat(args, &store, None),
         Command::Tor { action } => cmd_tor(action.as_ref().unwrap_or(&TorAction::Status), &store),
+        Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status)),
     };
     match result {

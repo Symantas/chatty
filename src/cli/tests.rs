@@ -105,7 +105,7 @@ impl Shell {
         }
         store.create_group("friends", &["bob".into(), "carol".into()]).unwrap();
         let (client, screen) = (Arc::new(client), Arc::new(Recording::default()));
-        let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests });
+        let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests, linked: None });
         let shell = configure(ChatShell::new(client.clone(), state, screen.clone(), MAX_FILE_SIZE).with_clock(|| "12:00".into()));
         Shell { _dir: dir, store, client, screen, shell }
     }
@@ -257,7 +257,7 @@ fn greeting_with_one_contact_talks_to_them_right_away() {
     let store = alice(dir.path());
     store.add_contact("bob", *Identity::generate().public()).unwrap();
     let screen = Arc::new(Recording::default());
-    let state = Arc::new(ChatState { store, current: Mutex::new(None), requests: None });
+    let state = Arc::new(ChatState { store, current: Mutex::new(None), requests: None, linked: None });
     let shell = ChatShell::new(Arc::new(FakeClient::default()), state, screen.clone(), MAX_FILE_SIZE);
     shell.greet();
     assert_eq!(shell.prompt(), "to bob> ");
@@ -269,7 +269,7 @@ fn greeting_with_no_contacts_shows_your_invite_code() {
     let dir = tempfile::tempdir().unwrap();
     let store = alice(dir.path());
     let screen = Arc::new(Recording::default());
-    let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests: None });
+    let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests: None, linked: None });
     ChatShell::new(Arc::new(FakeClient::default()), state, screen.clone(), MAX_FILE_SIZE).greet();
     let text = screen.texts().join("\n");
     assert!(text.contains("no contacts yet") && text.contains("/add <code>"));

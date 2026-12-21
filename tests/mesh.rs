@@ -5,10 +5,11 @@
 //! away is that person going offline; cutting it drops the links through it.
 
 mod common;
+#[path = "common/fake_tor.rs"]
+mod fake_tor;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,113 +22,7 @@ use chatty::mesh::{Inbox, Mesh, MeshConfig, Timing};
 use chatty::server::{Limits, RelayConfig};
 use chatty::tls::{certificate_fingerprint, ensure_certificate, server_config};
 use common::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::AbortHandle;
-
-/// A Tor that knows each person's onion address, and nothing else.
-#[derive(Clone, Default)]
-struct FakeTor {
-    address: Arc<Mutex<Option<SocketAddr>>>,
-    /// onion -> the inbox's port for Tor
-    onions: Arc<Mutex<HashMap<String, u16>>>,
-    /// onion -> the connections made to it, to cut
-    open: Arc<Mutex<HashMap<String, Vec<AbortHandle>>>>,
-    /// every name asked for
-    asked: Arc<Mutex<Vec<String>>>,
-    /// names asked for that were not there (offline)
-    missed: Arc<Mutex<Vec<String>>>,
-    /// no dial goes through until this many have been made
-    together: Arc<AtomicUsize>,
-}
-
-impl FakeTor {
-    async fn start() -> FakeTor {
-        let tor = FakeTor::default();
-        let listener = TcpListener::bind((HOST, 0)).await.unwrap();
-        *tor.address.lock().unwrap() = Some(listener.local_addr().unwrap());
-        let serving = tor.clone();
-        tokio::spawn(async move {
-            let mut circuit: u32 = 0;
-            while let Ok((client, _)) = listener.accept().await {
-                circuit += 1;
-                let tor = serving.clone();
-                tokio::spawn(async move { tor.serve(client, circuit).await });
-            }
-        });
-        tor
-    }
-
-    fn address(&self) -> SocketAddr {
-        self.address.lock().unwrap().unwrap()
-    }
-
-    /// Wait until someone has asked for `onion` and found it offline.
-    async fn missed(&self, onion: &str) {
-        assert!(until(|| self.missed.lock().unwrap().iter().any(|n| n == onion)).await, "nobody dialed {onion}");
-    }
-
-    fn publish(&self, onion: &str, port: u16) {
-        self.onions.lock().unwrap().insert(onion.to_owned(), port);
-    }
-
-    fn withdraw(&self, onion: &str) {
-        self.onions.lock().unwrap().remove(onion);
-    }
-
-    /// Drop every connection to `onion` (it stays published).
-    fn cut(&self, onion: &str) {
-        for task in self.open.lock().unwrap().remove(onion).unwrap_or_default() {
-            task.abort();
-        }
-    }
-
-    async fn serve(&self, mut client: TcpStream, circuit: u32) {
-        let mut greeting = [0u8; 3];
-        client.read_exact(&mut greeting).await.unwrap();
-        client.write_all(&[5, 2]).await.unwrap();
-        let mut head = [0u8; 2];
-        client.read_exact(&mut head).await.unwrap();
-        let mut skip = vec![0u8; head[1] as usize];
-        client.read_exact(&mut skip).await.unwrap();
-        let mut length = [0u8; 1];
-        client.read_exact(&mut length).await.unwrap();
-        let mut skip = vec![0u8; length[0] as usize];
-        client.read_exact(&mut skip).await.unwrap();
-        client.write_all(&[1, 0]).await.unwrap();
-        let mut request = [0u8; 4];
-        client.read_exact(&mut request).await.unwrap();
-        assert_eq!(request, [5, 1, 0, 3], "a name, never an address looked up outside Tor");
-        client.read_exact(&mut length).await.unwrap();
-        let mut name = vec![0u8; length[0] as usize];
-        client.read_exact(&mut name).await.unwrap();
-        let name = String::from_utf8(name).unwrap();
-        let mut port = [0u8; 2];
-        client.read_exact(&mut port).await.unwrap();
-        self.asked.lock().unwrap().push(name.clone());
-        let together = self.together.load(Ordering::Relaxed);
-        assert!(until(|| self.asked.lock().unwrap().len() >= together).await, "fewer than {together} dials were made");
-        let Some(inbox) = self.onions.lock().unwrap().get(&name).copied() else {
-            self.missed.lock().unwrap().push(name);
-            let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await; // host unreachable
-            return;
-        };
-        let Ok(mut relay) = TcpStream::connect((HOST, inbox)).await else { return };
-        let header =
-            format!("PROXY TCP6 fc00:dead:beef:4dad::{:x}:{:x} ::1 {} 7878\r\n", circuit >> 16, circuit & 0xffff, circuit & 0xffff);
-        relay.write_all(header.as_bytes()).await.unwrap();
-        client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
-        let carrying = tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
-        });
-        self.open.lock().unwrap().entry(name).or_default().push(carrying.abort_handle());
-    }
-}
-
-/// A valid v3 onion address for a test name.
-fn onion(name: &str) -> String {
-    format!("{name:a<54}id.onion")
-}
+use fake_tor::{onion, FakeTor};
 
 /// One person's contacts and their inboxes, changeable while they chat.
 #[derive(Default)]
@@ -174,6 +69,8 @@ struct Person {
     tls: Arc<rustls::ServerConfig>,
     recorder: Arc<Recorder>,
     mesh: Option<Mesh>,
+    /// `Timing::first`: none, so that it is known who dials whom
+    first: Vec<Duration>,
     _dir: tempfile::TempDir,
 }
 
@@ -190,6 +87,7 @@ impl Person {
             tls: server_config(&cert, &key).unwrap(),
             recorder: Arc::default(),
             mesh: None,
+            first: vec![],
             _dir: dir,
         }
     }
@@ -235,6 +133,7 @@ impl Person {
             files: self.files(),
             options: fast(),
             timing: Timing {
+                first: self.first.clone(),
                 redial: vec![Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(1000)],
                 retire_after: Duration::from_millis(300),
                 check_every: Duration::from_millis(100),
@@ -373,7 +272,12 @@ fn mesh_config(person: &Person, tor: &FakeTor) -> MeshConfig {
         listener: person.recorder.clone(),
         files: Arc::new(|| None),
         options: fast(),
-        timing: Timing { retire_after: Duration::from_millis(300), check_every: Duration::from_millis(100), ..Timing::default() },
+        timing: Timing {
+            first: vec![],
+            retire_after: Duration::from_millis(300),
+            check_every: Duration::from_millis(100),
+            ..Timing::default()
+        },
         own: person.own.clone(),
         proxy: tor.address(),
     }
@@ -511,5 +415,51 @@ fn a_forged_inbox_address_gets_nothing_and_never_wins_over_the_real_friend() {
         for person in [&mut alice, &mut bob, &mut mallory] {
             person.stop(&tor).await;
         }
+    });
+}
+
+#[test]
+fn a_first_dial_that_fails_is_tried_again_until_the_friend_can_be_reached() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.first = vec![Duration::from_millis(50); 100];
+        // both run, but Tor has published neither inbox yet: both dial too early
+        bob.start(&tor).await;
+        tor.withdraw(&bob.own.host);
+        tor.missed(&alice.own.host).await; // bob's only try
+        alice.start(&tor).await;
+        tor.withdraw(&alice.own.host);
+        tor.missed(&bob.own.host).await;
+        let port = tor.withdrawn(&bob.own.host);
+        tor.publish(&bob.own.host, port);
+        alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await;
+        alice.say("bob", "found you").await;
+        assert_eq!(bob.recorder.next_text().await, "found you");
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn a_friend_let_in_later_gets_in_without_starting_again() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        bob.add(&alice);
+        bob.first = vec![Duration::from_millis(50); 100];
+        alice.start(&tor).await;
+        bob.start(&tor).await;
+        bob.recorder.wait_for_notice(&["alice's inbox did not let you in"]).await;
+        alice.book.keys.lock().unwrap().insert("bob".into(), bob.key()); // as /accept does: no inbox known
+        alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await;
+        assert!(alice.mesh().dialed().is_empty());
+        alice.say("bob", "welcome").await;
+        assert_eq!(bob.recorder.next_text().await, "welcome");
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
     });
 }
