@@ -29,6 +29,7 @@ pub mod screen;
 pub mod server;
 pub mod tls;
 pub mod tor;
+pub mod tor_bundle;
 pub mod welcome;
 #[cfg(windows)]
 pub(crate) mod winapi;

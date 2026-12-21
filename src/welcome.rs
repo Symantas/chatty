@@ -324,7 +324,7 @@ impl Pages {
         }
         shown.push((
             "Connect privately",
-            "Reaches your friends directly through Tor. No server sees who you talk to.",
+            "Reaches your friends directly through Tor, which Chatty gets for you. No server sees who you talk to.",
             self.allowed.private,
         ));
         shown.push((

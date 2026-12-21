@@ -1,6 +1,6 @@
 //! Reaching relays through Tor, so the relay never learns your IP address.
 //!
-//! Chatty does not bundle Tor: it talks to the Tor already running on this
+//! For relays, it talks to the Tor already running on this
 //! computer (the `tor` service, or Tor Browser) through its SOCKS5 port
 //! (RFC 1928). The relay's *name* is handed to Tor, never looked up here, so
 //! no DNS query leaves this computer either; a `.onion` relay can only be
@@ -227,11 +227,6 @@ fn lost(e: io::Error) -> TorError {
 
 // --- an onion service, for a relay ---------------------------------------------------
 
-/// The Tor program to run for an onion service: `CHATTY_TOR`, else `tor` from the PATH.
-fn tor_program() -> std::ffi::OsString {
-    std::env::var_os("CHATTY_TOR").unwrap_or_else(|| "tor".into())
-}
-
 /// How long Tor may take to load (or make) the onion service's keys.
 const ONION_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lines of Tor's output kept, to explain a failure.
@@ -295,7 +290,13 @@ impl OnionService {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
-        let mut command = Command::new(tor_program());
+        const MISSING: &str = "Tor is not installed: 'chatty direct on' in a terminal can get it for you. Or install it (the 'tor' \
+             package on Linux; on Windows, the Tor Expert Bundle), or set CHATTY_TOR to the tor program";
+        let program = crate::tor_bundle::find().ok_or(MISSING)?;
+        let mut command = Command::new(&program.path);
+        if let (Some(libraries), true) = (&program.libraries, cfg!(all(unix, not(target_os = "macos")))) {
+            command.env("LD_LIBRARY_PATH", libraries); // Chatty's own Tor brings them along
+        }
         // Settings of its own only: never the system's torrc (whose SocksPort
         // the system's Tor already uses).
         command.arg("--ignore-missing-torrc").arg("-f").arg(data_dir.join("torrc"));
@@ -318,9 +319,7 @@ impl OnionService {
         command.arg("--__OwningControllerProcess").arg(std::process::id().to_string());
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => "Tor is not installed: install it (the 'tor' package on Linux; on Windows, the Tor Expert Bundle), \
-                 or set CHATTY_TOR to the tor program"
-                .to_owned(),
+            io::ErrorKind::NotFound => MISSING.to_owned(),
             _ => format!("cannot start tor: {e}"),
         })?;
 

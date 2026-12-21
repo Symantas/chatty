@@ -214,7 +214,7 @@ $chattyHome = if ($env:CHATTY_HOME) { $env:CHATTY_HOME } else { Join-Path $env:U
 $console = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
 if (-not $NoSetup -and $console -and -not (Test-Path (Join-Path $chattyHome 'identity.key'))) {
     Write-Host ''
-    Say 'starting Chatty''s setup (three questions). From now on, start it with: chatty'
+    Say 'starting Chatty. From now on, start it with: chatty'
     Write-Host ''
     & $command
 } else {

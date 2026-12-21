@@ -31,6 +31,7 @@ use crate::tls::{
     certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, prepare_relay_directory, server_config, CERT_FILE,
 };
 use crate::tor;
+use crate::tor_bundle;
 use crate::welcome::{self, Allowed, End, Me, Trouble};
 
 pub const DEFAULT_PORT: u16 = 7878;
@@ -488,7 +489,13 @@ impl Pages {
             doing("Installing Chatty");
             troubles.extend(install::install().err().map(|e| format!("Chatty could not install itself: {e}.")));
         }
-        if allowed.private && store.direct()?.is_none() {
+        if allowed.private && store.direct()?.is_none() && tor_bundle::find().is_none() {
+            doing("Getting Tor");
+            let got = tor_bundle::get(&|percent| doing(&format!("Getting Tor from torproject.org: {percent}%")));
+            troubles.extend(got.err().map(|e| format!("Chatty {e}.")));
+        }
+        let have_tor = tor_bundle::find().is_some();
+        if allowed.private && have_tor && store.direct()?.is_none() {
             doing("Making your private address, through Tor");
             troubles.extend(make_inbox(store).err().map(|e| format!("Your private address could not be made: {e}.")));
         }
@@ -2254,6 +2261,13 @@ impl mesh::Inboxes for LiveInboxes {
 /// Chat without a relay: run your inbox behind Tor, and link up with each friend online.
 async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, max_file_size: u64, simple: bool) -> Result<()> {
     let me = store.username()?;
+    if tor_bundle::outdated() {
+        println!("Getting the new version of Tor...");
+        let got = tokio::task::spawn_blocking(|| tor_bundle::get(&|_| {})).await;
+        if let Ok(Err(e)) = got {
+            println!("{e}; going on with the one you have.");
+        }
+    }
     println!("Starting Tor...");
     harden_process(); // before the inbox's private key is read
     let directory = store.home.join(INBOX_DIR);
@@ -2534,7 +2548,9 @@ fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
         TorAction::Status => {
             unlock(store, true)?;
             let Some(setting) = store.tor()? else {
-                println!("Tor is off: your relay sees your IP address. Turn it on with 'chatty tor on' (Tor must be installed).");
+                println!(
+                    "Tor is off: your relay sees your IP address. Turn it on with 'chatty tor on' (it needs Tor, and offers to get it)."
+                );
                 return Ok(());
             };
             println!("Tor is on: relays are reached only through Tor at {}.", setting.socks);
@@ -2595,7 +2611,7 @@ fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
     match action {
         DirectAction::Status => match on {
             None => {
-                println!("Relay-free mode is off: you chat through a relay. Turn it on with 'chatty direct on' (Tor must be installed).")
+                println!("Relay-free mode is off: you chat through a relay. Turn it on with 'chatty direct on' (it needs Tor, and offers to get it).")
             }
             Some(own) => {
                 println!("Relay-free mode is on: you and your friends connect directly, over Tor. Your inbox: {}", describe_relay(&own));
@@ -2608,6 +2624,13 @@ fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
             match on {
                 Some(_) => println!("Relay-free mode is already on."),
                 None => {
+                    if tor_bundle::find().is_none()
+                        && interactive()
+                        && confirm("Tor is not installed. Get it from torproject.org, for Chatty only?")?
+                    {
+                        println!("Getting Tor...");
+                        tor_bundle::get(&|_| {}).map_err(CliError::Message)?;
+                    }
                     println!("Making your inbox, a Tor onion service (Tor runs for a moment to make its address)...");
                     make_inbox(store)?;
                     println!(

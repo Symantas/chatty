@@ -142,6 +142,15 @@ fn desktop_entry(program: &str) -> String {
     )
 }
 
+/// Where Chatty keeps what is not secret and can be made again; None if the system does not say where.
+pub fn data() -> Option<PathBuf> {
+    let place = Place::here()?;
+    if cfg!(windows) {
+        return Some(place.program.parent()?.parent()?.to_path_buf());
+    }
+    Some(place.entry.parent()?.parent()?.join("chatty"))
+}
+
 /// Whether the running program is installed: it is in its place, or in a folder on your PATH.
 pub fn installed() -> bool {
     let Ok(program) = std::env::current_exe() else { return true };
@@ -160,7 +169,7 @@ pub fn install() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn system32() -> PathBuf {
+pub(crate) fn system32() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32")
 }
 
