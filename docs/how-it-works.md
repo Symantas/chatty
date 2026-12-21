@@ -423,12 +423,20 @@ before use.
      or read its memory. On Windows it narrows its own access list instead
      (other programs of yours may only see, wait for and end it, as KeePassXC
      does), forbids code generated at run time (Arbitrary Code Guard) and
-     refuses hook and AppInit DLLs and DLLs from network shares; on macOS it
+     refuses hook and AppInit DLLs and DLLs from network shares, and, once
+     started, every DLL Microsoft did not sign (a rule Windows checks by
+     itself, without contacting anyone). Its threads are closed to your other
+     programs too, new ones within two seconds; on macOS it
      denies debuggers (`PT_DENY_ATTACH`). On Linux it also refuses to unlock
      while a debugger or tracer is already attached. Your identity
      key sits on a page of its own between two guard pages, locked in RAM (never
      swapped), left out of dumps and child processes, and unreadable except for
-     the moment Chatty signs with it. Copies of secrets that libraries make
+     the moment Chatty signs with it. The chain keys of your sessions and the key
+     that seals `store.json` are kept the same way. On Linux 5.14 and later
+     (where `memfd_secret` is enabled) those pages are also taken out of the
+     kernel's own map of memory, and the computer does not hibernate while
+     Chatty holds them; on Windows they are encrypted between uses
+     (`CryptProtectMemory`, a key only the Windows kernel has). Copies of secrets that libraries make
      (scrypt's buffers, the input line that held your passphrase) are wiped
      too: every block of memory Chatty frees is overwritten with zeros first
      (about 5% more CPU time when sending files).
@@ -477,6 +485,16 @@ before use.
      DLL, can look like tampering and stop Chatty. On
      Windows there is no kernel-level protection: that needs a driver signed
      by Microsoft (see layer 3).
+     **Devices** are watched too, with a permission of its own (`chatty guard
+     devices on`, kept in the signed store, off until you allow it): PCI
+     devices and keyboards are listed every two seconds and compared with
+     those there when the watch began. A new keyboard gets a notice. A new PCI
+     device gets one where an IOMMU confines it, and stops Chatty where none
+     does, since it could already read all memory; so does a board with the
+     identity PCILeech boards ship with (10ee:0666), even one there from the
+     start. A board that poses as another device and was there first is not
+     noticed: the IOMMU is what stops that one, and `chatty guard` shows
+     whether it is on.
   3. **The kernel guard (ring 0, Linux, optional).** Layers 1 and 2 run as
      you, so an administrator (root), or malware that became one, can still
      read Chatty's memory. `chatty guard install` loads a small eBPF program
@@ -488,7 +506,10 @@ before use.
      says what the guard does and asks before loading it; it then asks for
      administrator rights through `sudo`, so you type your password into sudo,
      not Chatty. It changes no files and is gone at the next restart
-     (`--boot` keeps it, with a systemd service, and only for a Chatty that only
+     (a Chatty that is open holds on to it, so it stays on until that Chatty
+     closes even if an administrator removes it, and its list of protected
+     programs is frozen;
+     `--boot` keeps it, with a systemd service, and only for a Chatty that only
      root can change), or with `chatty guard remove`. It needs a kernel with
      BPF LSM on (`bpf` in `/sys/kernel/security/lsm`; many distributions
      need `lsm=...,bpf` added to the kernel command line). Windows would need
