@@ -19,6 +19,11 @@
 //! * **the keys**: does every secret in guarded memory (`locked`) still match
 //!   its tag?
 //!
+//! With your permission (you are asked as you set Chatty up, and `chatty guard
+//! watch on` or `off` changes it), it also looks at the other programs on this
+//! computer: is a known debugger, memory editor or injector running, and does
+//! another program hold access to Chatty's memory?
+//!
 //! On any of these, Chatty wipes the keys in guarded memory, says what it saw
 //! and exits with status 70 (`tamper`). To debug Chatty on purpose, set
 //! CHATTY_ALLOW_DEBUGGING=1: debugger and code checks are then skipped (a
@@ -33,6 +38,7 @@
 
 use sha2::{Digest, Sha256};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -141,6 +147,28 @@ fn tool_named(name: &str, extra: &[String]) -> Option<String> {
     })
 }
 
+/// Whether the watchdog may look at the other programs on this computer.
+static OTHERS: AtomicBool = AtomicBool::new(true);
+
+/// Allow the watchdog to look at the *other* programs on this computer (which
+/// ones run, and which of them can reach Chatty's memory), or stop it doing so.
+/// That needs your permission; Chatty always checks itself.
+pub fn watch_others(allowed: bool) {
+    let before = OTHERS.swap(allowed, Ordering::SeqCst);
+    #[cfg(windows)]
+    if allowed && !before {
+        // Who holds a handle to Chatty was not looked at until now: those that do already started it.
+        if let Some(watch) = WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            watch.holders = windows::holders();
+        }
+    }
+    let _ = before;
+}
+
+pub fn watching_others() -> bool {
+    OTHERS.load(Ordering::SeqCst)
+}
+
 /// The first known tool running, other than in this process.
 fn interference() -> Option<String> {
     let extra: Vec<String> =
@@ -208,7 +236,11 @@ pub(crate) fn start() {
         Watch { code: linux::baseline(&mem), mem }
     };
     #[cfg(windows)]
-    let watch = Watch { code: windows::baseline(), modules: windows::modules().into_iter().collect(), holders: windows::holders() };
+    let watch = Watch {
+        code: windows::baseline(),
+        modules: windows::modules().into_iter().collect(),
+        holders: if watching_others() { windows::holders() } else { Default::default() },
+    };
     #[cfg(not(any(target_os = "linux", windows)))]
     let watch = Watch { code: Vec::new() };
     *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
@@ -237,10 +269,13 @@ pub fn code_regions() -> usize {
 pub fn check_now() -> Result<(), Finding> {
     // Debugging on purpose: debuggers, the tools, their handles and breakpoints are expected.
     let debugging = allow_debugging();
+    let others = !debugging && watching_others();
     if !debugging {
         if let Some(who) = debugger() {
             return Err(Finding::Debugger(who));
         }
+    }
+    if others {
         if let Some(tool) = interference() {
             return Err(Finding::Interference(tool));
         }
@@ -249,13 +284,13 @@ pub fn check_now() -> Result<(), Finding> {
         let watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(watch) = watch.as_ref() {
             #[cfg(target_os = "linux")]
-            if !debugging {
+            if others {
                 if let Some(what) = linux::memory_holders() {
                     return Err(Finding::ForeignAccess(what));
                 }
             }
             #[cfg(windows)]
-            if !debugging {
+            if others {
                 if let Some(what) = windows::foreign_handles(&watch.holders) {
                     return Err(Finding::ForeignAccess(what));
                 }

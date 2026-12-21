@@ -49,10 +49,10 @@ const STORE_DOMAIN: &[u8] = b"chatty/store/v1";
 const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups", "signature"];
 /// Missing from files written by older versions: no version means 0, no relay
 /// means none, no tor means off, no inboxes none, no direct means relay-free
-/// mode is off. A version of Chatty that does not know a field refuses the
+/// mode is off, no watch means that Chatty may look for spy tools. A version of Chatty that does not know a field refuses the
 /// file, so an older Chatty never connects without Tor, or through a relay, by
 /// mistake.
-const NEWER_FIELDS: [&str; 5] = ["version", "relay", "tor", "inboxes", "direct"];
+const NEWER_FIELDS: [&str; 6] = ["version", "relay", "tor", "inboxes", "direct", "watch"];
 const IDENTITY: &str = "identity.key";
 const STORE: &str = "store.json";
 const LOCK: &str = "store.lock";
@@ -241,6 +241,9 @@ struct State {
     /// Relay-free mode is on, with your own inbox here, if set. Left out of
     /// the file when not set.
     direct: Option<Relay>,
+    /// You let Chatty look at the other programs on this computer for spy
+    /// tools (see `integrity`). In the file only as `false`.
+    watch: bool,
     /// Incremented by every save.
     version: u64,
 }
@@ -263,6 +266,9 @@ impl State {
         }
         if let Some(inbox) = &self.direct {
             fields.push(("direct", Value::object([("inbox", inbox.to_value())])));
+        }
+        if !self.watch {
+            fields.push(("watch", Value::Bool(false)));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -331,8 +337,13 @@ impl State {
                 }
             }
         };
+        let watch = match data.get("watch") {
+            None => true,
+            Some(Value::Bool(false)) => false, // written only when off
+            Some(_) => return err("store.json is corrupt: invalid watch setting"),
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
-        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, tor, inboxes, direct, version })
+        Ok(State { username: username.to_owned(), public_key, contacts, groups, relay, tor, inboxes, direct, watch, version })
     }
 }
 
@@ -515,6 +526,8 @@ pub struct Snapshot {
     pub inboxes: BTreeMap<String, Relay>,
     /// Your own inbox, when relay-free mode is on.
     pub direct: Option<Relay>,
+    /// Chatty may look at the other programs on this computer for spy tools.
+    pub watch: bool,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -530,6 +543,7 @@ impl Snapshot {
             tor: state.tor,
             inboxes: state.inboxes.clone(),
             direct: state.direct.clone(),
+            watch: state.watch,
             version: state.version,
         }
     }
@@ -676,6 +690,7 @@ impl KeyStore {
             tor: None,
             inboxes: BTreeMap::new(),
             direct: None,
+            watch: true,
             version: 0,
         };
         let created = self.save(state).and_then(|()| {
@@ -921,6 +936,20 @@ impl KeyStore {
         let _lock = self.lock(true)?;
         let mut state = self.load_locked()?;
         state.tor = tor;
+        self.save(state)
+    }
+
+    // --- watching for spy tools ----------------------------------------------------
+
+    /// Whether Chatty may look at the other programs on this computer for spy tools.
+    pub fn watch(&self) -> Result<bool, KeyStoreError> {
+        Ok(self.snapshot()?.watch)
+    }
+
+    pub fn set_watch(&self, watch: bool) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.watch = watch;
         self.save(state)
     }
 
@@ -1958,6 +1987,19 @@ pub(crate) mod tests {
         assert_eq!(fresh.direct().unwrap(), Some(inbox()));
         // someone who can write the file but not sign it cannot take relay-free mode away
         edit_store(&store, |members| members.retain(|(k, _)| k != "direct"));
+        assert!(reopen_fails(&store, &anchor));
+    }
+
+    #[test]
+    fn whether_to_watch_is_signed_and_in_the_file_only_when_off() {
+        let (_d, anchor, store) = setup();
+        assert!(store.watch().unwrap() && !inner(&store).0.iter().any(|(k, _)| k == "watch"));
+        store.set_watch(false).unwrap();
+        assert!(!reopen(&store, &anchor).watch().unwrap());
+        store.set_watch(true).unwrap();
+        assert!(reopen(&store, &anchor).watch().unwrap() && !inner(&store).0.iter().any(|(k, _)| k == "watch"));
+        // nobody else can switch it off
+        edit_store(&store, |members| members.push(("watch".into(), Value::Bool(false))));
         assert!(reopen_fails(&store, &anchor));
     }
 

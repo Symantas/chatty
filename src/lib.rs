@@ -14,18 +14,22 @@ pub mod files;
 pub mod guard;
 pub mod hardening;
 pub mod hosting;
+pub mod install;
 pub mod integrity;
 pub mod invite;
 pub mod json;
 pub mod keystore;
 pub mod locked;
 pub mod logging;
+pub mod look;
 pub mod mesh;
 pub mod protocol;
+pub mod rings;
 pub mod screen;
 pub mod server;
 pub mod tls;
 pub mod tor;
+pub mod welcome;
 #[cfg(windows)]
 pub(crate) mod winapi;
 
