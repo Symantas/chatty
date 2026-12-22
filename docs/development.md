@@ -65,7 +65,7 @@ which workflow made each file. Keep the two apart when you change
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
 | `src/integrity.rs`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
-| `src/winapi.rs` | the Windows system calls that these two rows need |
+| `src/winapi.rs` | the Windows system calls that these two rows and the key store need |
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 clients against real and malicious relays (`client.rs`), the relay's limits

@@ -848,7 +848,7 @@ const PART_SUFFIX: &str = ".part";
 /// Set aside `size` bytes for `file`, so a full disk shows now, not halfway.
 /// False where the file system cannot (the space is then counted as promised).
 fn preallocate(file: &File, size: u64) -> Result<bool, FileError> {
-    use fs4::fs_std::FileExt;
+    use fs4::FileExt;
     match FileExt::allocate(file, size) {
         // Some systems only make a sparse file: then nothing was set aside.
         Ok(()) => Ok(FileExt::allocated_size(file).is_ok_and(|allocated| allocated >= size)),
