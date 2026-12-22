@@ -294,10 +294,12 @@ before use.
   your memory, or arrive damaged or changed (see "Files" above);
 - flooding and resource exhaustion. Strangers cannot crowd your friends
   out: connections that have not logged in have a small pool of their own
-  (32, at most 4 from one network, an IPv4 /24 or IPv6 /64), and when it is
-  full the oldest one is closed to make room, so holding connections open
-  gains nothing; each network may open 5 connections a second (10 at
-  once); the TLS handshake and the login share one 5-second deadline; and
+  (128, at most 4 from one network, an IPv4 /24 or IPv6 /64), and when it is
+  full one of them, picked at random, is closed to make room, so neither
+  holding connections open nor opening new ones all the time keeps a friend
+  out for long; each network may open 5 connections a second (10 at
+  once), and a Tor circuit one every 2 seconds (3 at once);
+  the TLS handshake and the login share one 5-second deadline; and
   the member list is read off to the side, one lookup at a time, so slow
   lookups for strangers delay neither friends already known to the relay
   nor anyone's messages. Each user has a rate limit (200 messages a

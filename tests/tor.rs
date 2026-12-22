@@ -191,10 +191,10 @@ fn live() -> Arc<Mutex<HashMap<String, chatty::crypto::PublicIdentity>>> {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// A relay behind Tor, where a network may open one connection (and hardly another).
+/// A relay behind Tor, where a network, or a circuit, may open one connection (and hardly another).
 async fn onion_relay() -> (RelayServer, u16) {
     let mut config = RelayConfig::new(RELAY_NAME, None, logging::silent());
-    config.limits = Limits { connect_rate: 0.001, connect_burst: 1, ..Limits::default() };
+    config.limits = Limits { connect_rate: 0.001, connect_burst: 1, circuit_rate: 0.001, circuit_burst: 1, ..Limits::default() };
     let mut server = RelayServer::start(config, HOST, 0).await.unwrap();
     let tor_port = server.accept_from_tor().await.unwrap();
     (server, tor_port)
