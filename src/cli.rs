@@ -2676,11 +2676,13 @@ Chatty's kernel guard runs inside the operating system's kernel (ring 0), like
 the anti-cheat drivers some games load, but as a small eBPF program that the
 kernel checks before it runs, so it cannot crash or slow down your computer.
 
-While it is on, no other program, not even one with administrator rights, can
-attach a debugger to Chatty or read or change its memory, where your keys and
-messages are while you chat. Debugging tools (gdb, strace, perf) will not work
-on Chatty; everything else works as before. It reads no files, watches no
-other program and sends nothing anywhere.
+While it is on, the kernel refuses every other program, even one with
+administrator rights, that wants to attach a debugger to Chatty or open its
+memory, where your keys and messages are while you chat. An administrator who
+loads kernel code of their own, or uses the kernel's tracing tools (perf), can
+still get past it. Debuggers (gdb, strace) will not work on Chatty; everything
+else works as before. It reads no files, watches no other program and sends
+nothing anywhere.
 
 It needs administrator rights once, to load: Chatty asks for them with sudo,
 so you type your own password. It changes no files, and is gone at the next
@@ -2935,6 +2937,12 @@ fn guard_status(store: &KeyStore) -> Result<()> {
         println!("  your identity key, chat keys and contact list key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
         if let Some(extra) = crate::locked::extra_protection() {
             println!("  those keys, too: {extra}");
+            if let Some(count) = crate::locked::extra_protection_limit() {
+                println!(
+                    "    but only for {count} keys at a time here, as your system limits how much memory a program may lock \
+                     (see 'ulimit -l'); any further ones have only the protections above"
+                );
+            }
         }
     } else {
         println!("  your identity key: tamper-checked (no page protection on this system)");
@@ -2980,6 +2988,8 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
     if let Some(reason) = guard::unsupported_reason() {
         return fail(format!("the kernel guard cannot run here: {reason}"));
     }
+    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+    only_root_can_change(&exe, "install")?;
     if !yes {
         println!("{GUARD_EXPLANATION}");
         if boot {
@@ -2996,11 +3006,7 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
         if boot {
             args.push("--boot");
         }
-        return elevate(&args);
-    }
-    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
-    if boot {
-        boot_safe(&exe)?;
+        return elevate(&exe, &args);
     }
     guard::install(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
     println!("Kernel guard: {}", guard::status());
@@ -3023,7 +3029,9 @@ fn guard_remove(yes: bool) -> Result<()> {
         return Ok(());
     }
     if !is_root() {
-        return elevate(&["guard", "remove", "--yes"]);
+        let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+        only_root_can_change(&exe, "remove")?;
+        return elevate(&exe, &["guard", "remove", "--yes"]);
     }
     let had_service = remove_boot_service()?;
     let removed = guard::remove(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
@@ -3051,19 +3059,19 @@ fn is_root() -> bool {
     false
 }
 
-/// Run this program again with `args` as administrator. sudo (or pkexec)
-/// asks for the password itself: Chatty never sees it.
-fn elevate(args: &[&str]) -> Result<()> {
-    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+/// Run `exe`, this program, again with `args` as administrator. sudo (or
+/// pkexec) asks for the password itself: Chatty never sees it. Only after
+/// [`only_root_can_change`].
+fn elevate(exe: &Path, args: &[&str]) -> Result<()> {
     let on_path =
         |tool: &str| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
     let mut command = if on_path("sudo") {
         let mut c = std::process::Command::new("sudo");
-        c.arg("--").arg(&exe);
+        c.arg("--").arg(exe);
         c
     } else if on_path("pkexec") {
         let mut c = std::process::Command::new("pkexec");
-        c.arg(&exe);
+        c.arg(exe);
         c
     } else {
         return fail(format!("this needs administrator rights: run 'sudo {} {}' as an administrator", exe.display(), args.join(" ")));
@@ -3077,10 +3085,10 @@ fn elevate(args: &[&str]) -> Result<()> {
     }
 }
 
-/// A start-up service runs this file as root at every boot: refuse unless only
-/// root can change it, or malware running as you could replace it and be run
-/// as root.
-fn boot_safe(exe: &Path) -> Result<()> {
+/// Refuse to run `exe` as root (now, or at every boot with `--boot`) unless
+/// only root can change it: malware running as you could put its own program
+/// there and wait for you to type your password.
+fn only_root_can_change(exe: &Path, action: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3088,21 +3096,28 @@ fn boot_safe(exe: &Path) -> Result<()> {
             let meta = std::fs::metadata(path).map_err(|e| CliError::Message(format!("{}: {e}", path.display())))?;
             if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
                 return fail(format!(
-                    "--boot would run {} as administrator at every start-up, but {} can be changed by someone other than root. \
-                     Install Chatty where only root can change it (e.g. /usr/local/bin), or leave out --boot",
+                    "the kernel guard needs administrator rights, and Chatty does not run {} with them: {} can be changed without them, \
+                     so another program could have put itself in Chatty's place. Put a copy where only an administrator can change it, \
+                     and start Chatty from there from now on:\n  \
+                     sudo install -D -m 755 '{}' {ROOT_COPY}\n  {ROOT_COPY} guard {action}",
                     exe.display(),
-                    path.display()
+                    path.display(),
+                    exe.display(),
                 ));
             }
         }
     }
-    let _ = exe;
+    let _ = (exe, action);
     Ok(())
 }
 
+/// Where a copy of Chatty that only root can change goes.
+#[cfg(unix)]
+const ROOT_COPY: &str = "/usr/local/bin/chatty";
+
 fn install_boot_service(exe: &Path) -> Result<()> {
     let unit = format!(
-        "[Unit]\nDescription=Chatty kernel guard: no other program may read or change Chatty's memory\n\
+        "[Unit]\nDescription=Chatty kernel guard: no other program may debug Chatty or open its memory\n\
          Documentation=https://github.com/Symantas/chatty\nDefaultDependencies=no\nAfter=sys-fs-bpf.mount\n\n\
          [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={} guard install --yes\n\n\
          [Install]\nWantedBy=sysinit.target\n",
@@ -3242,7 +3257,7 @@ enum DirectAction {
 enum GuardAction {
     /// Show how Chatty's memory is protected (the default)
     Status,
-    /// Load the kernel guard: no other program, administrator included, can then read or change Chatty's memory. Asks first; needs administrator rights once
+    /// Load the kernel guard: no other program, administrator included, can then debug Chatty or open its memory. Asks first; needs administrator rights once
     Install {
         /// Do not ask (you agree to what 'chatty guard install' explains)
         #[arg(long)]

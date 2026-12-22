@@ -39,7 +39,8 @@ to your contact list each have a page of memory to themselves:
   change behind Chatty's back shows;
 - on Linux 5.14 or later, where `memfd_secret` is enabled, taken out of the
   kernel's own map of memory. The computer then doesn't hibernate while Chatty
-  is open;
+  is open. Where a program may lock little memory (`ulimit -l`), only the first
+  keys get this, and `chatty guard` says how many;
 - on Windows, encrypted between uses with a key that only the Windows kernel
   has.
 
@@ -124,6 +125,15 @@ chatty guard remove
 - **It asks first.** Chatty says what the guard does, then loads it through
   `sudo` (or `pkexec`), so you never give your password to Chatty. It changes no
   files.
+- **It needs a Chatty that only root can change.** Otherwise malware could swap
+  the program and be started as root. The installer puts Chatty in your home
+  folder, so make a copy first, and start Chatty from there from then on (after
+  each upgrade, copy it again):
+
+  ```sh
+  sudo install -D -m 755 ~/.local/bin/chatty /usr/local/bin/chatty
+  /usr/local/bin/chatty guard install
+  ```
 - **The kernel checks it first.** An eBPF program runs only after the kernel has
   made sure that it ends and touches no memory it wasn't given. A kernel module
   gets no such check, so a bug in one can take the computer down.
@@ -133,9 +143,7 @@ chatty guard remove
   each Chatty that is open until that one closes. Its list of protected programs
   is frozen once it's loaded.
 - **It keeps a record.** `chatty guard`, run as root, shows who was refused.
-- **`--boot`** adds a systemd service. It's refused unless only root can change
-  the Chatty program and the folders above it, because otherwise malware could
-  swap the program and be started as root.
+- **`--boot`** adds a systemd service.
 
 It needs a kernel with BPF LSM on (`bpf` in `/sys/kernel/security/lsm`). Many
 distributions need `bpf` added to `lsm=` on the kernel command line; `chatty
@@ -153,6 +161,10 @@ driver, but they would open the very hole Chatty wants to close.
   what such tools do.
 - **Something quick.** Chatty checks every two seconds, so it may miss a tool
   that reads and leaves in between.
+- **Something that was there first.** In the first moments, before Chatty closes
+  itself to other programs, one that runs as you can open its memory, hide from
+  the check, and go on reading ordinary memory: your messages, not your keys.
+  Only the kernel guard, which works from the first instruction, stops this.
 - **An administrator.** On Windows they can read Chatty's memory. On Linux the
   kernel guard is in their way, but not if they load kernel code of their own or
   use the kernel's tracing tools. Secure Boot makes that harder.
@@ -175,10 +187,10 @@ changed keys stay on.
 
 ## For maintainers
 
-- **Testing the guard.** `sudo cargo test guard` tests it for real, on a kernel
-  with BPF LSM; elsewhere that test skips itself. It has passed on Ubuntu's 6.17
-  kernel in a virtual machine, also with kernel lockdown on. Where the kernel
-  refuses such programs, `sudo bpf/check.sh` tests its decisions only.
+- **Testing the guard.** The `guard` job in `.github/workflows/tests.yml` tests
+  it for real, in a virtual machine: `.github/guard-in-vm.sh`, which you can run
+  too. `sudo cargo test guard` does the same on a kernel with BPF LSM; elsewhere
+  that test skips itself. Where the kernel refuses such programs, `sudo bpf/check.sh` tests its decisions only.
 - **The compiled guard is in the repository** (`src/guard/chatty_guard.bpf.o`),
   so building Chatty needs no clang. After a change to the C source, run
   `bpf/build.sh`.

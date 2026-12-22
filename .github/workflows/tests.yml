@@ -1,7 +1,7 @@
 # The whole test suite on Linux and Windows, with the newest stable Rust and the
 # oldest Chatty supports; lints and formatting; and a real install with each
 # installer: install.bat on Windows, install.sh on Linux, from source and from a
-# release archive. (release.yml builds the ready-made programs.)
+# release archive; and the kernel guard in a virtual machine. (release.yml builds the ready-made programs.)
 name: tests
 
 on:
@@ -41,6 +41,26 @@ jobs:
         run: cargo test --locked
       - name: Run the tests of the release build (overflow checks on, panics abort)
         run: cargo test --locked --release
+
+  guard:
+    # The kernel guard, for real: the runner's own kernel has no BPF LSM, so its test skips itself above.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install a virtual machine and a kernel for it
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 linux-image-generic zstd
+      - name: Build the tests
+        run: cargo test --locked --lib --no-run
+      - name: Test the kernel guard in the virtual machine
+        run: |
+          program=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          sudo .github/guard-in-vm.sh "$program"
 
   lints:
     runs-on: ubuntu-latest

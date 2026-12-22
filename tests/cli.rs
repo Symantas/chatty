@@ -26,7 +26,10 @@ fn chatty(home: &Path) -> Command {
 /// Run `chatty --home home args...` with `input` typed in, to the end.
 fn run(home: &Path, args: &[&str], input: &str) -> Output {
     let mut child = chatty(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    // It may be done before it reads this (it refused at once): then nobody takes it.
+    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -444,7 +447,8 @@ fn guard_shows_the_protections_and_asks_before_loading() {
             "{said}"
         );
     } else {
-        assert!(said.contains("the kernel guard cannot run here"), "{said}");
+        // Or that this program (built by you, not root) is not one to run as administrator.
+        assert!(said.contains("the kernel guard cannot run here") || said.contains("sudo install -D -m 755"), "{said}");
     }
 }
 
