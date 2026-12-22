@@ -155,8 +155,11 @@ function Build {
     }
 
     # Cargo.lock pins every dependency and its checksum: a tampered download is refused.
+    # In the folder of the source code, as only there cargo finds .cargo\config.toml, which
+    # makes a chatty.exe that needs nothing else installed.
     $env:CARGO_TARGET_DIR = $build
-    & $cargo build --release --locked --manifest-path (Join-Path $src 'Cargo.toml')
+    Push-Location $src
+    try { & $cargo build --release --locked } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) {
         Fail ("the build failed (see above). Chatty needs Rust 1.89 or newer ('rustup update' upgrades it) " +
               "and the Visual Studio C++ build tools, which rustup-init.exe offers to install.")

@@ -267,10 +267,11 @@ memory](memory-protection.md)).
 Integer overflow is checked in release builds too, and a panic aborts
 rather than leave a half-updated state behind. Secret keys, passphrases
 and session keys are overwritten in memory as soon as they are dropped
-([`zeroize`](https://docs.rs/zeroize)), which Python could not do. That is
-best effort: the hashing libraries do not wipe their own internal state
-(HMAC and HKDF keep keyed blocks), and the compiler may leave copies in
-registers or on the stack. The JSON
+([`zeroize`](https://docs.rs/zeroize)), which Python could not do, and the
+encryption and hashing libraries do the same with their own keys and
+states. That is best effort: HMAC and HKDF leave some of what they compute
+on the way on the stack, and the compiler may leave copies there or in
+registers. The JSON
 the relay and your friends send is parsed strictly (no duplicate keys, no
 `NaN`, bounded nesting), and every message type is checked field by field
 before use.

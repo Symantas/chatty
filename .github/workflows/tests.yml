@@ -102,11 +102,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false  # nothing here pushes: keep the token out of .git/config
-      - name: install.bat from source, twice (the second time upgrades)
+      - name: install.bat from source, twice (the second time upgrades), started from two folders
         shell: cmd
         run: |
           call install.bat /quiet /source || exit /b 1
-          call install.bat /quiet /source || exit /b 1
+          cd /d "%RUNNER_TEMP%"
+          call "%GITHUB_WORKSPACE%\install.bat" /quiet /source || exit /b 1
+      - name: The chatty.exe built from another folder does not need Microsoft's C++ runtime either
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe'
+          if (-not (Select-String -Quiet -SimpleMatch 'KERNEL32.dll' $exe)) { throw 'cannot read which DLLs it needs' }
+          if (Select-String -Quiet -SimpleMatch 'VCRUNTIME140' $exe) { throw 'it needs VCRUNTIME140.dll' }
       - name: The notices of the packages in Chatty, for the release archives
         shell: pwsh
         run: |
