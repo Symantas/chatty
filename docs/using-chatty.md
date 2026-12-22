@@ -49,6 +49,9 @@ If you'd rather type than use the menu:
 | `/newgroup friends bob carol`, `/groupadd friends dave` | groups (each member creates the same group on their side) |
 | `/contacts`, `/help`, `/quit` | |
 
+If a contact and a group share a name, `@bob` means the contact and `[bob]`
+the group, as in `/msg @bob hi`.
+
 ## Files
 
 Send a file with `/send photo.jpg`, or type `/send ` and drop the file onto
