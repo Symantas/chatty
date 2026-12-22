@@ -1,3 +1,4 @@
+use super::tools::tool_named;
 use super::*;
 use std::process::{Command, ExitStatus};
 
@@ -11,6 +12,17 @@ fn in_child(name: &str) -> ExitStatus {
         .env_remove(ALLOW_DEBUGGING)
         .status()
         .unwrap()
+}
+
+/// The same, with what it wrote to standard error.
+fn in_child_heard(name: &str) -> (ExitStatus, String) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("integrity::tests::{name}"), "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env_remove(ALLOW_DEBUGGING)
+        .output()
+        .unwrap();
+    (output.status, String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 fn is_child() -> bool {
@@ -35,6 +47,39 @@ fn a_normal_process_raises_no_alarm() {
         return;
     }
     assert!(in_child("a_normal_process_raises_no_alarm").success());
+}
+
+#[test]
+fn findings_are_told_each_on_a_line_of_its_own() {
+    assert_eq!(Findings::new(Vec::new()), None);
+    let key = Finding::SecretModified;
+    // One reads as it always did, and what was found twice counts once.
+    let one = Findings::new(vec![key.clone(), key.clone()]).unwrap();
+    assert_eq!(one.to_string(), key.to_string());
+    let two = Findings::new(vec![key.clone(), Finding::Hardware("a board".into())]).unwrap();
+    assert_eq!(two.to_string(), format!("2 signs of tampering\n  - {key}\n  - a board"));
+    // A program cannot add a line, or write to the terminal, with its name.
+    let named = Findings::new(vec![key, Finding::ForeignAccess("x\n  - \u{1b}[2Jy".into())]).unwrap().to_string();
+    assert_eq!(named.lines().count(), 3, "{named}");
+    assert!(!named.contains('\u{1b}'), "{named}");
+    let many = Findings::new((0..25).map(|n| Finding::Hardware(format!("board {n}"))).collect()).unwrap().to_string();
+    assert!(many.starts_with("25 signs") && many.contains("board 9\n  - and 15 more") && !many.contains("board 10"), "{many}");
+}
+
+#[test]
+fn what_is_to_happen_before_chatty_stops_does_and_cannot_hold_it_up() {
+    if is_child() {
+        before_stop(|| eprintln!("the first was done"));
+        before_stop(|| loop {
+            std::thread::park();
+        });
+        tamper(Finding::SecretModified);
+    }
+    let started = std::time::Instant::now();
+    let (status, said) = in_child_heard("what_is_to_happen_before_chatty_stops_does_and_cannot_hold_it_up");
+    assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
+    assert!(said.contains("the first was done"), "{said}");
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 #[test]
@@ -139,8 +184,8 @@ mod windows_only {
         let _ = helper.kill();
         let _ = helper.wait();
         assert!(holders.contains_key(&helper.id()), "{holders:?}");
-        let found = found.expect("a holder");
-        assert!(found.contains("holds a handle"), "{found}");
+        let ours = format!("(process {}) holds a handle", helper.id());
+        assert!(found.iter().any(|f| f.contains(&ours)), "{found:?}");
     }
 
     #[test]
@@ -178,6 +223,11 @@ mod windows_only {
 mod linux_only {
     use super::*;
     use crate::integrity::linux::{foreign, is_our_memory, parse_maps, tracer_pid};
+    use std::io::{BufRead, Write};
+
+    fn found_now() -> Vec<Finding> {
+        check_now().map_or_else(|findings| findings.all().to_vec(), |()| Vec::new())
+    }
 
     #[inline(never)]
     fn patched_later() -> u32 {
@@ -198,7 +248,7 @@ mod linux_only {
                 assert_eq!(libc::mprotect(start as *mut libc::c_void, 2 * page, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC), 0);
                 *(address as *mut u8) ^= 0xff;
             }
-            assert!(matches!(check_now(), Err(Finding::CodeModified(_))), "{:?}", check_now());
+            assert!(matches!(found_now()[..], [Finding::CodeModified(_)]), "{:?}", check_now());
             wait_for_the_watchdog();
         }
         assert_eq!(in_child("linux_only::patching_chattys_code_stops_it").code(), Some(TAMPER_EXIT));
@@ -214,7 +264,7 @@ mod linux_only {
                 libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
             };
             assert_ne!(p, libc::MAP_FAILED);
-            assert!(matches!(check_now(), Err(Finding::ForeignCode(_))), "{:?}", check_now());
+            assert!(matches!(found_now()[..], [Finding::ForeignCode(_)]), "{:?}", check_now());
             wait_for_the_watchdog();
         }
         assert_eq!(in_child("linux_only::injected_code_stops_chatty").code(), Some(TAMPER_EXIT));
@@ -325,9 +375,129 @@ mod linux_only {
         assert_eq!(in_child("linux_only::code_patched_before_the_watch_began_stops_chatty").code(), Some(TAMPER_EXIT));
     }
 
+    /// Two pieces of executable memory that no file backs, as shellcode
+    /// injection makes, with a page between them that keeps them apart.
+    #[allow(unsafe_code)]
+    fn inject_code_twice() {
+        // SAFETY: a new anonymous mapping that nothing uses, and a change to its middle page.
+        unsafe {
+            let p =
+                libc::mmap(std::ptr::null_mut(), 3 * 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+            assert_ne!(p, libc::MAP_FAILED);
+            assert_eq!(libc::mprotect(p.byte_add(4096), 4096, libc::PROT_NONE), 0);
+        }
+    }
+
+    #[test]
+    fn findings_at_once_are_all_reported() {
+        if is_child() {
+            // Both are there before the watch begins, so that one look sees both.
+            let secret = crate::locked::Locked::<32>::from_bytes(&[9; 32]);
+            secret.tamper_for_test();
+            inject_code_twice();
+            crate::hardening::harden_process(); // the first check stops the process
+            std::process::exit(1);
+        }
+        let (status, said) = in_child_heard("linux_only::findings_at_once_are_all_reported");
+        assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
+        assert!(said.contains("3 signs of tampering"), "{said}");
+        assert!(
+            said.contains("  - foreign code appeared") && said.contains("  - a key in Chatty's protected memory was changed"),
+            "{said}"
+        );
+    }
+
+    /// A debugger on a thread that is not the main one. `test` runs in a child,
+    /// which prints the thread's id, waits for a line, then starts the watch.
+    /// With `halt`, the debugger also stops the thread, and never lets it go on.
+    #[allow(unsafe_code)]
+    fn debug_one_thread(test: &str, halt: bool) -> (Option<i32>, String) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("integrity::tests::linux_only::{test}"), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env_remove(ALLOW_DEBUGGING)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        // The test runner may have begun a line ("test … ... ") before ours.
+        let mut line = String::new();
+        let thread: libc::pid_t = loop {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the child ended");
+            if let Some((_, id)) = line.split_once("thread ") {
+                if let Ok(id) = id.trim().parse() {
+                    break id;
+                }
+            }
+        };
+        let mut status = 0;
+        // SAFETY: attaches to a thread of our own child, and waits for it.
+        unsafe {
+            assert_eq!(libc::ptrace(libc::PTRACE_SEIZE, thread, 0usize, 0usize), 0, "{}", std::io::Error::last_os_error());
+            if halt {
+                assert_eq!(libc::ptrace(libc::PTRACE_INTERRUPT, thread, 0usize, 0usize), 0);
+                assert_eq!(libc::waitpid(thread, &mut status, libc::__WALL), thread);
+                assert!(libc::WIFSTOPPED(status));
+            }
+            child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+            // The process has not ended for its parent until its debugger has seen each thread end.
+            while libc::waitpid(thread, &mut status, libc::__WALL) == thread && libc::WIFSTOPPED(status) {}
+        }
+        let output = child.wait_with_output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    /// The child's part of `debug_one_thread`: `work` is what the other thread
+    /// does, given what to call once it is at it.
+    fn be_debugged(work: impl FnOnce(&dyn Fn()) + Send + 'static) -> ! {
+        std::thread::spawn(move || {
+            work(&|| {
+                println!("thread {}", std::fs::read_link("/proc/thread-self").unwrap().file_name().unwrap().to_str().unwrap());
+            });
+        });
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        let main = std::fs::read_to_string("/proc/self/status").unwrap();
+        assert_eq!(tracer_pid(&main), None, "the main thread is not the one debugged");
+        crate::hardening::harden_process(); // the first check stops the process
+        std::process::exit(1)
+    }
+
+    #[test]
+    fn a_debugger_on_any_thread_stops_chatty() {
+        const NAME: &str = "a_debugger_on_any_thread_stops_chatty";
+        if is_child() {
+            be_debugged(|ready| {
+                ready();
+                std::thread::sleep(Duration::from_secs(60));
+            });
+        }
+        let (code, said) = debug_one_thread(NAME, false);
+        assert_eq!(code, Some(TAMPER_EXIT), "{said}");
+        assert!(said.contains("a debugger is attached to Chatty (process "), "{said}");
+    }
+
+    #[test]
+    fn a_debugger_that_halts_a_thread_using_a_key_cannot_keep_chatty_running() {
+        const NAME: &str = "a_debugger_that_halts_a_thread_using_a_key_cannot_keep_chatty_running";
+        if is_child() {
+            be_debugged(|ready| {
+                // The check of the keys waits for this one, which is in use for as long as the debugger likes.
+                crate::locked::Locked::<32>::from_bytes(&[9; 32]).with(|_| {
+                    ready();
+                    std::thread::sleep(Duration::from_secs(60));
+                });
+            });
+        }
+        let (code, said) = debug_one_thread(NAME, true);
+        assert_eq!(code, Some(TAMPER_EXIT), "{said}");
+        assert!(said.contains("a debugger is attached to Chatty"), "{said}");
+    }
+
     #[test]
     fn a_process_holding_chattys_memory_stops_it() {
-        use std::io::{BufRead, Write};
         if is_child() {
             println!("ready");
             let mut line = String::new();

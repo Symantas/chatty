@@ -12,7 +12,7 @@ them, and what it can't stop. `chatty guard` shows what is on for you.
 | [4. The kernel guard](#4-the-kernel-guard-linux) | if you turn it on, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
 
 When layer 2 or 3 finds something that could take your keys, Chatty wipes them
-from memory, says what it saw, and exits with status 70.
+from memory, says everything it saw, and exits with status 70.
 
 ## 1. Closed to other programs
 
@@ -55,7 +55,7 @@ zeros first, also the copies that libraries make.
 
 Chatty checks itself as it starts, and then every two seconds:
 
-- **Is a debugger attached?**
+- **Is a debugger attached,** to any of its threads?
 - **Is the code still the same?** Chatty hashes its own code and that of every
   library it loaded, and compares. On Linux it also compares them with the files
   on disk at the start, so a change made before that shows too.
@@ -89,7 +89,7 @@ until then, and a file put there by someone else does no more than that.
 
 - **a known memory tool running,** even one that leaves Chatty alone: Cheat
   Engine, x64dbg, WinDbg, IDA, Frida, GDB, strace and others (`KNOWN_TOOLS` in
-  `integrity.rs`). Add your own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
+  `integrity/tools.rs`). Add your own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
 - **a program of yours that holds Chatty's memory open:** `/proc/<pid>/mem` on
   Linux, a handle with access to memory on Windows. On Windows, programs that
   already had one when Chatty started, like the one that started it, are
