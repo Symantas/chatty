@@ -39,7 +39,7 @@
 //! A pace well under the relay's rate limit bounds it on fast links.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -806,7 +806,10 @@ impl Actor {
                         close_done = Some(done);
                         break;
                     }
-                    None => break,
+                    None => {
+                        self.closing = true; // nobody is left to use it
+                        break;
+                    }
                 },
                 _ = sleep_until(wake.unwrap_or_else(far_future)), if wake.is_some() => self.fire_timers().await,
             }
@@ -817,6 +820,9 @@ impl Actor {
         }
         if self.broken {
             self.listener.on_notice("disconnected from the server");
+        }
+        if !self.closing {
+            self.report_lost();
         }
         self.closing = true;
         self.links.clear();
@@ -1397,6 +1403,23 @@ impl Actor {
 
     fn report_unconfirmed(&self, peer: &str, count: usize, reason: &str) {
         self.listener.on_notice(&unconfirmed_text(peer, count, reason));
+    }
+
+    /// The connection ended by itself, so nothing more is sent or confirmed on
+    /// it: say to whom the last messages may be lost. A relay could otherwise
+    /// hold them back and hang up, and they would look sent.
+    fn report_lost(&self) {
+        let peers: BTreeSet<&String> = self.links.keys().chain(self.outbox.keys()).collect();
+        for peer in peers {
+            let unconfirmed = self.links.get(peer).map_or(0, |link| link.unconfirmed.len());
+            if unconfirmed > 0 {
+                self.report_unconfirmed(peer, unconfirmed, "the connection ended first");
+            }
+            let queued = self.outbox.get(peer).map_or(0, Vec::len);
+            if queued > 0 {
+                self.listener.on_notice(&format!("{queued} message(s) to {peer} not sent: the connection ended first"));
+            }
+        }
     }
 
     /// The peer has not answered our Init in time: say so, and let the next message retry.

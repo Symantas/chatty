@@ -63,7 +63,8 @@ version.
    own after 2 seconds (or when it quits), padded like any message. If a message you sent is
    not acknowledged within a minute, you see "N message(s) to bob not
    confirmed delivered", and Chatty re-keys the session so that the
-   accounting starts afresh. That is a suspicion, not a proof: a friend
+   accounting starts afresh. If the connection ends first, you see it at
+   once. That is a suspicion, not a proof: a friend
    whose computer went to sleep looks the same. Messages still waiting for
    a first handshake are reported the same way ("not sent yet"), and so are
    unconfirmed messages when your friend's Chatty restarts and cannot vouch
