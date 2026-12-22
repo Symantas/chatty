@@ -277,7 +277,7 @@ fn what_is_typed_ahead_of_a_question_does_not_answer_it() {
     terminal.expect("Passphrase:");
     terminal.type_keys(&format!("{ALICE_PW}\r"));
     let shown = terminal.finish();
-    assert!(shown.contains("Added bob"), "{shown}");
+    assert!(shown.contains("Added bob") && !shown.contains(ALICE_PW), "{shown}");
 }
 
 #[test]
