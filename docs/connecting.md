@@ -89,11 +89,11 @@ The relay uses TLS 1.3 with its own certificate, kept in
 code, the way SSH pins a host key. The certificate says neither where your
 relay is nor when it was made, and an onion address gets one of its own.
 
-Chatty 0.4.2 and older named the relay's address in it. Such a certificate
-stays in use at that address, so your friends notice nothing. But if you
-moved that relay to an onion address, Chatty no longer starts it with the old
-certificate: run `chatty host --onion` once more (or `chatty serve --onion`
-with the relay's `--dir`), and send your friends the new invite code.
+If you moved your relay to an onion address with Chatty 0.4.2 or older, it
+needs a new certificate, and Chatty says so when it starts: run
+`chatty host --onion` once more (or `chatty serve --onion` with the relay's
+`--dir`), and send your friends the new invite code. All other relays keep
+the certificate they have.
 
 If the relay's certificate ever changes (say you lost `~/.chatty/relay/`),
 friends' Chatty will refuse it until they run the `chatty relay ...` line
