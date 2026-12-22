@@ -6,11 +6,12 @@
 #
 # It gets the ready-made chatty.exe: the one next to this file (in a release
 # archive), else the latest release, downloaded and checked against the
-# release's SHA-256 checksums. Only without one is Chatty built from source
-# (the source next to this file, or downloaded), which needs Rust. Then it puts
-# chatty.exe on your PATH and, the first time, starts Chatty's setup.
+# release's SHA-256 checksums. Without one it stops and says so. With -Source,
+# it builds Chatty instead, from the source next to this file or the newest,
+# downloaded, which needs Rust. Then it puts chatty.exe on your PATH and, the
+# first time, starts Chatty's setup.
 #
-#   install.ps1 -Source    always build from source
+#   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
 #
 # $env:CHATTY_VERSION = 'v0.3.0' installs that release instead of the latest.
@@ -61,7 +62,7 @@ function UseGh {
 }
 
 # The release's chatty.exe, into $new, checked against the release's SHA256SUMS.
-# Returns $false if there is none (or no network).
+# Returns $false if it cannot be downloaded.
 function Download {
     $name = "chatty-$Target"
     $zip = Join-Path $work "$name.zip"
@@ -130,9 +131,9 @@ function Build {
         if (Test-Path $rustup) { $cargo = $rustup }
     }
     if (-not $cargo) {
-        Fail ("there is no ready-made Chatty to download, so it is built with Rust, and 'cargo' was not found. " +
+        Fail ("a build from source needs Rust, and 'cargo' was not found. " +
               "Install Rust from https://rustup.rs (run rustup-init.exe and accept what it offers, the Visual Studio " +
-              "C++ build tools included), then run install.bat again.")
+              "C++ build tools included), then run this again.")
     }
     $version = & $cargo --version 2>$null
     if ($LASTEXITCODE -ne 0) { Fail "'$cargo --version' failed: is Rust installed correctly? Try 'rustup update'." }
@@ -160,15 +161,17 @@ try {
     if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
         Say "installing the ready-made Chatty from $here"
         Copy-Item -Force -Path (Join-Path $here 'chatty.exe') -Destination $new
+    } elseif ($Source) {
+        Build
     } else {
-        $downloaded = $false
-        if (-not $Source) {
-            Say "downloading Chatty ($Version) ..."
-            $downloaded = Download
-            if ($downloaded) { Say 'downloaded, and its checksum matches' }
-            else { Say 'no ready-made Chatty to download: building it from source' }
+        Say "downloading Chatty ($Version) ..."
+        # Never build without being asked: that runs newer code than any release.
+        if (-not (Download)) {
+            Fail ("could not download Chatty: nothing was installed. Check your internet connection (or $ReleaseUrl), " +
+                  "then run this again. To build Chatty from its newest source code instead, which needs Rust, " +
+                  "download the source code from https://github.com/$Repo and run: install.bat /source")
         }
-        if (-not $downloaded) { Build }
+        Say 'downloaded, and its checksum matches'
     }
     $runs = $false
     try { & $new --version *> $null; $runs = ($LASTEXITCODE -eq 0) } catch { }

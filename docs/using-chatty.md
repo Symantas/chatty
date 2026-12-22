@@ -62,7 +62,7 @@ Files from friends are saved to `Downloads/chatty/<friend>/` in your home
 folder (or `~/.chatty/received` if you have no Downloads folder). Chatty
 never opens or runs them, and never overwrites anything: a second
 `photo.jpg` becomes `photo (1).jpg`. The usual kinds of files that run
-something when opened, such as programs and installers, get a `_` added
+something when opened, such as programs, installers and web pages, get a `_` added
 (`setup.exe_`), and on Windows every file is marked as downloaded from the
 internet, so Windows warns before opening it. Treat them like email
 attachments.

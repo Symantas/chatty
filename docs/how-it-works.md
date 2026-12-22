@@ -50,8 +50,8 @@ version.
    **padded** to one of a few fixed sizes (256 bytes for anything short, up to
    256 KiB), so the relay cannot tell a quick "ok" from a long story by its
    length. Every part of a file fills the largest size, the last one too. The authentication tag covers the sender, recipient and a
-   counter, so tampering, redirection and **replays** are all rejected. A jump in the counter means the relay
-   withheld messages, and you are warned. If the relay instead forces a
+   counter, so tampering, redirection and **replays** are all rejected. A jump in the counter means that
+   the relay lost or withheld messages, or that your friend's Chatty skipped them, and you are warned. If the relay instead forces a
    re-key (which restarts the counter), you get a "could not decrypt ...
    may have been lost" warning, and the first message of the new session
    says how many were sent in the old one, so you are told exactly how many
@@ -123,7 +123,7 @@ version.
    normalised), no runs of spaces (which could push `.exe` out of sight),
    not too long. Types that run something when opened (programs, scripts,
    shortcuts such as `.lnk`, `.url` or `.library-ms`, installers, disk
-   images, documents with macros) get `_` appended, and names Windows acts
+   images, documents with macros, web pages and SVG pictures) get `_` appended, and names Windows acts
    on by themselves (`desktop.ini`) a `_` in front. A file is refused unless
    it fits on the disk with 1 GB to spare, counting what files already on
    their way will still take, and its space is set aside when it starts;
@@ -172,7 +172,8 @@ version.
    refuses the file rather than ignore them.
    Every save also increments a **version** inside the signed file, and the
    newest version and file hash are remembered in your **OS keyring**
-   (where there is one, see [The keyring](installing.md#the-keyring)). A signed but older copy of `store.json`, or a
+   (where there is one, see [The keyring](installing.md#the-keyring)), under
+   your identity key, so also when the folder is moved. A signed but older copy of `store.json`, or a
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
    `chatty reanchor` (it asks you to confirm, and for your passphrase).
@@ -303,7 +304,8 @@ before use.
   holding connections open nor opening new ones all the time keeps a friend
   out for long; each network may open 5 connections a second (10 at
   once), and a Tor circuit one every 2 seconds (3 at once);
-  the TLS handshake and the login share one 5-second deadline; and
+  the TLS handshake and the login share one deadline of 5 seconds (15 through
+  Tor, which is slower); and
   the member list is read off to the side, one lookup at a time, so slow
   lookups for strangers delay neither friends already known to the relay
   nor anyone's messages. Each user has a rate limit (200 messages a

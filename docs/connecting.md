@@ -72,9 +72,11 @@ their invite code and you add it with `chatty add CODE`.
 ### Your address and your router
 
 Chatty uses UPnP to find your public address and open port 7878 on your
-router. The opening lasts an hour and is renewed while the relay runs. It
-double-checks the address over HTTPS with api.ipify.org or, if that doesn't
-answer, ipv4.icanhazip.com. If your router doesn't do UPnP, Chatty tells
+router. The opening lasts an hour and is renewed while the relay runs. A
+router that only opens ports for good gets it closed again when the relay
+stops. Chatty double-checks the address over HTTPS with api.ipify.org or, if that doesn't
+answer, ipv4.icanhazip.com, and asks you before it replaces a saved address
+with one it couldn't check. If your router doesn't do UPnP, Chatty tells
 you to forward TCP port 7878 to this computer yourself. On Windows, allow
 `chatty.exe` through the firewall when asked, or friends can't connect.
 
