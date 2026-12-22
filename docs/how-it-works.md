@@ -131,7 +131,8 @@ version.
    are told at most five a minute per friend. An unfinished file is deleted after a minute
    without a new part, when its sender goes offline or is removed from
    your contacts, and when you leave the chat. A sender keeps at most 8
-   parts to each recipient on their way without confirmation, and the
+   parts to each recipient on their way without confirmation, on a slow
+   connection only as many as arrive within 10 seconds (at least 2), and the
    recipient confirms every other part as it arrives: so a file goes as
    fast as the slower of the two connections allows, yet never piles up in
    the relay (where a part that does not fit bounces back to its sender). At

@@ -34,10 +34,11 @@
 //!
 //! Files travel as parts in ordinary encrypted messages, accounted for like
 //! chat messages, one part per turn of the actor, so the chat goes on
-//! meanwhile. A sender keeps at most a few parts per recipient unconfirmed
-//! (a window), and the recipient confirms parts as they arrive, so a file
-//! goes as fast as the slower of the two connections allows, without ever
-//! piling up in the relay (which drops a recipient whose queue overflows).
+//! meanwhile. A sender keeps at most a few parts per recipient unconfirmed (a
+//! window, smaller on a slow connection), and the recipient confirms parts as
+//! they arrive, so a file goes as fast as the slower of the two connections
+//! allows, without ever piling up in the relay (which drops a recipient whose
+//! queue overflows).
 //! A pace well under the relay's rate limit bounds it on fast links.
 
 use std::cmp::Reverse;
@@ -67,6 +68,10 @@ const MESSAGE_DOMAIN: &[u8] = b"chatty/message/v1";
 pub const MAX_OUTBOX: usize = 100;
 /// File parts received before they are confirmed at once (see `Options::file_window`).
 const FILE_ACK_EVERY: usize = 2;
+/// While a file is sent, no more is on the way than the peer confirms in this
+/// fraction of `Options::confirm_timeout` (see `Link::pace`). When the keys are
+/// renewed, a message waits about three times as long, which must be in time too.
+const FILE_AHEAD: u32 = 6;
 /// Messages read from the relay but not handled yet, at most. When the
 /// client falls behind, it stops reading, and a flood waits in the relay
 /// (which drops a client whose queue overflows) instead of in our memory.
@@ -201,8 +206,9 @@ pub struct Options {
     /// File parts sent per second at most (one per recipient), with chat messages
     /// and acks well under the relay's limit of 200 (in bursts of 400).
     pub file_rate: f64,
-    /// File parts per recipient sent but not yet confirmed, at most. The relay
-    /// queues up to `server::MAX_QUEUE_BYTES` for each recipient.
+    /// File parts per recipient sent but not yet confirmed, at most: fewer on a
+    /// slow connection. The relay queues up to `server::MAX_QUEUE_BYTES` for
+    /// each recipient.
     pub file_window: usize,
     /// For sending owed acks when closing.
     pub close_timeout: Duration,
@@ -592,6 +598,10 @@ struct Link {
     files_unacked: usize,
     ack_timer: bool,
     confirm_generation: u64,
+    /// So many of our messages may be on the way while a file is sent (see `pace`).
+    window: usize,
+    /// When the peer last confirmed any.
+    confirmed: Instant,
     /// Announced in our first message.
     prev_sent: Option<u64>,
     /// Compared with the peer's announcement.
@@ -623,6 +633,8 @@ impl Link {
             files_unacked: 0,
             ack_timer: false,
             confirm_generation: 0,
+            window: FILE_ACK_EVERY,
+            confirmed: started,
             prev_sent: None,
             prev_received: None,
             peer_continued: false,
@@ -632,6 +644,8 @@ impl Link {
             stale: false,
         };
         if let Some(replaced) = replaced {
+            link.window = replaced.window;
+            link.confirmed = replaced.confirmed;
             link.prev_sent = Some(replaced.session.next_send_counter());
             // Our first message here announces prev_sent. Once the peer acks it,
             // the peer has either received these or been told they are missing,
@@ -659,6 +673,19 @@ impl Link {
 
     fn acked(&self) -> Option<u64> {
         self.received.checked_sub(1)
+    }
+
+    /// The peer confirmed `count` messages, the first of them sent at `sent`:
+    /// let no more be on the way than it confirms in `ahead`.
+    ///
+    /// On a slow connection, more would wait so long that they look withheld,
+    /// and a handshake behind them would take too long to renew the keys.
+    fn pace(&mut self, count: usize, sent: Instant, ahead: Duration) {
+        // They arrive one after the other, so these took the time since the ones before.
+        let took = sent.max(self.confirmed).elapsed();
+        self.confirmed = Instant::now();
+        let window = count as f64 * ahead.as_secs_f64() / took.as_secs_f64();
+        self.window = (window as usize).max(FILE_ACK_EVERY); // or the peer would wait to confirm them
     }
 
     /// Returns (in the current session?, the counter expected there, plaintext).
@@ -936,7 +963,7 @@ impl Actor {
     async fn send_parked(&mut self) {
         let mut next = 0;
         while let Some(parked) = self.parked.get(next) {
-            if !self.broken && parked.recipients.iter().any(|peer| self.in_flight(peer) >= self.options.file_window) {
+            if !self.broken && parked.recipients.iter().any(|peer| self.in_flight(peer) >= self.file_window(peer)) {
                 next += 1;
                 continue;
             }
@@ -955,6 +982,11 @@ impl Actor {
     fn in_flight(&self, peer: &str) -> usize {
         let queued = self.outbox.get(peer).map_or(0, Vec::len);
         queued + self.links.get(peer).map_or(0, |link| link.unconfirmed.len())
+    }
+
+    /// Messages to `peer` that may be on the way while a file is sent.
+    fn file_window(&self, peer: &str) -> usize {
+        self.links.get(peer).map_or(FILE_ACK_EVERY, |link| link.window).min(self.options.file_window)
     }
 
     async fn file_part(&mut self, recipients: &[String], body: ChatBody, index: u64) -> Result<(), ClientError> {
@@ -1331,6 +1363,7 @@ impl Actor {
 
     /// Check the delivery accounting of an authentic message.
     fn account(&mut self, peer: &str, body: &ChatBody, first: bool) {
+        let ahead = self.options.confirm_timeout / FILE_AHEAD;
         let Some(link) = self.links.get_mut(peer) else { return };
         let mut started_over = 0;
         if first {
@@ -1349,11 +1382,14 @@ impl Actor {
         }
         if let Some(acked) = body.acked {
             // Carried texts wait for a peer that could check them (see Link).
-            while link.unconfirmed.front().is_some_and(|(counter, _)| match counter {
+            let confirmed = link.unconfirmed.iter().take_while(|(counter, _)| match counter {
                 Some(counter) => *counter <= acked,
                 None => link.peer_continued,
-            }) {
-                link.unconfirmed.pop_front();
+            });
+            let count = confirmed.count();
+            let first = link.unconfirmed.drain(..count).next();
+            if let Some((_, sent)) = first {
+                link.pace(count, sent, ahead);
             }
         }
         // Acks are not acked (no ping-pong), except an announcement that the
@@ -1453,6 +1489,7 @@ impl Actor {
             Some(link) if link.id == link_id && link.confirm_generation == generation => {
                 let count = link.unconfirmed.len();
                 link.unconfirmed.clear(); // tell the user once
+                link.window = FILE_ACK_EVERY; // they may still be on the way
                 count
             }
             _ => return,
