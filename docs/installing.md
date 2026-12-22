@@ -58,8 +58,12 @@ source on a Mac.
 
 Run the installer again. Your identity, contacts and relay stay.
 
-Chatty 0.2 and 0.3 can't talk to each other, so when you come from 0.2,
-everyone has to upgrade at the same time.
+Chatty 0.3 and 0.4 understand each other when you chat through a relay. To
+chat without one, both of you need 0.4: older versions can't read the invite
+codes for it, which start with `chatty2.`
+
+Chatty 0.2 can't talk to later versions, so when you come from 0.2, everyone
+has to upgrade at the same time.
 
 ## Where things are
 
