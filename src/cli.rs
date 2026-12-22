@@ -710,6 +710,17 @@ fn close_port(address: Address, port: u16) {
     }
 }
 
+/// Make a Tor onion service in `directory` (or find the one you had: its keys
+/// are kept), and a certificate for its address. Tor runs only for a moment.
+fn make_onion(directory: &Path, port: u16) -> Result<Relay> {
+    prepare_relay_directory(directory)?; // before Tor writes anything there
+    let service = tor::OnionService::start(directory, port, port, false, logging::silent()).map_err(CliError::Message)?;
+    let address = service.address.clone();
+    drop(service);
+    let (cert, _) = ensure_certificate(directory, &address)?;
+    Relay::new(&address, port, Some(certificate_fingerprint(&cert)?)).map_err(CliError::Message)
+}
+
 /// Make this computer the relay, as a Tor onion service: friends reach it at
 /// a `.onion` address through Tor, so it has no IP address to learn, and
 /// nothing is opened on the router. `store` must be unlocked.
@@ -719,13 +730,8 @@ fn host_onion_relay(store: &KeyStore, port: u16, directory: Option<&Path>) -> Re
         make_private_dir(&store.home)?;
     }
     let directory = directory.map(Path::to_owned).unwrap_or_else(|| store.home.join("relay"));
-    prepare_relay_directory(&directory)?; // before Tor writes anything there
     println!("Setting up your relay as a Tor onion service (Tor runs for a moment to make its address)...");
-    let service = tor::OnionService::start(&directory, port, port, false, logging::silent()).map_err(CliError::Message)?;
-    let address = service.address.clone();
-    drop(service);
-    let (cert, _) = ensure_certificate(&directory, &address)?;
-    let relay = Relay::new(&address, port, Some(certificate_fingerprint(&cert)?)).map_err(CliError::Message)?;
+    let relay = make_onion(&directory, port)?;
     store.set_relay(Some(relay.clone()))?;
     println!("Your relay: {}. Your invite code now includes it.", describe_relay(&relay));
     println!(
@@ -2898,13 +2904,7 @@ fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
 fn make_inbox(store: &KeyStore) -> Result<Relay> {
     harden_process(); // before the inbox's private keys are made
     make_private_dir(&store.home)?;
-    let directory = store.home.join(INBOX_DIR);
-    prepare_relay_directory(&directory)?; // before Tor writes anything there
-    let service = tor::OnionService::start(&directory, DEFAULT_PORT, DEFAULT_PORT, false, logging::silent()).map_err(CliError::Message)?;
-    let address = service.address.clone();
-    drop(service);
-    let (cert, _) = ensure_certificate(&directory, &address)?;
-    let own = Relay::new(&address, DEFAULT_PORT, Some(certificate_fingerprint(&cert)?)).map_err(CliError::Message)?;
+    let own = make_onion(&store.home.join(INBOX_DIR), DEFAULT_PORT)?;
     store.set_direct(Some(own.clone()))?;
     Ok(own)
 }

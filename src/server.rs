@@ -35,7 +35,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -825,17 +825,15 @@ impl Drop for RelayServer {
     }
 }
 
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+/// The next connection, or None once the relay stops.
+async fn next_connection(listener: &TcpListener, shared: &Shared, stopping: &mut watch::Receiver<bool>) -> Option<(TcpStream, SocketAddr)> {
     loop {
         let accepted = tokio::select! {
-            _ = until_set(&mut stopping) => return,
+            _ = until_set(stopping) => return None,
             accepted = listener.accept() => accepted,
         };
         match accepted {
-            Ok((tcp, peer)) => {
-                let (shared, stopping) = (shared.clone(), stopping.clone());
-                tokio::spawn(async move { handle_connection(shared, tcp, Network::of(peer.ip()), stopping).await });
-            }
+            Ok(connection) => return Some(connection),
             Err(e) => {
                 (shared.log)(Level::Debug, &format!("accept failed: {e}"));
                 tokio::time::sleep(Duration::from_millis(50)).await; // e.g. out of file descriptors
@@ -844,29 +842,24 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: w
     }
 }
 
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    while let Some((tcp, peer)) = next_connection(&listener, &shared, &mut stopping).await {
+        let (shared, stopping) = (shared.clone(), stopping.clone());
+        tokio::spawn(async move { handle_connection(shared, tcp, Network::of(peer.ip()), stopping).await });
+    }
+}
+
 async fn tor_accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
-    loop {
-        let accepted = tokio::select! {
-            _ = until_set(&mut stopping) => return,
-            accepted = listener.accept() => accepted,
-        };
-        match accepted {
-            Ok((mut tcp, _)) => {
-                let (shared, stopping) = (shared.clone(), stopping.clone());
-                tokio::spawn(async move {
-                    // Tor writes the header at once, before anything the other end sends.
-                    let header = tokio::time::timeout(shared.limits.login_timeout, read_proxy_header(&mut tcp)).await;
-                    match header {
-                        Ok(Some(circuit)) => handle_connection(shared, tcp, Network::Circuit(circuit), stopping).await,
-                        _ => (shared.log)(Level::Warning, "a connection on the Tor port did not start with Tor's PROXY header: closed"),
-                    }
-                });
+    while let Some((mut tcp, _)) = next_connection(&listener, &shared, &mut stopping).await {
+        let (shared, stopping) = (shared.clone(), stopping.clone());
+        tokio::spawn(async move {
+            // Tor writes the header at once, before anything the other end sends.
+            let header = tokio::time::timeout(shared.limits.login_timeout, read_proxy_header(&mut tcp)).await;
+            match header {
+                Ok(Some(circuit)) => handle_connection(shared, tcp, Network::Circuit(circuit), stopping).await,
+                _ => (shared.log)(Level::Warning, "a connection on the Tor port did not start with Tor's PROXY header: closed"),
             }
-            Err(e) => {
-                (shared.log)(Level::Debug, &format!("accept failed: {e}"));
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
+        });
     }
 }
 
