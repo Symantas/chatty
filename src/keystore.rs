@@ -864,6 +864,10 @@ impl KeyStore {
         if state.groups.contains_key(name) {
             return err(format!("group {name:?} already exists"));
         }
+        if name == state.username || state.contacts.contains_key(name) {
+            // One name for both: a message meant for one could go to the other.
+            return err(format!("{name:?} is a person's name already; give the group another one"));
+        }
         let members = verified_members(&state, members)?;
         state.groups.insert(name.to_owned(), members);
         self.save(state)
@@ -1824,6 +1828,9 @@ pub(crate) mod tests {
         assert!(store.create_group("friends", &["bob".into()]).is_err());
         assert!(store.create_group("x", &[]).is_err());
         assert!(store.create_group("x", &["dave".into()]).unwrap_err().0.contains("dave"));
+        for person in ["bob", "alice"] {
+            assert!(store.create_group(person, &["carol".into()]).unwrap_err().0.contains("a person's name"));
+        }
         assert!(store.add_group_member("nope", "bob").is_err());
         store.remove_contact("bob").unwrap();
         assert_eq!(store.group("friends").unwrap().unwrap(), ["carol"]);
