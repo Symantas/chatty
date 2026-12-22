@@ -88,6 +88,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty guard` | see how Chatty's memory is protected |
 | `chatty guard watch on`, `chatty guard watch off` | whether Chatty may look at other programs for spy tools |
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
+| `chatty guard lock` | move Chatty's program where only an administrator can change it (`--undo` moves it back) |
 | `chatty guard install`, `chatty guard remove` | turn the kernel guard on or off (Linux) |
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 

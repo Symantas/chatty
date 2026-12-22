@@ -140,12 +140,56 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           chatty help
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: chatty guard lock moves it to Program Files, an upgrade keeps it there, and --undo moves it back
+        shell: pwsh
+        run: |
+          function Check($what, $ok) { if (-not $ok) { throw "failed: $what" } else { "ok: $what" } }
+          $bin = Join-Path $env:LOCALAPPDATA 'chatty\bin'
+          $chatty = Join-Path $bin 'chatty.exe'
+          $locked = Join-Path $env:ProgramFiles 'Chatty\chatty.exe'
+          $agreed = (Get-FileHash $chatty).Hash
+          function UserPath { @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | ForEach-Object { $_.TrimEnd('\') }) }
+          # While Chatty waits for the answer, another program replaces its file. That one must not be locked, or run.
+          $start = [Diagnostics.ProcessStartInfo]::new($chatty, 'guard lock')
+          $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
+          $asking = [Diagnostics.Process]::Start($start)
+          $said = ''
+          while (-not $said.Contains('[y/N]')) {
+            $next = $asking.StandardOutput.Read()
+            if ($next -lt 0) { throw "it did not ask: $said" }
+            $said += [char]$next
+          }
+          Rename-Item $chatty 'aside.exe'
+          Copy-Item "$env:SystemRoot\System32\whoami.exe" $chatty
+          $asking.StandardInput.WriteLine('y')
+          $asking.StandardOutput.ReadToEnd()
+          $asking.WaitForExit()
+          Check 'locks' ($asking.ExitCode -eq 0 -and (Test-Path $locked))
+          Check 'the program that was agreed to' ((Get-FileHash $locked).Hash -eq $agreed)
+          Check 'and leaves nothing else there' (@(Get-ChildItem (Split-Path $locked)).Count -eq 1)
+          Move-Item -Force (Join-Path $bin 'aside.exe') $chatty
+          Check 'PATH leads to the locked one only' ((UserPath) -contains (Split-Path $locked) -and (UserPath) -notcontains $bin)
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Chatty.lnk")
+          Check 'the Start menu leads to it' ($link.TargetPath -eq $locked)
+          $writers = (Get-Acl $locked).Access | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -match 'Write|Modify|FullControl' }
+          $writers | Format-Table IdentityReference, FileSystemRights
+          Check 'ordinary users cannot write to it' (-not ($writers | Where-Object { $_.IdentityReference -match 'Users|Everyone|INTERACTIVE' }))
+          Check 'it says so' ((& $locked guard) -match 'Program file: locked')
+          for ($try = 1; ; $try++) { # Windows can hold a program for a moment after it ends
+            try { Set-Content -Path $locked -Value 'old' -ErrorAction Stop; break } catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
+          }
+          & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet
+          Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
+          Check 'and upgrades the locked one' ((& $locked guard) -match 'Program file: locked')
+          & $locked guard lock --undo --yes
+          Check 'undo' ($LASTEXITCODE -eq 0 -and -not (Test-Path $locked) -and (Test-Path $chatty))
+          Check 'PATH leads back' ((UserPath) -contains $bin -and (UserPath) -notcontains (Split-Path $locked))
       - name: A folder name with spaces and Lithuanian letters (as in C:\Users\Šarūnas), for Chatty and its download
         shell: pwsh
         run: |
           $source = Join-Path $env:RUNNER_TEMP 'chatty ąčę download'
           New-Item -ItemType Directory -Path $source | Out-Null
-          Copy-Item -Recurse -Path src, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
+          Copy-Item -Recurse -Path src, build.rs, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
           & (Join-Path $source 'install.bat') /quiet /source
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -196,6 +240,42 @@ jobs:
           mkdir "$archive" && cp install.sh ~/.local/bin/chatty "$archive/"
           sh "$archive/install.sh" | grep "ready-made Chatty from"
           ~/.local/bin/chatty --version
+      - name: chatty guard lock moves it where only root can change it, an upgrade keeps it there, and --undo moves it back
+        run: |
+          set -x
+          chatty=~/.local/bin/chatty locked=/usr/local/bin/chatty
+          # GitHub's machines let everyone write there: Chatty must refuse that, then work once it is as usual.
+          sudo chmod 777 /usr/local/bin
+          if $chatty guard lock --yes; then exit 1; fi
+          test ! -e $locked
+          sudo chmod 755 /usr/local /usr/local/bin
+          cp $chatty "$RUNNER_TEMP/agreed"
+          # While Chatty waits for the answer, another program replaces its file, and puts a sudo of its own
+          # on the PATH. Neither may run.
+          printf '#!/bin/sh\nid -u >>"%s/ran"\n' "$RUNNER_TEMP" >"$RUNNER_TEMP/other"
+          mkdir "$RUNNER_TEMP/sudo"
+          install "$RUNNER_TEMP/other" "$RUNNER_TEMP/sudo/sudo"
+          mkfifo "$RUNNER_TEMP/answer"
+          PATH=$RUNNER_TEMP/sudo:$PATH $chatty guard lock <"$RUNNER_TEMP/answer" >"$RUNNER_TEMP/said" &
+          exec 3>"$RUNNER_TEMP/answer"
+          timeout 20 sh -c 'until grep -qF "[y/N]" "$1"; do sleep 0.1; done' sh "$RUNNER_TEMP/said"
+          install "$RUNNER_TEMP/other" $chatty.new && mv $chatty.new $chatty
+          echo y >&3
+          wait $!
+          exec 3>&-
+          test ! -e "$RUNNER_TEMP/ran"
+          cmp "$RUNNER_TEMP/agreed" $locked
+          test "$(readlink $chatty)" = $locked
+          test "$(stat -c '%U %a' $locked)" = "root 755"
+          if touch $locked; then exit 1; fi
+          $chatty guard | grep "Program file: locked"
+          sudo sh -c "echo old >$locked"
+          sh "$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl/install.sh"
+          test "$(readlink $chatty)" = $locked
+          $chatty guard | grep "Program file: locked"
+          $chatty guard lock --undo --yes
+          test ! -L $chatty && test ! -e $locked
+          $chatty --version
       - name: install.sh downloads the latest release, even with a login to GitHub that no longer works
         run: |
           # In place of gh, GitHub's command: says that it is logged in, then fails.

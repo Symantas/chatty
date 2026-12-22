@@ -804,13 +804,15 @@ fn a_new_address_nobody_could_check_is_asked_about() {
     assert_eq!(host(), "84.15.9.9");
 }
 
-/// What runs as administrator must be a file that nobody else can change.
+/// What asks for your password must be a file that nobody else can change.
 #[test]
 #[cfg(unix)]
-fn a_program_that_others_can_change_is_told_from_one_that_only_root_can() {
-    assert_eq!(changeable_by_others(&std::fs::canonicalize("/bin/sh").unwrap()).unwrap(), None);
+fn a_sudo_that_others_can_change_is_passed_over() {
     let dir = tempfile::tempdir().unwrap(); // under /tmp, where anyone can write
-    let program = dir.path().join("chatty");
-    std::fs::write(&program, "").unwrap();
-    assert!(changeable_by_others(&program).unwrap().is_some());
+    std::fs::write(dir.path().join("sh"), "").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("sh"), dir.path().join("linked")).unwrap();
+    let path = std::env::join_paths([dir.path(), Path::new("bin"), Path::new("/bin")]).unwrap();
+    assert_eq!(root_tool("sh", &path), Some("/bin/sh".into()));
+    assert_eq!(root_tool("linked", &path), None);
+    assert_eq!(root_tool("sh", dir.path().as_os_str()), None);
 }

@@ -451,11 +451,43 @@ fn guard_shows_the_protections_and_asks_before_loading() {
     }
 }
 
+/// Answering no locks nothing.
+#[test]
+fn guard_lock_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let said = text(&run(dir.path(), &["guard"], ""));
+    assert!(said.contains("Program file: "), "{said}");
+    let said = text(&run(dir.path(), &["guard", "lock"], "n\n"));
+    assert!(said.contains("only an administrator can change") && said.contains("Nothing changed."), "{said}");
+}
+
+/// Windows takes the DLLs Chatty is linked with from its own folder only: fakes
+/// next to chatty.exe (not even DLLs, so loading one would fail) are not looked at.
+#[test]
+#[cfg(all(windows, target_env = "msvc"))]
+fn dlls_next_to_the_program_are_not_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("chatty.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &program).unwrap();
+    let bytes = std::fs::read(&program).unwrap().to_ascii_lowercase();
+    let linked: Vec<&str> = ["bcryptprimitives.dll", "bcrypt.dll", "crypt32.dll", "secur32.dll"]
+        .into_iter()
+        .filter(|name| bytes.windows(name.len()).any(|w| w == name.as_bytes()))
+        .collect();
+    assert!(!linked.is_empty(), "nothing to test with");
+    for name in &linked {
+        std::fs::write(dir.path().join(name), "not a DLL").unwrap();
+    }
+    let output = Command::new(&program).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{linked:?}: {output:?}");
+}
+
 /// An ordinary user is never made administrator silently: Chatty asks, then
-/// hands over to sudo, which asks for the password itself.
+/// hands over to sudo. Not to one that another program of yours could have put
+/// there to learn your password.
 #[test]
 #[cfg(unix)]
-fn guard_asks_sudo_for_administrator_rights() {
+fn guard_asks_before_it_wants_administrator_rights_and_trusts_no_sudo_of_yours() {
     let uid = Command::new("id").arg("-u").output().unwrap();
     if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
         eprintln!("skipped: runs as root, so nothing to elevate");
@@ -463,47 +495,34 @@ fn guard_asks_sudo_for_administrator_rights() {
     }
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let sudo = bin.join("sudo");
+    let sudo = dir.path().join("sudo");
     std::fs::write(&sudo, "#!/bin/sh\necho \"sudo was asked to run: $*\"\n").unwrap();
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Installed for one user, whose programs can all change it.
     let exe = dir.path().join("chatty");
     std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &exe).unwrap();
-    let chatty = |home: &Path| {
-        let mut command = Command::new(&exe);
-        command.arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
-        command
+    let remove = |answer: &[u8]| {
+        let mut child = Command::new(&exe)
+            .arg("--home")
+            .arg(dir.path())
+            .args(["guard", "remove"])
+            .env("CHATTY_NO_KEYRING", "1")
+            .env("PATH", dir.path()) // no other sudo: the test must not ask you for your password
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        text(&child.wait_with_output().unwrap())
     };
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-
-    let refuse = chatty(dir.path())
-        .args(["guard", "remove"])
-        .env("PATH", &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut refuse = refuse;
-    refuse.stdin.take().unwrap().write_all(b"n\n").unwrap();
-    let said = text(&refuse.wait_with_output().unwrap());
-    assert!(said.contains("Nothing changed.") && !said.contains("sudo was asked"), "{said}");
-
-    let mut agree = chatty(dir.path())
-        .args(["guard", "remove"])
-        .env("PATH", &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    agree.stdin.take().unwrap().write_all(b"y\n").unwrap();
-    let said = text(&agree.wait_with_output().unwrap());
-    // So root is not asked to run it, but the system's shell, to run a copy.
-    assert!(said.contains("sudo was asked to run: -- /bin/sh -c ") && said.contains(" guard remove --yes"), "{said}");
-    assert!(!said.contains(exe.to_str().unwrap()), "{said}");
+    let said = remove(b"n\n");
+    assert!(said.contains("Nothing changed.") && !said.contains("administrator:"), "{said}");
+    let said = remove(b"y\n");
+    assert!(!said.contains("sudo was asked"), "{said}");
+    // (Where everyone can write to /usr/local/bin, as on GitHub's machines, it stops before that.)
+    let stopped = said.contains("/usr/local") && said.contains("can be changed by someone other than root");
+    assert!(stopped || said.contains("run 'chatty guard remove --yes' as an administrator"), "{said}");
 }
 
 /// Code preloaded into Chatty could read the passphrase: it asks before unlocking.

@@ -125,9 +125,9 @@ chatty guard remove
 - **It asks first.** Chatty says what the guard does, then loads it through
   `sudo` (or `pkexec`), so you never give your password to Chatty.
 - **It moves Chatty to where only an administrator can change it,** to
-  `/usr/local/bin/chatty`. In your home folder, malware could swap the program
-  and be started as root. `~/.local/bin/chatty` then leads there, so you start
-  Chatty as before.
+  `/usr/local/bin/chatty`, as `chatty guard lock` does. In your home folder,
+  malware could swap the program and be started as root. `~/.local/bin/chatty`
+  then leads there, so you start Chatty as before.
 - **The kernel checks it first.** An eBPF program runs only after the kernel has
   made sure that it ends and touches no memory it wasn't given. A kernel module
   gets no such check, so a bug in one can take the computer down.
@@ -150,7 +150,8 @@ driver, but they would open the very hole Chatty wants to close.
 ## What this can't stop
 
 - **What you type and see.** A keylogger or a screen recorder needs nothing from
-  Chatty's memory. Nor does a fake Chatty in place of the real one.
+  Chatty's memory. Nor does a fake Chatty in place of the real one, which
+  [locking the program](installing.md#locking-the-program) makes harder.
 - **Renamed tools.** They get past the list of names. The other checks look at
   what such tools do.
 - **Something quick.** Chatty checks every two seconds, so it may miss a tool

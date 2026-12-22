@@ -184,15 +184,18 @@ chmod 755 "$new"
 
 # Replace the program in one step, never writing through an old link (Chatty
 # 0.1, in Python, put a link to its environment here).
-guarded=
-[ "$(readlink "$bin/chatty" 2>/dev/null)" != /usr/local/bin/chatty ] || guarded=yes
+locked=
+[ "$(readlink "$bin/chatty" 2>/dev/null)" != /usr/local/bin/chatty ] || locked=yes
 tmp=$(mktemp "$bin/.chatty.XXXXXX")
 cp "$new" "$tmp"
 chmod 755 "$tmp"
 mv -f "$tmp" "$bin/chatty"
 rm -rf "$data/venv" # Chatty 0.1's Python environment, if there is one
 say "installed $("$bin/chatty" --version) as $bin/chatty"
-[ -z "$guarded" ] || say "you use the kernel guard: run 'chatty guard install' again, so that it protects this version"
+if [ -n "$locked" ]; then # with 'chatty guard lock' or 'guard install': this version goes there too
+    "$bin/chatty" guard lock --yes </dev/null ||
+        say "the locked Chatty is still the old version. This one works, but is not locked: run $bin/chatty guard lock"
+fi
 
 # --- PATH ------------------------------------------------------------------------------
 

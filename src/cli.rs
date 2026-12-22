@@ -23,6 +23,7 @@ use crate::hosting::{self, Address};
 use crate::install;
 use crate::invite::Invite;
 use crate::keystore::{make_private_dir, KeyStore, KeyStoreError, Relay, TorSetting};
+use crate::lockdown;
 use crate::logging::{self, Level, Log};
 use crate::mesh::{self, Mesh, MeshConfig};
 use crate::protocol::{self, check_server_name, valid_username};
@@ -2770,6 +2771,15 @@ Your programs can change the file Chatty runs from, so one of them could put
 itself in its place. So Chatty first moves to a folder that only an
 administrator can change: to /usr/local/bin/chatty. You start it as before.";
 
+const LOCK_EXPLANATION: &str = "\
+Chatty's program is in a folder of yours, where malware running as you could
+replace it with a fake that asks for your passphrase. Locked, it moves to a
+folder that only an administrator can change. You are asked for administrator
+rights now, and again each time you install a new version.
+
+It cannot stop malware from changing your shortcuts, or malware that has
+administrator rights itself. 'chatty guard lock --undo' moves Chatty back.";
+
 const GUARD_BOOT_EXPLANATION: &str = "\
 With --boot, Chatty also installs a system service (/etc/systemd/system/chatty-guard.service)
 that loads the guard at every start-up, until 'chatty guard remove'.";
@@ -2960,6 +2970,8 @@ fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<()> {
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
         GuardAction::Devices { state } => cmd_guard_devices(state == "on", store),
+        GuardAction::Lock { yes, undo: false, .. } => guard_lock(*yes),
+        GuardAction::Lock { yes, undo: true, as_administrator } => guard_unlock(*yes, *as_administrator),
         GuardAction::Remove { yes } => guard_remove(*yes),
     }
 }
@@ -2973,6 +2985,13 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     }
     if guard::held() {
         println!("  each Chatty holds on to it: removed by someone, it still protects that Chatty until it closes");
+    }
+    if lockdown::running_locked() {
+        println!("Program file: locked, only an administrator can change it");
+    } else if let Some(locked) = lockdown::locked() {
+        println!("Program file: this is not the locked Chatty, which is {}", locked.display());
+    } else {
+        println!("Program file: other programs of yours can replace it ('chatty guard lock' stops that)");
     }
     println!("Inside Chatty:");
     if crate::integrity::watching() {
@@ -3060,12 +3079,86 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     Ok(())
 }
 
+/// `chatty guard lock`: see `lockdown`.
+fn guard_lock(yes: bool) -> Result<()> {
+    let target = lockdown::program().ok_or_else(|| CliError::Message("this system does not say where programs go".into()))?;
+    if lockdown::running_locked() {
+        println!("Chatty is locked: only an administrator can change {}", target.display());
+        return Ok(());
+    }
+    // Read now, before you are asked: what is locked is the Chatty you agree with, whatever is put in its file meanwhile.
+    let program = running_program()?;
+    let place = install::Place::here().ok_or_else(|| CliError::Message("this system does not say where your programs go".into()))?;
+    let locked = || lockdown::locked().and_then(|locked| std::fs::read(locked).ok()).is_some_and(|bytes| bytes == program);
+    if !locked() {
+        if !yes {
+            println!("{LOCK_EXPLANATION}\n");
+            if !confirm("Lock Chatty's program?")? {
+                println!("Nothing changed.");
+                return Ok(());
+            }
+        }
+        #[cfg(windows)]
+        lockdown::put(&program, &target).map_err(CliError::Message)?;
+        #[cfg(not(windows))]
+        {
+            // The kernel guard knows Chatty by its file, so a new one needs it loaded again.
+            let guarded = matches!(guard::status(), guard::Status::Protected | guard::Status::NotThisBinary);
+            let mut args = if guarded { vec!["guard", "install", "--yes"] } else { vec!["guard", "lock", "--yes"] };
+            if guarded && Path::new(BOOT_UNIT).exists() {
+                args.push("--boot");
+            }
+            run_copy_as_root(&program, &args, true)?;
+        }
+        if !locked() {
+            return fail(format!("{} is not the program you agreed to", target.display()));
+        }
+    }
+    place.lead_to(&target).map_err(CliError::Message)?;
+    println!("Close this Chatty and open it again (in a new terminal): that is the locked one, {}", target.display());
+    Ok(())
+}
+
+/// `chatty guard lock --undo`
+fn guard_unlock(yes: bool, as_administrator: bool) -> Result<()> {
+    #[cfg(windows)]
+    if as_administrator {
+        // Chatty runs this itself, from the locked program.
+        let target = lockdown::locked().ok_or_else(|| CliError::Message("Chatty is not locked".into()))?;
+        return lockdown::remove(&target).map_err(CliError::Message);
+    }
+    let _ = as_administrator;
+    let Some(target) = lockdown::locked() else {
+        println!("Chatty is not locked.");
+        return Ok(());
+    };
+    let place = install::Place::here().ok_or_else(|| CliError::Message("this system does not say where your programs go".into()))?;
+    if Path::new(BOOT_UNIT).exists() || matches!(guard::status(), guard::Status::Protected | guard::Status::NotThisBinary) {
+        return fail("the kernel guard needs the locked program: run 'chatty guard remove' first");
+    }
+    if !yes && !confirm("Move Chatty back into your own folder? Malware running as you could then replace it.")? {
+        println!("Nothing changed.");
+        return Ok(());
+    }
+    place.lead_back(&target).map_err(CliError::Message)?;
+    #[cfg(windows)]
+    lockdown::remove_as_administrator(&target).map_err(CliError::Message)?;
+    #[cfg(not(windows))]
+    {
+        let rm = Path::new("/bin/rm");
+        let mut command = if is_root() { std::process::Command::new(rm) } else { ask_for_root(rm, &format!("rm {}", target.display()))? };
+        finished(command.arg("-f").arg(&target).status()?)?;
+    }
+    println!("Chatty is in your own folder again: {}", place.program.display());
+    Ok(())
+}
+
 fn guard_install(yes: bool, boot: bool) -> Result<()> {
     if let Some(reason) = guard::unsupported_reason() {
         return fail(format!("the kernel guard cannot run here: {reason}"));
     }
     let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
-    let movable = changeable_by_others(&exe)?.is_some();
+    let movable = lockdown::changeable_by_others(&exe)?.is_some();
     if !yes {
         println!("{GUARD_EXPLANATION}");
         if movable {
@@ -3087,9 +3180,10 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
         }
         elevate(&exe, &args, true)?;
         if movable {
-            let moved = crate::install::moved_to(Path::new(ROOT_COPY)).map_err(CliError::Message)?;
-            let how = if moved { "as before, with: chatty" } else { "with: /usr/local/bin/chatty" };
-            println!("Chatty is now in {ROOT_COPY}. Close any Chatty that is open, and start it {how}");
+            let locked = lockdown::program().unwrap_or_default();
+            let moved = install::moved_to(&locked).map_err(CliError::Message)?;
+            let how = if moved { "as before, with: chatty".into() } else { format!("with: {}", locked.display()) };
+            println!("Chatty is now in {}. Close any Chatty that is open, and start it {how}", locked.display());
         }
         return Ok(());
     }
@@ -3143,11 +3237,19 @@ fn is_root() -> bool {
     false
 }
 
-/// Run Chatty again with `args` as administrator. One that others can change
-/// is not run: a copy is, which stays at [`ROOT_COPY`] if `keep`.
+/// The program that is running. Its file may hold something else by now: Linux
+/// still gives what this process was started from.
+fn running_program() -> Result<Vec<u8>> {
+    let exe = if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { guard::current_exe().map_err(|e| CliError::Message(e.0))? };
+    std::fs::read(exe).map_err(|e| CliError::Message(format!("cannot read Chatty's program: {e}")))
+}
+
+/// Run Chatty again with `args` as administrator. One that others can change is
+/// not run: malware running as you could put its own there, and wait for you to
+/// type your password. A copy is, which stays as the locked program if `keep`.
 fn elevate(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
-    if changeable_by_others(exe)?.is_some() {
-        return run_copy_as_root(exe, args, keep);
+    if lockdown::changeable_by_others(exe)?.is_some() {
+        return run_copy_as_root(&running_program()?, args, keep);
     }
     let mut command = ask_for_root(exe, &format!("{} {}", exe.display(), args.join(" ")))?;
     finished(command.args(args).status().map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?)
@@ -3156,20 +3258,28 @@ fn elevate(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
 /// A command that runs `program` as root. sudo (or pkexec) asks for the
 /// password itself: Chatty never sees it. Without them, says to run `instead`.
 fn ask_for_root(program: &Path, instead: &str) -> Result<std::process::Command> {
-    let on_path =
-        |tool: &str| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
-    let mut command = if on_path("sudo") {
-        let mut c = std::process::Command::new("sudo");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut command = if let Some(sudo) = root_tool("sudo", &path) {
+        let mut c = std::process::Command::new(sudo);
         c.arg("--");
         c
-    } else if on_path("pkexec") {
-        std::process::Command::new("pkexec")
+    } else if let Some(pkexec) = root_tool("pkexec", &path) {
+        std::process::Command::new(pkexec)
     } else {
         return fail(format!("this needs administrator rights: run '{instead}' as an administrator"));
     };
     command.arg(program);
     println!("This needs administrator rights; your system will ask for your password.");
     Ok(command)
+}
+
+/// The first `tool` on this PATH that only root can change. Others are passed
+/// over: a program of yours could put its own there, to learn your password.
+fn root_tool(tool: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let safe = |file: &Path| matches!(lockdown::changeable_by_others(file), Ok(None));
+    std::env::split_paths(path)
+        .map(|folder| folder.join(tool))
+        .find(|file| file.is_absolute() && file.is_file() && safe(file) && file.canonicalize().is_ok_and(|real| safe(&real)))
 }
 
 fn finished(status: std::process::ExitStatus) -> Result<()> {
@@ -3179,27 +3289,6 @@ fn finished(status: std::process::ExitStatus) -> Result<()> {
         fail("not done: administrator rights were refused, or the command failed (see above)")
     }
 }
-
-/// The file, or a folder it is in, that lets someone other than root change
-/// `exe`. Such a program is never run as root: malware running as you could put
-/// its own there, and wait for you to type your password.
-fn changeable_by_others(exe: &Path) -> Result<Option<PathBuf>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        for path in exe.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let meta = std::fs::metadata(path).map_err(|e| CliError::Message(format!("{}: {e}", path.display())))?;
-            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-                return Ok(Some(path.to_owned()));
-            }
-        }
-    }
-    let _ = exe;
-    Ok(None)
-}
-
-/// Where the copy of Chatty goes that only root can change.
-const ROOT_COPY: &str = "/usr/local/bin/chatty";
 
 /// Puts the program on its input ($1 bytes of it) at $2, owned by root, and
 /// runs it with the other arguments; if $2 is empty, runs it and leaves no copy.
@@ -3216,19 +3305,22 @@ cat > "$new"
 chown 0:0 "$new"
 chmod 755 "$new"
 if [ -n "$to" ]; then
-    mv -fT "$new" "$to"
+    [ ! -d "$to" ] || { echo "error: $to is a folder" >&2; exit 1; }
+    mv -f "$new" "$to"
     new=$to
     trap - EXIT
 fi
 "$new" "$@""#;
 
-/// Run Chatty with `args` as root although others can change its file `exe`:
-/// from a copy that only root can change, which stays at [`ROOT_COPY`] if
-/// `keep`. What is copied is this very program, handed over by itself: not
-/// whatever is in its file when the copy is made. Root runs only the system's
-/// own shell until then.
-fn run_copy_as_root(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
-    if let (true, Some(path)) = (exe == Path::new(ROOT_COPY), changeable_by_others(exe)?) {
+/// Run `program` with `args` as root, from a copy that only root can change. It
+/// stays as the locked program if `keep`. The copy is made of these bytes, not
+/// of what is in Chatty's file by then, and until it is made root runs only the
+/// system's own shell.
+fn run_copy_as_root(program: &[u8], args: &[&str], keep: bool) -> Result<()> {
+    let target = lockdown::program().unwrap_or_default();
+    // Where others can change the copy too, it is no better than the original.
+    let folder = target.ancestors().skip(1).find(|folder| folder.exists()).unwrap_or(Path::new("/"));
+    if let Some(path) = lockdown::changeable_by_others(folder)? {
         return fail(format!(
             "{} can be changed by someone other than root, so Chatty is not run as administrator from there. \
              To correct that: sudo chown root:root '{0}' && sudo chmod go-w '{0}'",
@@ -3236,15 +3328,16 @@ fn run_copy_as_root(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
         ));
     }
     let cannot = |e: std::io::Error| CliError::Message(format!("cannot copy Chatty: {e}"));
-    // Not `exe`, which may have been replaced: the file this program was started from.
-    let program = std::fs::read(if cfg!(target_os = "linux") { Path::new("/proc/self/exe") } else { exe }).map_err(cannot)?;
     let size = program.len().to_string();
-    let mut command =
-        if is_root() { std::process::Command::new("/bin/sh") } else { ask_for_root(Path::new("/bin/sh"), "chatty guard install")? };
-    command.args(["-c", COPY_AND_RUN, "chatty", &size, if keep { ROOT_COPY } else { "" }]).args(args);
+    let mut command = if is_root() {
+        std::process::Command::new("/bin/sh")
+    } else {
+        ask_for_root(Path::new("/bin/sh"), &format!("chatty {}", args.join(" ")))?
+    };
+    command.args(["-c", COPY_AND_RUN, "chatty", &size]).arg(if keep { &*target } else { Path::new("") }).args(args);
     let mut child = command.stdin(std::process::Stdio::piped()).spawn().map_err(cannot)?;
     // An error here means that it ended early, and it says why.
-    let _ = child.stdin.take().map(|mut input| input.write_all(&program));
+    let _ = child.stdin.take().map(|mut input| input.write_all(program));
     finished(child.wait().map_err(cannot)?)
 }
 
@@ -3403,6 +3496,18 @@ enum GuardAction {
     Watch {
         #[arg(value_parser = ["on", "off"])]
         state: String,
+    },
+    /// Move Chatty's program where only an administrator can change it, so malware running as you can't replace it. Asks first; needs administrator rights once, and again for each new version
+    Lock {
+        /// Do not ask (you agree to what 'chatty guard lock' explains)
+        #[arg(long)]
+        yes: bool,
+        /// Move it back into your own folder
+        #[arg(long)]
+        undo: bool,
+        /// Only the part of --undo that needs administrator rights (on Windows, Chatty runs this itself)
+        #[arg(long, hide = true, requires = "undo")]
+        as_administrator: bool,
     },
     /// Whether Chatty may look at the devices connected to this computer for ones that can read its memory or type for you
     Devices {

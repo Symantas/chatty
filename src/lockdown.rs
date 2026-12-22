@@ -1,0 +1,306 @@
+//! The locked install: Chatty's program file where only an administrator can
+//! change it (`chatty guard lock`).
+//!
+//! Chatty normally installs into a folder of yours, which any program running
+//! as you can write to: malware there needs no memory tricks, it can replace
+//! Chatty and wait for your passphrase. Locked, the program is in
+//! `C:\Program Files\Chatty` (Windows) or `/usr/local/bin` (other systems).
+//!
+//! A program that others can change is never run as administrator, not even to
+//! copy itself: it could be replaced while you type your password. The system's
+//! own tools do the copying. They get the program from the Chatty you agreed
+//! with, not from its file, and on Windows check the SHA-256 of the copy
+//! before it takes its place.
+//!
+//! What it does not stop: a program of yours can still change what *leads* to
+//! Chatty (your shortcuts, your PATH), and an administrator can change anything.
+#![cfg_attr(windows, allow(unsafe_code))]
+
+use std::path::{Path, PathBuf};
+
+/// Where the locked program is, or would be. Never asked of the environment,
+/// which your other programs can change.
+pub fn program() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return Some(windows::program_files()?.join("Chatty").join("chatty.exe"));
+    #[cfg(not(windows))]
+    Some(PathBuf::from("/usr/local/bin/chatty"))
+}
+
+/// The locked program, if there is one.
+pub fn locked() -> Option<PathBuf> {
+    program().filter(|p| p.is_file() && matches!(changeable_by_others(p), Ok(None)))
+}
+
+/// Whether this process runs the locked program.
+pub fn running_locked() -> bool {
+    let own = std::env::current_exe().and_then(|p| p.canonicalize());
+    matches!((own, locked().map(|p| p.canonicalize())), (Ok(own), Some(Ok(locked))) if own == locked)
+}
+
+/// The file or folder, or one that it is in, that lets someone other than root
+/// change what is at `path`. (On Windows nothing is looked at: `program` is in
+/// a folder that only administrators can change.)
+pub fn changeable_by_others(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for path in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let meta = std::fs::metadata(path).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return Ok(Some(path.to_owned()));
+            }
+        }
+    }
+    let _ = path;
+    Ok(None)
+}
+
+#[cfg(windows)]
+pub use windows::{put, remove, remove_as_administrator};
+
+#[cfg(windows)]
+mod windows {
+    use crate::winapi::{from_wide, wide, GetCurrentProcess, GetTokenInformation, OpenProcessToken, Owned, TOKEN_QUERY};
+    use std::ffi::OsString;
+    use std::io::Write;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::{TokenElevation, TOKEN_ELEVATION};
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING};
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Asked of Windows, not of %ProgramFiles%, which your programs can set.
+    pub fn program_files() -> Option<PathBuf> {
+        let mut path = null_mut();
+        // SAFETY: on success Windows gives a NUL-terminated string, copied and then freed as it asks
+        // (freeing null, after a failure, does nothing).
+        unsafe {
+            let found = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path) >= 0 && !path.is_null();
+            let result = found.then(|| {
+                let length = (0..).take_while(|&i| *path.add(i) != 0).count();
+                PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, length)))
+            });
+            CoTaskMemFree(path.cast());
+            result
+        }
+    }
+
+    /// Windows' own folder of programs; not %SystemRoot%, for the same reason.
+    fn system() -> Result<PathBuf, String> {
+        let mut buffer = [0u16; 260];
+        // SAFETY: the buffer is as long as it says.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 || length >= buffer.len() {
+            return Err("Windows does not say where its own programs are".into());
+        }
+        Ok(PathBuf::from(from_wide(&buffer)))
+    }
+
+    /// Whether this process has administrator rights now (not merely could ask for them).
+    fn is_administrator() -> bool {
+        let (mut token, mut elevation, mut returned) = (null_mut(), TOKEN_ELEVATION { TokenIsElevated: 0 }, 0);
+        let size = size_of::<TOKEN_ELEVATION>() as u32;
+        // SAFETY: our own token, opened for query, read into a TOKEN_ELEVATION, then closed.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let token = Owned(token);
+            GetTokenInformation(token.0, TokenElevation, (&mut elevation as *mut TOKEN_ELEVATION).cast(), size, &mut returned) != 0
+                && elevation.TokenIsElevated != 0
+        }
+    }
+
+    /// Run `program` as administrator, after Windows has asked you, and wait for
+    /// its exit code. `parameters` go into its command line as they are.
+    fn as_administrator(program: &Path, parameters: &str) -> Result<i32, String> {
+        let system = system()?;
+        if is_administrator() {
+            let status = Command::new(program).raw_arg(parameters).current_dir(system).status();
+            return Ok(status.map_err(|e| format!("cannot start {}: {e}", program.display()))?.code().unwrap_or(1));
+        }
+        println!("This needs administrator rights; Windows asks you now.");
+        let (verb, file, parameters, directory) = (wide("runas"), wide_path(program), wide(parameters), wide_path(&system));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpParameters: parameters.as_ptr(),
+            lpDirectory: directory.as_ptr(),
+            nShow: SW_HIDE,
+            ..Default::default()
+        };
+        // SAFETY: the strings live until the call returns; the process handle is ours, and closed by Owned.
+        unsafe {
+            if ShellExecuteExW(&mut info) == 0 {
+                return Err(format!("Windows did not give administrator rights: {}", std::io::Error::last_os_error()));
+            }
+            let process = Owned(info.hProcess);
+            let mut code = 1;
+            if !process.is_open() || WaitForSingleObject(process.0, INFINITE) != 0 || GetExitCodeProcess(process.0, &mut code) == 0 {
+                return Err("cannot tell whether the part that runs as administrator worked".into());
+            }
+            Ok(code as i32)
+        }
+    }
+
+    const NOT_COPIED: i32 = 3;
+    const NOT_THE_PROGRAM: i32 = 4;
+    const NOT_REPLACED: i32 = 5;
+
+    /// What cmd.exe is told, to put `source` at `target` if its SHA-256 is
+    /// `hash`: it is copied next to `target` first, where only administrators can
+    /// change it, and checked there. No setting of yours counts: cmd runs nothing
+    /// from the registry (/d), and every program has its full path.
+    fn copy_script(system: &Path, source: &Path, target: &Path, hash: &str) -> Result<String, String> {
+        let folder = target.parent().ok_or("no folder to install to")?;
+        // Within quotes, cmd would still put variables in place of %NAMES%.
+        let text = |path: &Path| match path.to_str() {
+            Some(text) if !text.contains(['%', '"']) => Ok(text.to_owned()),
+            _ => Err(format!("Chatty cannot be copied by way of a folder with this name: {}", path.display())),
+        };
+        let (system, source, folder, target) = (text(system)?, text(source)?, text(folder)?, text(target)?);
+        let (new, sum) = (format!("{folder}\\new.exe"), format!("{folder}\\new.txt"));
+        let steps = [
+            format!(r#"mkdir "{folder}" 2>nul"#),
+            format!(r#"copy /b /y "{source}" "{new}" >nul || exit {NOT_COPIED}"#),
+            format!(r#""{system}\certutil.exe" -hashfile "{new}" SHA256 >"{sum}""#),
+            // (Given its name, findstr would not find a file with letters like Š in its path.)
+            format!(r#""{system}\findstr.exe" /i /x /c:"{hash}" <"{sum}" >nul || (del "{new}" "{sum}" & exit {NOT_THE_PROGRAM})"#),
+            format!(r#"del "{sum}""#),
+            // Windows (or an antivirus) can hold a program for a moment after it ends: try again after two seconds.
+            format!(
+                r#"move /y "{new}" "{target}" >nul || ("{system}\ping.exe" -n 3 127.0.0.1 >nul & move /y "{new}" "{target}" >nul) || (del "{new}" & exit {NOT_REPLACED})"#
+            ),
+            "exit 0".into(),
+        ];
+        Ok(format!(r#"/d /e:on /v:off /s /c "{}""#, steps.join(" & ")))
+    }
+
+    /// Put these bytes at `target`, as administrator.
+    pub fn put(bytes: &[u8], target: &Path) -> Result<(), String> {
+        put_by(bytes, target, as_administrator)
+    }
+
+    fn put_by(bytes: &[u8], target: &Path, run: impl Fn(&Path, &str) -> Result<i32, String>) -> Result<(), String> {
+        // A file that only passes them on: it has not the mark of a download, which a copy would keep.
+        let cannot = |e: std::io::Error| format!("cannot copy Chatty: {e}");
+        let mut file = tempfile::Builder::new().prefix("chatty-").suffix(".tmp").tempfile().map_err(cannot)?;
+        file.write_all(bytes).and_then(|()| file.as_file().sync_all()).map_err(cannot)?;
+        let source = file.into_temp_path();
+        let system = system()?;
+        let script = copy_script(&system, &source, target, &hex::encode(crate::crypto::sha256(bytes)))?;
+        match run(&system.join("cmd.exe"), &script)? {
+            0 => Ok(()),
+            NOT_THE_PROGRAM => Err("another program changed the copy of Chatty on the way: it was thrown away, and nothing changed".into()),
+            NOT_REPLACED => Err(format!("cannot replace {}. If Chatty is open, close it and try again", target.display())),
+            code => Err(format!("cannot copy Chatty to {} (error {code})", target.display())),
+        }
+    }
+
+    /// Have the locked program take itself away, as administrator: no one else can change that one.
+    pub fn remove_as_administrator(target: &Path) -> Result<(), String> {
+        match as_administrator(target, "guard lock --undo --as-administrator")? {
+            0 => Ok(()),
+            _ => Err(format!("cannot remove {}. Close every other Chatty window and try again", target.display())),
+        }
+    }
+
+    /// The administrator's part of that. The program is running, so Windows does not
+    /// delete it: it is renamed now, and deleted when the computer next starts.
+    pub fn remove(target: &Path) -> Result<(), String> {
+        let folder = target.parent().ok_or("no folder")?;
+        let aside = folder.join("removed.exe");
+        let (from, to, folder) = (wide_path(target), wide_path(&aside), wide_path(folder));
+        // SAFETY: NUL-terminated paths; a null target means delete.
+        unsafe {
+            if MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) == 0 {
+                return Err(format!("cannot remove {}: {}", target.display(), std::io::Error::last_os_error()));
+            }
+            MoveFileExW(to.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            MoveFileExW(folder.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn run(program: &Path, parameters: &str) -> Result<i32, String> {
+            Ok(Command::new(program).raw_arg(parameters).status().unwrap().code().unwrap())
+        }
+
+        fn files(folder: &Path) -> Vec<OsString> {
+            std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect()
+        }
+
+        #[test]
+        fn windows_own_tools_put_the_program_in_its_place() {
+            let dir = tempfile::tempdir().unwrap();
+            for folder in ["Program Files", "Šarūnas & (co) ^ !x!"] {
+                let target = dir.path().join(folder).join("Chatty").join("chatty.exe");
+                for program in [&b"MZ\x00\x1a\xff the first\r\n"[..], b"MZ the second"] {
+                    assert_eq!(put_by(program, &target, run), Ok(()), "{}", target.display());
+                    assert_eq!(std::fs::read(&target).unwrap(), program);
+                    assert_eq!(files(target.parent().unwrap()), ["chatty.exe"], "no leftovers");
+                }
+            }
+        }
+
+        #[test]
+        fn a_program_changed_on_the_way_is_thrown_away() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("Chatty").join("chatty.exe");
+            let (source, system) = (dir.path().join("source"), system().unwrap());
+            std::fs::write(&source, "malware").unwrap();
+            let agreed = hex::encode(crate::crypto::sha256(b"the program"));
+            for before in [&[][..], &["chatty.exe"]] {
+                let script = copy_script(&system, &source, &target, &agreed).unwrap();
+                assert_eq!(run(&system.join("cmd.exe"), &script), Ok(NOT_THE_PROGRAM));
+                assert_eq!(files(target.parent().unwrap()), before, "nothing changed");
+                std::fs::write(&target, "the old one").unwrap();
+            }
+            assert!(copy_script(&system, Path::new("C:\\%PATH%\\chatty.exe"), &target, &agreed).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_others_can_write_to_is_noticed() {
+        assert_eq!(changeable_by_others(Path::new("/")).unwrap(), None);
+        let dir = tempfile::tempdir().unwrap(); // in /tmp, which everyone can write to
+        assert!(changeable_by_others(dir.path()).unwrap().is_some());
+        assert!(changeable_by_others(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_locked_program_is_outside_your_own_folders() {
+        let program = program().unwrap();
+        assert!(program.is_absolute());
+        if let Some(place) = crate::install::Place::here() {
+            assert!(!program.starts_with(place.program.parent().unwrap()));
+        }
+        assert!(!running_locked());
+    }
+}

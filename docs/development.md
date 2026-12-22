@@ -61,6 +61,7 @@ which workflow made each file. Keep the two apart when you change
 | `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
 | `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
+| `src/lockdown.rs`, `build.rs` | the program where only an administrator can change it; how Windows loads its DLLs |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |

@@ -5,8 +5,8 @@ options, where Chatty keeps things, and how to remove it.
 
 ## What the installers do
 
-The installers never touch anything outside your home folder and don't
-need administrator rights. They get Chatty from:
+The installers never touch anything outside your home folder and don't need
+administrator rights, except to upgrade a [locked Chatty](#locking-the-program). They get Chatty from:
 
 1. the program next to them, if they came in a release archive;
 2. the latest release, downloaded and checked against its `SHA256SUMS`
@@ -65,11 +65,30 @@ codes for it, which start with `chatty2.`
 Chatty 0.2 can't talk to later versions, so when you come from 0.2, everyone
 has to upgrade at the same time.
 
+## Locking the program
+
+Chatty installs into a folder of yours, where malware running as you could swap
+it for a fake that asks for your passphrase. To stop that:
+
+```sh
+chatty guard lock          # move it where only an administrator can change it
+chatty guard lock --undo   # move it back
+```
+
+It asks before it moves. Then your system asks for administrator rights: now,
+and each time you upgrade. On Windows, the question names "Windows Command
+Processor", because Windows' own tools copy the program, not Chatty itself. Your menu
+entry and the `chatty` command then start the locked program.
+
+Malware can still change your shortcuts or PATH to start something else, and one
+with administrator rights can change anything.
+
 ## Where things are
 
 | | Windows | Linux |
 |---|---|---|
 | program | `%LOCALAPPDATA%\chatty\bin\chatty.exe` | `~/.local/bin/chatty` |
+| program, once locked | `C:\Program Files\Chatty\chatty.exe` | `/usr/local/bin/chatty` |
 | menu entry | `Chatty` in your Start menu | `~/.local/share/applications/chatty.desktop` |
 | Tor, if Chatty got it | `%LOCALAPPDATA%\chatty\tor` | `~/.local/share/chatty/tor` |
 | source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
@@ -78,11 +97,11 @@ has to upgrade at the same time.
 
 ## Uninstalling
 
+- **If you locked Chatty,** run `chatty guard lock --undo` first (on Linux, after
+  `chatty guard remove` if you turned on the kernel guard, which locks it too).
 - **Windows:** delete `%LOCALAPPDATA%\chatty`, remove it from your PATH, and
   delete Chatty from your Start menu.
-- **Linux:** if you turned on the kernel guard, run `chatty guard remove` first.
-  Then delete `~/.local/share/chatty`, `~/.local/bin/chatty`,
-  `/usr/local/bin/chatty` (if the guard moved it there; this needs `sudo`),
+- **Linux:** delete `~/.local/share/chatty`, `~/.local/bin/chatty`,
   `~/.local/share/applications/chatty.desktop` and the "Chatty" line in your
   shell's startup file.
 
