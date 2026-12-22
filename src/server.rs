@@ -143,6 +143,8 @@ pub struct Limits {
     pub max_users: usize,
     /// The TLS handshake and the login together, from the moment the connection is accepted.
     pub login_timeout: Duration,
+    /// The same behind Tor, where each round trip of the three can take seconds.
+    pub onion_login_timeout: Duration,
     pub idle_timeout: Duration,
     /// Messages from one user (all their connections, across reconnects): per second, and in a burst.
     pub rate: f64,
@@ -179,6 +181,7 @@ impl Limits {
         circuit_burst: 3,
         max_users: 1000,
         login_timeout: Duration::from_secs(5),
+        onion_login_timeout: Duration::from_secs(15),
         idle_timeout: Duration::from_secs(600),
         // Clients pace their files to stay under this (client::Options::file_rate).
         rate: 200.0,
@@ -1072,7 +1075,11 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, network: Network
     let _slot = Slot::new(&shared);
     let Some((pending, mut evicted)) = admit(&shared, network) else { return };
     // One deadline for the TLS handshake and the whole login: answering each step just in time is not enough.
-    let deadline = Instant::now() + shared.limits.login_timeout;
+    let time = match network {
+        Network::Circuit(_) => shared.limits.onion_login_timeout,
+        _ => shared.limits.login_timeout,
+    };
+    let deadline = Instant::now() + time;
     let entered = tokio::select! {
         _ = until_set(&mut stopping) => None,
         _ = until_set(&mut evicted) => None,

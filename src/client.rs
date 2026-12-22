@@ -72,6 +72,10 @@ const INCOMING_BACKLOG: usize = 64;
 /// At most one warning (and one re-key) per peer this often for messages that
 /// do not decrypt, and one notice for strangers: a relay can forge any number.
 const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
+/// Other notices that a relay or a friend can cause at will: this many of each
+/// kind in [`NOTICE_WINDOW`], and the last says that more are not shown.
+const NOTICES_PER_WINDOW: u32 = 5;
+const NOTICE_WINDOW: Duration = Duration::from_secs(60);
 /// How long `Client::close` waits beyond `Options::close_timeout` (to hang up) before stopping by force.
 const CLOSE_MARGIN: Duration = Duration::from_secs(2);
 
@@ -437,6 +441,7 @@ impl Client {
             undecryptable: Limiter::default(),
             invalid_handshake: Limiter::default(),
             strangers: Limiter::default(),
+            told: HashMap::new(),
             timers: BinaryHeap::new(),
             next_id: 0,
             parked: VecDeque::new(),
@@ -740,6 +745,8 @@ struct Actor {
     undecryptable: Limiter,
     invalid_handshake: Limiter,
     strangers: Limiter,
+    /// Per kind of notice (see [`NOTICES_PER_WINDOW`]): since when they are counted, and how many.
+    told: HashMap<(&'static str, String), (Instant, u32)>,
     timers: BinaryHeap<Reverse<(Instant, u64, Timer)>>,
     next_id: u64,
     /// File parts waiting for room in a recipient's window, oldest first.
@@ -794,7 +801,7 @@ impl Actor {
                 },
                 command = commands.recv() => match command {
                     Some(Command::Send { recipients, body, reply }) => {
-                        let result = self.send_to(&recipients, body).await;
+                        let result = self.send_text(&recipients, body).await;
                         let _ = reply.send(result);
                     }
                     Some(Command::FilePart { recipients, body, index, reply }) => {
@@ -905,7 +912,8 @@ impl Actor {
             Message::Undeliverable { peer } => self.on_undeliverable(&peer),
             // Anyone running a relay can write anything here: never shown like Chatty's own notices.
             Message::Error { reason } => {
-                self.listener.on_notice(&format!("the relay says (not verified, may be false): {}", protocol::printable(&reason, 120)))
+                let said = protocol::printable(&reason, 120);
+                self.notice_some("error", "", &format!("the relay says (not verified, may be false): {said}"));
             }
             _ => {} // nothing else is meant for a logged-in client
         }
@@ -920,14 +928,17 @@ impl Actor {
         }
     }
 
-    /// Send the parked file parts whose recipients all have room, in order:
-    /// a part waits behind an earlier one, so each file's parts stay in order.
+    /// Send the parked file parts whose recipients all have room, the oldest
+    /// first. One that must wait holds up no other: each file has one part here
+    /// at a time ([`Client::send_file`]), so its parts stay in order.
     async fn send_parked(&mut self) {
-        while let Some(parked) = self.parked.front() {
+        let mut next = 0;
+        while let Some(parked) = self.parked.get(next) {
             if !self.broken && parked.recipients.iter().any(|peer| self.in_flight(peer) >= self.options.file_window) {
-                return;
+                next += 1;
+                continue;
             }
-            let Parked { recipients, body, index, reply } = self.parked.pop_front().expect("peeked");
+            let Parked { recipients, body, index, reply } = self.parked.remove(next).expect("looked at");
             let result = self.file_part(&recipients, body, index).await;
             let _ = reply.send(result);
         }
@@ -951,11 +962,26 @@ impl Actor {
             // The relay said they went offline, or they never answered.
             return Err(ClientError(format!("{} cannot be reached any more", gone.join(", "))));
         }
-        self.send_to(recipients, body).await
+        // A file goes on only while everyone gets it.
+        let failed = self.send_to(recipients, body).await?;
+        failed.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))
     }
 
-    /// Send `body` to each recipient, if all are verified contacts.
-    async fn send_to(&mut self, recipients: &[String], body: ChatBody) -> Result<(), ClientError> {
+    /// Send a text. An error means nobody was sent it; who alone was not is said in a notice.
+    async fn send_text(&mut self, recipients: &[String], body: ChatBody) -> Result<(), ClientError> {
+        let failed = self.send_to(recipients, body).await?;
+        if failed.len() == recipients.len() {
+            return failed.into_iter().next().map_or(Ok(()), |(_, error)| Err(error));
+        }
+        for (peer, error) in failed {
+            self.listener.on_notice(&not_sent_to(&[peer], &error));
+        }
+        Ok(())
+    }
+
+    /// Send `body` to each recipient, if all are verified contacts. Returns
+    /// those it could not be sent to: one of them keeps nobody else waiting.
+    async fn send_to(&mut self, recipients: &[String], body: ChatBody) -> Result<Vec<(String, ClientError)>, ClientError> {
         let unknown: Vec<&str> = recipients.iter().filter(|r| self.current_key(r).is_none()).map(String::as_str).collect();
         if !unknown.is_empty() {
             return Err(ClientError(format!("not verified contacts: {}", unknown.join(", "))));
@@ -963,10 +989,16 @@ impl Actor {
         if self.broken {
             return Err(ClientError("not connected".into()));
         }
+        let mut failed = Vec::new();
         for peer in recipients {
-            self.send_body(peer, body.clone()).await?;
+            if let Err(error) = self.send_body(peer, body.clone()).await {
+                if self.broken {
+                    return Err(error); // what is not confirmed is reported as the connection ends
+                }
+                failed.push((peer.clone(), error));
+            }
         }
-        Ok(())
+        Ok(failed)
     }
 
     async fn send_body(&mut self, peer: &str, body: ChatBody) -> Result<(), ClientError> {
@@ -1155,6 +1187,20 @@ impl Actor {
         }
     }
 
+    /// Show a notice that the relay, or `peer`, can cause as often as it likes.
+    fn notice_some(&mut self, kind: &'static str, peer: &str, text: &str) {
+        let now = Instant::now();
+        let told = self.told.entry((kind, peer.to_owned())).or_insert((now, 0));
+        if now >= told.0 + NOTICE_WINDOW {
+            *told = (now, 0);
+        }
+        told.1 += 1;
+        if told.1 <= NOTICES_PER_WINDOW {
+            let more = if told.1 == NOTICES_PER_WINDOW { " (more like this are not shown for a minute)" } else { "" };
+            self.listener.on_notice(&format!("{text}{more}"));
+        }
+    }
+
     /// The peer starts a handshake: answer it, but change nothing yet.
     async fn on_init(&mut self, peer: &str, init: Init) {
         let Some(key) = self.current_key(peer) else {
@@ -1243,15 +1289,18 @@ impl Actor {
             return self.undecryptable(peer).await;
         };
         let Ok(body) = open_body(&plaintext) else {
-            self.listener.on_notice(&format!("{peer} sent a malformed message"));
+            self.notice_some("malformed", peer, &format!("{peer} sent a malformed message"));
             return;
         };
-        // Only authentic messages get here, so a jump in the counter really
-        // means messages in between were lost or withheld by the relay.
+        // Only authentic messages get here, so a jump in the counter means that
+        // messages in between were lost or withheld by the relay, or that the
+        // peer skipped them: it chooses its counters.
         let missing = counter - expected;
         if missing > 0 {
-            self.listener
-                .on_notice(&format!("WARNING: {missing} message(s) from {peer} are missing; they were lost or withheld by the relay"));
+            let text = format!(
+                "WARNING: {missing} message(s) from {peer} are missing: the relay lost or withheld them, or {peer} never sent them"
+            );
+            self.notice_some("missing", peer, &text);
         }
         if current {
             // The accounting of a replaced session was taken over at the switch.
@@ -1313,9 +1362,11 @@ impl Actor {
             self.report_unconfirmed(peer, started_over, &format!("{peer} started over without the previous session"));
         }
         if lost > 0 {
-            self.listener.on_notice(&format!(
-                "WARNING: {lost} message(s) from {peer} in the previous session were never delivered; they were lost or withheld by the relay"
-            ));
+            let text = format!(
+                "WARNING: {lost} message(s) from {peer} in the previous session were never delivered: the relay lost or withheld them, or \
+                 {peer} never sent them"
+            );
+            self.notice_some("missing before", peer, &text);
         }
         if body.acked.is_some() {
             self.watch_confirmations(peer);
@@ -1326,6 +1377,9 @@ impl Actor {
     }
 
     fn on_undeliverable(&mut self, peer: &str) {
+        if self.current_key(peer).is_none() {
+            return; // nothing is sent to someone who is not a contact, so nothing bounced
+        }
         // They will come back with fresh keys, so start over next time.
         let unconfirmed = self.links.get(peer).map_or(0, |link| link.unconfirmed.len());
         let lost = self.peer_offline(peer, &format!("{peer} went offline"));
@@ -1344,7 +1398,11 @@ impl Actor {
             notice.push_str(". ");
             notice.push_str(&unconfirmed_text(peer, unconfirmed, "the relay says they went offline"));
         }
-        self.listener.on_notice(&notice);
+        if lost > 0 || unconfirmed > 0 {
+            self.listener.on_notice(&notice); // something you wrote: always said, and as rare as what you write
+        } else {
+            self.notice_some("offline", "", &notice);
+        }
     }
 
     // --- timers ------------------------------------------------------------------
@@ -1464,6 +1522,11 @@ impl Actor {
 
 fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(86400 * 365)
+}
+
+/// What to say when a text reached the others in a group, but not `names`.
+pub fn not_sent_to(names: &[String], error: &ClientError) -> String {
+    format!("not sent to {}: {error}. The others in the group were sent it", names.join(", "))
 }
 
 fn unconfirmed_text(peer: &str, count: usize, reason: &str) -> String {

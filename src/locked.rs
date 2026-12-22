@@ -42,7 +42,8 @@ use crate::crypto::constant_time_eq;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::fmt;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 const TAG_KEY: usize = 32;
 
@@ -80,10 +81,11 @@ impl<const N: usize> Locked<N> {
     /// was changed since it was made, Chatty stops (see `integrity::tamper`).
     pub fn with<R>(&self, f: impl FnOnce(&[u8; N]) -> R) -> R {
         let region = &*self.region;
-        let _tag = region.tag.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = region.tag.lock().unwrap_or_else(|e| e.into_inner());
         let open = region.pages.open(pages::Access::Read);
-        if !constant_time_eq(&region.compute_tag(), &*_tag) {
+        if !constant_time_eq(&region.compute_tag(), &*tag) {
             drop(open);
+            drop(tag); // `tamper` wipes this secret too, and needs its lock for that
             crate::integrity::tamper(crate::integrity::Finding::SecretModified);
         }
         let secret: &[u8; N] = region.data()[TAG_KEY..TAG_KEY + N].try_into().expect("N bytes");
@@ -98,6 +100,7 @@ impl<const N: usize> Locked<N> {
         let open = region.pages.open(pages::Access::ReadWrite);
         if !constant_time_eq(&region.compute_tag(), &*tag) {
             drop(open);
+            drop(tag);
             crate::integrity::tamper(crate::integrity::Finding::SecretModified);
         }
         let secret: &mut [u8; N] = (&mut region.data_mut()[TAG_KEY..TAG_KEY + N]).try_into().expect("N bytes");
@@ -133,8 +136,7 @@ struct Region {
     tag: Mutex<[u8; 32]>,
 }
 
-// SAFETY: the page is reached only through `tag`'s lock (`with`, `verify`), or by
-// `wipe` on the way out of a process that is stopping.
+// SAFETY: the page is reached only while holding `tag`'s lock (`with`, `update`, `verify`, `wipe`).
 #[allow(unsafe_code)]
 unsafe impl Send for Region {}
 // SAFETY: as for Send: shared use goes through `tag`'s lock.
@@ -165,11 +167,16 @@ impl Region {
         constant_time_eq(&self.compute_tag(), &*tag)
     }
 
-    /// Zero the page, without taking the lock: for a process that is stopping.
-    fn wipe(&self) {
+    /// Zero the page for good, for a process that is stopping: once no other
+    /// thread is using it, and so that none can use it again (they wait for a
+    /// lock that is never given back). False if it was in use until `deadline`.
+    fn wipe(&self, deadline: Instant) -> bool {
+        let Some(tag) = lock_until(&self.tag, deadline) else { return false };
+        std::mem::forget(tag);
         self.pages.protect(pages::Access::ReadWrite);
         zeroize::Zeroize::zeroize(self.data_mut());
         self.pages.protect(pages::Access::None);
+        true
     }
 }
 
@@ -203,12 +210,42 @@ pub fn extra_protection() -> Option<&'static str> {
     probe.region.pages.extra_protection()
 }
 
+/// More secrets than Chatty holds at once in all but the largest chats.
+const PROBES: usize = 64;
+
+/// How many more secrets can get `extra_protection` now, if that is fewer than
+/// `PROBES`: hidden pages count towards what the system lets a program lock in memory.
+pub fn extra_protection_limit() -> Option<usize> {
+    let probes: Vec<Locked<32>> = (0..PROBES).map(|_| Locked::new(|_| ())).collect();
+    let hidden = probes.iter().filter(|p| p.region.pages.extra_protection().is_some()).count();
+    (hidden < PROBES).then_some(hidden)
+}
+
+/// How long `wipe_all` waits for keys that other threads are using. A use takes
+/// far less; a thread that is stuck in one must not keep Chatty from stopping.
+const WIPE_WITHIN: Duration = Duration::from_millis(500);
+
 /// Wipe every live secret, for a process about to stop because of tampering.
-pub(crate) fn wipe_all() {
-    // try_lock: never wait on a lock the tampering thread may hold.
-    if let Ok(all) = REGISTRY.try_lock() {
-        for region in all.iter().filter_map(Weak::upgrade) {
-            region.wipe();
+/// False if one was in use all the time: it goes when the process ends, at once.
+pub(crate) fn wipe_all() -> bool {
+    let deadline = Instant::now() + WIPE_WITHIN;
+    let Some(all) = lock_until(&REGISTRY, deadline) else { return false };
+    let live: Vec<Arc<Region>> = all.iter().filter_map(Weak::upgrade).collect();
+    std::mem::forget(all); // no new secret from here on
+                           // All that are free first, so that one in use does not cost the others their turn.
+    let busy: Vec<_> = live.iter().filter(|region| !region.wipe(Instant::now())).collect();
+    // Not `all`: it would skip the rest after the first that stays in use.
+    busy.into_iter().filter(|region| !region.wipe(deadline)).count() == 0
+}
+
+/// Take a lock that another thread, or this one, may hold: give up at `deadline`.
+fn lock_until<T>(lock: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
         }
     }
 }
@@ -254,7 +291,7 @@ mod pages {
 
         #[allow(clippy::mut_from_ref)]
         pub fn slice_mut(&self, len: usize) -> &mut [u8] {
-            // SAFETY: as above; callers hold the region's lock or are wiping on exit.
+            // SAFETY: as above; callers hold the region's lock, or are making or dropping it.
             unsafe { std::slice::from_raw_parts_mut(self.data_ptr(), len) }
         }
     }
@@ -297,8 +334,13 @@ mod pages {
                 && libc::mmap(at.cast(), page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0)
                     != libc::MAP_FAILED;
             libc::close(fd);
+            // Ubuntu's kernels count the page towards the limit on locked memory only when it is
+            // first used, and past the limit that use would kill Chatty (SIGBUS). So have the
+            // kernel use it first: for the kernel it is only an error. (The bare system call: the
+            // C library's getrandom may write to the page without the kernel.)
+            let usable = mapped && libc::syscall(libc::SYS_getrandom, at, 1usize, 0u32) == 1;
             // Shared memory cannot be wiped in a child process; leave it out of the child instead.
-            mapped && libc::madvise(at.cast(), page, libc::MADV_DONTFORK) == 0
+            usable && libc::madvise(at.cast(), page, libc::MADV_DONTFORK) == 0
         }
     }
 
@@ -529,7 +571,6 @@ mod tests {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env("CHATTY_LOCKED_CHILD", "1")
-            .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
     }
@@ -544,7 +585,82 @@ mod tests {
             std::process::exit(0);
         }
         let status = in_child("locked::tests::a_changed_secret_stops_the_process");
-        assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT));
+        assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT), "{status:?}");
+    }
+
+    /// Chatty stops while other threads use their keys: it wipes between two
+    /// uses, never under one, so it exits as it should instead of crashing.
+    #[test]
+    fn stopping_while_keys_are_in_use_never_crashes() {
+        if std::env::var_os("CHATTY_LOCKED_CHILD").is_some() {
+            let secrets: Vec<_> = (0..4).map(|_| Arc::new(Locked::<32>::from_bytes(&[1; 32]))).collect();
+            for secret in secrets.iter().chain(&secrets) {
+                let secret = secret.clone();
+                std::thread::spawn(move || loop {
+                    secret.with(|s| assert_eq!(s[..], [1; 32]));
+                });
+            }
+            for _ in 0..4 {
+                // Several threads notice at once: one stops Chatty, the others wait.
+                std::thread::spawn(|| crate::integrity::tamper(crate::integrity::Finding::SecretModified));
+            }
+            std::thread::sleep(Duration::from_secs(10));
+            std::process::exit(0);
+        }
+        for _ in 0..20 {
+            let status = in_child("locked::tests::stopping_while_keys_are_in_use_never_crashes");
+            assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_in_use_does_not_keep_the_others_from_being_wiped() {
+        if std::env::var_os("CHATTY_LOCKED_CHILD").is_some() {
+            let (stuck, free) = (Arc::new(Locked::<32>::from_bytes(&[1; 32])), Locked::<32>::from_bytes(&[2; 32]));
+            let user = stuck.clone();
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                user.with(|_| {
+                    tell.send(()).unwrap();
+                    std::thread::sleep(Duration::from_secs(20));
+                })
+            });
+            told.recv().unwrap();
+            let started = Instant::now();
+            assert!(!wipe_all()); // and it says so
+            assert!(started.elapsed() < WIPE_WITHIN * 4);
+            free.region.pages.protect(pages::Access::Read);
+            assert_eq!(free.region.data(), [0; TAG_KEY + 32]);
+            std::process::exit(42);
+        }
+        let status = in_child("locked::tests::a_key_in_use_does_not_keep_the_others_from_being_wiped");
+        assert_eq!(status.code(), Some(42), "{status:?}");
+    }
+
+    /// With little memory to lock, only the first few secrets are hidden, and `chatty guard` can say how many.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn a_low_limit_on_locked_memory_shows_in_the_count() {
+        if std::env::var_os("CHATTY_LOCKED_CHILD").is_some() {
+            if extra_protection().is_none() {
+                std::process::exit(42); // no memfd_secret here
+            }
+            assert_eq!(extra_protection_limit(), None, "raised by the parent's limit?");
+            let limit = libc::rlimit { rlim_cur: 5 * pages::page_size() as libc::rlim_t, rlim_max: 5 * pages::page_size() as libc::rlim_t };
+            // SAFETY: lowers this child's own limit; and gives up root, whom it does not bind.
+            unsafe {
+                assert_eq!(libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit), 0);
+                if libc::geteuid() == 0 {
+                    assert_eq!(libc::setuid(65534), 0);
+                }
+            }
+            // Fewer than five where the kernel counts all of a user's programs together, as Ubuntu's does.
+            assert!(matches!(extra_protection_limit(), Some(0..=5)), "{:?}", extra_protection_limit());
+            std::process::exit(42);
+        }
+        let status = in_child("locked::tests::a_low_limit_on_locked_memory_shows_in_the_count");
+        assert_eq!(status.code(), Some(42), "{status:?}");
     }
 
     #[test]

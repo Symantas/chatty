@@ -505,19 +505,24 @@ fn friends_who_ask_to_join_are_kept_for_accept_without_flooding_you() {
     notices.knock("dave", other); // the same name with another key: the latest is what /accept shows
     assert_eq!(*notices.requests.lock().unwrap(), vec![("dave".to_owned(), other)]);
     assert_eq!(screen.texts().len(), 1);
-    for number in 0..50 {
-        notices.knock(&format!("x{number}"), *Identity::generate().public()); // a different stranger each time
+    let strangers = RelayNotices::MOST_REQUESTS + 50;
+    for number in 0..strangers {
+        notices.knock(&format!("x{number}"), other); // a different name each time
     }
-    assert_eq!(screen.texts().len(), RelayNotices::MOST_PER_MINUTE);
+    assert_eq!(screen.texts().len(), RelayNotices::MOST_PER_MINUTE + 1); // and one line for the rest
+    assert_eq!(screen.last(), "* more people ask to join your relay; not all are shown. /accept lists them");
+    notices.log(Level::Warning, "the disk is full"); // is not lost among them
+    assert_eq!(screen.last(), "* your relay: the disk is full");
     let requests = notices.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), RelayNotices::MOST_REQUESTS);
-    assert_eq!(requests.last().unwrap().0, "x49");
+    let last = format!("x{}", strangers - 1);
+    assert_eq!(requests.last().unwrap().0, last);
     // A minute later:
     let long_ago = Instant::now().checked_sub(RelayNotices::REPEAT_AFTER + Duration::from_secs(1));
     if let Some(long_ago) = long_ago {
         notices.shown.lock().unwrap().iter_mut().for_each(|(_, at)| *at = long_ago);
-        notices.knock("x49", *Identity::generate().public());
-        assert!(screen.last().ends_with("/accept x49"));
+        notices.knock(&last, *Identity::generate().public());
+        assert!(screen.last().ends_with(&format!("/accept {last}")));
     }
 }
 
@@ -764,4 +769,48 @@ fn typed_and_pasted_secrets_never_grow_their_buffer() {
     assert!(secret.len() <= MAX_SECRET_BYTES && secret.len() >= MAX_SECRET_BYTES - 1);
     assert!(!push_secret(&mut secret, &"x".repeat(MAX_SECRET_BYTES)));
     assert_eq!(secret.as_ptr(), start, "reallocated");
+}
+
+#[test]
+fn a_login_name_becomes_a_username_letter_by_letter() {
+    for (login, name) in [("Dvořák", "dvorak"), ("Šarūnas", "sarunas"), ("Yücel", "yucel"), ("Ýmir", "ymir"), ("Ŵyn", "wyn")] {
+        assert_eq!(suggested_username(Some(login)).as_deref(), Some(name));
+    }
+}
+
+/// An address that only the router vouches for replaces a saved one only if you say so.
+#[test]
+fn a_new_address_nobody_could_check_is_asked_about() {
+    let home = tempfile::tempdir().unwrap();
+    let store = alice(home.path());
+    let saved = Relay::new("84.15.1.2", 7777, None).unwrap();
+    store.set_relay(Some(saved.clone())).unwrap();
+    let address = |confirmed| Address { public: Some("84.15.9.9".into()), confirmed, ..Address::default() };
+    let host = || store.relay().unwrap().unwrap().host;
+    // No (or nobody there to ask): the saved one stays.
+    assert_eq!(follow_address(&store, &saved, 7777, &address(false), |_| false).unwrap(), "84.15.1.2");
+    assert_eq!(host(), "84.15.1.2");
+    let asked = std::cell::RefCell::new(String::new());
+    let yes = |question: &str| {
+        *asked.borrow_mut() = question.to_owned();
+        true
+    };
+    assert_eq!(follow_address(&store, &saved, 7777, &address(false), yes).unwrap(), "84.15.9.9");
+    assert!(asked.borrow().contains("84.15.1.2") && asked.borrow().contains("84.15.9.9"));
+    assert_eq!(host(), "84.15.9.9");
+    // One that was checked is followed without a question.
+    store.set_relay(Some(saved.clone())).unwrap();
+    follow_address(&store, &saved, 7777, &address(true), |_| panic!("asked")).unwrap();
+    assert_eq!(host(), "84.15.9.9");
+}
+
+/// What runs as administrator must be a file that nobody else can change.
+#[test]
+#[cfg(unix)]
+fn a_program_that_others_can_change_is_told_from_one_that_only_root_can() {
+    assert_eq!(changeable_by_others(&std::fs::canonicalize("/bin/sh").unwrap()).unwrap(), None);
+    let dir = tempfile::tempdir().unwrap(); // under /tmp, where anyone can write
+    let program = dir.path().join("chatty");
+    std::fs::write(&program, "").unwrap();
+    assert!(changeable_by_others(&program).unwrap().is_some());
 }

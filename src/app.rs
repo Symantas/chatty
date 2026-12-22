@@ -1133,15 +1133,28 @@ struct Said<'a> {
     style: Look,
 }
 
+/// How Chatty's own words look between a friend's: slanted too, for terminals without colour.
+fn own_words() -> Look {
+    ink(ASH).add_modifier(ratatui::style::Modifier::ITALIC)
+}
+
 impl Said<'_> {
     fn of(line: &Line) -> Said<'_> {
         let part = |style: Style| line.parts.iter().find(|(s, _)| *s == style).map(|(_, text)| text.trim());
         let time = part(Style::Time).map(|t| t.trim_matches(['[', ']']));
         let sender = part(Style::Sender).map(|name| (name, false)).or(part(Style::Own).map(|name| (name, true)));
         if let (Some(time), Some((name, own))) = (time, sender) {
-            let text: String = line.parts.iter().filter(|(s, _)| *s == Style::Plain).map(|(_, text)| text.as_str()).collect();
+            // What Chatty says of a file is in the colour of its notices, which no message has.
+            let file = line.parts.iter().any(|(s, _)| *s == Style::File);
+            let text: String =
+                line.parts.iter().filter(|(s, _)| matches!(s, Style::Plain | Style::File)).map(|(_, text)| text.as_str()).collect();
             let text = text.strip_prefix(": ").or(text.strip_prefix(' ')).unwrap_or(&text).to_owned();
-            return Said { by: Some((time, name, own)), unconfirmed: part(Style::Warning), text, style: ink(BONE) };
+            return Said {
+                by: Some((time, name, own)),
+                unconfirmed: part(Style::Warning),
+                text,
+                style: if file { own_words() } else { ink(BONE) },
+            };
         }
         let text = line.text();
         let style = match line.parts.first() {

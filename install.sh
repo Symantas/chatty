@@ -8,13 +8,14 @@
 #
 # It gets the ready-made program for this computer: the one next to this file
 # (in a release archive), else the latest release, downloaded and checked
-# against the release's SHA-256 checksums. Only if there is none for this
-# computer is Chatty built from source: the source next to this file, or
-# downloaded; Rust is installed for you if it is missing (in ~/.cargo, with
-# rustup). Then it puts ~/.local/bin on your PATH and, the first time, starts
-# Chatty's setup. Nothing outside your home directory is touched.
+# against the release's SHA-256 checksums. If there is none, it stops and says
+# so. With --source, it builds Chatty instead: from the source next to this
+# file, or the newest, downloaded; Rust is installed for you if it is missing
+# (in ~/.cargo, with rustup). Then it puts ~/.local/bin on your PATH and, the
+# first time, starts Chatty's setup. Nothing outside your home directory is
+# touched.
 #
-#   --source           always build from source
+#   --source           build from source
 #   --no-modify-path   leave your shell's startup file alone
 #   --no-setup         do not start Chatty afterwards
 #
@@ -94,9 +95,9 @@ target() {
 }
 
 # The release's program for this computer, into $1, checked against the
-# release's SHA256SUMS. Fails (quietly) if there is none to download.
+# release's SHA256SUMS. Fails (quietly) if it cannot be downloaded.
 download() {
-    name=chatty-$(target) || return 1
+    name=chatty-$(target)
     if use_gh; then
         tag=$version
         [ "$tag" != latest ] || tag=
@@ -159,32 +160,41 @@ build() { # into $1
 
 # --- get the program -------------------------------------------------------------------
 
-if [ "$(uname -s)" = Darwin ]; then
-    say "warning: macOS is deprecated. There is no ready-made Chatty for it, and it is"
-    say "not tested; this installer builds it from source, as it stands, without fixes for macOS."
+# Never without being asked: a build runs newer code than any release, and may install Rust.
+from_source="To build Chatty from its newest source code instead (this installs Rust in ~/.cargo if you do not have it), add --source:
+    curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --source"
+
+if [ "$(uname -s)" = Darwin ] && [ -n "$source_only" ]; then
+    say "warning: macOS is deprecated. Chatty is not tested on it; this builds it as it stands, without fixes for macOS."
 fi
 
 new=$work/chatty
 if [ -z "$source_only" ] && [ -n "$here" ] && [ -f "$here/chatty" ] && [ ! -f "$here/Cargo.toml" ]; then
     say "installing the ready-made Chatty from $here"
     cp "$here/chatty" "$new"
-elif [ -z "$source_only" ] && say "downloading Chatty ($version) for this computer ..." && download "$new"; then
-    say "downloaded, and its checksum matches"
-else
-    [ -n "$source_only" ] || say "no ready-made Chatty to download for this computer: building it from source"
+elif [ -n "$source_only" ]; then
     build "$new"
+elif ! target >/dev/null; then
+    fail "there is no ready-made Chatty for this computer ($(uname -s) on $(uname -m)). $from_source"
+else
+    say "downloading Chatty ($version) for this computer ..."
+    download "$new" || fail "could not download Chatty: nothing was installed. Check your internet connection (or $release_url), then run this again. $from_source"
+    say "downloaded, and its checksum matches"
 fi
 chmod 755 "$new"
 "$new" --version >/dev/null 2>&1 || fail "the program does not run on this computer"
 
 # Replace the program in one step, never writing through an old link (Chatty
 # 0.1, in Python, put a link to its environment here).
+guarded=
+[ "$(readlink "$bin/chatty" 2>/dev/null)" != /usr/local/bin/chatty ] || guarded=yes
 tmp=$(mktemp "$bin/.chatty.XXXXXX")
 cp "$new" "$tmp"
 chmod 755 "$tmp"
 mv -f "$tmp" "$bin/chatty"
 rm -rf "$data/venv" # Chatty 0.1's Python environment, if there is one
 say "installed $("$bin/chatty" --version) as $bin/chatty"
+[ -z "$guarded" ] || say "you use the kernel guard: run 'chatty guard install' again, so that it protects this version"
 
 # --- PATH ------------------------------------------------------------------------------
 

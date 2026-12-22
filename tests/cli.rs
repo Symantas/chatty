@@ -26,7 +26,10 @@ fn chatty(home: &Path) -> Command {
 /// Run `chatty --home home args...` with `input` typed in, to the end.
 fn run(home: &Path, args: &[&str], input: &str) -> Output {
     let mut child = chatty(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    // It may be done before it reads this (it refused at once): then nobody takes it.
+    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -465,6 +468,14 @@ fn guard_asks_sudo_for_administrator_rights() {
     let sudo = bin.join("sudo");
     std::fs::write(&sudo, "#!/bin/sh\necho \"sudo was asked to run: $*\"\n").unwrap();
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Installed for one user, whose programs can all change it.
+    let exe = dir.path().join("chatty");
+    std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &exe).unwrap();
+    let chatty = |home: &Path| {
+        let mut command = Command::new(&exe);
+        command.arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+        command
+    };
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
 
     let refuse = chatty(dir.path())
@@ -490,8 +501,9 @@ fn guard_asks_sudo_for_administrator_rights() {
         .unwrap();
     agree.stdin.take().unwrap().write_all(b"y\n").unwrap();
     let said = text(&agree.wait_with_output().unwrap());
-    let exe = env!("CARGO_BIN_EXE_chatty");
-    assert!(said.contains(&format!("sudo was asked to run: -- {exe} guard remove --yes")), "{said}");
+    // So root is not asked to run it, but the system's shell, to run a copy.
+    assert!(said.contains("sudo was asked to run: -- /bin/sh -c ") && said.contains(" guard remove --yes"), "{said}");
+    assert!(!said.contains(exe.to_str().unwrap()), "{said}");
 }
 
 /// Code preloaded into Chatty could read the passphrase: it asks before unlocking.

@@ -1,7 +1,7 @@
 //! Detecting memory manipulation while Chatty runs.
 //!
 //! `hardening` makes Chatty's memory hard to reach; the kernel guard (`guard`)
-//! makes it unreachable even for an administrator. This module notices when
+//! puts itself in the way of an administrator too. This module notices when
 //! someone got in anyway, and then stops Chatty before they get its keys.
 //!
 //! From the moment a command that handles secrets starts (`harden_process`),
@@ -40,6 +40,7 @@
 
 use sha2::{Digest, Sha256};
 use std::fmt;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -82,7 +83,18 @@ impl fmt::Display for Finding {
 
 /// Stop Chatty after tampering: wipe the keys, say why, exit with `TAMPER_EXIT`.
 pub fn tamper(finding: Finding) -> ! {
-    crate::locked::wipe_all();
+    // Several threads may notice at once: the first stops Chatty, the others wait for it.
+    static STOPPING: AtomicBool = AtomicBool::new(false);
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    let keys = if crate::locked::wipe_all() {
+        "wiped its keys from memory and stopped"
+    } else {
+        "stopped, and its keys are gone from memory with it (one was in use, so it could not be wiped first)"
+    };
     // The full-screen app may own the terminal: give it back, so this is seen.
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         let _ = crossterm::terminal::disable_raw_mode();
@@ -93,8 +105,10 @@ pub fn tamper(finding: Finding) -> ! {
             crossterm::cursor::Show
         );
     }
-    eprintln!(
-        "\nchatty: {finding}.\nChatty wiped its keys from memory and stopped, so whoever did this cannot take them.\n\
+    // Not eprintln, which panics if nobody can hear it.
+    let _ = writeln!(
+        std::io::stderr(),
+        "\nchatty: {finding}.\nChatty {keys}, so whoever did this cannot take them from here on.\n\
          (To debug Chatty on purpose, set {ALLOW_DEBUGGING}=1.)"
     );
     std::process::exit(TAMPER_EXIT)
@@ -108,7 +122,8 @@ pub fn allow_debugging() -> bool {
 /// program file names without .exe, lower case). Any of them running, anywhere
 /// on this computer, stops Chatty. Renaming one gets past this list, which is
 /// why the watchdog also looks for what such tools do (debuggers, handles,
-/// injected code); the list catches them before they act, and names them.
+/// injected code); the list catches them before they act, and names them. No name that an
+/// everyday program also has: "scylla" is a database, "r2" a storage tool.
 pub const KNOWN_TOOLS: &[(&str, &[&str])] = &[
     ("Cheat Engine", &["cheatengine", "cheatengine-x86_64", "cheatengine-x86_64-sse4-avx2", "cheatengine-i386", "cheat engine"]),
     ("x64dbg", &["x64dbg", "x32dbg", "x96dbg"]),
@@ -121,7 +136,7 @@ pub const KNOWN_TOOLS: &[(&str, &[&str])] = &[
     ("ArtMoney", &["artmoney"]),
     ("Extreme Injector", &["extreme injector v3", "extreme injector"]),
     ("Xenos injector", &["xenos", "xenos64"]),
-    ("Scylla", &["scylla", "scylla_x64", "scylla_x86"]),
+    ("Scylla", &["scylla_x64", "scylla_x86"]),
     ("Frida", &["frida", "frida-server", "frida-inject"]),
     ("GDB", &["gdb", "gdbserver"]),
     ("LLDB", &["lldb", "lldb-server"]),
@@ -129,7 +144,7 @@ pub const KNOWN_TOOLS: &[(&str, &[&str])] = &[
     ("ltrace", &["ltrace"]),
     ("scanmem / GameConqueror", &["scanmem", "gameconqueror"]),
     ("PINCE", &["pince"]),
-    ("radare2", &["radare2", "r2"]),
+    ("radare2", &["radare2"]),
     ("edb", &["edb"]),
 ];
 
@@ -433,7 +448,8 @@ mod linux {
             return None;
         }
         match m.path.as_str() {
-            "[vdso]" | "[vsyscall]" => None,
+            // The kernel's own, in every process; the last two on 32-bit ARM.
+            "[vdso]" | "[vsyscall]" | "[sigpage]" | "[vectors]" => None,
             "[uprobes]" => Some("a kernel uprobe on Chatty's code (someone with administrator rights is tracing it)".into()),
             p if p.starts_with("/memfd:") => Some(format!("code loaded from memory ({p}), as fileless malware does")),
             p if p.ends_with(" (deleted)") => Some(format!("code from a deleted file ({p})")),

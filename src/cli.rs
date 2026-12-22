@@ -16,7 +16,7 @@ use crate::app::{ChatApp, ChatList};
 use crate::chats::Conversation;
 use crate::client::{Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
 use crate::crypto::{Identity, PublicIdentity};
-use crate::files::{file_saved, human_size, FileInbox, FilePart, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
+use crate::files::{file_saved, human_size, FileInbox, FilePart, InboxLimits, OutgoingFile, SentLately, MAX_FILE_SIZE};
 use crate::guard;
 use crate::hardening::harden_process;
 use crate::hosting::{self, Address};
@@ -653,8 +653,11 @@ fn choose_relay(store: &Arc<KeyStore>) -> Result<bool> {
     if store.relay()?.is_some() || !ask_to_host() {
         return Ok(false);
     }
-    match host_relay(store, DEFAULT_PORT, None, None) {
-        Ok(_) => Ok(true),
+    match host_relay(store, DEFAULT_PORT, None) {
+        Ok((_, address)) => {
+            close_port(address, DEFAULT_PORT); // the chat opens it again when its relay starts
+            Ok(true)
+        }
         Err(CliError::Message(e)) => {
             // your identity is made: finish, and say how to go on
             println!("{e}. Or try again later: chatty host");
@@ -676,17 +679,13 @@ fn ask_to_host() -> bool {
     }
 }
 
-type Finder<'a> = &'a dyn Fn(u16) -> Address;
-
 /// Make this computer the relay: find its public address (opening the port on
 /// the router if it lets us), make the relay's certificate, and save the relay,
-/// so that your invite carries it. `store` must be unlocked.
-fn host_relay(store: &KeyStore, port: u16, find: Option<Finder>, directory: Option<&Path>) -> Result<Relay> {
+/// so that your invite carries it. `store` must be unlocked. Returns what was
+/// found too: the port is open now, for the caller to keep open, or to close.
+fn host_relay(store: &KeyStore, port: u16, directory: Option<&Path>) -> Result<(Relay, Address)> {
     println!("Looking for your address: asking your router (UPnP), then a 'what is my IP' service...");
-    let address = match find {
-        Some(find) => find(port),
-        None => hosting::find_address(port),
-    };
+    let address = hosting::find_address(port);
     show_address(&address, port);
     let Some(public) = address.public.clone() else {
         return fail("could not find this computer's address. Give it yourself: chatty serve --name ADDRESS");
@@ -700,7 +699,15 @@ fn host_relay(store: &KeyStore, port: u16, find: Option<Finder>, directory: Opti
     let relay = Relay::new(&public, port, Some(certificate_fingerprint(&cert)?)).map_err(CliError::Message)?;
     store.set_relay(Some(relay.clone()))?;
     println!("Your relay: {}. Your invite code now includes it.", describe_relay(&relay));
-    Ok(relay)
+    Ok((relay, address))
+}
+
+/// Close the port, if the router opened it for good, and say so if that fails.
+/// Asks the router, so it blocks for a moment.
+fn close_port(address: Address, port: u16) {
+    if let Err(e) = hosting::close_port(&address, port) {
+        println!("Your router still forwards port {port} to this computer: {e}. You can remove it in your router's settings.");
+    }
 }
 
 /// Make this computer the relay, as a Tor onion service: friends reach it at
@@ -755,7 +762,13 @@ fn own_relay(store: &KeyStore, directory: &Path) -> Result<Option<Relay>> {
 fn cmd_host(port: u16, onion: bool, store: &Arc<KeyStore>) -> Result<()> {
     let identity = unlock(store, false)?;
     let before = store.relay()?;
-    let relay = if onion { host_onion_relay(store, port, None)? } else { host_relay(store, port, None, None)? };
+    let relay = if onion {
+        host_onion_relay(store, port, None)?
+    } else {
+        let (relay, address) = host_relay(store, port, None)?;
+        close_port(address, port); // the relay opens it again when it starts
+        relay
+    };
     if let Some(before) = before.filter(|b| *b != relay) {
         println!(
             "It replaces your relay before, {}: friends who chat there need your new invite, or: {}",
@@ -822,21 +835,26 @@ pub fn suggested_username(login: Option<&str>) -> Option<String> {
 
 /// The plain letter of a common accented Latin letter; other characters as they are, except combining marks (dropped).
 fn plain_letter(c: char) -> Option<char> {
-    const ACCENTED: [(&str, char); 14] = [
+    const ACCENTED: [(&str, char); 19] = [
         ("àáâãäåāăą", 'a'),
         ("çćĉċč", 'c'),
         ("ďđ", 'd'),
         ("èéêëēĕėęě", 'e'),
         ("ĝğġģ", 'g'),
+        ("ĥħ", 'h'),
         ("ìíîïĩīĭįı", 'i'),
+        ("ĵ", 'j'),
         ("ķ", 'k'),
         ("ĺļľŀł", 'l'),
         ("ñńņňŉ", 'n'),
         ("òóôõöøōŏő", 'o'),
-        ("ŕŗřśŝşšß", 's'),
+        ("ŕŗř", 'r'),
+        ("śŝşšß", 's'),
         ("ţťŧ", 't'),
         ("ùúûüũūŭůűų", 'u'),
-        ("ýÿźżž", 'z'),
+        ("ŵ", 'w'),
+        ("ýÿŷ", 'y'),
+        ("źżž", 'z'),
     ];
     if ('\u{300}'..='\u{36f}').contains(&c) {
         return None; // a combining accent, as in a decomposed "s" + "ˇ"
@@ -1074,27 +1092,43 @@ fn cmd_serve(args: &ServeArgs, store: &Arc<KeyStore>) -> Result<()> {
             true => Some(start_onion_service(&mut server, &directory, &name, port, log.clone()).await?),
             false => None,
         };
-        let renewing = address.filter(|a| a.lease > 0).map(|a| tokio::spawn(keep_forwarding(a, port, log.clone())));
+        let renewing = address.clone().filter(|a| a.lease > 0).map(|a| tokio::spawn(keep_forwarding(a, port, log.clone())));
         println!("Chatty relay {name} on {listen}:{}, TLS, {access}", server.port());
         announce(&Relay::new(&name, server.port(), fingerprint).map_err(CliError::Message)?, operator.as_deref())?;
         if let Some(operator) = &operator {
             operator.drop_private_key(); // from now on the relay only checks the contact list
         }
-        let _ = tokio::signal::ctrl_c().await;
+        asked_to_stop().await;
         println!("\nRelay stopped.");
         if let Some(renewing) = renewing {
             renewing.abort();
         }
         server.stop().await;
+        if let Some(address) = address {
+            let _ = tokio::task::spawn_blocking(move || close_port(address, port)).await;
+        }
         Ok(())
     })
+}
+
+/// Wait for Ctrl-C, or for the system to end the program (as when a service is stopped).
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut ended) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = ended.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Without `--name`: serve as your saved relay on this computer, or set one up now.
 ///
 /// Each time, the router is asked again to forward the port (routers forget
 /// that when they restart), and a changed public address is saved and told.
-/// Returns what was found, for renewing the port forwarding.
+/// Returns what was found, for renewing the port forwarding, and ending it.
 fn serve_here(args: &mut ServeArgs, operator: Option<&KeyStore>) -> Result<Option<Address>> {
     let Some(operator) = operator.filter(|_| args.tls_cert.is_none()) else {
         return fail("give the address friends connect to with --name (only your own relay, with its own certificate, is found by itself)");
@@ -1107,14 +1141,15 @@ fn serve_here(args: &mut ServeArgs, operator: Option<&KeyStore>) -> Result<Optio
     };
     if set_up {
         let port = args.port.or(relay.as_ref().map(|r| r.port)).unwrap_or(DEFAULT_PORT);
-        let relay = if args.onion {
-            host_onion_relay(operator, port, args.dir.as_deref())?
+        let (relay, address) = if args.onion {
+            (host_onion_relay(operator, port, args.dir.as_deref())?, None)
         } else {
-            host_relay(operator, port, None, args.dir.as_deref())?
+            let (relay, address) = host_relay(operator, port, args.dir.as_deref())?;
+            (relay, Some(address))
         };
         args.name = Some(relay.host);
         args.port = Some(relay.port);
-        return Ok(None);
+        return Ok(address);
     }
     let relay = relay.expect("set up above");
     if tor::is_onion(&relay.host) {
@@ -1137,20 +1172,37 @@ fn found_by_itself(relay: &Relay) -> bool {
 }
 
 /// Open the port on the router again (routers forget), and follow a changed
-/// public address. Returns the relay's name now, and what was found.
+/// public address, but only ask about one that nothing vouches for. Returns
+/// the relay's name now, and what was found.
 fn recheck_address(store: &KeyStore, relay: &Relay, port: u16) -> Result<(String, Address)> {
     println!("Checking your address: asking your router (UPnP), then a 'what is my IP' service...");
     let address = hosting::find_address(port);
     show_address(&address, port);
+    let name = follow_address(store, relay, port, &address, |question| interactive() && confirm(question).unwrap_or(false))?;
+    Ok((name, address))
+}
+
+/// Save a changed public address, and return the relay's name now. Anything on
+/// your network can answer as the router, so an address that only the router
+/// told (or that the web service contradicts) is saved only if you `agree`.
+fn follow_address(store: &KeyStore, relay: &Relay, port: u16, address: &Address, agree: impl Fn(&str) -> bool) -> Result<String> {
     if let Some(public) = address.public.clone() {
         if public != relay.host && Some(&public) != address.local.as_ref() {
+            let question = format!(
+                "Your saved address is {}. The new one, {public}, could not be checked: something on your network may have made it up. Use it?",
+                relay.host
+            );
+            if !address.confirmed && !agree(&question) {
+                println!("Keeping your saved address, {}. If it has changed, friends cannot reach you: run 'chatty host'.", relay.host);
+                return Ok(relay.host.clone());
+            }
             let moved = Relay::new(&public, port, relay.fingerprint).map_err(CliError::Message)?;
             store.set_relay(Some(moved.clone()))?;
             println!("Your public address changed from {} to {public}. Friends must set it: {}", relay.host, relay_command(&moved));
-            return Ok((public, address));
+            return Ok(public);
         }
     }
-    Ok((relay.host.clone(), address))
+    Ok(relay.host.clone())
 }
 
 /// The relay's TLS configuration, and the fingerprint friends pin (None: nothing to pin).
@@ -1277,24 +1329,28 @@ async fn start_relay_here(store: &Arc<KeyStore>, relay: &Relay, on_refused: Opti
 /// safety numbers is what makes the key trustworthy, as it is for a code.
 ///
 /// Anyone on the internet can knock, as often as they like, so only the
-/// latest few requests are kept, the same notice is shown at most once a
-/// minute, and at most a few a minute in all: enough to know, never enough
-/// to flood your chat.
+/// latest requests are kept, the same notice is shown at most once a minute,
+/// and at most a few a minute of each kind: enough to know, never enough to
+/// flood your chat. Requests and warnings are counted apart, so that strangers
+/// who knock cannot hide a warning. A friend who waits knocks again every few
+/// seconds, which keeps their request among the latest.
 pub struct RelayNotices {
     /// username -> the key they proved, oldest first.
     pub requests: Arc<Mutex<Vec<(String, PublicIdentity)>>>,
     screen: Arc<dyn Screen>,
-    /// notice -> when it was last shown
+    /// Requests: notice -> when it was last shown.
     shown: Mutex<Vec<(String, Instant)>>,
+    /// Warnings: the same.
+    warned: Mutex<Vec<(String, Instant)>>,
 }
 
 impl RelayNotices {
     pub const REPEAT_AFTER: Duration = Duration::from_secs(60);
     pub const MOST_PER_MINUTE: usize = 5;
-    pub const MOST_REQUESTS: usize = 20;
+    pub const MOST_REQUESTS: usize = 200;
 
     pub fn new(screen: Arc<dyn Screen>) -> RelayNotices {
-        RelayNotices { requests: Arc::default(), screen, shown: Mutex::default() }
+        RelayNotices { requests: Arc::default(), screen, shown: Mutex::default(), warned: Mutex::default() }
     }
 
     /// Your relay turned `username` away: not one of your contacts.
@@ -1306,7 +1362,8 @@ impl RelayNotices {
             let extra = requests.len().saturating_sub(Self::MOST_REQUESTS);
             requests.drain(..extra);
         }
-        self.tell(&format!("{username} asks to join your relay. Call them, compare safety numbers, and let them in: /accept {username}"));
+        let text = format!("{username} asks to join your relay. Call them, compare safety numbers, and let them in: /accept {username}");
+        self.tell(&self.shown, &text, "more people ask to join your relay; not all are shown. /accept lists them");
     }
 
     /// A record of the relay's log: who comes and goes is the relay's business, not yours.
@@ -1315,19 +1372,23 @@ impl RelayNotices {
             return;
         }
         let text = format!("your relay: {text}");
-        self.tell(&if level < Level::Error { text } else { format!("WARNING: {text}") });
+        let text = if level < Level::Error { text } else { format!("WARNING: {text}") };
+        self.tell(&self.warned, &text, "your relay has more warnings; not all are shown");
     }
 
-    fn tell(&self, text: &str) {
+    /// Show `text`, unless `shown` has it or enough others: then `rest`, once.
+    fn tell(&self, shown: &Mutex<Vec<(String, Instant)>>, text: &str, rest: &str) {
         let now = Instant::now();
-        {
-            let mut shown = self.shown.lock().unwrap();
+        let text = {
+            let mut shown = shown.lock().unwrap();
             shown.retain(|(_, at)| now.duration_since(*at) < Self::REPEAT_AFTER);
-            if shown.iter().any(|(seen, _)| seen == text) || shown.len() >= Self::MOST_PER_MINUTE {
+            let text = if shown.len() < Self::MOST_PER_MINUTE { text } else { rest };
+            if shown.iter().any(|(seen, _)| seen == text) {
                 return;
             }
             shown.push((text.to_owned(), now));
-        }
+            text
+        };
         self.screen.show(notice(text));
     }
 }
@@ -1400,19 +1461,19 @@ impl TerminalListener {
         (vec![(Style::Warning, format!("[{group} (unconfirmed)] "))], chat_key(sender, false))
     }
 
-    fn line(&self, sender: &str, group: Option<&str>, text: String) -> Line {
+    fn line(&self, sender: &str, group: Option<&str>, style: Style, text: String) -> Line {
         let (place, chat) = self.place(sender, group);
         let mut parts = vec![(Style::Time, format!("[{}] ", (self.clock)()))];
         parts.extend(place);
         parts.push((Style::Sender, sender.to_owned()));
-        parts.push((Style::Plain, text));
+        parts.push((style, text));
         Line::new(parts).in_chat(chat, true)
     }
 }
 
 impl Listener for TerminalListener {
     fn on_message(&self, sender: &str, text: &str, group: Option<&str>) {
-        self.screen.show(self.line(sender, group, format!(": {text}")));
+        self.screen.show(self.line(sender, group, Style::Plain, format!(": {text}")));
     }
 
     fn on_notice(&self, text: &str) {
@@ -1420,7 +1481,7 @@ impl Listener for TerminalListener {
     }
 
     fn on_file(&self, sender: &str, name: &str, size: u64, path: &Path, group: Option<&str>) {
-        self.screen.show(self.line(sender, group, format!(" {}", file_saved(name, size, path))));
+        self.screen.show(self.line(sender, group, Style::File, format!(" {}", file_saved(name, size, path))));
     }
 }
 
@@ -2064,8 +2125,13 @@ impl ChatShell {
             } else if waiting.is_empty() {
                 self.say("nobody is asking to join your relay right now");
             } else {
-                let names: Vec<&str> = waiting.iter().map(|(n, _)| n.as_str()).collect();
-                self.say(&format!("asking to join: {}. Let one in with /accept <name>", names.join(", ")));
+                // strangers can knock too: only the latest are worth a look
+                let names: Vec<&str> = waiting.iter().rev().take(20).rev().map(|(n, _)| n.as_str()).collect();
+                let more = match waiting.len() - names.len() {
+                    0 => String::new(),
+                    n => format!(" (and {n} before them)"),
+                };
+                self.say(&format!("asking to join: {}{more}. Let one in with /accept <name>", names.join(", ")));
             }
             return Ok(true);
         }
@@ -2424,6 +2490,7 @@ async fn chat_direct_on(
     };
     let listener = Arc::new(TerminalListener::new(screen.clone(), store.clone()));
     let (folder, saves) = (downloads_folder(&store.home), listener.clone());
+    let history = SentLately::default(); // one for every link, so that a new one starts no new hour
     let config = MeshConfig {
         username: me.clone(),
         identity,
@@ -2431,7 +2498,8 @@ async fn chat_direct_on(
         inboxes: Arc::new(LiveInboxes(store.clone())),
         listener,
         files: Arc::new(move || {
-            Some(FileInbox::new(folder.clone(), saves.clone(), InboxLimits { max_size: max_file_size, ..InboxLimits::default() }))
+            let limits = InboxLimits { max_size: max_file_size, ..InboxLimits::default() };
+            Some(FileInbox::new(folder.clone(), saves.clone(), limits).counting_in(history.clone()))
         }),
         options: Options::default(),
         timing: mesh::Timing::default(),
@@ -2495,7 +2563,7 @@ async fn chat(
         if relay.is_some() {
             notices = Some(told); // else another relay serves the port: nobody knocks here
         }
-        if let Some(address) = address.filter(|a| a.lease > 0) {
+        if let Some(address) = address.clone().filter(|a| a.lease > 0) {
             renewing = Some(tokio::spawn(keep_forwarding(address, own.port, log)));
         }
     }
@@ -2519,6 +2587,9 @@ async fn chat(
     if let Some((mut relay, service)) = relay {
         relay.stop().await;
         drop(service); // and its Tor
+        if let (Some(address), Some(own)) = (address, here) {
+            let _ = tokio::task::spawn_blocking(move || close_port(address, own.port)).await;
+        }
     }
     result
 }
@@ -2676,15 +2747,22 @@ Chatty's kernel guard runs inside the operating system's kernel (ring 0), like
 the anti-cheat drivers some games load, but as a small eBPF program that the
 kernel checks before it runs, so it cannot crash or slow down your computer.
 
-While it is on, no other program, not even one with administrator rights, can
-attach a debugger to Chatty or read or change its memory, where your keys and
-messages are while you chat. Debugging tools (gdb, strace, perf) will not work
-on Chatty; everything else works as before. It reads no files, watches no
-other program and sends nothing anywhere.
+While it is on, the kernel refuses every other program, even one with
+administrator rights, that wants to attach a debugger to Chatty or open its
+memory, where your keys and messages are while you chat. An administrator who
+loads kernel code of their own, or uses the kernel's tracing tools (perf), can
+still get past it. Debuggers (gdb, strace) will not work on Chatty; everything
+else works as before. It reads no files, watches no other program and sends
+nothing anywhere.
 
 It needs administrator rights once, to load: Chatty asks for them with sudo,
-so you type your own password. It changes no files, and is gone at the next
-restart or with 'chatty guard remove'.";
+so you type your own password. Loading it changes no files, and it is gone at
+the next restart or with 'chatty guard remove'.";
+
+const GUARD_COPY_EXPLANATION: &str = "\
+Your programs can change the file Chatty runs from, so one of them could put
+itself in its place. So Chatty first moves to a folder that only an
+administrator can change: to /usr/local/bin/chatty. You start it as before.";
 
 const GUARD_BOOT_EXPLANATION: &str = "\
 With --boot, Chatty also installs a system service (/etc/systemd/system/chatty-guard.service)
@@ -2935,6 +3013,12 @@ fn guard_status(store: &KeyStore) -> Result<()> {
         println!("  your identity key, chat keys and contact list key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
         if let Some(extra) = crate::locked::extra_protection() {
             println!("  those keys, too: {extra}");
+            if let Some(count) = crate::locked::extra_protection_limit() {
+                println!(
+                    "    but only for {count} keys at a time here, as your system limits how much memory a program may lock \
+                     (see 'ulimit -l'); any further ones have only the protections above"
+                );
+            }
         }
     } else {
         println!("  your identity key: tamper-checked (no page protection on this system)");
@@ -2980,8 +3064,13 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
     if let Some(reason) = guard::unsupported_reason() {
         return fail(format!("the kernel guard cannot run here: {reason}"));
     }
+    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+    let movable = changeable_by_others(&exe)?.is_some();
     if !yes {
         println!("{GUARD_EXPLANATION}");
+        if movable {
+            println!("\n{GUARD_COPY_EXPLANATION}");
+        }
         if boot {
             println!("\n{GUARD_BOOT_EXPLANATION}");
         }
@@ -2991,16 +3080,18 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
             return Ok(());
         }
     }
-    if !is_root() {
+    if !is_root() || movable {
         let mut args = vec!["guard", "install", "--yes"];
         if boot {
             args.push("--boot");
         }
-        return elevate(&args);
-    }
-    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
-    if boot {
-        boot_safe(&exe)?;
+        elevate(&exe, &args, true)?;
+        if movable {
+            let moved = crate::install::moved_to(Path::new(ROOT_COPY)).map_err(CliError::Message)?;
+            let how = if moved { "as before, with: chatty" } else { "with: /usr/local/bin/chatty" };
+            println!("Chatty is now in {ROOT_COPY}. Close any Chatty that is open, and start it {how}");
+        }
+        return Ok(());
     }
     guard::install(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
     println!("Kernel guard: {}", guard::status());
@@ -3023,7 +3114,8 @@ fn guard_remove(yes: bool) -> Result<()> {
         return Ok(());
     }
     if !is_root() {
-        return elevate(&["guard", "remove", "--yes"]);
+        let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+        return elevate(&exe, &["guard", "remove", "--yes"], false);
     }
     let had_service = remove_boot_service()?;
     let removed = guard::remove(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
@@ -3051,25 +3143,36 @@ fn is_root() -> bool {
     false
 }
 
-/// Run this program again with `args` as administrator. sudo (or pkexec)
-/// asks for the password itself: Chatty never sees it.
-fn elevate(args: &[&str]) -> Result<()> {
-    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+/// Run Chatty again with `args` as administrator. One that others can change
+/// is not run: a copy is, which stays at [`ROOT_COPY`] if `keep`.
+fn elevate(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
+    if changeable_by_others(exe)?.is_some() {
+        return run_copy_as_root(exe, args, keep);
+    }
+    let mut command = ask_for_root(exe, &format!("{} {}", exe.display(), args.join(" ")))?;
+    finished(command.args(args).status().map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?)
+}
+
+/// A command that runs `program` as root. sudo (or pkexec) asks for the
+/// password itself: Chatty never sees it. Without them, says to run `instead`.
+fn ask_for_root(program: &Path, instead: &str) -> Result<std::process::Command> {
     let on_path =
         |tool: &str| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
     let mut command = if on_path("sudo") {
         let mut c = std::process::Command::new("sudo");
-        c.arg("--").arg(&exe);
+        c.arg("--");
         c
     } else if on_path("pkexec") {
-        let mut c = std::process::Command::new("pkexec");
-        c.arg(&exe);
-        c
+        std::process::Command::new("pkexec")
     } else {
-        return fail(format!("this needs administrator rights: run 'sudo {} {}' as an administrator", exe.display(), args.join(" ")));
+        return fail(format!("this needs administrator rights: run '{instead}' as an administrator"));
     };
+    command.arg(program);
     println!("This needs administrator rights; your system will ask for your password.");
-    let status = command.args(args).status().map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?;
+    Ok(command)
+}
+
+fn finished(status: std::process::ExitStatus) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
@@ -3077,32 +3180,77 @@ fn elevate(args: &[&str]) -> Result<()> {
     }
 }
 
-/// A start-up service runs this file as root at every boot: refuse unless only
-/// root can change it, or malware running as you could replace it and be run
-/// as root.
-fn boot_safe(exe: &Path) -> Result<()> {
+/// The file, or a folder it is in, that lets someone other than root change
+/// `exe`. Such a program is never run as root: malware running as you could put
+/// its own there, and wait for you to type your password.
+fn changeable_by_others(exe: &Path) -> Result<Option<PathBuf>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         for path in exe.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             let meta = std::fs::metadata(path).map_err(|e| CliError::Message(format!("{}: {e}", path.display())))?;
             if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-                return fail(format!(
-                    "--boot would run {} as administrator at every start-up, but {} can be changed by someone other than root. \
-                     Install Chatty where only root can change it (e.g. /usr/local/bin), or leave out --boot",
-                    exe.display(),
-                    path.display()
-                ));
+                return Ok(Some(path.to_owned()));
             }
         }
     }
     let _ = exe;
-    Ok(())
+    Ok(None)
+}
+
+/// Where the copy of Chatty goes that only root can change.
+const ROOT_COPY: &str = "/usr/local/bin/chatty";
+
+/// Puts the program on its input ($1 bytes of it) at $2, owned by root, and
+/// runs it with the other arguments; if $2 is empty, runs it and leaves no copy.
+const COPY_AND_RUN: &str = r#"set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+size=$1 to=$2
+shift 2
+umask 022
+mkdir -p /usr/local/bin
+new=$(mktemp /usr/local/bin/.chatty.XXXXXX)
+trap 'rm -f "$new"' EXIT
+cat > "$new"
+[ "$(wc -c < "$new")" -eq "$size" ] || { echo "error: the copy of Chatty is not whole" >&2; exit 1; }
+chown 0:0 "$new"
+chmod 755 "$new"
+if [ -n "$to" ]; then
+    mv -fT "$new" "$to"
+    new=$to
+    trap - EXIT
+fi
+"$new" "$@""#;
+
+/// Run Chatty with `args` as root although others can change its file `exe`:
+/// from a copy that only root can change, which stays at [`ROOT_COPY`] if
+/// `keep`. What is copied is this very program, handed over by itself: not
+/// whatever is in its file when the copy is made. Root runs only the system's
+/// own shell until then.
+fn run_copy_as_root(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
+    if let (true, Some(path)) = (exe == Path::new(ROOT_COPY), changeable_by_others(exe)?) {
+        return fail(format!(
+            "{} can be changed by someone other than root, so Chatty is not run as administrator from there. \
+             To correct that: sudo chown root:root '{0}' && sudo chmod go-w '{0}'",
+            path.display()
+        ));
+    }
+    let cannot = |e: std::io::Error| CliError::Message(format!("cannot copy Chatty: {e}"));
+    // Not `exe`, which may have been replaced: the file this program was started from.
+    let program = std::fs::read(if cfg!(target_os = "linux") { Path::new("/proc/self/exe") } else { exe }).map_err(cannot)?;
+    let size = program.len().to_string();
+    let mut command =
+        if is_root() { std::process::Command::new("/bin/sh") } else { ask_for_root(Path::new("/bin/sh"), "chatty guard install")? };
+    command.args(["-c", COPY_AND_RUN, "chatty", &size, if keep { ROOT_COPY } else { "" }]).args(args);
+    let mut child = command.stdin(std::process::Stdio::piped()).spawn().map_err(cannot)?;
+    // An error here means that it ended early, and it says why.
+    let _ = child.stdin.take().map(|mut input| input.write_all(&program));
+    finished(child.wait().map_err(cannot)?)
 }
 
 fn install_boot_service(exe: &Path) -> Result<()> {
     let unit = format!(
-        "[Unit]\nDescription=Chatty kernel guard: no other program may read or change Chatty's memory\n\
+        "[Unit]\nDescription=Chatty kernel guard: no other program may debug Chatty or open its memory\n\
          Documentation=https://github.com/Symantas/chatty\nDefaultDependencies=no\nAfter=sys-fs-bpf.mount\n\n\
          [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={} guard install --yes\n\n\
          [Install]\nWantedBy=sysinit.target\n",
@@ -3242,7 +3390,7 @@ enum DirectAction {
 enum GuardAction {
     /// Show how Chatty's memory is protected (the default)
     Status,
-    /// Load the kernel guard: no other program, administrator included, can then read or change Chatty's memory. Asks first; needs administrator rights once
+    /// Load the kernel guard: no other program, administrator included, can then debug Chatty or open its memory. Asks first; needs administrator rights once
     Install {
         /// Do not ask (you agree to what 'chatty guard install' explains)
         #[arg(long)]
