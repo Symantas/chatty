@@ -502,27 +502,27 @@ const OPEN_DOOR: Limits = Limits { connect_rate: 1e6, connect_burst: 1_000_000, 
 fn strangers_holding_every_waiting_place_cannot_lock_a_member_out() {
     run(async {
         let alice = Identity::generate();
-        let limits = Limits { max_pending_per_network: 1000, login_timeout: Duration::from_secs(10), ..OPEN_DOOR };
+        let limits = Limits { max_pending: 32, max_pending_per_network: 1000, login_timeout: Duration::from_secs(10), ..OPEN_DOOR };
         let relay = running(limits, Some(vec![("alice", *alice.public())])).await;
-        // 10 addresses, 10 idle connections each: far more than the waiting pool holds.
+        // Twice as many idle connections as the waiting pool holds.
         let mut strangers = Vec::new();
-        for i in 2..12 {
-            for _ in 0..10 {
-                strangers.push(connect_from(&relay, &format!("127.0.0.{i}")).await);
-            }
+        for i in 0..64 {
+            strangers.push(connect_from(&relay, &format!("127.0.0.{}", 2 + i / 8)).await);
         }
         sleep(Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
         let (_alice, reply) = tokio::time::timeout(Duration::from_secs(1), login(&relay, "alice", &alice)).await.expect("in time");
         assert_eq!(reply, Message::Welcome);
         assert!(started.elapsed() < Duration::from_secs(1));
-        // The oldest strangers made room; the newest still wait.
-        let first = strangers.remove(0);
-        assert!(closed_within(first, Duration::from_secs(1)).await);
-        let mut last = strangers.pop().unwrap();
-        last.send(&Message::Hello { username: "late".into(), identity: *Identity::generate().public().raw(), version: PROTOCOL_VERSION })
-            .await;
-        assert!(matches!(last.receive().await, Message::Challenge { .. }));
+        // As many as did not fit made room. Not simply the oldest: then someone who opens
+        // new ones all the time would close everyone's before they could log in.
+        let closing = strangers.into_iter().map(|stranger| tokio::spawn(closed_within(stranger, Duration::from_millis(300))));
+        let mut closed = Vec::new();
+        for stranger in closing.collect::<Vec<_>>() {
+            closed.push(stranger.await.unwrap());
+        }
+        assert_eq!(closed.iter().filter(|closed| **closed).count(), 64 - 31, "{closed:?}");
+        assert!(!closed[..32].iter().all(|closed| *closed), "each of the first 32 stays with a chance of 1 in 3");
     });
 }
 
