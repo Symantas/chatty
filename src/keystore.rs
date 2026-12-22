@@ -1416,10 +1416,10 @@ fn unseal(data: &Value, key: &[u8; 32]) -> Result<Vec<u8>, KeyStoreError> {
     };
     let text = data.get("sealed").and_then(Value::as_str).ok_or_else(corrupt)?;
     let blob = base64::engine::general_purpose::STANDARD.decode(text).map_err(|_| corrupt())?;
-    if blob.len() < 24 + 16 {
+    let (nonce, sealed) = blob.split_first_chunk::<24>().ok_or_else(corrupt)?;
+    if sealed.len() < crypto::TAG_SIZE {
         return Err(corrupt());
     }
-    let (nonce, sealed) = blob.split_at(24);
     let cipher = chacha20poly1305::XChaCha20Poly1305::new(key.into());
     cipher.decrypt(nonce.into(), Payload { msg: sealed, aad: &seal_aad(version) }).map_err(|_| {
         KeyStoreError::refused(

@@ -39,7 +39,7 @@
 //! the tag and the wiping, but without guard pages or locking.
 
 use crate::crypto::constant_time_eq;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
@@ -156,7 +156,7 @@ impl Region {
 
     fn compute_tag(&self) -> [u8; 32] {
         let data = self.data();
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&data[..TAG_KEY]).expect("HMAC takes any key");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&data[..TAG_KEY]).expect("HMAC takes any key");
         mac.update(&data[TAG_KEY..]);
         mac.finalize().into_bytes().into()
     }

@@ -12,11 +12,12 @@
 //!
 //! Every secret (private keys, chain keys, message keys, derived passphrase
 //! keys) is wiped from memory when it is dropped (`zeroize`), something the
-//! Python version of Chatty could not do. This is best effort: secrets are
-//! kept behind a pointer or in `Zeroizing` so that moving them leaves no
-//! copy behind, but the HMAC and HKDF state the RustCrypto crates keep
-//! (keyed hash blocks) is not wiped by them, and the compiler may leave
-//! copies in registers or on the stack.
+//! Python version of Chatty could not do. The RustCrypto crates wipe their own
+//! keys and states too (their `zeroize` features). This is best effort: secrets
+//! are kept behind a pointer or in `Zeroizing` so that moving them leaves no
+//! copy behind, but HMAC and HKDF leave the block they make from the key and
+//! what they compute on the way on the stack, and the compiler may leave
+//! copies there or in registers.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -27,10 +28,8 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
-use hmac::digest::generic_array::GenericArray;
 use hmac::digest::FixedOutput;
 use hmac::{Hmac, Mac};
-use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey as XPublic};
@@ -81,13 +80,14 @@ impl std::error::Error for CryptoError {}
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    OsRng.fill_bytes(&mut out);
+    fill_random(&mut out);
     out
 }
 
-/// Fill `out` with random bytes from the OS, in place.
+/// Fill `out` with random bytes from the OS, in place. Without them nothing
+/// Chatty does is safe, so if the OS has none to give, Chatty stops.
 pub fn fill_random(out: &mut [u8]) {
-    OsRng.fill_bytes(out);
+    getrandom::fill(out).expect("the operating system gives random bytes");
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -200,7 +200,7 @@ impl Identity {
             // A weak public key from a random seed is astronomically unlikely; never accept one.
             // A random 32-byte seed, exactly as ed25519's own key generation makes one.
             let mut seed = Zeroizing::new([0u8; 32]);
-            OsRng.fill_bytes(seed.as_mut_slice());
+            fill_random(seed.as_mut_slice());
             if let Ok(identity) = Self::from_seed(&seed) {
                 return identity;
             }
@@ -233,7 +233,7 @@ impl Identity {
         let key = passphrase_key(passphrase, &salt, log_n)?;
         let seed = Zeroizing::new(self.seed.with(|seed| *seed));
         let header = keyfile_header(n);
-        let sealed = ChaCha20Poly1305::new(key.as_ref().into())
+        let sealed = ChaCha20Poly1305::new((&*key).into())
             .encrypt((&nonce).into(), Payload { msg: seed.as_slice(), aad: &header })
             .map_err(|_| CryptoError::new("cannot seal the key"))?;
         let file = Value::object([
@@ -276,7 +276,7 @@ impl Identity {
         let key = passphrase_key(passphrase, &salt, log_n).map_err(|_| ())?;
         let header = keyfile_header(1 << log_n);
         let seed = Zeroizing::new(
-            ChaCha20Poly1305::new(key.as_ref().into()).decrypt((&nonce).into(), Payload { msg: &sealed, aad: &header }).map_err(|_| ())?,
+            ChaCha20Poly1305::new((&*key).into()).decrypt((&nonce).into(), Payload { msg: &sealed, aad: &header }).map_err(|_| ())?,
         );
         if seed.len() != 32 {
             return Err(());
@@ -297,7 +297,7 @@ fn passphrase_key(passphrase: &[u8], salt: &[u8], log_n: u8) -> Result<Zeroizing
     if passphrase.is_empty() {
         return Err(CryptoError::new("a passphrase is required"));
     }
-    let params = scrypt::Params::new(log_n, 8, 1, KEY_SIZE).map_err(|_| CryptoError::new("unsafe scrypt cost"))?;
+    let params = scrypt::Params::new(log_n, 8, 1).map_err(|_| CryptoError::new("unsafe scrypt cost"))?;
     let mut key = Zeroizing::new([0u8; KEY_SIZE]);
     scrypt::scrypt(passphrase, salt, &params, key.as_mut()).map_err(|_| CryptoError::new("key derivation failed"))?;
     Ok(key)
@@ -650,11 +650,11 @@ impl Session {
     /// Return (message key, next chain key).
     fn step(chain: &[u8; KEY_SIZE]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
         let derive = |label: u8| {
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(chain).expect("HMAC takes any key size");
+            let mut mac = Hmac::<Sha256>::new_from_slice(chain).expect("HMAC takes any key size");
             mac.update(&[label]);
             // Written straight into memory that is wiped, not returned by value (a copy that is not).
             let mut key = Zeroizing::new([0u8; 32]);
-            FixedOutput::finalize_into(mac, GenericArray::from_mut_slice(key.as_mut_slice()));
+            FixedOutput::finalize_into(mac, (&mut *key).into());
             key
         };
         (derive(1), derive(2))
@@ -672,7 +672,7 @@ impl Session {
         let (message_key, next) = self.send_chain.with(Self::step);
         self.send_chain.update(|chain| *chain = *next);
         self.send_counter += 1;
-        let ct = ChaCha20Poly1305::new(message_key.as_ref().into())
+        let ct = ChaCha20Poly1305::new((&*message_key).into())
             .encrypt((&NONCE).into(), Payload { msg: plaintext, aad: &Self::ad(counter, associated_data) })
             .map_err(|_| CryptoError::new("encryption failed"))?;
         Ok((counter, ct))
@@ -689,7 +689,7 @@ impl Session {
         // so forged messages cannot desynchronise the session.
         let skip = (counter - self.recv_counter) as usize;
         let (message_key, next) = self.step_ahead(skip);
-        let plaintext = ChaCha20Poly1305::new(message_key.as_ref().into())
+        let plaintext = ChaCha20Poly1305::new((&*message_key).into())
             .decrypt((&NONCE).into(), Payload { msg: ciphertext, aad: &Self::ad(counter, associated_data) })
             .map_err(|_| CryptoError::new("message failed authentication"))?;
         self.recv_chain.update(|chain| *chain = *next);
@@ -758,7 +758,7 @@ mod tests {
         let text = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
         assert_eq!(hex::encode(sha256(text)), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(b"Jefe").unwrap();
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"Jefe").unwrap();
         mac.update(b"what do ya want for nothing?");
         let tag: [u8; 32] = mac.finalize().into_bytes().into();
         assert_eq!(hex::encode(tag), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
@@ -798,6 +798,19 @@ mod tests {
              ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9\
              21f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49"
         );
+    }
+
+    /// The libraries wipe their keys and states only with their "zeroize" feature: without it this
+    /// does not compile. (All that HMAC and HKDF keep is states of SHA-256.)
+    #[test]
+    fn the_libraries_wipe_their_keys_and_states() {
+        fn wiped<T: zeroize::ZeroizeOnDrop>() {}
+        wiped::<ChaCha20Poly1305>();
+        wiped::<chacha20poly1305::XChaCha20Poly1305>();
+        wiped::<Sha256>();
+        wiped::<SigningKey>();
+        wiped::<EphemeralSecret>();
+        wiped::<x25519_dalek::SharedSecret>();
     }
 
     const FAST: u8 = SCRYPT_LOG_N_MIN;
@@ -905,7 +918,7 @@ mod tests {
         let key = passphrase_key(b"pw", salt, FAST).unwrap();
         let nonce = [3u8; KEYFILE_NONCE];
         let seed = Zeroizing::new(identity.seed.with(|seed| *seed));
-        let sealed = ChaCha20Poly1305::new(key.as_ref().into())
+        let sealed = ChaCha20Poly1305::new((&*key).into())
             .encrypt((&nonce).into(), Payload { msg: seed.as_slice(), aad: &keyfile_header(n) })
             .unwrap();
         let file = Value::object([
