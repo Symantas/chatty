@@ -2088,6 +2088,7 @@ pub(crate) mod tests {
     fn what_earlier_versions_anchored_still_counts() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap(); // so that its name is the resolved one from the start (Windows' temp folder has two)
         let keyring = FakeKeyring::default();
         let store = keyring.store_at(&home);
         let own = *store.create("alice", b"pw").unwrap().public();
