@@ -25,8 +25,18 @@ fn in_child_heard(name: &str) -> (ExitStatus, String) {
     (output.status, String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
+/// Whether this is the child process. If so, it ends in any case after a while:
+/// what it tests may be that nothing holds it up.
 fn is_child() -> bool {
-    std::env::var_os(CHILD).is_some()
+    let child = std::env::var_os(CHILD).is_some();
+    if child {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(30));
+            eprintln!("the child took too long");
+            std::process::abort();
+        });
+    }
+    child
 }
 
 /// Wait for the watchdog; returning means it missed the tampering.
@@ -67,7 +77,7 @@ fn findings_are_told_each_on_a_line_of_its_own() {
 }
 
 #[test]
-fn what_is_to_happen_before_chatty_stops_does_and_cannot_hold_it_up() {
+fn what_is_to_be_done_before_chatty_stops_is_and_cannot_hold_it_up() {
     if is_child() {
         before_stop(|| eprintln!("the first was done"));
         before_stop(|| loop {
@@ -75,11 +85,30 @@ fn what_is_to_happen_before_chatty_stops_does_and_cannot_hold_it_up() {
         });
         tamper(Finding::SecretModified);
     }
-    let started = std::time::Instant::now();
-    let (status, said) = in_child_heard("what_is_to_happen_before_chatty_stops_does_and_cannot_hold_it_up");
+    let (status, said) = in_child_heard("what_is_to_be_done_before_chatty_stops_is_and_cannot_hold_it_up");
     assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
     assert!(said.contains("the first was done"), "{said}");
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(said.contains("a key in Chatty's protected memory was changed"), "{said}");
+}
+
+#[test]
+fn a_terminal_that_takes_no_more_text_cannot_keep_chatty_running() {
+    if is_child() {
+        std::thread::spawn(|| loop {
+            eprintln!("more than fits, as nobody reads it");
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        tamper(Finding::SecretModified);
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "integrity::tests::a_terminal_that_takes_no_more_text_cannot_keep_chatty_running", "--nocapture"])
+        .env(CHILD, "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let unread = child.stderr.take();
+    assert_eq!(child.wait().unwrap().code(), Some(TAMPER_EXIT));
+    drop(unread);
 }
 
 #[test]
@@ -119,12 +148,24 @@ fn a_running_known_tool_stops_chatty() {
     let name = format!("cttool{}", std::process::id() % 100_000);
     let tool = dir.path().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(std::env::current_exe().unwrap(), &tool).unwrap();
-    let mut stand_in = Command::new(&tool)
-        .args(["--exact", "integrity::tests::stand_in_for_a_tool", "--test-threads=1"])
-        .env("CHATTY_STAND_IN", "1")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let start = || {
+        Command::new(&tool)
+            .args(["--exact", "integrity::tests::stand_in_for_a_tool", "--test-threads=1"])
+            .env("CHATTY_STAND_IN", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+    };
+    // A child that another test starts meanwhile has the copy open for writing for a moment, and then it cannot run.
+    let mut tries = 0;
+    let mut stand_in = loop {
+        match start() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            started => break started.unwrap(),
+        }
+    };
     std::thread::sleep(Duration::from_millis(300));
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "integrity::tests::a_running_known_tool_stops_chatty", "--nocapture", "--test-threads=1"])

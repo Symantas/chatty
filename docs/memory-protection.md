@@ -7,12 +7,13 @@ them, and what it can't stop. `chatty guard` shows what is on for you.
 | Layer | When | What it does | Code |
 |---|---|---|---|
 | [1. Closed to other programs](#1-closed-to-other-programs) | always | keeps your other programs from reading Chatty's memory, and your keys out of swap and crash dumps | `hardening.rs`, `locked.rs`, `alloc.rs` |
-| [2. Watching itself](#2-watching-itself) | always | notices a debugger, changed or injected code, and changed keys | `integrity.rs` |
-| [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | if you allow it | notices programs and devices that can read other programs' memory | `integrity.rs`, `hardware.rs` |
+| [2. Watching itself](#2-watching-itself) | always | notices a debugger, changed or injected code, and changed keys | `integrity.rs`, `integrity/` |
+| [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | if you allow it | notices programs and devices that can read other programs' memory | `integrity.rs`, `integrity/`, `hardware.rs` |
 | [4. The kernel guard](#4-the-kernel-guard-linux) | if you turn it on, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
 
 When layer 2 or 3 finds something that could take your keys, Chatty wipes them
-from memory, says everything it saw, and exits with status 70.
+from memory, says what it saw (all of it, up to ten things), and exits with
+status 70.
 
 ## 1. Closed to other programs
 

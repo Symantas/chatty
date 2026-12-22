@@ -66,7 +66,7 @@ const INTERVAL: Duration = Duration::from_secs(2);
 const REPORT_WITHIN: Duration = Duration::from_millis(500);
 
 /// What the watchdog saw.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Finding {
     Debugger(String),
     CodeModified(String),
@@ -102,12 +102,8 @@ pub struct Findings(Vec<Finding>);
 impl Findings {
     /// None if nothing was found. What was found twice counts once.
     fn new(all: Vec<Finding>) -> Option<Self> {
-        let mut once: Vec<Finding> = Vec::new();
-        for finding in all {
-            if !once.contains(&finding) {
-                once.push(finding);
-            }
-        }
+        let mut known = std::collections::HashSet::new(); // there may be very many, and the keys are not wiped yet
+        let once: Vec<Finding> = all.into_iter().filter(|finding| known.insert(finding.clone())).collect();
         (!once.is_empty()).then_some(Findings(once))
     }
 
@@ -231,6 +227,7 @@ pub(crate) fn start() {
     #[cfg(not(any(target_os = "linux", windows)))]
     let watch = Watch { code: Vec::new() };
     *lock(&WATCH) = Some(watch);
+    respond::start_timers();
     check_and_stop();
     let _ = std::thread::Builder::new().name("chatty-watchdog".into()).spawn(|| loop {
         std::thread::sleep(INTERVAL);
@@ -239,8 +236,9 @@ pub(crate) fn start() {
     });
 }
 
-/// Run every check once, and stop Chatty if any found something.
-fn check_and_stop() {
+/// Run every check once, and stop Chatty if any found something: also when
+/// a check is held up after that, unlike [`check_now`].
+pub fn check_and_stop() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     inspect(&mut |finding| {
         let mut all = lock(&seen);
@@ -265,11 +263,7 @@ fn stop_for(seen: &Mutex<Vec<Finding>>) {
 /// holds a lock they need, and must not keep Chatty from stopping that way.
 fn stop_soon(seen: &Arc<Mutex<Vec<Finding>>>) {
     let later = seen.clone();
-    let timer = std::thread::Builder::new().name("chatty-stop".into()).spawn(move || {
-        std::thread::sleep(REPORT_WITHIN);
-        stop_for(&later);
-    });
-    if timer.is_err() {
+    if !respond::REPORT.run_after(REPORT_WITHIN, move || stop_for(&later)) {
         stop_for(seen);
     }
 }
