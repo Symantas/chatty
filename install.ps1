@@ -198,6 +198,18 @@ try {
 }
 # PowerShell shows an unexpected error, leaves the block above and goes on here.
 if (-not $finished) { Fail 'Chatty was not installed (see the error above)' }
+# Locked ('chatty guard lock'): the locked program is the one that starts, so upgrade it too.
+# (Not $env:ProgramFiles, which your other programs can change.)
+$locked = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Chatty\chatty.exe'
+if (Test-Path $locked) {
+    & $command guard lock --yes
+    if ($LASTEXITCODE -eq 0) {
+        $command = $locked
+        $bin = Split-Path $locked
+    } else {
+        Say "the locked Chatty is still the old version. To upgrade it, close Chatty and run: & '$command' guard lock"
+    }
+}
 # Chatty 0.1 (in Python) kept its environment here; chatty.exe replaces it.
 $venv = Join-Path $data 'venv'
 if (Test-Path $venv) { Remove-Item -Recurse -Force $venv -ErrorAction SilentlyContinue }

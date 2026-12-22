@@ -23,6 +23,7 @@ pub mod integrity;
 pub mod invite;
 pub mod json;
 pub mod keystore;
+pub mod lockdown;
 pub mod locked;
 pub mod logging;
 pub mod look;
