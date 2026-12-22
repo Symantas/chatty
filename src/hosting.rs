@@ -1794,7 +1794,12 @@ mod tests {
     fn https_server(answer: &'static [u8]) -> (String, rustls::pki_types::CertificateDer<'static>, tempfile::TempDir) {
         use rustls::pki_types::pem::PemObject;
         let dir = tempfile::tempdir().unwrap();
-        let (cert, key) = crate::tls::ensure_certificate(&dir.path().join("web"), "127.0.0.1").unwrap();
+        // Not a relay's: those do not say where they are, and a website's must.
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let made = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap().self_signed(&pair).unwrap();
+        let (cert, key) = (dir.path().join("web.crt"), dir.path().join("web.key"));
+        std::fs::write(&cert, made.pem()).unwrap();
+        std::fs::write(&key, pair.serialize_pem()).unwrap();
         let config = crate::tls::server_config(&cert, &key).unwrap();
         let der = rustls::pki_types::CertificateDer::pem_file_iter(&cert).unwrap().next().unwrap().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1812,7 +1817,7 @@ mod tests {
                 }
             }
         });
-        (format!("https://localhost:{port}/"), der, dir) // the name in every certificate
+        (format!("https://127.0.0.1:{port}/"), der, dir)
     }
 
     fn trusting(cert: &rustls::pki_types::CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
