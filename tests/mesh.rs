@@ -463,3 +463,28 @@ fn a_friend_let_in_later_gets_in_without_starting_again() {
         bob.stop(&tor).await;
     });
 }
+
+#[test]
+fn a_friend_who_is_back_in_your_list_is_dialed_again() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.start(&tor).await; // so bob dialed alice
+        bob.linked_with(&["alice"]).await;
+        // His list cannot be trusted for a moment, so it counts as empty.
+        let saved = std::mem::take(&mut *bob.book.inboxes.lock().unwrap());
+        bob.linked_with(&[]).await;
+        *bob.book.inboxes.lock().unwrap() = saved;
+        bob.linked_with(&["alice"]).await;
+        // The same when you remove a friend and add them again.
+        bob.remove("alice");
+        bob.linked_with(&[]).await;
+        bob.add(&alice);
+        bob.linked_with(&["alice"]).await;
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}

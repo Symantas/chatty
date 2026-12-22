@@ -1275,7 +1275,8 @@ impl RelayNotices {
 ///
 /// A chat can run for hours: removing or re-keying a compromised contact in
 /// another terminal must take effect in it at once, not after a restart.
-/// Fails closed: a store that cannot be trusted has no contacts.
+/// Fails closed: a store that cannot be trusted has no contacts. (One that only
+/// cannot be read just now has those it had, see [`KeyStore::snapshot`].)
 pub struct LiveContacts(pub Arc<KeyStore>);
 
 impl Contacts for LiveContacts {
@@ -1288,7 +1289,7 @@ impl Contacts for LiveContacts {
 /// re-read at every login, so adding or removing a friend takes effect at once.
 ///
 /// Fails closed: while the store cannot be trusted (tampered with, rolled back,
-/// unreadable), nobody is admitted, the operator included, and the reason is
+/// missing), nobody is admitted, the operator included, and the reason is
 /// logged. The relay keeps running so that a fixed store (or 'chatty
 /// reanchor') brings it back without a restart.
 pub struct LiveMembers {

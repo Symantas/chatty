@@ -181,7 +181,9 @@ version.
    (Windows), which makes that rare. A running chat checks the keyring
    whenever the file changes and at least once a second (a copy put back
    mid-chat is caught at once), and remembers the newest copy it has seen
-   even without a keyring. Only one Chatty changes the store at a time
+   even without a keyring. If the keyring locks itself meanwhile, the chat goes
+   on with the contacts it has (you are told), and asks again every
+   30 seconds or when the file changes. Only one Chatty changes the store at a time
    (`store.lock`); a change is refused if that lock cannot be taken.
 
 11. **Tor** (optional, `chatty tor on`). For this it uses
