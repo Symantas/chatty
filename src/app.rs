@@ -562,15 +562,12 @@ impl State {
     }
 }
 
-/// File names that start as `typed` does (a path, maybe with ~).
+/// File names that start as `typed` does (a path, maybe with ~, as `cli::typed_path` reads it).
 fn complete_path(typed: &str) -> Vec<String> {
-    let expanded = if let Some(rest) = typed.strip_prefix('~') {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|home| format!("{}{rest}", home.to_string_lossy()))
-            .unwrap_or(typed.to_owned())
-    } else {
-        typed.to_owned()
+    let expanded = match typed.strip_prefix('~') {
+        Some("") => return vec!["~/".into()],
+        Some(rest) if rest.starts_with(['/', std::path::MAIN_SEPARATOR]) => format!("{}{rest}", crate::cli::user_home().display()),
+        _ => typed.to_owned(),
     };
     let (folder, start) = match expanded.rfind(['/', std::path::MAIN_SEPARATOR]) {
         Some(at) => (PathBuf::from(&expanded[..=at]), &expanded[at + 1..]),
@@ -1854,6 +1851,13 @@ mod tests {
         handle(&mut state, key(KeyCode::Tab), &typed);
         assert_eq!(state.input.value(), "/to b"); // bob or bea: both are offered
         assert!(state.hint.contains("bob") && state.hint.contains("bea"));
+        // Your home folder, but not somebody else's.
+        for (start, completed) in [("/send ~", "/send ~/"), ("/send bob ~", "/send bob ~/"), ("/send ~nobody", "/send ~nobody")] {
+            state.input.set(start);
+            handle(&mut state, key(KeyCode::Tab), &typed);
+            assert_eq!(state.input.value(), completed);
+        }
+        assert!(complete_path("~/").iter().all(|found| found.starts_with("~/")));
         handle(&mut state, ctrl('c'), &typed);
         assert_eq!(state.input.value(), "");
         assert!(received.try_recv().is_err());
