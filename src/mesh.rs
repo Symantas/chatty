@@ -508,6 +508,8 @@ impl Coordinator {
         while self.retire_timers.try_join_next().is_some() {}
         self.retiring.retain(|client| !client.is_closed());
         let inboxes = self.config.inboxes.all();
+        // Someone who is not in your list now is dialed again once they are back in it.
+        self.tried.retain(|name, inbox| inboxes.get(name) == Some(inbox) && self.config.contacts.get(name).is_some());
         let stale: Vec<String> = {
             let routes = self.routes.lock().unwrap();
             routes
@@ -563,6 +565,9 @@ impl Coordinator {
             }
         };
         let current = self.config.inboxes.all().get(&name) == Some(&inbox) && self.config.contacts.get(&name).is_some();
+        if !current {
+            self.tried.remove(&name);
+        }
         if !current || self.routes.lock().unwrap().dialed.contains_key(&name) {
             self.retire(client, Duration::ZERO);
             return;
@@ -626,11 +631,12 @@ impl Coordinator {
     }
 
     fn on_redial(&mut self, name: String, waits: Vec<Duration>) {
-        if self.is_linked(&name) || self.dialing.contains(&name) || self.config.contacts.get(&name).is_none() {
+        if self.is_linked(&name) || self.dialing.contains(&name) {
             return;
         }
-        if let Some(inbox) = self.config.inboxes.all().remove(&name) {
-            self.dial(name, inbox, waits);
+        match self.config.inboxes.all().remove(&name).filter(|_| self.config.contacts.get(&name).is_some()) {
+            Some(inbox) => self.dial(name, inbox, waits),
+            None => drop(self.tried.remove(&name)),
         }
     }
 
