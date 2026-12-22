@@ -336,8 +336,9 @@ mod pages {
             libc::close(fd);
             // Ubuntu's kernels count the page towards the limit on locked memory only when it is
             // first used, and past the limit that use would kill Chatty (SIGBUS). So have the
-            // kernel use it first: for the kernel it is only an error.
-            let usable = mapped && libc::getrandom(at.cast(), 1, 0) == 1;
+            // kernel use it first: for the kernel it is only an error. (The bare system call: the
+            // C library's getrandom may write to the page without the kernel.)
+            let usable = mapped && libc::syscall(libc::SYS_getrandom, at, 1usize, 0u32) == 1;
             // Shared memory cannot be wiped in a child process; leave it out of the child instead.
             usable && libc::madvise(at.cast(), page, libc::MADV_DONTFORK) == 0
         }
