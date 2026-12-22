@@ -31,7 +31,7 @@ impl Host for Stub {
         self.made.lock().unwrap().push((you.map(|(n, p)| (n, p.to_string())), allowed));
         let me = friend("alice");
         let mut troubles = self.troubles.lock().unwrap();
-        Ok((Me { name: "alice".into(), key: me.key, code: me.encode() }, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
+        Ok((Me { key: me.key, code: me.encode() }, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
     }
     fn check(&self, invite: &Invite) -> Result<(), Trouble> {
         if invite.username == "alice" {
@@ -127,7 +127,7 @@ fn from_opening_chatty_to_chatting() {
 #[test]
 fn enter_alone_never_says_that_numbers_match() {
     let (mut p, host) = pages(Page::Friend);
-    p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: "chatty2.x".into() });
+    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty2.x".into() });
     p.paste(Zeroizing::new(friend("bob").encode()));
     p.asked.later();
     press(&mut p, KeyCode::Enter);
@@ -225,7 +225,7 @@ fn every_page_fits_the_smallest_window_and_others() {
     for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Joined, Page::Unlock] {
         for (width, height) in [SMALLEST, (80, 24), (120, 30), (200, 60)] {
             let (mut p, _) = pages(page);
-            p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: friend("alice").encode() });
+            p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
             p.friend = Some(bob.clone());
             p.field = 2;
             if page == Page::Making {
@@ -254,7 +254,7 @@ fn draw_the_pages() {
         for (width, height) in [(120, 34), (120, 30), (80, 24)] {
             let (mut p, _) = pages(page);
             if !matches!(page, Page::Allow | Page::You) {
-                p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: friend("alice").encode() });
+                p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
             }
             p.friend = Some(friend("bob"));
             p.name = "alice".chars().collect();
@@ -333,7 +333,7 @@ fn at_once(text: &str) -> Vec<Event> {
 #[test]
 fn nothing_that_comes_with_a_code_says_that_the_numbers_match() {
     let (mut p, host) = pages(Page::Friend);
-    p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: "chatty2.x".into() });
+    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty2.x".into() });
     let code = friend("mallory").encode();
     // Tab moves to "Yes, it matches", and Enter would press it.
     for keys in ["\n", "\t\n", "\t\n\n"] {

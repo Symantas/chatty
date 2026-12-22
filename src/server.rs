@@ -662,7 +662,6 @@ impl Shared {
 
 /// A running relay. It stops when `stop` is called.
 pub struct RelayServer {
-    pub name: String,
     port: u16,
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
@@ -764,7 +763,7 @@ impl RelayServer {
         let (shutdown, stopping) = watch::channel(false);
         tokio::spawn(housekeeping(shared.clone(), stopping.clone()));
         let accepting = tokio::spawn(accept_loop(listener, shared.clone(), stopping));
-        Ok(RelayServer { name: config.name, port, shared, shutdown, accepting: vec![accepting] })
+        Ok(RelayServer { port, shared, shutdown, accepting: vec![accepting] })
     }
 
     /// Also take connections from a Tor of this computer that runs the relay
@@ -799,12 +798,6 @@ impl RelayServer {
         if let Some(handle) = handle {
             deliver_routed(&self.shared, &handle, message);
         }
-    }
-
-    /// Wait until the relay stops (it does not on its own: only `stop` ends it).
-    pub async fn serve_forever(&self) {
-        let mut stopping = self.shutdown.subscribe();
-        until_set(&mut stopping).await;
     }
 
     /// Stop accepting, close every connection, and wait (briefly) for them to end.

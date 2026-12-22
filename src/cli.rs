@@ -572,7 +572,7 @@ impl Pages {
             troubles.extend(make_inbox(store).err().map(|e| format!("Your private address could not be made: {e}.")));
         }
         let key = store.public_key()?;
-        Ok((Me { name: store.username()?, key, code: own_invite(store, key)?.encode() }, troubles))
+        Ok((Me { key, code: own_invite(store, key)?.encode() }, troubles))
     }
 
     fn refusal(&self, invite: &Invite) -> std::result::Result<Option<String>, KeyStoreError> {

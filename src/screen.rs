@@ -55,7 +55,6 @@ pub enum Style {
     Group,
     Notice,
     Warning,
-    Prompt,
     /// What Chatty says of a file that a friend sent: never looks like their words.
     File,
     /// What you type, and so your sent lines.
@@ -72,7 +71,6 @@ impl Style {
             Style::Group => "\x1b[35m",
             Style::Notice => "\x1b[33m",
             Style::Warning => "\x1b[1;31m",
-            Style::Prompt => "\x1b[1m",
             Style::File => "\x1b[3;33m",
             Style::Own => "\x1b[32m",
         }

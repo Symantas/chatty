@@ -242,11 +242,6 @@ impl Canvas<'_> {
         self.text(x + 7, y, if on { "on" } else { "off" }, ink(if on { LIME } else { ASH }));
     }
 
-    /// The bar that marks where you are, `height` cells high.
-    pub fn marker(&mut self, x: i32, y: i32, height: i32) {
-        self.block(x, y * 2, 1, height * 2, LIME);
-    }
-
     /// Hexadecimal digits, each 4 by 7 pixels: large enough to read out loud from.
     pub fn digits(&mut self, x: i32, y: i32, text: &str, c: Rgb) {
         for (n, digit) in text.chars().filter_map(|d| d.to_digit(16)).enumerate() {
