@@ -1105,12 +1105,14 @@ fn a_file_travels_whole_and_is_checked() {
         let mut net = Network::with_limits(&["alice", "bob"], UNLIMITED, None).await;
         let folder = tempfile::tempdir().unwrap();
         let downloads = folder.path().join("downloads");
-        let (alice, _) = net.join("alice", Options { file_rate: 200.0, ..fast() }).await;
+        // Not `fast()`: a busy computer takes longer than that to encrypt or save
+        // a part, and Alice would renew the keys in the middle of the file.
+        let (alice, alice_inbox) = net.join("alice", Options { file_rate: 200.0, file_window: 4, ..Options::default() }).await;
         let contacts = net.everyone_but("bob");
         let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> =
             Box::new(move |recorder| FileInbox::new(downloads, recorder, InboxLimits { keep_free: 0, ..InboxLimits::default() }));
-        let (_, bob_inbox) = net.join_with("bob", fast(), contacts, Some(make)).await.unwrap();
-        // More parts than the window: the last ones wait for confirmations.
+        let (_, bob_inbox) = net.join_with("bob", Options::default(), contacts, Some(make)).await.unwrap();
+        // More parts than the window: the last one waits for a confirmation.
         let size = 4 * chatty::files::CHUNK_SIZE + 1000;
         let data: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
         let source = folder.path().join("holiday.jpg");
@@ -1119,7 +1121,8 @@ fn a_file_travels_whole_and_is_checked() {
         let mut progress = 0;
         alice.send_file(&direct("bob"), file.parts().unwrap(), |_| progress += 1).await.unwrap();
         assert_eq!(progress, 5);
-        assert!(until(|| !bob_inbox.files.lock().unwrap().is_empty()).await, "{:?}", bob_inbox.notices());
+        let arrived = until(|| !bob_inbox.files.lock().unwrap().is_empty()).await;
+        assert!(arrived, "Alice was told {:?}, Bob {:?}", alice_inbox.notices(), bob_inbox.notices());
         let (sender, name, size, path, group) = bob_inbox.files.lock().unwrap()[0].clone();
         assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", size, None));
         assert_eq!(std::fs::read(path).unwrap(), data);
