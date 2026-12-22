@@ -497,6 +497,24 @@ fn friends_who_ask_to_join_are_kept_for_accept_without_flooding_you() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn the_chat_says_that_others_could_read_your_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    alice(dir.path());
+    std::fs::set_permissions(dir.path().join("identity.key"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (store, screen) = (store_at(dir.path()), Arc::new(Recording::default()));
+    store.unlock(PW).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let noticing = tell_what_was_noticed(screen.clone(), store);
+        let _ = tokio::time::timeout(Duration::from_millis(100), noticing).await;
+    });
+    let lines = screen.lines.lock().unwrap();
+    assert!(lines.iter().any(|line| line.is_warning() && line.text().contains("mode 644")));
+}
+
 #[test]
 fn the_relay_in_the_chat_shows_its_warnings_not_its_comings_and_goings() {
     let screen = Arc::new(Recording::default());

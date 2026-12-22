@@ -267,7 +267,9 @@ fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         return fail(format!("no Chatty identity in {}; run 'chatty setup' first", store.home.display()));
     }
     await_permission(store);
-    let identity = store.unlock(&ask_passphrase(false)?)?;
+    let identity = store.unlock(&ask_passphrase(false)?);
+    say_warnings(store);
+    let identity = identity?;
     follow_permission(store)?;
     if !quiet {
         warn_if_unanchored(store);
@@ -276,6 +278,11 @@ fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         eprintln!("warning: rollback protection is off (no OS keyring found)");
     }
     Ok(identity)
+}
+
+/// What was found wrong with your files on the way, such as a key file others could read.
+fn say_warnings(store: &KeyStore) {
+    store.take_warnings().iter().for_each(|warning| eprintln!("warning: {warning}"));
 }
 
 /// In your Chatty home while you do not let Chatty look at other programs: the
@@ -936,7 +943,9 @@ fn cmd_reanchor(store: &Arc<KeyStore>) -> Result<()> {
     if !confirm("Trust the contacts and groups in this file?")? {
         return fail("nothing changed");
     }
-    store.reanchor(&ask_passphrase(false)?)?;
+    let trusted = store.reanchor(&ask_passphrase(false)?);
+    say_warnings(store);
+    trusted?;
     warn_if_unanchored(store);
     let contacts: Vec<String> = store.contacts()?.into_keys().collect();
     let contacts = if contacts.is_empty() { "none".to_owned() } else { contacts.join(", ") };
@@ -2541,20 +2550,22 @@ async fn chat_until_done(
         }
     }
     shell.greet();
-    let devices = tokio::spawn(tell_about_devices(screen.clone()));
+    let noticing = tokio::spawn(tell_what_was_noticed(screen.clone(), store.clone()));
     converse(&screen, &mut shell, &connection).await;
-    devices.abort();
+    noticing.abort();
     shell.close().await;
     connection.close().await;
     screen.close().await;
 }
 
-/// Show what the watchdog noticed about this computer's devices.
-async fn tell_about_devices(screen: Arc<dyn Screen>) {
+/// Show what was noticed: about your files when they were read, and by the
+/// watchdog about this computer's devices.
+async fn tell_what_was_noticed(screen: Arc<dyn Screen>, store: Arc<KeyStore>) {
     let mut every = tokio::time::interval(Duration::from_secs(1));
     loop {
         every.tick().await;
-        for text in crate::hardware::take_notices() {
+        let warnings = store.take_warnings().into_iter().map(|warning| format!("WARNING: {warning}"));
+        for text in warnings.chain(crate::hardware::take_notices()) {
             screen.show(notice(&text));
         }
     }

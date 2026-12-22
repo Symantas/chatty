@@ -301,6 +301,23 @@ fn a_wrong_passphrase_gets_a_hint() {
     assert!(said.contains("cannot be recovered"), "{said}");
 }
 
+#[cfg(unix)]
+#[test]
+fn files_others_could_read_are_closed_and_you_are_told() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = dir.path().join("alice");
+    set_up(&alice, "alice", ALICE_PW);
+    let open = || std::fs::set_permissions(alice.join("identity.key"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    open();
+    let said = text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n")));
+    assert!(said.contains("warning: ") && said.contains("identity.key") && said.contains("mode 644"), "{said}");
+    assert!(!text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n"))).contains("mode 644"), "it was put right");
+    open();
+    let said = text(&run(&alice, &["contacts"], "not the passphrase\n"));
+    assert!(said.contains("mode 644") && said.contains("wrong passphrase"), "{said}");
+}
+
 #[test]
 fn invite_contacts_and_remove_contact() {
     let dir = tempfile::tempdir().unwrap();
