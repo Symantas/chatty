@@ -17,7 +17,10 @@ use chatty::protocol::Message;
 use chatty::server::{Limits, Meddler, RelayConfig, RelayServer};
 use tokio::sync::mpsc;
 
-pub const TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to wait for what must happen. It takes milliseconds, except on a
+/// computer that is busy or stands still for some seconds, as GitHub's do now
+/// and then.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const HOST: &str = "127.0.0.1";
 
 pub type Received = (String, String, Option<String>);
