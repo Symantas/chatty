@@ -29,7 +29,7 @@ use crate::keystore::{make_private_dir, write_private};
 
 pub const CERT_FILE: &str = "relay.crt";
 pub const KEY_FILE: &str = "relay.key";
-/// A pin does not expire; see the README for renewal.
+/// A pin does not expire; see docs/connecting.md for renewal.
 const VALIDITY_DAYS: i64 = 3650;
 
 /// TLS 1.3 only, for relays and clients alike: every Chatty speaks it, and

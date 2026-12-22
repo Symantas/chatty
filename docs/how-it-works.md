@@ -14,8 +14,8 @@ version.
    X25519 key and **sign** it with their identity key, in three messages:
    the initiator's key (*init*), the friend's key together with the
    initiator's (*reply*), and the initiator signing both again
-   (*confirm*). You check every signature against the key you verified in
-   step 3 of the quick start, so a man-in-the-middle cannot produce them.
+   (*confirm*). Chatty checks every signature against the key you verified by
+   comparing safety numbers, so a man-in-the-middle cannot produce them.
    Each side starts using the new session only once the friend has signed
    *its own* fresh key: an old or delayed handshake message, replayed by a
    relay at any time (even after a restart), is answered at most, and never
@@ -171,7 +171,7 @@ version.
    refuses the file rather than ignore them.
    Every save also increments a **version** inside the signed file, and the
    newest version and file hash are remembered in your **OS keyring**
-   (where there is one, see [Install details](../README.md#install-details)). A signed but older copy of `store.json`, or a
+   (where there is one, see [The keyring](installing.md#the-keyring)). A signed but older copy of `store.json`, or a
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
    `chatty reanchor` (it asks you to confirm, and for your passphrase).
@@ -388,7 +388,7 @@ before use.
   but cannot read or forge them. If in doubt, compare `chatty relay` with
   the host.
 - **The relay machine.** Its TLS private key sits unencrypted (readable only
-  by you; see [Your files](../README.md#your-files)) in `~/.chatty/relay/`; whoever copies it can pose as the relay,
+  by you; see [Your files](installing.md#your-files)) in `~/.chatty/relay/`; whoever copies it can pose as the relay,
   which again means metadata and dropped messages, not content. A relay
   admitting your contacts reads your contact list while it runs; run it
   where you would run Chatty anyway, or use `--members` on a separate

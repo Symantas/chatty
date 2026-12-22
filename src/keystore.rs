@@ -10,7 +10,7 @@
 //! ```
 //!
 //! (Windows has no such modes: there the files are as private as the folder
-//! they are in, your user profile by default. See the README.)
+//! they are in, your user profile by default. See docs/installing.md.)
 //!
 //! Contacts are *pinned*: once a friend's key is stored, a different key for the
 //! same name is refused until the old one is removed on purpose.

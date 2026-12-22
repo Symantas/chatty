@@ -1,0 +1,74 @@
+# Working on Chatty
+
+```sh
+cargo test                       # all tests
+cargo clippy --all-targets       # lints
+cargo fmt                        # formatting
+cargo build --release --locked   # target/release/chatty
+sudo cargo test guard            # the kernel guard, for real (root and BPF LSM)
+bpf/build.sh                     # rebuild the guard after editing bpf/chatty_guard.bpf.c
+sudo bpf/check.sh                # test the guard's logic where LSM programs are refused
+```
+
+To measure file speed through a real relay:
+
+```sh
+CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput -- --ignored --nocapture
+```
+
+## Checks and releases
+
+CI (`.github/workflows/tests.yml`) runs the tests on Linux and Windows, on
+the latest stable Rust and on 1.89, the oldest supported. It also checks
+lints and formatting, audits dependencies, and runs both installers. It can't
+test the kernel guard for real, so run `sudo cargo test guard` yourself after
+changing it.
+
+To release, bump `version` in `Cargo.toml` and merge to `main`.
+`release.yml` tags it, builds and tests Linux (x86-64, ARM64) and Windows
+binaries, and publishes them with their `SHA256SUMS`.
+
+## Rules of the code
+
+- **`unsafe` is off**, except where the code says `#[allow(unsafe_code)]`:
+  for system calls, guarded memory and the allocator that wipes what it
+  frees. Say in a comment why each block is sound.
+- **A panic ends the program** in release builds, and so does an integer
+  overflow. So code that reads outside input must return an error instead.
+  `tests/fuzz.rs` feeds damaged input to the parsers of what others send: add
+  yours there. `CHATTY_FUZZ_ROUNDS=300000` makes it run longer.
+- **Rust 1.89 must be able to build it** (`rust-version` in `Cargo.toml`),
+  without nightly features.
+- **Tests never touch your keyring.** One that starts the real program sets
+  `CHATTY_NO_KEYRING=1` for it. CI sets it for all of them.
+
+## What's in each file
+
+| File | What's in it |
+|---|---|
+| `src/crypto.rs` | identities, handshake, ratcheting sessions, the key file |
+| `src/protocol.rs`, `src/json.rs` | message types and strict JSON |
+| `src/keystore.rs` | contacts, groups and relay on disk, signed; rollback protection |
+| `src/server.rs`, `src/logging.rs` | the relay, and its log |
+| `src/client.rs` | login, sessions, re-keying, delivery tracking |
+| `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, chatting without a relay |
+| `src/chats.rs`, `src/files.rs` | conversations, file transfer, safe file names |
+| `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
+| `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
+| `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
+| `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
+| `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
+| `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
+| `src/integrity.rs`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
+| `src/winapi.rs` | the Windows system calls that these two rows need |
+
+`tests/` holds the integration tests: the program run for real (`cli.rs`),
+clients against real and malicious relays (`client.rs`), the relay's limits
+(`server.rs`), relay-free mode (`mesh.rs`), Tor (`tor.rs`), damaged input
+(`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
+themselves where `tor` isn't installed.
+
+The kernel guard's C source, `bpf/chatty_guard.bpf.c`, is compiled ahead of
+time into `src/guard/chatty_guard.bpf.o`, so building Chatty needs no clang.
+The kernel loads such programs only under a GPL-compatible licence: that file
+and `bpf/check.c` are `GPL-2.0-only OR MIT`, the rest of Chatty is Apache-2.0.
