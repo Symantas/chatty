@@ -180,7 +180,8 @@ mod windows {
             format!(r#"mkdir "{folder}" 2>nul"#),
             format!(r#"copy /b /y "{source}" "{new}" >nul || exit {NOT_COPIED}"#),
             format!(r#""{system}\certutil.exe" -hashfile "{new}" SHA256 >"{sum}""#),
-            format!(r#""{system}\findstr.exe" /i /x /c:"{hash}" "{sum}" >nul || (del "{new}" "{sum}" & exit {NOT_THE_PROGRAM})"#),
+            // (Given its name, findstr would not find a file with letters like Š in its path.)
+            format!(r#""{system}\findstr.exe" /i /x /c:"{hash}" <"{sum}" >nul || (del "{new}" "{sum}" & exit {NOT_THE_PROGRAM})"#),
             format!(r#"del "{sum}""#),
             // Windows (or an antivirus) can hold a program for a moment after it ends: try again after two seconds.
             format!(
@@ -252,11 +253,13 @@ mod windows {
         #[test]
         fn windows_own_tools_put_the_program_in_its_place() {
             let dir = tempfile::tempdir().unwrap();
-            let target = dir.path().join("Šarūnas & (co) ^ !x!").join("Chatty").join("chatty.exe");
-            for program in [&b"MZ\x00\x1a\xff the first\r\n"[..], b"MZ the second"] {
-                put_by(program, &target, run).unwrap();
-                assert_eq!(std::fs::read(&target).unwrap(), program);
-                assert_eq!(files(target.parent().unwrap()), ["chatty.exe"], "no leftovers");
+            for folder in ["Program Files", "Šarūnas & (co) ^ !x!"] {
+                let target = dir.path().join(folder).join("Chatty").join("chatty.exe");
+                for program in [&b"MZ\x00\x1a\xff the first\r\n"[..], b"MZ the second"] {
+                    assert_eq!(put_by(program, &target, run), Ok(()), "{}", target.display());
+                    assert_eq!(std::fs::read(&target).unwrap(), program);
+                    assert_eq!(files(target.parent().unwrap()), ["chatty.exe"], "no leftovers");
+                }
             }
         }
 
