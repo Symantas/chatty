@@ -19,7 +19,7 @@ version.
    Each side starts using the new session only once the friend has signed
    *its own* fresh key: an old or delayed handshake message, replayed by a
    relay at any time (even after a restart), is answered at most, and never
-   replaces a working session. Every signature also covers the relay's name
+   replaces a working session, nor holds up a new one. Every signature also covers the relay's name
    (as checked at login), both usernames, both identity keys and the
    protocol version, so a handshake made on one relay, or for another pair
    of names, is refused everywhere else. A late but genuine answer is
