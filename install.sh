@@ -63,6 +63,8 @@ esac
 release_url=${CHATTY_RELEASE_URL:-$release_url} # for a mirror, or for testing
 
 # gh, if it is installed and logged in: it can download from a private repository too.
+# (It says that it is logged in even when GitHub no longer accepts the login. So where
+# it fails, the ordinary download still gets its turn.)
 use_gh() { [ -z "${CHATTY_RELEASE_URL:-}" ] && command -v gh >/dev/null 2>&1 && gh auth token >/dev/null 2>&1; }
 
 fetch() { # url file
@@ -98,12 +100,10 @@ target() {
 # release's SHA256SUMS. Fails (quietly) if it cannot be downloaded.
 download() {
     name=chatty-$(target)
-    if use_gh; then
-        tag=$version
-        [ "$tag" != latest ] || tag=
-        # shellcheck disable=SC2086 # no tag: the latest release
-        gh release download $tag --repo "$REPO" --dir "$work" --pattern "$name.tar.gz" --pattern SHA256SUMS 2>/dev/null || return 1
-    else
+    tag=$version
+    [ "$tag" != latest ] || tag=
+    # shellcheck disable=SC2086 # no tag: the latest release
+    if ! use_gh || ! gh release download $tag --repo "$REPO" --dir "$work" --pattern "$name.tar.gz" --pattern SHA256SUMS 2>/dev/null; then
         fetch "$release_url/$name.tar.gz" "$work/$name.tar.gz" && fetch "$release_url/SHA256SUMS" "$work/SHA256SUMS" || return 1
     fi
     expected=$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")
@@ -123,9 +123,7 @@ source_dir() {
     ref=refs/heads/main
     [ "$version" = latest ] || ref=refs/tags/$version
     say "downloading the source code ..." >&2
-    if use_gh; then
-        gh api "repos/$REPO/tarball/$ref" >"$work/source.tar.gz" || fail "could not download the source code of $REPO"
-    else
+    if ! use_gh || ! gh api "repos/$REPO/tarball/$ref" >"$work/source.tar.gz" 2>/dev/null; then
         fetch "https://codeload.github.com/$REPO/tar.gz/$ref" "$work/source.tar.gz" ||
             fail "could not download the source code of $REPO (for a private repository, log in with 'gh auth login' first)"
     fi

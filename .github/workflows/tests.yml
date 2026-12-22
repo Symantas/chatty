@@ -1,7 +1,8 @@
 # The whole test suite on Linux and Windows, with the newest stable Rust and the
 # oldest Chatty supports; lints and formatting; and a real install with each
-# installer: install.bat on Windows, install.sh on Linux, from source and from a
-# release archive; and the kernel guard in a virtual machine. (release.yml builds the ready-made programs.)
+# installer: install.bat on Windows, install.sh on Linux, from source, from a
+# release archive and by download; and the kernel guard in a virtual machine.
+# (release.yml builds the ready-made programs.)
 name: tests
 
 on:
@@ -136,6 +137,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') --help
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: install.bat downloads the latest release, even with a login to GitHub that no longer works
+        shell: pwsh
+        run: |
+          # In place of gh, GitHub's command: says that it is logged in, then fails.
+          $gh = Join-Path $env:RUNNER_TEMP 'gh'
+          New-Item -ItemType Directory -Path $gh | Out-Null
+          Set-Content -Path (Join-Path $gh 'gh.cmd') -Value '@if "%1 %2"=="auth token" (exit 0) else (exit 1)'
+          $env:Path = "$gh;$env:Path"
+          $output = & ./install.bat /quiet
+          $output
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not ($output -match 'its checksum matches')) { throw 'the release was not downloaded' }
+      - name: install.ps1 does not say that it installed Chatty when something failed on the way
+        shell: pwsh
+        run: |
+          # In place of Get-FileHash, an error. (An alias, as Windows PowerShell brings its own function back.)
+          $command = "function Broken { [int]::Parse('x') }; Set-Alias Get-FileHash Broken; & ./install.ps1 -NoSetup; exit `$LASTEXITCODE"
+          $output = powershell -NoProfile -ExecutionPolicy Bypass -Command $command
+          $output
+          if ($LASTEXITCODE -ne 1 -or $output -match 'installed chatty|Done') { throw 'it says that it installed Chatty' }
+          exit 0
 
   install-unix:
     runs-on: ubuntu-latest
@@ -154,4 +176,12 @@ jobs:
           archive=$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl
           mkdir "$archive" && cp install.sh ~/.local/bin/chatty "$archive/"
           sh "$archive/install.sh" | grep "ready-made Chatty from"
+          ~/.local/bin/chatty --version
+      - name: install.sh downloads the latest release, even with a login to GitHub that no longer works
+        run: |
+          # In place of gh, GitHub's command: says that it is logged in, then fails.
+          mkdir "$RUNNER_TEMP/gh"
+          printf '#!/bin/sh\n[ "$1 $2" = "auth token" ]\n' > "$RUNNER_TEMP/gh/gh"
+          chmod +x "$RUNNER_TEMP/gh/gh"
+          PATH=$RUNNER_TEMP/gh:$PATH sh install.sh | grep "its checksum matches"
           ~/.local/bin/chatty --version

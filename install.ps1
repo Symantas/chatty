@@ -55,6 +55,8 @@ $new = Join-Path $work 'chatty.exe'
 $ProgressPreference = 'SilentlyContinue' # otherwise Windows PowerShell 5.1 downloads very slowly
 
 # gh, if it is installed and logged in: it can download from a private repository too.
+# (It says that it is logged in even when GitHub no longer accepts the login. So where
+# it fails, the ordinary download still gets its turn.)
 function UseGh {
     if ($env:CHATTY_RELEASE_URL -or -not (Get-Command gh -ErrorAction SilentlyContinue)) { return $false }
     gh auth token *> $null
@@ -67,12 +69,14 @@ function Download {
     $name = "chatty-$Target"
     $zip = Join-Path $work "$name.zip"
     $sums = Join-Path $work 'SHA256SUMS'
+    $downloaded = $false
     if (UseGh) {
         $tag = @()
         if ($Version -ne 'latest') { $tag = @($Version) }
         gh release download @tag --repo $Repo --dir $work --pattern "$name.zip" --pattern SHA256SUMS *> $null
-        if ($LASTEXITCODE -ne 0) { return $false }
-    } else {
+        $downloaded = ($LASTEXITCODE -eq 0)
+    }
+    if (-not $downloaded) {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/$name.zip" -OutFile $zip
             Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS" -OutFile $sums
@@ -100,14 +104,17 @@ function SourceDir {
     $ref = if ($Version -eq 'latest') { 'refs/heads/main' } else { "refs/tags/$Version" }
     $zip = Join-Path $work 'source.zip'
     Say 'downloading the source code ...'
+    $downloaded = $false
     if (UseGh) {
         $token = gh auth token
         try {
             Invoke-WebRequest -UseBasicParsing -Headers @{ Authorization = "Bearer $token" } -Uri "https://api.github.com/repos/$Repo/zipball/$ref" -OutFile $zip
+            $downloaded = $true
         } catch {
-            Fail "could not download the source code of $Repo ($_)"
+            $downloaded = $false
         }
-    } else {
+    }
+    if (-not $downloaded) {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/$Repo/zip/$ref" -OutFile $zip
         } catch {
@@ -157,6 +164,7 @@ function Build {
     Copy-Item -Force -Path (Join-Path $build 'release\chatty.exe') -Destination $new
 }
 
+$finished = $false
 try {
     if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
         Say "installing the ready-made Chatty from $here"
@@ -181,9 +189,12 @@ try {
     } catch {
         Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again."
     }
+    $finished = $true
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
+# PowerShell shows an unexpected error, leaves the block above and goes on here.
+if (-not $finished) { Fail 'Chatty was not installed (see the error above)' }
 # Chatty 0.1 (in Python) kept its environment here; chatty.exe replaces it.
 $venv = Join-Path $data 'venv'
 if (Test-Path $venv) { Remove-Item -Recurse -Force $venv -ErrorAction SilentlyContinue }

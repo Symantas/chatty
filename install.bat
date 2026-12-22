@@ -32,6 +32,9 @@ if not exist "%here%install.ps1" (
     set "status=1"
     goto end
 )
+rem From PowerShell 7, this inherits a list of modules that Windows PowerShell
+rem cannot use, and then lacks Get-FileHash. Without the list, it makes its own.
+set "PSModulePath="
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%here%install.ps1" %options%
 set "status=%errorlevel%"
 :end
