@@ -3,6 +3,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,9 @@ use chatty::client::{Client, Security, Target};
 use chatty::crypto::{Identity, PublicIdentity};
 use chatty::logging;
 use chatty::server::{Limits, RelayConfig, RelayServer};
+use chatty::tor::{FindTor, OnionService};
+#[cfg(unix)]
+use chatty::tor_bundle::Program;
 use common::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -284,38 +288,284 @@ fn the_tor_port_closes_a_connection_without_tors_header() {
     });
 }
 
-/// With a real `tor` (skipped where none is installed): the onion service is
+/// A real Tor, checked as Chatty checks it. In CI: Chatty's own, from torproject.org,
+/// got as Chatty gets it. Elsewhere the one Chatty would run; without one, None (the test is skipped).
+fn real_tor() -> Option<FindTor> {
+    if std::env::var_os("CI").is_some() {
+        return Some(Arc::new(|| chatty::tor_bundle::own_in(&data_with_tor().join("chatty/tor"))));
+    }
+    match chatty::tor_bundle::locate() {
+        Ok(_) => Some(Arc::new(chatty::tor_bundle::locate)),
+        Err(why) => {
+            eprintln!("skipped: {why}");
+            None
+        }
+    }
+}
+
+fn service(find: &FindTor, dir: &Path, socks: bool, log: logging::Log) -> Result<OnionService, String> {
+    OnionService::start_with(find.clone(), dir, 7878, 1, socks, log)
+}
+
+/// With a real `tor` (see `real_tor`): the onion service is
 /// set up, and keeps its address when Tor starts again.
 #[test]
 fn a_real_tor_runs_the_onion_service_and_keeps_its_address() {
-    if std::process::Command::new("tor").arg("--version").output().is_err() {
-        eprintln!("tor is not installed: skipped");
-        return;
-    }
+    let Some(tor) = real_tor() else { return };
     let dir = tempfile::tempdir().unwrap();
-    let first = chatty::tor::OnionService::start(dir.path(), 7878, 1, false, logging::silent()).unwrap();
+    // Not Chatty's settings: they must not be read.
+    std::fs::create_dir(dir.path().join("tor")).unwrap();
+    for name in ["torrc", "torrc-defaults"] {
+        std::fs::write(dir.path().join("tor").join(name), "NoSuchSetting 1\n").unwrap();
+    }
+    let first = service(&tor, dir.path(), false, logging::silent()).unwrap();
     let address = first.address.clone();
     assert_eq!(chatty::tor::check_onion(&address), Ok(()));
     drop(first);
-    let again = chatty::tor::OnionService::start(dir.path(), 7878, 1, false, logging::silent()).unwrap();
+    let again = service(&tor, dir.path(), false, logging::silent()).unwrap();
     assert_eq!(again.address, address, "the same keys, so the same address");
 }
 
-/// With a real `tor` (skipped where none is installed): the onion service's
+/// With a real `tor` (see `real_tor`): the onion service's
 /// Tor also gives a SOCKS port on this computer, which answers as Tor's does.
 #[test]
 fn a_real_tor_gives_its_own_socks_port_too() {
-    if std::process::Command::new("tor").arg("--version").output().is_err() {
-        eprintln!("tor is not installed: skipped");
-        return;
-    }
+    let Some(tor) = real_tor() else { return };
     let dir = tempfile::tempdir().unwrap();
-    let service = chatty::tor::OnionService::start(dir.path(), 7878, 1, true, logging::silent()).unwrap();
-    let socks = service.socks.expect("a SOCKS port");
+    let with = service(&tor, dir.path(), true, logging::silent()).unwrap();
+    let socks = with.socks.expect("a SOCKS port");
     assert!(socks.ip().is_loopback(), "{socks}");
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(chatty::tor::probe(socks)).unwrap();
     let other = tempfile::tempdir().unwrap();
-    let without = chatty::tor::OnionService::start(other.path(), 7878, 1, false, logging::silent()).unwrap();
+    let without = service(&tor, other.path(), false, logging::silent()).unwrap();
     assert_eq!(without.socks, None);
+}
+
+/// With a real `tor` (see `real_tor`): it takes the settings for bridges, and starts their
+/// disguise from a folder with a space in its name. (The bridge leads nowhere: Tor does not connect.)
+#[test]
+fn a_real_tor_takes_bridges() {
+    let Some(tor) = real_tor() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = "192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567";
+    let disguised = tor().unwrap().transports.is_some();
+    let line = if disguised { format!("obfs4 {bridge} cert={} iat-mode=0", "A".repeat(70)) } else { bridge.to_owned() };
+    std::fs::write(dir.path().join("identity.key"), "").unwrap(); // a Chatty folder
+    let relay = dir.path().join("in bóx");
+    std::fs::create_dir(&relay).unwrap();
+    std::fs::write(dir.path().join("bridges.txt"), line).unwrap();
+    let (log, said) = recorded();
+    let _service = service(&tor, &relay, false, log).unwrap();
+    wait_for(&said, "only through your bridges (1)");
+    std::thread::sleep(Duration::from_secs(1));
+    #[cfg(target_os = "linux")]
+    {
+        // As the system's Tor is told to read its settings again: this one must keep to its bridges.
+        let process = running_tor(&relay);
+        assert!(signal(&process, "-HUP"));
+        std::thread::sleep(Duration::from_secs(1));
+        let kept = !disguised || has_child(&process);
+        assert!(signal(&process, "-0") && kept, "it goes on, and so does its disguise");
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let said = said.lock().unwrap().join("\n");
+    assert!(!said.contains("Tor is connected"), "{said}");
+    for trouble in ["Tor stopped", "Failed to", "failed to launch", "Managed proxy", "Could not launch"] {
+        assert!(!said.contains(trouble), "{said}");
+    }
+}
+
+/// A log that keeps what it is told.
+fn recorded() -> (logging::Log, Arc<Mutex<Vec<String>>>) {
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    let kept = said.clone();
+    (Arc::new(move |_, text| kept.lock().unwrap().push(text.to_owned())), said)
+}
+
+fn wait_for(said: &Mutex<Vec<String>>, text: &str) {
+    let start = std::time::Instant::now();
+    while !said.lock().unwrap().iter().any(|line| line.contains(text)) {
+        assert!(start.elapsed() < TIMEOUT, "it never said {text:?}: {:?}", said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A `tor` in `dir` that does nothing. It notes its process in `dir/pid`, and what it was
+/// asked for, one line for each start, in `dir/args`; with a file `dir/broken`, it stops at once.
+#[cfg(unix)]
+fn idle_tor(dir: &Path) -> FindTor {
+    let program = dir.join("idle-tor");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$*" >> '{dir}/args'
+cat >> '{dir}/stdin'
+[ ! -e '{dir}/broken' ] || {{ echo '[err] broken'; exit 1; }}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --SocksPort) socks=$2 ;;
+        --HiddenServiceDir) keys=$2 ;;
+    esac
+    shift
+done
+[ "$socks" != 127.0.0.1:auto ] || socks=127.0.0.1:4242
+[ -e "$keys/hostname" ] || echo {ONION} > "$keys/hostname"
+echo $$ > '{dir}/pid.new' && mv '{dir}/pid.new' '{dir}/pid'
+echo "[notice] Opened Socks listener connection (ready) on $socks"
+echo "[notice] Bootstrapped 5% (conn): Connecting"
+exec sleep 300
+"#,
+        dir = dir.display()
+    );
+    // written by another program: one this program had open could not be run while another test starts one
+    let mut shell = std::process::Command::new("sh");
+    shell.args(["-c", r#"printf %s "$1" > "$2" && chmod 700 "$2""#, "sh", &script]).arg(&program);
+    assert!(shell.status().unwrap().success());
+    Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None }))
+}
+
+#[cfg(unix)]
+fn pid(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("pid")).unwrap().trim().to_owned()
+}
+
+#[cfg(unix)]
+fn signal(pid: &str, signal: &str) -> bool {
+    std::process::Command::new("kill").args([signal, pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tor_that_dies_is_started_again_on_the_same_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let tor = idle_tor(dir.path());
+    let (log, said) = recorded();
+    let running = service(&tor, &dir.path().join("inbox"), true, log).unwrap();
+    assert_eq!((running.address.as_str(), running.socks), (ONION, Some("127.0.0.1:4242".parse().unwrap())));
+    let first = pid(dir.path());
+    assert!(signal(&first, "-KILL"));
+    wait_for(&said, "Tor runs again");
+    let second = pid(dir.path());
+    assert_ne!(first, second);
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    let ports: Vec<&str> = args.lines().map(|line| line.split("--SocksPort ").nth(1).unwrap().split(' ').next().unwrap()).collect();
+    assert_eq!(ports, ["127.0.0.1:auto", "127.0.0.1:4242"], "who uses the first port goes on using it");
+    drop(running);
+    assert!(!signal(&second, "-0"), "it ends with the service");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_service_that_is_dropped_starts_no_more_tors() {
+    let dir = tempfile::tempdir().unwrap();
+    let tor = idle_tor(dir.path());
+    let (log, said) = recorded();
+    let running = service(&tor, &dir.path().join("inbox"), false, log).unwrap();
+    std::fs::write(dir.path().join("broken"), "").unwrap();
+    assert!(signal(&pid(dir.path()), "-KILL"));
+    wait_for(&said, "Tor does not start again yet");
+    let start = std::time::Instant::now();
+    drop(running); // while it waits to try once more
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let starts = || std::fs::read_to_string(dir.path().join("args")).unwrap().lines().count();
+    let before = starts();
+    std::thread::sleep(Duration::from_secs(6)); // past the next try
+    assert_eq!(starts(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tor_with_other_keys_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let tor = idle_tor(dir.path());
+    let (log, said) = recorded();
+    let _running = service(&tor, &dir.path().join("inbox"), false, log).unwrap();
+    std::fs::write(dir.path().join("inbox/onion/hostname"), format!("a{}", &ONION[1..])).unwrap();
+    assert!(signal(&pid(dir.path()), "-KILL"));
+    wait_for(&said, "keys were changed");
+    assert!(!signal(&pid(dir.path()), "-0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn tor_never_starts_again_without_its_bridges() {
+    let dir = tempfile::tempdir().unwrap();
+    let tor = idle_tor(dir.path());
+    let bridge = "192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567";
+    std::fs::write(dir.path().join("bridges.txt"), bridge).unwrap();
+    std::fs::write(dir.path().join("identity.key"), "").unwrap(); // a Chatty folder
+    let (log, said) = recorded();
+    let _running = service(&tor, &dir.path().join("inbox"), false, log).unwrap();
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    assert_eq!(read("stdin"), format!("UseBridges 1\nBridge {bridge}\n"));
+    assert!(!read("args").contains("192.0.2.1"), "a program's arguments are for everyone on the computer to see");
+    std::fs::remove_file(dir.path().join("bridges.txt")).unwrap();
+    assert!(signal(&pid(dir.path()), "-KILL"));
+    wait_for(&said, "bridges are gone");
+    assert_eq!(read("args").lines().count(), 1, "started once only");
+}
+
+/// With a real `tor` (see `real_tor`): killed, it opens the same SOCKS port again, and answers there.
+/// (On Linux, where its process is easy to find.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_tor_that_dies_answers_again_on_the_same_port() {
+    let Some(tor) = real_tor() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (log, said) = recorded();
+    let running = service(&tor, dir.path(), true, log).unwrap();
+    let tor = running_tor(dir.path());
+    assert!(signal(&tor, "-KILL"));
+    wait_for(&said, "Tor runs again");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(chatty::tor::probe(running.socks.unwrap())).unwrap();
+}
+
+/// The process of the Tor whose data is in `relay_dir`.
+#[cfg(target_os = "linux")]
+fn running_tor(relay_dir: &Path) -> String {
+    let data = relay_dir.join("tor").display().to_string();
+    let process = |entry: std::fs::DirEntry| {
+        let arguments = std::fs::read(entry.path().join("cmdline")).ok()?;
+        let ours = arguments.split(|&b| b == 0).any(|argument| argument == data.as_bytes());
+        ours.then(|| entry.file_name().into_string().unwrap())
+    };
+    std::fs::read_dir("/proc").unwrap().flatten().find_map(process).expect("the running tor")
+}
+
+#[cfg(target_os = "linux")]
+fn has_child(process: &str) -> bool {
+    let parent = |entry: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        Some(stat.rsplit_once(')')?.1.split_whitespace().nth(1)? == process)
+    };
+    std::fs::read_dir("/proc").unwrap().flatten().filter_map(parent).any(|ours| ours)
+}
+
+/// CHATTY_TOR may name a script that starts the real one: both end, and at once.
+#[cfg(unix)]
+#[test]
+fn a_tor_behind_a_script_ends_with_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let tor = idle_tor(dir.path());
+    let script = dir.path().join("around");
+    let mut shell = std::process::Command::new("sh");
+    shell.args(["-c", r#"printf '#!/bin/sh\n"%s/idle-tor" "$@"\nexit 1\n' "$1" > "$2" && chmod 700 "$2""#, "sh"]);
+    assert!(shell.arg(dir.path()).arg(&script).status().unwrap().success());
+    drop(tor);
+    let around: FindTor = Arc::new(move || Ok(Program { path: script.clone().into_os_string(), libraries: None, transports: None }));
+    let running = service(&around, &dir.path().join("inbox"), false, logging::silent()).unwrap();
+    let real = pid(dir.path());
+    let start = std::time::Instant::now();
+    drop(running);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!runs(&real));
+}
+
+/// Whether a process runs (one that ended, and that nobody asked about yet, does not).
+#[cfg(unix)]
+fn runs(pid: &str) -> bool {
+    let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    state.stdout.first().is_some_and(|state| *state != b'Z')
 }

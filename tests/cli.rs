@@ -579,19 +579,30 @@ fn tor_once_on_stays_on_and_never_falls_back_to_a_direct_connection() {
     assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
 }
 
-/// With a real `tor` (skipped where none is installed; there is no Tor network
-/// here, so only the set-up and this computer's side are checked).
+/// With a real `tor` (in CI, Chatty's own; elsewhere skipped where there is none it would run. There is
+/// no Tor network here, so only the set-up and this computer's side are checked).
 #[test]
 fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
-    if Command::new("tor").arg("--version").output().is_err() {
-        eprintln!("tor is not installed: skipped");
+    let own = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    if !own && chatty::tor_bundle::find().is_none() {
+        eprintln!("there is no recent tor: skipped");
         return;
     }
+    let chatty = |home: &Path| {
+        let mut command = chatty(home);
+        if own {
+            command.env("XDG_DATA_HOME", common::data_with_tor());
+        }
+        command
+    };
     let dir = tempfile::tempdir().unwrap();
     let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
     set_up(&alice, "alice", ALICE_PW);
     set_up(&bob, "bob", BOB_PW);
-    let hosted = run(&alice, &["host", "--onion"], &format!("{ALICE_PW}\n"));
+    let mut host = chatty(&alice);
+    let mut host = host.args(["host", "--onion"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    host.stdin.take().unwrap().write_all(format!("{ALICE_PW}\n").as_bytes()).unwrap();
+    let hosted = host.wait_with_output().unwrap();
     assert!(hosted.status.success(), "{}", text(&hosted));
     let onion = text(&hosted).split_whitespace().find(|w| w.contains(".onion:")).expect("an onion address").to_owned();
     let onion = onion.split(':').next().unwrap().to_owned();

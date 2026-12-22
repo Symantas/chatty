@@ -7,6 +7,7 @@
 #![allow(clippy::type_complexity)]
 pub mod alloc;
 pub mod app;
+pub mod bridges;
 pub mod chats;
 pub mod cli;
 pub mod client;
