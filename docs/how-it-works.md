@@ -378,7 +378,10 @@ before use.
   release that was pinned on purpose. A downloaded release is checked
   against the release's own `SHA256SUMS`: that catches a damaged download,
   not a compromised GitHub account; if that worries you, build from source
-  (`./install.sh --source`) from a commit you checked. CI runs `cargo audit` against
+  (`./install.sh --source`) from a commit you checked. The jobs that build a
+  release can't publish anything, so a dependency gone bad can't replace the
+  files of other releases, and GitHub attests which workflow made each file
+  ([how to check](installing.md#checking-a-download)). CI runs `cargo audit` against
   `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
