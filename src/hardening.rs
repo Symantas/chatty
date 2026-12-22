@@ -8,6 +8,7 @@
 //! dropped (see `crypto`), the allocator wipes every block freed (see `alloc`),
 //! and the identity key lives in guarded memory (`locked`).
 
+use std::io::Write;
 use std::sync::Once;
 
 /// Set to `1` to debug Chatty on purpose: unlocking under a debugger is then
@@ -36,6 +37,7 @@ pub const ALLOW_DEBUGGER: &str = crate::integrity::ALLOW_DEBUGGING;
 ///   with `CHATTY_ALLOW_DEBUGGING=1`).
 ///
 /// Silent no-ops where the OS lacks an interface: nothing else depends on them.
+/// But if the system will not keep the keys out of its swap file, this says so.
 /// A debugger attached *before* this call is caught by [`refuse_debugger`].
 pub fn harden_process() {
     static ONCE: Once = Once::new();
@@ -47,6 +49,10 @@ pub fn harden_process() {
         windows::harden(debugger_allowed());
         crate::guard::hold(); // the kernel guard, if loaded: nobody removes it under us
         crate::integrity::start();
+        if let Some(risk) = crate::locked::swap_risk() {
+            // Before any full-screen page. Not eprintln, which panics if nobody can hear it.
+            let _ = writeln!(std::io::stderr(), "Warning: {risk}");
+        }
     });
 }
 
@@ -83,12 +89,14 @@ pub fn refuse_debugger() -> Result<(), String> {
     }
 }
 
-/// The process tracing this one, if any (Linux: `TracerPid` in /proc/self/status).
+/// The process tracing this one, if any (Linux: `TracerPid` of each thread, as
+/// a debugger attaches to threads one by one, and one is enough to read all memory).
 pub fn tracer() -> Option<u32> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        tracer_in_status(&status)
+        // A thread that ends meanwhile has no status to read any more: on to the next.
+        let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten().map(|thread| thread.path().join("status"));
+        threads.chain(["/proc/self/status".into()]).find_map(|status| tracer_in_status(&std::fs::read_to_string(status).ok()?))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -423,6 +431,68 @@ mod tests {
         let code = libc::WEXITSTATUS(status);
         // ptrace refused (some containers): nothing to test.
         assert!(code == 0 || code == NO_PTRACE, "the traced child failed with {code}");
+    }
+
+    /// A debugger need not attach to the first thread.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn a_tracer_of_any_thread_is_found() {
+        if std::env::var_os("CHATTY_HARDENING_CHILD").is_none() {
+            // In a process of its own: other tests must not see the tracer.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hardening::tests::a_tracer_of_any_thread_is_found", "--nocapture"])
+                .env("CHATTY_HARDENING_CHILD", "1")
+                .env_remove(super::ALLOW_DEBUGGER)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(super::tracer(), None);
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: gettid has no side effects; the second call lets any process trace this one (Yama).
+            tell.send(unsafe {
+                libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0);
+                libc::gettid()
+            })
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
+        let thread = told.recv().unwrap();
+        let (mut ready, mut done) = ([0; 2], [0; 2]);
+        // SAFETY: two pipes; after fork only async-signal-safe calls. The child attaches to that
+        // one thread, says so, and stays until the parent closes the other pipe.
+        let tracer = unsafe {
+            assert_eq!(libc::pipe(ready.as_mut_ptr()) | libc::pipe(done.as_mut_ptr()), 0);
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::close(done[1]);
+                let attached = u8::from(libc::ptrace(libc::PTRACE_SEIZE, thread, 0usize, 0usize) == 0);
+                libc::write(ready[1], (&raw const attached).cast(), 1);
+                let mut end = 0u8;
+                libc::read(done[0], (&raw mut end).cast(), 1);
+                libc::_exit(0);
+            }
+            pid
+        };
+        let mut attached = 0u8;
+        // SAFETY: reads one byte into `attached`.
+        assert_eq!(unsafe { libc::read(ready[0], (&raw mut attached).cast(), 1) }, 1);
+        let (found, refused) = (super::tracer(), super::refuse_debugger());
+        // SAFETY: lets the child end, and waits for it.
+        unsafe {
+            libc::close(done[1]);
+            libc::waitpid(tracer, std::ptr::null_mut(), 0);
+        }
+        if attached == 0 {
+            eprintln!("skipped: no ptrace here");
+            return;
+        }
+        assert_eq!(found, Some(tracer as u32));
+        assert!(refused.is_err());
+        assert_eq!(super::tracer(), None);
     }
 
     #[test]

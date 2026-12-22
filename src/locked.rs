@@ -8,7 +8,11 @@
 //!
 //! * with an inaccessible **guard page** on each side, so a stray read or write
 //!   past either end crashes instead of leaking or corrupting it;
-//! * **locked in RAM** (mlock / VirtualLock), so it is never written to swap;
+//! * **locked in RAM** (mlock / VirtualLock), so it is never written to swap. On
+//!   Windows only while it is readable: Windows lets go of a page made
+//!   inaccessible, so every use locks it again before the secret is decrypted,
+//!   and in between only ciphertext can reach the disk. A system may refuse to
+//!   lock: Chatty goes on, and says so (`swap_risk`);
 //! * left out of core dumps (MADV_DONTDUMP) and **wiped in any child process**
 //!   (MADV_WIPEONFORK) on Linux;
 //! * **inaccessible while not in use**: the page is readable only for the
@@ -161,6 +165,12 @@ impl Region {
         mac.finalize().into_bytes().into()
     }
 
+    /// Whether the page was kept out of the swap file at its last use, and is until the next.
+    fn kept_in_ram(&self) -> bool {
+        let _tag = self.tag.lock().unwrap_or_else(|e| e.into_inner());
+        self.pages.kept_in_ram()
+    }
+
     fn verify(&self) -> bool {
         let tag = self.tag.lock().unwrap_or_else(|e| e.into_inner());
         let _open = self.pages.open(pages::Access::Read);
@@ -221,6 +231,27 @@ pub fn extra_protection_limit() -> Option<usize> {
     (hidden < PROBES).then_some(hidden)
 }
 
+/// What to tell the user if this system does not keep all of Chatty's keys out
+/// of its swap file: those there are now, and `PROBES` more. None if it does.
+pub fn swap_risk() -> Option<String> {
+    let probes: Vec<Locked<32>> = (0..PROBES).map(|_| Locked::new(|_| ())).collect();
+    probes.iter().for_each(|probe| probe.with(|_| ())); // on Windows, each use locks anew
+    let live: Vec<Arc<Region>> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+    let kept = live.iter().filter(|region| region.kept_in_ram()).count();
+    (kept < live.len()).then(|| swap_warning(kept))
+}
+
+fn swap_warning(kept: usize) -> String {
+    let what = match kept {
+        0 => "this system does not keep Chatty's keys in memory only: it may write them to its swap file, on the disk.".to_owned(),
+        _ => format!(
+            "this system keeps only {kept} of Chatty's keys at a time in memory only: it may write any others to its swap file, on the disk."
+        ),
+    };
+    let remedy = if cfg!(unix) { " A higher limit on locked memory (see 'ulimit -l') prevents that." } else { "" };
+    what + remedy
+}
+
 /// How long `wipe_all` waits for keys that other threads are using. A use takes
 /// far less; a thread that is stuck in one must not keep Chatty from stopping.
 const WIPE_WITHIN: Duration = Duration::from_millis(500);
@@ -272,7 +303,10 @@ mod pages {
     impl Pages {
         pub fn open(&self, access: Access) -> Open<'_> {
             #[cfg(windows)]
-            self.decrypt();
+            {
+                self.lock();
+                self.decrypt();
+            }
             self.protect(access);
             Open(self)
         }
@@ -316,6 +350,8 @@ mod pages {
         page: usize,
         /// The page is a memfd_secret one: the kernel itself cannot read it.
         hidden: bool,
+        /// The page is locked in RAM (a hidden one always is).
+        locked: bool,
     }
 
     /// Put a memfd_secret page at `at` (Linux 5.14 and later, where allowed). Such pages are
@@ -361,19 +397,19 @@ mod pages {
                 assert!(base != libc::MAP_FAILED, "cannot map a page for a secret: {}", std::io::Error::last_os_error());
                 let data = (base as *mut u8).add(page);
                 if map_hidden(data, page) {
-                    return Pages { base: base as *mut u8, page, hidden: true };
+                    return Pages { base: base as *mut u8, page, hidden: true, locked: true };
                 }
                 // A failed attempt may have left something there: start from a clean page.
                 let fixed = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
                 assert!(libc::mmap(data.cast(), page, libc::PROT_NONE, fixed, -1, 0) != libc::MAP_FAILED);
                 assert_eq!(libc::mprotect(data.cast(), page, libc::PROT_READ | libc::PROT_WRITE), 0);
-                libc::mlock(data.cast(), page); // best effort: RLIMIT_MEMLOCK may refuse
+                let locked = libc::mlock(data.cast(), page) == 0; // RLIMIT_MEMLOCK may refuse: see `swap_risk`
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
                     libc::madvise(data.cast(), page, libc::MADV_DONTDUMP);
                     libc::madvise(data.cast(), page, libc::MADV_WIPEONFORK);
                 }
-                Pages { base: base as *mut u8, page, hidden: false }
+                Pages { base: base as *mut u8, page, hidden: false, locked }
             }
         }
 
@@ -381,6 +417,10 @@ mod pages {
             self.hidden.then_some(
                 "taken out of the kernel's own view of memory, so ptrace and /proc cannot copy them, not even for an administrator",
             )
+        }
+
+        pub fn kept_in_ram(&self) -> bool {
+            self.locked
         }
 
         pub fn data_ptr(&self) -> *mut u8 {
@@ -431,6 +471,8 @@ mod pages {
         used: u32,
         /// Whether that part is encrypted now. Changes only under the region's lock.
         encrypted: std::sync::atomic::AtomicBool,
+        /// Whether the page was locked in RAM when last opened. Changes as `encrypted` does.
+        locked: std::sync::atomic::AtomicBool,
     }
 
     #[cfg(windows)]
@@ -445,17 +487,35 @@ mod pages {
                 let data = (base as *mut u8).add(page);
                 let mut old = 0;
                 assert!(VirtualProtect(data.cast(), page, PAGE_READWRITE, &mut old) != 0);
-                VirtualLock(data.cast(), page); // best effort
-                Pages { base: base as *mut u8, used: used.next_multiple_of(16) as u32, encrypted: false.into() }
+                let pages =
+                    Pages { base: base as *mut u8, used: used.next_multiple_of(16) as u32, encrypted: false.into(), locked: false.into() };
+                pages.lock(); // before a secret is written there
+                pages
             }
+        }
+
+        /// Keep the page in RAM until it is shut: Windows cannot lock an inaccessible
+        /// page, and unlocks one that is made so. Called before anything secret is
+        /// readable there. If Windows refuses, Chatty goes on: see `swap_risk`.
+        fn lock(&self) {
+            self.protect(Access::ReadWrite);
+            // SAFETY: our own committed page, accessible now.
+            let done = unsafe { crate::winapi::VirtualLock(self.data_ptr().cast(), page_size()) } != 0;
+            self.locked.store(done, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Locked while it was in the clear, and encrypted since (it is no longer locked).
+        pub fn kept_in_ram(&self) -> bool {
+            self.locked.load(std::sync::atomic::Ordering::SeqCst) && self.encrypted.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         pub fn extra_protection(&self) -> Option<&'static str> {
             self.encrypted.load(std::sync::atomic::Ordering::SeqCst).then_some("encrypted between uses, with a key only Windows holds")
         }
 
-        /// Encrypt the secret where it is. If Windows cannot, it stays as it
-        /// was: the page is still shut, as before.
+        /// Encrypt the secret where it is, before the page is shut and with that
+        /// unlocked. If Windows cannot, it stays as it was: the page is still
+        /// shut, as before, but no longer kept out of the swap file.
         pub fn encrypt(&self) {
             self.protect(Access::ReadWrite);
             // SAFETY: `used` bytes of our own page, writable now, a multiple of the block size.
@@ -467,8 +527,7 @@ mod pages {
             if !self.encrypted.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            self.protect(Access::ReadWrite);
-            // SAFETY: as in `encrypt`. If it fails the tag will not match, and Chatty stops.
+            // SAFETY: as in `encrypt`: `lock` made the page writable. If it fails the tag will not match, and Chatty stops.
             unsafe { crate::winapi::CryptUnprotectMemory(self.data_ptr().cast(), self.used, 0) };
         }
 
@@ -498,9 +557,8 @@ mod pages {
             use crate::winapi::*;
             self.protect(Access::ReadWrite);
             zeroize::Zeroize::zeroize(self.slice_mut(page_size()));
-            // SAFETY: unlock and free what new() allocated.
+            // SAFETY: free what new() allocated (shut, so no longer locked).
             unsafe {
-                VirtualUnlock(self.data_ptr().cast(), page_size());
                 VirtualFree(self.base.cast(), 0, MEM_RELEASE);
             }
         }
@@ -528,6 +586,10 @@ mod pages {
 
         pub fn extra_protection(&self) -> Option<&'static str> {
             None
+        }
+
+        pub fn kept_in_ram(&self) -> bool {
+            false
         }
 
         pub fn data_ptr(&self) -> *mut u8 {
@@ -661,6 +723,90 @@ mod tests {
         }
         let status = in_child("locked::tests::a_low_limit_on_locked_memory_shows_in_the_count");
         assert_eq!(status.code(), Some(42), "{status:?}");
+    }
+
+    #[test]
+    fn a_system_that_locks_pages_gives_no_swap_warning() {
+        #[cfg(unix)]
+        {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: writes this process's limit into a valid rlimit.
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit), 0);
+            }
+            if limit.rlim_cur < (1 << 20) {
+                eprintln!("skipped: this system lets a program lock too little memory");
+                return;
+            }
+        }
+        assert_eq!(swap_risk(), None);
+    }
+
+    /// A key that the system does not lock in memory is not passed over in silence.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn a_failed_lock_is_reported() {
+        if std::env::var_os("CHATTY_LOCKED_CHILD").is_some() {
+            let first = Locked::<32>::from_bytes(&[1; 32]); // locked still
+            let limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: lowers this child's own limit; and gives up root, whom it does not bind.
+            unsafe {
+                assert_eq!(libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit), 0);
+                if libc::geteuid() == 0 {
+                    assert_eq!(libc::setuid(65534), 0);
+                }
+            }
+            assert_eq!(swap_risk(), Some(swap_warning(1)));
+            crate::hardening::harden_process(); // says it, too: the parent looks
+            assert_eq!(first.with(|s| *s), [1; 32]);
+            assert_eq!(Locked::<32>::from_bytes(&[2; 32]).with(|s| *s), [2; 32]); // it works all the same
+            std::process::exit(42);
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "locked::tests::a_failed_lock_is_reported", "--nocapture", "--test-threads=1"])
+            .env("CHATTY_LOCKED_CHILD", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(42), "{said}");
+        assert_eq!(said.matches(&format!("Warning: {}", swap_warning(1))).count(), 1, "{said}");
+    }
+
+    /// Whether Windows holds the page at `address` in RAM. None: it is not even there now.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn locked_in_ram(address: *const u8) -> Option<bool> {
+        use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+        const VALID: usize = 1;
+        const LOCKED: usize = 1 << 22;
+        let mut page = PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: address.cast_mut().cast(), ..Default::default() };
+        // SAFETY: one entry, passed with its size; Windows fills in its flags, which any number is valid for.
+        let flags = unsafe {
+            let process = crate::winapi::GetCurrentProcess();
+            assert_ne!(K32QueryWorkingSetEx(process, (&raw mut page).cast(), size_of_val(&page) as u32), 0);
+            page.VirtualAttributes.Flags
+        };
+        (flags & VALID != 0).then_some(flags & LOCKED != 0)
+    }
+
+    /// Asks Windows itself, at each of several uses: shutting the page unlocks it every time.
+    #[test]
+    #[cfg(windows)]
+    fn the_page_is_locked_in_ram_at_every_use() {
+        let mut secret = Locked::<32>::new(|slot| {
+            assert_eq!(locked_in_ram(slot.as_ptr()), Some(true), "while it is made");
+            *slot = [5; 32];
+        });
+        for turn in 0..3 {
+            secret.with(|s| assert_eq!(locked_in_ram(s.as_ptr()), Some(true), "read, turn {turn}"));
+            secret.update(|s| assert_eq!(locked_in_ram(s.as_ptr()), Some(true), "changed, turn {turn}"));
+            assert!(secret.region.kept_in_ram());
+            let _tag = secret.region.tag.lock().unwrap(); // the watchdog of another test stays out
+            assert_ne!(locked_in_ram(secret.region.pages.data_ptr()), Some(true), "Windows keeps shut pages locked after all");
+        }
+        assert_eq!(secret.with(|s| *s), [5; 32]);
     }
 
     #[test]
