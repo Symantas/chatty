@@ -7,22 +7,36 @@
 # or in a release archive or the source code: ./install.sh
 #
 # It gets the ready-made program for this computer: the one next to this file
-# (in a release archive), else the latest release, downloaded and checked
-# against the release's SHA-256 checksums. If there is none, it stops and says
-# so. With --source, it builds Chatty instead: from the source next to this
+# (in a release archive), else the latest release, downloaded and checked: the
+# list of its SHA-256 checksums must be signed with Chatty's key, which is not
+# on GitHub. If there is none, it stops and says so. With --source, it builds Chatty instead: from the source next to this
 # file, or the newest, downloaded; Rust is installed for you if it is missing
 # (in ~/.cargo, with rustup). Then it puts ~/.local/bin on your PATH and, the
 # first time, starts Chatty's setup. Nothing outside your home directory is
-# touched.
+# touched. It never replaces Chatty with an older version unless you ask, and
+# leaves a copy of itself in ~/.local/share/chatty: upgrade with that one, as it
+# already has the key to check the next release with.
 #
 #   --source           build from source
 #   --no-modify-path   leave your shell's startup file alone
 #   --no-setup         do not start Chatty afterwards
+#   --allow-older      replace Chatty even with an older version
 #
 # Environment: CHATTY_VERSION=v0.3.0 installs that release instead of the
 # latest. For a private copy of the repository, log in with GitHub's `gh`
 # command first (gh auth login): downloads then go through it.
+{ # Read to the end before anything runs: a download cut short does nothing.
 set -eu
+
+# The public half of the key that signs releases (RSA, 4096 bits), the same as in
+# install.ps1. The private half is kept offline: see "Checks and releases" in
+# docs/development.md. While this is empty, no signed release can be installed.
+SIGNING_KEY=
+
+# The last release from before they were signed, known by the SHA-256 of its SHA256SUMS
+# (GitHub lets nobody change it any more). Remove it once a signed release is out.
+UNSIGNED=v0.4.2
+UNSIGNED_SUMS=d69427177c42db23565f458b846cf3580287d9b73286739a50a68edda14efa71
 
 REPO=${CHATTY_REPO:-Symantas/chatty}
 
@@ -32,13 +46,14 @@ fail() {
 }
 say() { echo "chatty: $*"; }
 
-source_only= modify_path=yes setup=yes
+source_only='' modify_path=yes setup=yes allow_older=''
 for option in "$@"; do
     case "$option" in
         --source) source_only=yes ;;
         --no-modify-path) modify_path= ;;
         --no-setup) setup= ;;
-        *) fail "unknown option '$option' (the options are --source, --no-modify-path and --no-setup)" ;;
+        --allow-older) allow_older=yes ;;
+        *) fail "unknown option '$option' (the options are --source, --no-modify-path, --no-setup and --allow-older)" ;;
     esac
 done
 
@@ -96,22 +111,56 @@ target() {
     esac
 }
 
-# The release's program for this computer, into $1, checked against the
-# release's SHA256SUMS. Fails (quietly) if it cannot be downloaded.
+# The version that the program $1 says it is, such as 0.4.2 (nothing if it does not say).
+version_of() { "$1" --version 2>/dev/null </dev/null | sed -n 's/^chatty \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p'; }
+
+older() { # whether version $1 is older than version $2
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 < y[i] + 0)
+        exit 1
+    }'
+}
+
+# Stops unless $work/SHA256SUMS is signed with Chatty's key. Sets $release: the version
+# it is for, which is in its first line, so that an older list can't pass for the latest.
+check_sums() {
+    if [ "$(sha256 "$work/SHA256SUMS")" = "$UNSIGNED_SUMS" ]; then
+        release=$UNSIGNED
+        return
+    fi
+    [ -n "$SIGNING_KEY" ] || fail "this installer is too old, or unfinished: it has no key to check that release with. Nothing was installed"
+    command -v openssl >/dev/null 2>&1 ||
+        fail "cannot check the download's signature: install openssl (on Debian/Ubuntu: sudo apt install openssl; on Fedora: sudo dnf install openssl), then run this again"
+    { echo "-----BEGIN PUBLIC KEY-----" && echo "$SIGNING_KEY" | fold -w 64 && echo "-----END PUBLIC KEY-----"; } >"$work/key.pem"
+    openssl dgst -sha256 -verify "$work/key.pem" -signature "$work/SHA256SUMS.sig" "$work/SHA256SUMS" >/dev/null 2>&1 ||
+        fail "the release is not signed with Chatty's key: not installed. Someone may have tampered with it. Please report it: https://github.com/$REPO/security/advisories/new"
+    release=$(sed -n '1s/^# Chatty \(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$work/SHA256SUMS")
+    [ -n "$release" ] || fail "the release's signed list does not say which version it is for: not installed"
+}
+
+# The release's program for this computer, into $1, checked against the release's
+# signed SHA256SUMS. Fails (quietly) if it cannot be downloaded.
 download() {
     name=chatty-$(target)
     tag=$version
     [ "$tag" != latest ] || tag=
     # shellcheck disable=SC2086 # no tag: the latest release
-    if ! use_gh || ! gh release download $tag --repo "$REPO" --dir "$work" --pattern "$name.tar.gz" --pattern SHA256SUMS 2>/dev/null; then
+    if ! use_gh || ! gh release download $tag --repo "$REPO" --dir "$work" --pattern "$name.tar.gz" --pattern SHA256SUMS --pattern SHA256SUMS.sig 2>/dev/null; then
+        rm -f "$work/SHA256SUMS.sig"
         fetch "$release_url/$name.tar.gz" "$work/$name.tar.gz" && fetch "$release_url/SHA256SUMS" "$work/SHA256SUMS" || return 1
+        fetch "$release_url/SHA256SUMS.sig" "$work/SHA256SUMS.sig" || true # without it, check_sums stops
     fi
+    check_sums
+    [ "$version" = latest ] || [ "$version" = "$release" ] || fail "asked for $version, but got $release: not installed"
     expected=$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")
     if [ -z "$expected" ] || [ "$expected" != "$(sha256 "$work/$name.tar.gz")" ]; then
         fail "the download of $name.tar.gz does not match its SHA-256 checksum: not installed. Try again later, or build from source: add --source"
     fi
     # (set -e does not apply inside a function called as a condition: check each step.)
-    tar -xzf "$work/$name.tar.gz" -C "$work" && cp "$work/$name/chatty" "$1"
+    tar -xzf "$work/$name.tar.gz" -C "$work" && cp "$work/$name/chatty" "$1" || return 1
+    [ "v$(version_of "$1")" = "$release" ] || fail "the program in release $release does not run on this computer, or is another version: not installed"
+    installer=$work/$name/install.sh
 }
 
 # The source code: the one next to this file, or downloaded.
@@ -167,9 +216,11 @@ if [ "$(uname -s)" = Darwin ] && [ -n "$source_only" ]; then
 fi
 
 new=$work/chatty
+installer= # the one that came with the program
 if [ -z "$source_only" ] && [ -n "$here" ] && [ -f "$here/chatty" ] && [ ! -f "$here/Cargo.toml" ]; then
     say "installing the ready-made Chatty from $here"
     cp "$here/chatty" "$new"
+    installer=$here/install.sh
 elif [ -n "$source_only" ]; then
     build "$new"
 elif ! target >/dev/null; then
@@ -177,10 +228,15 @@ elif ! target >/dev/null; then
 else
     say "downloading Chatty ($version) for this computer ..."
     download "$new" || fail "could not download Chatty: nothing was installed. Check your internet connection (or $release_url), then run this again. $from_source"
-    say "downloaded, and its checksum matches"
+    say "downloaded $release, and it is genuine"
 fi
 chmod 755 "$new"
 "$new" --version >/dev/null 2>&1 || fail "the program does not run on this computer"
+installed=
+[ ! -x "$bin/chatty" ] || installed=$(version_of "$bin/chatty")
+if [ -n "$installed" ] && [ -z "$allow_older" ] && older "$(version_of "$new")" "$installed"; then
+    fail "this is Chatty $(version_of "$new"), older than the $installed you have: not installed. If you do want the older one, add --allow-older"
+fi
 
 # Replace the program in one step, never writing through an old link (Chatty
 # 0.1, in Python, put a link to its environment here).
@@ -195,6 +251,14 @@ say "installed $("$bin/chatty" --version) as $bin/chatty"
 if [ -n "$locked" ]; then # with 'chatty guard lock' or 'guard install': this version goes there too
     "$bin/chatty" guard lock --yes </dev/null ||
         say "the locked Chatty is still the old version. This one works, but is not locked: run $bin/chatty guard lock"
+fi
+
+# Keep the installer that came with it, if it can check the next release.
+if [ -n "$installer" ] && grep -q '^SIGNING_KEY=.' "$installer" 2>/dev/null; then
+    cp "$installer" "$work/install.sh"
+    chmod 755 "$work/install.sh"
+    mv -f "$work/install.sh" "$data/install.sh"
+    say "to upgrade later, run: sh $data/install.sh"
 fi
 
 # --- PATH ------------------------------------------------------------------------------
@@ -242,3 +306,5 @@ if [ -n "$restart" ]; then
 else
     say "done. Start with: chatty"
 fi
+exit
+}

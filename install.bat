@@ -1,13 +1,14 @@
 @echo off
 rem Install Chatty for you on Windows, or upgrade it: double-click this file,
 rem or run it in a terminal. It installs the ready-made chatty.exe (next to
-rem this file in a release archive, or the latest release, downloaded and
-rem checked). With /source it builds Chatty from source instead, which needs Rust,
+rem this file in a release archive, or the latest release, downloaded and its
+rem signature checked). With /source it builds Chatty from source instead, which needs Rust,
 rem from https://rustup.rs (with the Visual Studio C++ build tools it offers).
 rem
 rem   install.bat          waits for a key at the end, so the window stays open
 rem   install.bat /quiet   does not wait, nor start Chatty's setup (for scripts)
 rem   install.bat /source  builds from source (may be combined with /quiet)
+rem   install.bat /older   replaces Chatty even with an older version
 rem
 rem The work is done by install.ps1, next to this file. Windows does not run
 rem PowerShell scripts by default; -ExecutionPolicy Bypass allows this one run.
@@ -18,8 +19,8 @@ set "wait=yes"
 set "options="
 :options
 if "%~1"=="" goto run
-if /i "%~1"=="/quiet" (set "wait=" & set "options=%options% -NoSetup") else if /i "%~1"=="/source" (set "options=%options% -Source") else (
-    echo error: unknown option %1 ^(the options are /quiet and /source^)
+if /i "%~1"=="/quiet" (set "wait=" & set "options=%options% -NoSetup") else if /i "%~1"=="/source" (set "options=%options% -Source") else if /i "%~1"=="/older" (set "options=%options% -AllowOlder") else (
+    echo error: unknown option %1 ^(the options are /quiet, /source and /older^)
     exit /b 1
 )
 shift

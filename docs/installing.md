@@ -9,8 +9,8 @@ The installers never touch anything outside your home folder and don't need
 administrator rights, except to upgrade a [locked Chatty](#locking-the-program). They get Chatty from:
 
 1. the program next to them, if they came in a release archive;
-2. the latest release, downloaded and checked against its `SHA256SUMS`
-   (set `CHATTY_VERSION=v0.3.0` to pick a version);
+2. the latest release, downloaded and [checked](#checking-a-download)
+   (set `CHATTY_VERSION=v0.4.2` to pick a version, 0.4.2 or later);
 3. a build from source, only if you ask for it with `--source`
    (`install.bat /source`). It has changes that are in no release yet. On
    Linux, Rust is installed for you if it's missing. On Windows, install it
@@ -21,6 +21,9 @@ If there's nothing to download, they say so and install nothing.
 Pass options with `sh -s --` when piping:
 `curl -fsSL .../install.sh | sh -s -- --source`. Other options are
 `--no-modify-path` and `--no-setup` (`install.bat /quiet` on Windows).
+
+They never replace Chatty with an older version, unless you add
+`--allow-older` (`install.bat /older`).
 
 ## Without an installer
 
@@ -34,7 +37,29 @@ downloaded copy: click "More info", then "Run anyway".
 
 ## Checking a download
 
-The installers compare what they download with the release's `SHA256SUMS`.
+Every release after 0.4.2 is signed with a key that is not on GitHub, so
+someone who takes over the GitHub account can't make a release that your
+installer accepts. The installers check that signature, that the release isn't
+older than your Chatty, and the SHA-256 of what they download. They stop if
+anything is wrong. (They know 0.4.2 itself by its checksums.) On Linux this
+needs `openssl`.
+
+The very first time, you still trust GitHub for the installer itself. It
+leaves a copy on your computer that has the key: [upgrade](#upgrading) with
+that copy.
+
+To check an archive yourself, download it with `SHA256SUMS` and
+`SHA256SUMS.sig` from the same release. With the installer you already have:
+
+```sh
+{ echo "-----BEGIN PUBLIC KEY-----"
+  sed -n 's/^SIGNING_KEY=//p' ~/.local/share/chatty/install.sh | fold -w 64
+  echo "-----END PUBLIC KEY-----"; } > chatty-key.pem
+openssl dgst -sha256 -verify chatty-key.pem -signature SHA256SUMS.sig SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+The first line of `SHA256SUMS` says which version it is for.
 From version 0.4.0 on, you can also check that a file comes from this
 repository's own release workflow, with
 [GitHub's command line program](https://cli.github.com):
@@ -56,7 +81,22 @@ source on a Mac.
 
 ## Upgrading
 
-Run the installer again. Your identity, contacts and relay stay.
+Run the installer that the last one left on your computer. It has the key to
+check the new release with, so nobody can swap it on the way.
+
+```sh
+sh ~/.local/share/chatty/install.sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\chatty\install.ps1"
+```
+
+If it isn't there (after 0.4.2 or older), run the one from the
+[README](../README.md#install) once more. Your identity, contacts and relay
+stay.
 
 Chatty 0.3 and 0.4 understand each other when you chat through a relay. To
 chat without one, both of you need 0.4: older versions can't read the invite
