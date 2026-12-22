@@ -14,9 +14,10 @@
 # release that is out. That job also has GitHub attest which workflow made the
 # files: gh attestation verify <file> -R Symantas/chatty checks it.
 #
-# Each archive holds the program and the installer: unpack it and run
-# install.sh (Linux) or install.bat (Windows). The installers also
-# download the latest release themselves and check it against SHA256SUMS.
+# Each archive holds the program, the installer, and the copyright notices of
+# everything built into the program (notices.py): unpack it and run install.sh
+# (Linux) or install.bat (Windows). The installers also download the latest
+# release themselves and check it against SHA256SUMS.
 name: release
 
 on:
@@ -100,6 +101,7 @@ jobs:
           name=chatty-${{ matrix.target }}
           mkdir "$name"
           cp target/${{ matrix.target }}/release/chatty install.sh README.md LICENSE "$name/"
+          python3 .github/notices.py ${{ matrix.target }} "$name/THIRD-PARTY-NOTICES.txt"
           tar -czf "$name.tar.gz" "$name"
       - name: Pack (Windows)
         if: runner.os == 'Windows'
@@ -108,6 +110,8 @@ jobs:
           $name = "chatty-${{ matrix.target }}"
           New-Item -ItemType Directory -Path $name | Out-Null
           Copy-Item -Path "target/${{ matrix.target }}/release/chatty.exe", install.bat, install.ps1, README.md, LICENSE -Destination $name
+          python .github/notices.py ${{ matrix.target }} "$name/THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Compress-Archive -Path $name -DestinationPath "$name.zip"
       # Pinned as above. (v7.0.2)
       - name: Hand the archive to the job that publishes

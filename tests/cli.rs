@@ -680,3 +680,14 @@ fn relay_free_mode_without_tor_installed_says_so_and_stays_off() {
     assert!(!on.finish().success());
     assert!(text(&run(&home, &["direct"], &format!("{ALICE_PW}\n"))).contains("Relay-free mode is off"));
 }
+
+/// Microsoft's C++ runtime is a separate installation that not every computer has:
+/// a program that asks for it doesn't start there. (.cargo/config.toml builds it in.)
+#[cfg(windows)]
+#[test]
+fn chatty_does_not_need_microsofts_cpp_runtime() {
+    let program = std::fs::read(env!("CARGO_BIN_EXE_chatty")).unwrap();
+    let asks_for = |library: &str| program.windows(library.len()).any(|bytes| bytes.eq_ignore_ascii_case(library.as_bytes()));
+    assert!(asks_for("kernel32.dll"), "the names of the libraries are there to be read");
+    assert!(!asks_for("vcruntime140.dll"));
+}

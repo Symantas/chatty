@@ -250,13 +250,6 @@ impl<'a> Fields<'a> {
         int_value(name, self.present(name)?, low, high)
     }
 
-    pub fn bool(&self, name: &str) -> Result<bool, ProtocolError> {
-        match self.present(name)? {
-            Value::Bool(b) => Ok(*b),
-            _ => Err(ProtocolError::invalid(format!("{name}: expected true or false"))),
-        }
-    }
-
     pub fn blob_exact<const N: usize>(&self, name: &str) -> Result<[u8; N], ProtocolError> {
         let data = blob_value(name, self.present(name)?)?;
         data.as_slice().try_into().map_err(|_| ProtocolError::invalid(format!("{name}: expected exactly {N} bytes")))

@@ -106,7 +106,7 @@ mod windows_only {
         let Ok(target) = std::env::var("CHATTY_HOLD") else { return };
         // SAFETY: a plain open; the handle stays open until this process ends.
         let handle = unsafe { crate::winapi::OpenProcess(crate::winapi::PROCESS_VM_READ, 0, target.parse().unwrap()) };
-        assert_ne!(handle, 0);
+        assert!(!handle.is_null());
         println!("holding");
         std::thread::sleep(Duration::from_secs(30));
     }
@@ -150,7 +150,7 @@ mod windows_only {
             use crate::winapi::*;
             // SAFETY: executable memory no file backs, as injected shellcode is.
             // Made before hardening: afterwards, Arbitrary Code Guard forbids it.
-            let p = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, 0x40) };
+            let p = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) };
             assert!(!p.is_null());
             crate::hardening::harden_process(); // the first check stops the process
             std::process::exit(1);

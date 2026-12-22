@@ -66,7 +66,7 @@ fn to_writer(min: Level, out: impl Write + Send + 'static, backlog: usize) -> Lo
 }
 
 fn now() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S,%3f").to_string()
+    jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S,%3f").to_string()
 }
 
 /// No log at all.
