@@ -57,7 +57,6 @@ rustyline = { version = "15", default-features = false }
 unicode-width = "0.2"
 # The time of day where you are. Windows lacks the database of time zones: bring it there.
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
-time = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

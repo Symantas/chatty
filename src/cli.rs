@@ -30,7 +30,8 @@ use crate::protocol::{self, check_server_name, valid_username};
 use crate::screen::{chat_key, notice, BoxFuture, Line, PlainScreen, Screen, SimpleScreen, Style, YES_OR_NO};
 use crate::server::{OnRefused, RelayConfig, RelayServer};
 use crate::tls::{
-    certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, prepare_relay_directory, server_config, CERT_FILE,
+    certificate_fingerprint, ensure_certificate, format_fingerprint, holds_certificate, parse_fingerprint, prepare_relay_directory,
+    server_config,
 };
 use crate::tor;
 use crate::tor_bundle;
@@ -756,14 +757,11 @@ fn show_address(address: &Address, port: u16) {
     }
 }
 
-/// Your saved relay, if it is the relay on this computer (its certificate is the one in `directory`).
+/// Your saved relay, if it is the relay on this computer (its certificate is in `directory`).
 fn own_relay(store: &KeyStore, directory: &Path) -> Result<Option<Relay>> {
-    let (relay, cert) = (store.relay()?, directory.join(CERT_FILE));
-    let Some(relay) = relay else { return Ok(None) };
-    if relay.fingerprint.is_none() || !cert.exists() {
-        return Ok(None);
-    }
-    Ok((relay.fingerprint == Some(certificate_fingerprint(&cert)?)).then_some(relay))
+    let Some(relay) = store.relay()? else { return Ok(None) };
+    let Some(pin) = &relay.fingerprint else { return Ok(None) };
+    Ok(holds_certificate(directory, &relay.host, pin)?.then_some(relay))
 }
 
 fn cmd_host(port: u16, onion: bool, store: &Arc<KeyStore>) -> Result<()> {

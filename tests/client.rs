@@ -200,7 +200,7 @@ fn a_group_message_reaches_every_member_and_the_relay_sees_no_plaintext() {
 }
 
 #[test]
-fn the_relay_log_never_pairs_who_writes_to_whom() {
+fn the_relay_log_names_nobody() {
     run(async {
         let mut net = Network::new(&["alice", "bob", "carol"]).await;
         let (alice, _) = net.join("alice", fast()).await;
@@ -216,13 +216,15 @@ fn the_relay_log_never_pairs_who_writes_to_whom() {
         net.close().await; // offline is logged too
 
         let log = relay_log.lock().unwrap().clone();
-        assert!(log.iter().any(|(_, line)| line.contains("alice")), "the test should see the relay log: {log:?}");
+        assert!(log.iter().any(|(_, line)| line.contains("online")), "the test should see the relay log: {log:?}");
         let names = ["alice", "bob", "carol"];
         for (level, line) in &log {
-            let named = names.iter().filter(|name| line.contains(*name)).count();
-            assert!(named <= 1, "a log line pairs two users: {line}");
-            // Without --verbose, not even presence is recorded.
-            assert!(*level == Level::Debug || named == 0, "a default log line names a user: {line}");
+            assert!(!names.iter().any(|name| line.contains(name)), "a log line names a user: {line}");
+            // Without --verbose, not even that someone came or went is recorded.
+            assert!(
+                *level == Level::Debug || !(line.contains("online") || line.contains("offline")),
+                "a default log line records presence: {line}"
+            );
         }
     });
 }

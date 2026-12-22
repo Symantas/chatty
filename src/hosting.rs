@@ -20,12 +20,14 @@
 //! address) before it is used. Only the router this computer uses may answer
 //! (see `RouterCheck`), it may only point us at itself, and what it says is
 //! checked against the web service's answer (`Address::confirmed`). A port
-//! forwarding lasts an hour unless renewed (`LEASE`), and `Gateway::unforward`
-//! removes it. Everything here blocks: call it from a blocking task.
+//! forwarding ends by itself unless renewed (`LEASE`), and `close_port` removes
+//! it when the relay stops. Neither the router nor a web service is told that
+//! it is Chatty that asks. Everything here blocks: call it from a blocking task.
 
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::protocol::printable;
@@ -38,10 +40,9 @@ const SERVICES: [&str; 2] = ["urn:schemas-upnp-org:service:WANIPConnection:", "u
 pub const WEB_SERVICES: [&str; 2] = ["https://api.ipify.org", "https://ipv4.icanhazip.com"];
 /// A router's or service's answer is small; never read more.
 const MAX_RESPONSE: u64 = 64 * 1024;
-const DESCRIPTION: &str = "Chatty relay";
 /// How long a port forwarding is asked for (seconds): renewed at half time
 /// while the relay runs, so it ends soon after the relay stops, whatever happens.
-pub const LEASE: u32 = 3600;
+pub const LEASE: u32 = 900;
 /// Router candidates tried at most: on a home network only one should answer.
 const MAX_CANDIDATES: usize = 4;
 /// How long to wait for a fetch from one router candidate, at most.
@@ -54,7 +55,21 @@ const MAX_NESTING: usize = 32;
 
 /// The router did not do what was asked; the message says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpnpError(pub String);
+pub struct UpnpError(pub String, Answer);
+
+/// What came back from a router that did not do what was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// Nothing: it may have done it all the same.
+    None,
+    /// No, or something that makes no sense.
+    Refused,
+    /// There is no such port forwarding.
+    NotForwarded,
+}
+
+/// The UPnP error code of `Answer::NotForwarded` (NoSuchEntryInArray).
+const NO_SUCH_ENTRY: &str = "714";
 
 impl fmt::Display for UpnpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -140,11 +155,22 @@ pub struct Gateway {
     pub control_url: String,
     pub service: String,
     timeout: Duration,
+    /// Shared by its clones: one may renew a forwarding while another ends it.
+    forwarding: Arc<Mutex<Forwarding>>,
+}
+
+/// What a router has been asked for so far.
+#[derive(Debug, Default)]
+struct Forwarding {
+    /// It took a forwarding with an end: never ask it for one without.
+    ends: bool,
+    /// The relay has stopped: a renewal still on its way must not open the port again.
+    closed: bool,
 }
 
 impl Gateway {
     pub fn new(control_url: &str, service: &str, timeout: Duration) -> Gateway {
-        Gateway { control_url: control_url.to_owned(), service: service.to_owned(), timeout }
+        Gateway { control_url: control_url.to_owned(), service: service.to_owned(), timeout, forwarding: Arc::default() }
     }
 
     /// Ask the local network for a router that speaks UPnP; None if none
@@ -208,19 +234,26 @@ impl Gateway {
             .into_iter()
             .find(|(name, _)| name == "NewExternalIPAddress")
             .map(|(_, value)| value)
-            .ok_or_else(|| UpnpError("the router's answer is not valid".into()))
+            .ok_or_else(|| UpnpError("the router's answer is not valid".into(), Answer::Refused))
     }
 
     /// Forward TCP `port` to `to`; returns how long it lasts (0: for good).
     ///
     /// Asks for `LEASE` (renew it at half time); only a router that refuses a
-    /// forwarding with an end gets one for good, which `unforward` must then
-    /// remove when the relay stops.
+    /// forwarding with an end gets one for good, which only `close_port`
+    /// removes. A router that did not answer, or that took one with an end
+    /// before, is never asked for that: a hiccup must not leave a port open.
     pub fn forward(&self, port: u16, to: &str) -> Result<u32, UpnpError> {
+        let mut forwarding = self.forwarding.lock().unwrap();
+        if forwarding.closed {
+            return Err(UpnpError("the relay has stopped".into(), Answer::Refused));
+        }
         let mut error = None;
         for lease in [LEASE, 0] {
             // some routers only take one or the other
             let (port, lease_text) = (port.to_string(), lease.to_string());
+            // Anyone on the network can list a router's forwardings: this name says no more than the rest of them.
+            let description = format!("TCP {port}");
             let arguments = [
                 ("NewRemoteHost", ""),
                 ("NewExternalPort", port.as_str()),
@@ -228,18 +261,45 @@ impl Gateway {
                 ("NewInternalPort", port.as_str()),
                 ("NewInternalClient", to),
                 ("NewEnabled", "1"),
-                ("NewPortMappingDescription", DESCRIPTION),
+                ("NewPortMappingDescription", description.as_str()),
                 ("NewLeaseDuration", lease_text.as_str()),
             ];
             match self.call("AddPortMapping", &arguments) {
-                Ok(_) => return Ok(lease),
+                Ok(_) => {
+                    forwarding.ends = lease != 0;
+                    return Ok(lease);
+                }
+                Err(e) if forwarding.ends || e.1 == Answer::None => return Err(e),
                 Err(e) => error = Some(e),
             }
         }
         Err(error.expect("tried"))
     }
 
-    /// Remove the forwarding of TCP `port` (made by `forward`): call it when the relay stops.
+    /// End the forwarding of TCP `port` to `to`, and every later renewal of it.
+    /// One that is gone, or that now leads to another computer, is left alone.
+    fn close(&self, port: u16, to: &str) -> Result<(), UpnpError> {
+        self.forwarding.lock().unwrap().closed = true; // waits for a renewal under way
+        match self.forwarded_to(port) {
+            Ok(Some(other)) if other.to_string() != to => return Ok(()),
+            Err(UpnpError(_, Answer::NotForwarded)) => return Ok(()),
+            _ => {} // ours, or the router does not say
+        }
+        match self.unforward(port) {
+            Err(UpnpError(_, Answer::NotForwarded)) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// The computer TCP `port` is forwarded to, if the router tells its address.
+    fn forwarded_to(&self, port: u16) -> Result<Option<IpAddr>, UpnpError> {
+        let port = port.to_string();
+        let arguments = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
+        let answer = self.call("GetSpecificPortMappingEntry", &arguments)?;
+        Ok(answer.into_iter().find(|(name, _)| name == "NewInternalClient").and_then(|(_, value)| value.parse().ok()))
+    }
+
+    /// Remove the forwarding of TCP `port` (made by `forward`), whoever it leads to.
     pub fn unforward(&self, port: u16) -> Result<(), UpnpError> {
         let port = port.to_string();
         let arguments = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "TCP")];
@@ -260,15 +320,15 @@ impl Gateway {
             Ok(answer) => answer,
             Err(FetchError::Status(code, body)) => {
                 // a SOAP fault comes with status 500
-                return Err(UpnpError(fault(&body).unwrap_or_else(|| format!("the router answered {code}"))));
+                return Err(fault(&body).unwrap_or_else(|| UpnpError(format!("the router answered {code}"), Answer::Refused)));
             }
-            Err(e) => return Err(UpnpError(format!("the router did not answer: {}", printable(&e.to_string(), 200)))),
+            Err(e) => return Err(UpnpError(format!("the router did not answer: {}", printable(&e.to_string(), 200)), Answer::None)),
         };
-        let invalid = || UpnpError("the router's answer is not valid".into());
+        let invalid = || UpnpError("the router's answer is not valid".into(), Answer::Refused);
         let document = parse_xml(&answer).ok_or_else(invalid)?;
         let response_tag = format!("{action}Response");
         let Some(response) = document.descendants().find(|n| n.tag_name().name() == response_tag) else {
-            return Err(UpnpError(fault(&answer).unwrap_or_else(|| invalid().0)));
+            return Err(fault(&answer).unwrap_or_else(invalid));
         };
         Ok(response
             .children()
@@ -435,13 +495,14 @@ fn nested_at_most(xml: &str, most: usize) -> bool {
     true
 }
 
-fn fault(answer: &str) -> Option<String> {
+fn fault(answer: &str) -> Option<UpnpError> {
     let document = parse_xml(answer)?;
     let field = |name: &str| document.descendants().find(|n| n.tag_name().name() == name).map(|n| n.text().unwrap_or("").trim().to_owned());
     // Whatever answers on the local network wrote this: never show it raw.
     let code = printable(&field("errorCode")?, 16);
     let reason = field("errorDescription").filter(|d| !d.is_empty()).map_or_else(|| "no reason given".into(), |d| printable(&d, 120));
-    Some(format!("the router refused (UPnP error {code}: {reason})"))
+    let answer = if code == NO_SUCH_ENTRY { Answer::NotForwarded } else { Answer::Refused };
+    Some(UpnpError(format!("the router refused (UPnP error {code}: {reason})"), answer))
 }
 
 fn escape(text: &str) -> String {
@@ -665,7 +726,7 @@ fn download_trusting(
 fn request_bytes(link: &Link, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
     let (target, host) = (&link.target, link.place());
     let method = if body.is_some() { "POST" } else { "GET" };
-    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Chatty\r\nAccept: */*\r\nConnection: close\r\n");
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n");
     let (data, headers) = body.unwrap_or((&[], &[]));
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -1049,11 +1110,11 @@ fn forward_port(address: &mut Address, gateway: Gateway, port: u16) {
     }
 }
 
-/// Close the port a router opened for good, now that the relay has stopped. (One
-/// it opened for an hour closes by itself.) Err: it stays open, and why.
+/// Close the port the router opened, now that the relay has stopped. Err: it
+/// stays open (until the forwarding ends, if it has an end), and why.
 pub fn close_port(address: &Address, port: u16) -> Result<(), UpnpError> {
-    match &address.gateway {
-        Some(gateway) if address.forwarded && address.lease == 0 => gateway.unforward(port),
+    match (&address.gateway, &address.local) {
+        (Some(gateway), Some(local)) if address.forwarded => gateway.close(port, local),
         _ => Ok(()),
     }
 }
@@ -1063,7 +1124,6 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
 
     const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 
@@ -1185,6 +1245,15 @@ mod tests {
                             state.mappings.push(mapping);
                             respond(&mut stream, 200, &soap_response(&action, ""));
                         }
+                    } else if action == "GetSpecificPortMappingEntry" {
+                        let port = field(&body, "NewExternalPort");
+                        match state.mappings.iter().find(|m| m["NewExternalPort"] == port) {
+                            Some(m) => {
+                                let inner = format!("<NewInternalClient>{}</NewInternalClient>", m["NewInternalClient"]);
+                                respond(&mut stream, 200, &soap_response(&action, &inner));
+                            }
+                            None => respond(&mut stream, 500, &fault_body(714, "NoSuchEntryInArray")),
+                        }
                     } else if action == "DeletePortMapping" {
                         let port = field(&body, "NewExternalPort");
                         state.mappings.retain(|m| m["NewExternalPort"] != port || field(&body, "NewProtocol") != m["NewProtocol"]);
@@ -1226,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn the_router_forwards_the_relay_s_port_for_an_hour_or_for_good_and_forgets_it() {
+    fn the_router_forwards_the_relay_s_port_for_a_while_or_for_good_and_forgets_it() {
         let router = Router::start("84.15.1.2");
         let gateway = router.discover().unwrap();
         assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), LEASE);
@@ -1235,30 +1304,76 @@ mod tests {
         assert_eq!(mapping["NewInternalPort"], "7777");
         assert_eq!(mapping["NewProtocol"], "TCP");
         assert_eq!(mapping["NewInternalClient"], "192.168.1.20");
-        assert_eq!(mapping["NewLeaseDuration"], "3600");
-        assert_eq!(mapping["NewPortMappingDescription"], "Chatty relay");
+        assert_eq!(mapping["NewLeaseDuration"], LEASE.to_string());
+        assert_eq!(mapping["NewPortMappingDescription"], "TCP 7777"); // not who asked
         gateway.unforward(7777).unwrap();
         assert!(router.state.lock().unwrap().mappings.is_empty());
 
         // A router that takes only forwardings for good.
         router.state.lock().unwrap().refuse = vec![Some(LEASE)];
+        let gateway = router.discover().unwrap();
         assert_eq!(gateway.forward(7777, "192.168.1.20").unwrap(), 0);
         assert_eq!(router.state.lock().unwrap().mappings[0]["NewLeaseDuration"], "0");
         gateway.unforward(7777).unwrap();
         assert!(router.state.lock().unwrap().mappings.is_empty());
     }
 
+    /// What `find_address` finds behind `router`, for a relay at 127.0.0.1:7777.
+    fn opened(router: &Router) -> Address {
+        find_address_with(7777, || router.discover(), || None, || Some("127.0.0.1".into()))
+    }
+
     #[test]
-    fn a_port_opened_for_good_is_closed_when_the_relay_stops() {
+    fn the_port_is_closed_when_the_relay_stops() {
         for refuse in [vec![Some(LEASE)], vec![]] {
             let router = Router::start("84.15.1.2");
             let for_good = !refuse.is_empty();
             router.state.lock().unwrap().refuse = refuse;
-            let address = find_address_with(7777, || router.discover(), || None, || Some("127.0.0.1".into()));
+            let address = opened(&router);
             assert!(address.forwarded && (address.lease == 0) == for_good);
+            assert_eq!(router.state.lock().unwrap().mappings.len(), 1);
             close_port(&address, 7777).unwrap();
-            // One for an hour closes by itself, and may still be wanted by a relay started since.
-            assert_eq!(router.state.lock().unwrap().mappings.is_empty(), for_good);
+            assert!(router.state.lock().unwrap().mappings.is_empty());
+            // A renewal that was still on its way does not open it again.
+            assert!(address.gateway.as_ref().unwrap().forward(7777, "127.0.0.1").is_err());
+            assert!(router.state.lock().unwrap().mappings.is_empty());
+            // Closed already (it ended, or the router restarted): nothing to complain about.
+            close_port(&address, 7777).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_port_that_now_leads_to_another_computer_is_left_alone() {
+        let router = Router::start("84.15.1.2");
+        let address = opened(&router);
+        router.state.lock().unwrap().mappings[0].insert("NewInternalClient".into(), "192.168.1.77".into());
+        close_port(&address, 7777).unwrap();
+        assert_eq!(router.state.lock().unwrap().mappings.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_renewal_never_opens_the_port_for_good() {
+        let router = Router::start("84.15.1.2");
+        let gateway = opened(&router).gateway.unwrap();
+        router.state.lock().unwrap().mappings.clear();
+        router.state.lock().unwrap().refuse = vec![Some(LEASE)];
+        assert!(gateway.forward(7777, "127.0.0.1").is_err());
+        assert!(router.state.lock().unwrap().mappings.is_empty());
+    }
+
+    #[test]
+    fn a_router_that_does_not_answer_is_not_asked_for_a_port_for_good() {
+        let (url, asked) = raw_server(Vec::new(), Duration::ZERO); // hangs up without a word
+        let error = Gateway::new(&url, SERVICE, PER_ROUTER).forward(7777, "127.0.0.1").unwrap_err();
+        assert!(error.0.contains("did not answer"), "{error}");
+        assert_eq!(*asked.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn requests_do_not_say_that_chatty_sends_them() {
+        for body in [None, Some((b"x".as_slice(), [("A", "b")].as_slice()))] {
+            let request = request_bytes(&Link::parse("http://192.168.1.1/").unwrap(), body).unwrap();
+            assert!(!String::from_utf8(request).unwrap().to_lowercase().contains("chatty"));
         }
     }
 
@@ -1304,7 +1419,7 @@ mod tests {
         let error = router.discover().unwrap().forward(7777, "192.168.1.20").unwrap_err();
         assert!(protocol_printable(&error.0), "{:?}", error.0);
         router.state.lock().unwrap().description = description("/ctl", SERVICE);
-        let fault = fault(&fault_body(718, &format!("{nasty}{}", "x".repeat(10_000)))).unwrap();
+        let fault = fault(&fault_body(718, &format!("{nasty}{}", "x".repeat(10_000)))).unwrap().0;
         assert!(protocol_printable(&fault) && fault.chars().count() < 300, "{fault:?}");
         let address = find_address_with(7777, || router.discover(), || None, || Some("192.168.1.20".into()));
         for note in &address.notes {
@@ -1646,7 +1761,7 @@ mod tests {
                 }
             }
         });
-        (format!("https://127.0.0.1:{port}/"), der, dir)
+        (format!("https://localhost:{port}/"), der, dir) // the name in every certificate
     }
 
     fn trusting(cert: &rustls::pki_types::CertificateDer<'static>) -> Arc<rustls::ClientConfig> {

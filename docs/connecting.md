@@ -72,9 +72,11 @@ their invite code and you add it with `chatty add CODE`.
 ### Your address and your router
 
 Chatty uses UPnP to find your public address and open port 7878 on your
-router. The opening lasts an hour and is renewed while the relay runs. A
-router that only opens ports for good gets it closed again when the relay
-stops. Chatty double-checks the address over HTTPS with api.ipify.org or, if that doesn't
+router. The port is closed again when the relay stops. If Chatty is killed
+before it can do that, the opening ends by itself within 15 minutes, except
+on a router that only opens ports for good: there it stays until your relay
+has run and stopped once more, or you remove it in the router's settings.
+It is listed there as `TCP 7878`, without Chatty's name. Chatty double-checks the address over HTTPS with api.ipify.org or, if that doesn't
 answer, ipv4.icanhazip.com, and asks you before it replaces a saved address
 with one it couldn't check. If your router doesn't do UPnP, Chatty tells
 you to forward TCP port 7878 to this computer yourself. On Windows, allow
@@ -84,7 +86,14 @@ you to forward TCP port 7878 to this computer yourself. On Windows, allow
 
 The relay uses TLS 1.3 with its own certificate, kept in
 `~/.chatty/relay/`. Friends' Chatty pins its fingerprint from your invite
-code, the way SSH pins a host key.
+code, the way SSH pins a host key. The certificate says neither where your
+relay is nor when it was made, and an onion address gets one of its own.
+
+Chatty 0.4.2 and older named the relay's address in it. Such a certificate
+stays in use at that address, so your friends notice nothing. But if you
+moved that relay to an onion address, Chatty no longer starts it with the old
+certificate: run `chatty host --onion` once more, and send your friends the
+new invite code.
 
 If the relay's certificate ever changes (say you lost `~/.chatty/relay/`),
 friends' Chatty will refuse it until they run the `chatty relay ...` line

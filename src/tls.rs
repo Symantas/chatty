@@ -12,7 +12,6 @@
 
 use std::fs;
 use std::io;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -26,11 +25,15 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{constant_time_eq, random_bytes, sha256};
 use crate::keystore::{make_private_dir, write_private};
+use crate::tor::is_onion;
 
 pub const CERT_FILE: &str = "relay.crt";
 pub const KEY_FILE: &str = "relay.key";
-/// A pin does not expire; see docs/connecting.md for renewal.
-const VALIDITY_DAYS: i64 = 3650;
+/// The pair of an address that is not an onion one, where `CERT_FILE` holds a
+/// certificate that an older Chatty made for an onion address.
+const DIRECT: &str = "direct";
+/// What every relay's certificate says it is for: nothing about the relay.
+const NEUTRAL_NAME: &str = "localhost";
 
 /// TLS 1.3 only, for relays and clients alike: every Chatty speaks it, and
 /// older versions only add ways to get the handshake wrong.
@@ -77,32 +80,85 @@ pub fn parse_fingerprint(text: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-/// Return `(certificate, private key)` in `directory`, made on first use.
+/// The files of the certificate and key for a relay reached at `host`.
+///
+/// Whoever connects sees the certificate, so one shown at two addresses says
+/// that both are the same relay. An onion address, which is there to hide the
+/// other one, therefore has a pair of its own (`onion-….crt`). All other
+/// addresses share `relay.crt`: a home's IP address changes by itself, and
+/// friends must not need a new pin each time.
+///
+/// Older versions of Chatty kept one pair for everything, and named its first
+/// address in it. Friends have pinned those: such a certificate stays in use
+/// at the onion address it names, or at an address that is not an onion one if
+/// it names none.
+fn certificate_files(directory: &Path, host: &str) -> (PathBuf, PathBuf) {
+    let shared = (directory.join(CERT_FILE), directory.join(KEY_FILE));
+    let pair = |stem: &str| (directory.join(format!("{stem}.crt")), directory.join(format!("{stem}.key")));
+    if is_onion(host) {
+        if shared.1.exists() && names(&shared.0, host) {
+            return shared;
+        }
+        return pair(&format!("onion-{}", hex::encode(&sha256(host.as_bytes())[..8])));
+    }
+    if names(&shared.0, ".onion") {
+        return pair(DIRECT);
+    }
+    shared
+}
+
+/// Whether the certificate in `path` has `text` in it (names stand in a certificate as they are).
+fn names(path: &Path, text: &str) -> bool {
+    load_certs(path).is_ok_and(|certs| certs[0].windows(text.len()).any(|part| part == text.as_bytes()))
+}
+
+/// Whether `directory` holds the certificate that friends pinned as `pin` for
+/// the relay at `host`: then that relay is the one on this computer.
+///
+/// An error if it does, but the certificate was made for another address and
+/// would give that one away: such a relay needs a new certificate.
+pub fn holds_certificate(directory: &Path, host: &str, pin: &[u8; 32]) -> io::Result<bool> {
+    let ours = certificate_files(directory, host).0;
+    if ours.exists() && certificate_fingerprint(&ours)? == *pin {
+        return Ok(true);
+    }
+    let shared = directory.join(CERT_FILE);
+    if shared != ours && certificate_fingerprint(&shared).is_ok_and(|found| found == *pin) {
+        let again = if is_onion(host) { "chatty host --onion" } else { "chatty host" };
+        return Err(io::Error::other(format!(
+            "your relay's certificate was made for the address it had before, and would show it to anyone who connects. \
+             Make a new one with: {again} (then send your friends the new invite code)"
+        )));
+    }
+    Ok(false)
+}
+
+/// Return `(certificate, private key)` in `directory` for a relay reached at
+/// `host`, made on first use.
 ///
 /// The key file is 0600 and the directory 0700. The certificate is written
 /// after the key, so its presence means both are complete. The directory
 /// must hold nothing else: it is made private, and a mistyped `--dir ~`
 /// must not do that to your home directory.
-pub fn ensure_certificate(directory: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
-    let (cert_path, key_path) = (directory.join(CERT_FILE), directory.join(KEY_FILE));
+pub fn ensure_certificate(directory: &Path, host: &str) -> io::Result<(PathBuf, PathBuf)> {
     prepare_relay_directory(directory)?;
+    let (cert_path, key_path) = certificate_files(directory, host);
     if cert_path.exists() && key_path.exists() {
         return Ok((cert_path, key_path));
     }
-    let (cert_pem, key_pem) = self_signed(name).map_err(|e| io::Error::other(format!("cannot make a certificate: {e}")))?;
+    let (cert_pem, key_pem) = self_signed().map_err(|e| io::Error::other(format!("cannot make a certificate: {e}")))?;
     write_private(&key_path, key_pem.as_bytes())?;
     write_private(&cert_path, cert_pem.as_bytes())?;
     Ok((cert_path, key_path))
 }
 
 /// Make the relay's directory (private), refusing one that holds anything but
-/// the relay's own files: its certificate and key, and for an onion service
+/// the relay's own files: its certificates and keys, and for an onion service
 /// the keys and data of its Tor (`onion/`, `tor/`).
 pub fn prepare_relay_directory(directory: &Path) -> io::Result<()> {
     fs::create_dir_all(directory)?;
-    let ours = [CERT_FILE, KEY_FILE, "relay.crt.tmp", "relay.key.tmp", "onion", "tor"];
     for entry in fs::read_dir(directory)? {
-        if !ours.contains(&entry?.file_name().to_string_lossy().as_ref()) {
+        if !is_relay_file(&entry?.file_name().to_string_lossy()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -116,16 +172,29 @@ pub fn prepare_relay_directory(directory: &Path) -> io::Result<()> {
     make_private_dir(directory)
 }
 
-/// A self-signed ECDSA P-256 certificate for `name` (a DNS name or an IP address), and its key, in PEM.
-fn self_signed(name: &str) -> Result<(String, String), rcgen::Error> {
+fn is_relay_file(name: &str) -> bool {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    let pair = name.strip_suffix(".crt").or_else(|| name.strip_suffix(".key"));
+    match pair {
+        Some(stem) => {
+            let onion = stem.strip_prefix("onion-").is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            stem == "relay" || stem == DIRECT || onion
+        }
+        None => name == "onion" || name == "tor",
+    }
+}
+
+/// A self-signed ECDSA P-256 certificate, and its key, in PEM.
+///
+/// Anyone who connects can read it, so it says nothing about this relay: not
+/// where it is reached, nor when it was made. Friends pin it by fingerprint,
+/// and look at nothing else in it.
+fn self_signed() -> Result<(String, String), rcgen::Error> {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(rcgen::DnType::CommonName, name);
-    params.subject_alt_names = vec![match name.parse::<IpAddr>() {
-        Ok(ip) => rcgen::SanType::IpAddress(ip),
-        Err(_) => rcgen::SanType::DnsName(name.try_into()?),
-    }];
+    params.distinguished_name.push(rcgen::DnType::CommonName, NEUTRAL_NAME);
+    params.subject_alt_names = vec![rcgen::SanType::DnsName(NEUTRAL_NAME.try_into()?)];
     // A server certificate and nothing more: it cannot vouch for other
     // certificates (not a certificate authority) and is only good for a TLS
     // server. Friends pin it by fingerprint, so certificates made before this
@@ -133,9 +202,9 @@ fn self_signed(name: &str) -> Result<(String, String), rcgen::Error> {
     params.is_ca = rcgen::IsCa::ExplicitNoCa;
     params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let now = time::OffsetDateTime::now_utc();
-    params.not_before = now - time::Duration::days(1);
-    params.not_after = now + time::Duration::days(VALIDITY_DAYS);
+    // The same for every relay. A pin does not expire; see docs/connecting.md for renewal.
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(9999, 12, 31);
     let mut serial: [u8; 16] = random_bytes();
     serial[0] &= 0x7f; // positive
     params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
@@ -277,11 +346,97 @@ mod tests {
         assert!(!dir.path().join(CERT_FILE).exists());
     }
 
+    const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+    const OTHER_ONION: &str = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
+
+    /// A certificate as older versions made them, naming the relay's address: its fingerprint.
+    fn older_certificate(directory: &Path, host: &str) -> [u8; 32] {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, host);
+        let cert = params.self_signed(&key).unwrap();
+        prepare_relay_directory(directory).unwrap();
+        write_private(&directory.join(KEY_FILE), key.serialize_pem().as_bytes()).unwrap();
+        write_private(&directory.join(CERT_FILE), cert.pem().as_bytes()).unwrap();
+        fingerprint(cert.der())
+    }
+
+    fn pin_for(directory: &Path, host: &str) -> [u8; 32] {
+        let (cert, key) = ensure_certificate(directory, host).unwrap();
+        server_config(&cert, &key).unwrap(); // the two belong together
+        certificate_fingerprint(&cert).unwrap()
+    }
+
     #[test]
-    fn ip_addresses_get_certificates_too() {
+    fn a_certificate_says_neither_where_the_relay_is_nor_when_it_was_made() {
         let dir = tempfile::tempdir().unwrap();
-        ensure_certificate(&dir.path().join("a"), "127.0.0.1").unwrap();
-        ensure_certificate(&dir.path().join("b"), "::1").unwrap();
+        let mut validity = vec![];
+        for (i, host) in ["84.15.1.2", "2a00:1450:4001:80b::200e", "relay.example.org", ONION].into_iter().enumerate() {
+            let (cert, _) = ensure_certificate(&dir.path().join(i.to_string()), host).unwrap();
+            assert!(names(&cert, NEUTRAL_NAME) && !names(&cert, host), "{host}");
+            let der = load_certs(&cert).unwrap().remove(0);
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                let bytes = match ip {
+                    std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+                    std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+                };
+                // As an address in a certificate: tag 7, its length, its bytes.
+                let field = [&[0x87, bytes.len() as u8], bytes.as_slice()].concat();
+                assert!(!der.windows(field.len()).any(|part| part == field), "{host}");
+            }
+            // The two dates: UTCTime 200101000000Z, GeneralizedTime 99991231000000Z.
+            let at = der.windows(15).position(|part| part == b"\x17\x0d200101000000Z").expect("the same start for all");
+            validity.push(der[at..at + 32].to_vec());
+        }
+        assert!(validity.iter().all(|v| *v == validity[0] && v.ends_with(b"\x18\x0f99991231000000Z")), "{validity:?}");
+    }
+
+    #[test]
+    fn an_onion_address_shares_its_certificate_with_no_other_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let direct = pin_for(dir.path(), "84.15.1.2");
+        let onion = pin_for(dir.path(), ONION);
+        let other = pin_for(dir.path(), OTHER_ONION);
+        assert!(direct != onion && onion != other && direct != other);
+        // Each keeps its own, and a changed home address keeps the pin.
+        assert_eq!(pin_for(dir.path(), "84.15.9.9"), direct);
+        assert_eq!(pin_for(dir.path(), ONION), onion);
+        for (host, pin) in [("84.15.9.9", &direct), (ONION, &onion), (OTHER_ONION, &other)] {
+            assert!(holds_certificate(dir.path(), host, pin).unwrap(), "{host}");
+        }
+        assert!(!holds_certificate(dir.path(), ONION, &other).unwrap());
+        assert!(!holds_certificate(dir.path(), "84.15.1.2", &[7; 32]).unwrap()); // a friend's relay
+        assert!(!holds_certificate(&dir.path().join("none"), ONION, &onion).unwrap());
+    }
+
+    #[test]
+    fn an_older_certificate_stays_only_at_the_address_it_was_made_for() {
+        for (first, then) in [("84.15.1.2", ONION), (ONION, "84.15.1.2"), (OTHER_ONION, ONION)] {
+            let dir = tempfile::tempdir().unwrap();
+            let pinned = older_certificate(dir.path(), first);
+            assert!(holds_certificate(dir.path(), first, &pinned).unwrap());
+            assert_eq!(pin_for(dir.path(), first), pinned, "friends' pins go on working");
+
+            // Moved by an older version, which kept the pin: never shown at the new address.
+            let error = holds_certificate(dir.path(), then, &pinned).unwrap_err().to_string();
+            assert!(error.contains("chatty host") && error.contains("--onion") == is_onion(then), "{error}");
+            let new = pin_for(dir.path(), then);
+            assert_ne!(new, pinned);
+            assert!(holds_certificate(dir.path(), then, &new).unwrap());
+            assert_eq!(pin_for(dir.path(), first), pinned);
+            assert_eq!(pin_for(dir.path(), then), new);
+        }
+    }
+
+    #[test]
+    fn an_older_certificate_without_its_key_is_not_made_again_in_its_place() {
+        // Otherwise the shared pair would hold the onion address's new certificate.
+        let dir = tempfile::tempdir().unwrap();
+        older_certificate(dir.path(), ONION);
+        fs::remove_file(dir.path().join(KEY_FILE)).unwrap();
+        let onion = pin_for(dir.path(), ONION);
+        assert_ne!(pin_for(dir.path(), "84.15.1.2"), onion);
+        assert_eq!(pin_for(dir.path(), ONION), onion);
     }
 
     /// The value of the extension `oid` (its DER bytes, as they follow it), if the certificate has it.
