@@ -110,6 +110,9 @@ fn ask(prompt: &str) -> Result<String> {
 }
 
 fn confirm(question: &str) -> Result<bool> {
+    if std::io::stdin().is_terminal() && !crate::window::quiet() {
+        return Err(CliError::Interrupted);
+    }
     Ok(["y", "yes"].contains(&ask(&format!("{question} [y/N] "))?.to_lowercase().as_str()))
 }
 
@@ -177,9 +180,10 @@ fn read_secret(prompt: &str) -> Result<Zeroizing<String>> {
         return secret;
     }
     use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    // The terminal stops showing what you type before you are asked, not just after.
+    crossterm::terminal::enable_raw_mode()?;
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
-    crossterm::terminal::enable_raw_mode()?;
     let mut secret = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES));
     let too_long = || fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
     let result = loop {
