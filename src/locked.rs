@@ -334,8 +334,12 @@ mod pages {
                 && libc::mmap(at.cast(), page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0)
                     != libc::MAP_FAILED;
             libc::close(fd);
+            // Ubuntu's kernels count the page towards the limit on locked memory only when it is
+            // first used, and past the limit that use would kill Chatty (SIGBUS). So have the
+            // kernel use it first: for the kernel it is only an error.
+            let usable = mapped && libc::getrandom(at.cast(), 1, 0) == 1;
             // Shared memory cannot be wiped in a child process; leave it out of the child instead.
-            mapped && libc::madvise(at.cast(), page, libc::MADV_DONTFORK) == 0
+            usable && libc::madvise(at.cast(), page, libc::MADV_DONTFORK) == 0
         }
     }
 
@@ -651,7 +655,8 @@ mod tests {
                     assert_eq!(libc::setuid(65534), 0);
                 }
             }
-            assert_eq!(extra_protection_limit(), Some(5));
+            // Fewer than five where the kernel counts all of a user's programs together, as Ubuntu's does.
+            assert!(matches!(extra_protection_limit(), Some(0..=5)), "{:?}", extra_protection_limit());
             std::process::exit(42);
         }
         let status = in_child("locked::tests::a_low_limit_on_locked_memory_shows_in_the_count");
