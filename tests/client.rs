@@ -742,6 +742,37 @@ fn a_withheld_last_message_is_reported_as_not_confirmed() {
 }
 
 #[test]
+fn messages_lost_with_the_connection_are_reported_by_friend() {
+    // A relay can hold back the last messages and hang up: they must not look sent.
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol", "dave"]).await;
+        let (alice, alice_inbox) = net.join("alice", Options::default()).await;
+        let (_, bob_inbox) = net.join("bob", Options { ack_delay: Duration::from_millis(50), ..Options::default() }).await;
+        let (_, dave_inbox) = net.join("dave", Options { ack_delay: Duration::from_millis(50), ..Options::default() }).await;
+        let _silent_carol = raw_login(&net, "carol", &net.identities["carol"].clone()).await; // answers no handshake
+        for (friend, inbox) in [("bob", &bob_inbox), ("dave", &dave_inbox)] {
+            alice.send(&direct(friend), "hi").await.unwrap();
+            assert_eq!(inbox.next_text().await, "hi");
+        }
+        assert!(until(|| net.spy.ciphers("bob").len() == 1 && net.spy.ciphers("dave").len() == 1).await, "both confirmed it");
+        sleep(Duration::from_millis(50)).await;
+        net.spy.set(|sender, m| if sender == "alice" && is_cipher_from(&m) { None } else { Some(m) });
+        for text in ["running late", "start without me"] {
+            alice.send(&direct("bob"), text).await.unwrap();
+        }
+        alice.send(&direct("carol"), "are you there?").await.unwrap();
+        assert!(until(|| offers_from(&net, "alice", Stage::Init).len() == 3).await, "carol was asked, and does not answer");
+        net.server.stop().await;
+        alice_inbox.wait_for_notice(&["1 message(s) to carol not sent", "the connection ended"]).await;
+        let notices = alice_inbox.notices();
+        assert!(notices[0].contains("disconnected"), "{notices:?}");
+        assert!(notices[1].contains("2 message(s) to bob not confirmed delivered: the connection ended first"), "{notices:?}");
+        assert_eq!(notices.len(), 3, "nothing about dave, who confirmed his: {notices:?}");
+        net.close().await;
+    });
+}
+
+#[test]
 fn normal_traffic_is_confirmed_without_warnings() {
     run(async {
         let mut net = Network::new(&["alice", "bob", "carol"]).await;
