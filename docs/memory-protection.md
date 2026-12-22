@@ -137,16 +137,17 @@ chatty guard remove
 - **It refuses what was prepared before.** Chatty doesn't start in a process that
   is already being debugged or profiled ("Operation not permitted"). A Chatty
   that was open before you installed the guard should be closed and opened again.
-- **It limits one kind of profiling for everyone.** While it's on, `perf` can't
-  copy the stack or registers of every program at once (`perf record -a
-  --call-graph dwarf`), because Chatty's would be among them. Other profiling
-  works.
+- **It limits one kind of profiling for everyone.** While it's on, `perf`
+  and tools like it can't follow or copy the stack or registers of every program
+  at once (`perf record -a -g`), because Chatty's would be among them. Other
+  profiling works.
 - **It stays while it matters.** If someone removes the guard, it still protects
   each Chatty that is open until that one closes. Its list of protected programs
   is frozen once it's loaded, for other eBPF programs too.
-- **It doesn't take a sandbox's word.** Whoever starts Chatty can put it in a
-  sandbox (seccomp) that says the guard is on when it isn't. Under such a filter
-  `chatty guard` says that it can't tell.
+- **It doesn't take a simple sandbox's word.** Whoever starts Chatty can put it
+  in a sandbox (seccomp) that says the guard is on when it isn't. Under such a
+  filter `chatty guard` says that it can't tell. A sandbox built to deceive can
+  hide itself too.
 - **It keeps a record.** `chatty guard`, run as root, shows who was refused.
 - **`--boot`** adds a systemd service.
 

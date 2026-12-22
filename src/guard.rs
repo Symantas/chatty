@@ -21,8 +21,8 @@
 //!   Chatty or opening its memory (see `bpf/chatty_guard.bpf.c`), also those
 //!   that got ready before Chatty started: a process that is being debugged or
 //!   profiled can't become Chatty. While it is loaded, nobody can profile the
-//!   whole computer in a way that copies every program's stack or registers
-//!   (`perf record -a --call-graph dwarf`); other profiling works. Newer
+//!   whole computer in a way that copies or follows every program's stack
+//!   (`perf record -a -g`), or copies registers; other profiling works. Newer
 //!   kernels still show an administrator which addresses are in use, not what
 //!   is in them. It does not
 //!   scan your files or other programs, and sends nothing anywhere.
@@ -38,7 +38,7 @@
 //!
 //! Whoever starts Chatty can put it in a sandbox that answers its system calls
 //! (seccomp), also its question whether the guard is on. In one, a "yes" proves
-//! nothing, and [`status`] says so.
+//! nothing, and [`status`] says so (a sandbox built to deceive can hide itself, too).
 //!
 //! Linux only, on kernels with BPF LSM enabled (`bpf` in
 //! /sys/kernel/security/lsm). On Windows the same needs a kernel driver signed
@@ -203,7 +203,7 @@ mod imp {
     static OBJECT: &[u8] = aya::include_bytes_aligned!("guard/chatty_guard.bpf.o");
 
     /// (program name in the object, LSM hook)
-    const PROGRAMS: [(&str, &str); 8] = [
+    const PROGRAMS: [(&str, &str); 9] = [
         ("chatty_ptrace_access_check", "ptrace_access_check"),
         ("chatty_ptrace_traceme", "ptrace_traceme"),
         ("chatty_bprm_check_security", "bprm_check_security"),
@@ -211,6 +211,7 @@ mod imp {
         ("chatty_perf_event_alloc", "perf_event_alloc"),
         ("chatty_perf_event_read", "perf_event_read"),
         ("chatty_perf_event_write", "perf_event_write"),
+        ("chatty_capable", "capable"),
         ("chatty_task_prctl", "task_prctl"),
     ];
     const MAPS: [&str; 4] = ["protected", "enrolled", "config", "events"];
@@ -295,6 +296,7 @@ mod imp {
             let btf = Btf::from_sys_fs().map_err(|e| GuardError(format!("cannot read the kernel's BTF: {e}")))?;
             let mut bpf = EbpfLoader::new()
                 .btf(Some(&btf))
+                .allow_unsupported_maps() // task storage ("opening"), which aya has no type for
                 .load(OBJECT)
                 .map_err(|e| GuardError(format!("the kernel refused the guard's maps: {e}")))?;
             let mut links = Vec::new();
@@ -348,9 +350,10 @@ mod imp {
         fn freeze(&mut self) -> Result<(), GuardError> {
             use std::os::fd::{AsFd, AsRawFd};
             const BPF_MAP_FREEZE: libc::c_int = 22;
-            for name in MAPS {
+            for name in MAPS.into_iter().chain(["opening"]) {
                 let fd = match self.map(name) {
-                    Map::Array(data) | Map::HashMap(data) => data.fd().as_fd().as_raw_fd(),
+                    // (Unsupported: by aya, which has no name for task storage, "opening".)
+                    Map::Array(data) | Map::HashMap(data) | Map::Unsupported(data) => data.fd().as_fd().as_raw_fd(),
                     _ => return err(format!("the guard's {name} map is not what was built")),
                 };
                 bpf(BPF_MAP_FREEZE, &(fd as u32)).map_err(|e| GuardError(format!("cannot freeze the guard's {name} map: {e}")))?;
@@ -487,7 +490,7 @@ mod imp {
 
     /// Whether the guard's folder is there. Refuses one that is not root's own:
     /// where others may write to bpffs, they can make it first.
-    fn pinned(dir: &Path) -> Result<bool, GuardError> {
+    pub(super) fn pinned(dir: &Path) -> Result<bool, GuardError> {
         let about = match fs::symlink_metadata(dir) {
             Ok(about) => about,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -512,49 +515,78 @@ mod imp {
                 }
             }
         }
-        earlier.truncate(12); // the map holds 16; stale entries only cost a slot
+        // The map holds 16. A stale entry costs a slot, and protects whatever
+        // file has since been given the old one's inode number.
+        earlier.truncate(12);
         loaded.protect(&earlier)?;
         loaded.enroll_self()?;
         loaded.freeze()?;
-        // The new guard is attached alongside the old; swap the pins, then the
-        // old one detaches when its last pin goes. There is no gap without one.
-        remove(dir)?;
-        loaded.pin(dir)?;
+        // The new guard is attached alongside the old, and pinned next to it
+        // before the old one's pins go: at no point is there no guard, whatever fails.
+        let new = new_dir(dir);
+        unpin(&new)?;
+        if let Err(e) = loaded.pin(&new) {
+            let _ = unpin(&new);
+            return Err(e);
+        }
+        unpin(dir)?;
+        fs::rename(&new, dir).map_err(|e| GuardError(format!("cannot rename {}: {e}", new.display())))?;
         // Where this fails (some containers) the guard works all the same; it can only be removed at any time.
         let _ = offer_to_hold(dir);
         Ok(())
     }
 
+    /// Where `install` pins the new guard until it has replaced the old one.
+    pub(super) fn new_dir(dir: &Path) -> PathBuf {
+        let mut name = dir.file_name().unwrap_or_default().to_owned();
+        name.push("-new"); // (bpffs allows no dots)
+        dir.with_file_name(name)
+    }
+
     pub fn remove(dir: &Path) -> Result<bool, GuardError> {
-        if !dir.exists() {
+        let new = new_dir(dir); // there only if an install was cut short
+        if !dir.exists() && !new.exists() {
             return Ok(false);
         }
         if !is_root() {
             return err("removing the kernel guard needs administrator rights");
         }
-        pinned(dir)?;
+        let (old, new) = (unpin(dir), unpin(&new));
+        Ok(old? | new?)
+    }
+
+    /// Take down the pins in `dir`, as many as can be, and report the first failure.
+    fn unpin(dir: &Path) -> Result<bool, GuardError> {
+        // First, and even if the pins are gone: nothing new can be mounted over a folder that is gone.
         let to = hold_dir(dir);
         // SAFETY: unmounts what offer_to_hold mounted, by its NUL-terminated path; nothing there is fine.
         unsafe { libc::umount2(c_path(&to).as_ptr(), libc::MNT_DETACH) };
         let _ = fs::remove_dir(&to);
-        let mut found = false;
-        for (_, hook) in PROGRAMS {
+        if !pinned(dir)? {
+            return Ok(false);
+        }
+        let mut done = Ok(false);
+        let mut note = |result: Result<(), GuardError>| match result {
+            Ok(()) => done = std::mem::replace(&mut done, Ok(true)).map(|_| true),
+            Err(e) if done.is_ok() => done = Err(e),
+            Err(_) => {}
+        };
+        // The hook that says "protected" is the last in the list. It goes first: it must not outlive the others.
+        for (_, hook) in PROGRAMS.iter().rev() {
             let path = dir.join(hook);
             if path.exists() {
-                found = true;
-                let link = PinnedLink::from_pin(&path).map_err(|e| GuardError(format!("cannot open the guard on {hook}: {e}")))?;
-                drop(link.unpin().map_err(|e| GuardError(format!("cannot unpin the guard on {hook}: {e}")))?);
+                let link = PinnedLink::from_pin(&path).map_err(|e| GuardError(format!("cannot open the guard on {hook}: {e}")));
+                note(link.and_then(|l| l.unpin().map(drop).map_err(|e| GuardError(format!("cannot unpin the guard on {hook}: {e}")))));
             }
         }
         for name in MAPS {
             let path = dir.join(name);
             if path.exists() {
-                found = true;
-                fs::remove_file(&path).map_err(|e| GuardError(format!("cannot remove {}: {e}", path.display())))?;
+                note(fs::remove_file(&path).map_err(|e| GuardError(format!("cannot remove {}: {e}", path.display()))));
             }
         }
         let _ = fs::remove_dir(dir);
-        Ok(found)
+        done
     }
 
     pub fn report(dir: &Path) -> Result<Report, GuardError> {
@@ -582,7 +614,7 @@ mod imp {
             2 => "ask to be traced (PTRACE_TRACEME)",
             3 => "start under a debugger or profiler",
             4 => "profile (perf)",
-            5 => "copy every program's stack or registers (perf)",
+            5 => "copy or follow every program's stack or registers (perf)",
             _ if mode & 0x02 != 0 => "debug or read/write memory (ptrace attach, /proc/<pid>/mem, process_vm_readv/writev)",
             _ => "inspect (/proc/<pid>/maps, environ, ...)",
         };

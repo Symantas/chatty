@@ -9,6 +9,8 @@ mod linux {
 
     const VICTIM: &str = "CHATTY_GUARD_VICTIM";
     const TRACED: &str = "CHATTY_GUARD_TRACED";
+    const RACE: &str = "CHATTY_GUARD_RACE";
+    const CALLCHAIN: u64 = 1 << 5; // PERF_SAMPLE_CALLCHAIN
     const STACK_USER: u64 = 1 << 13; // PERF_SAMPLE_STACK_USER
 
     /// One readable address of `pid`, from its memory map.
@@ -150,11 +152,112 @@ mod linux {
         child.wait().unwrap();
     }
 
+    /// Root starts Chatty again and again, and each time tries to attach a profiler while
+    /// the kernel is starting it. Chatty asks the guard whether one got in.
+    fn no_profiler_gets_in_during_the_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let copy = folder.path().join("launcher"); // the guard does not know this one
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let output = Command::new(&copy)
+            .args(["--exact", "guard::tests::linux::the_kernel_guard_stops_root_reading_chattys_memory", "--nocapture"])
+            .env(RACE, std::env::current_exe().unwrap())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        eprintln!("{}", said.lines().find(|l| l.contains("race:")).unwrap_or("no result"));
+        assert!(output.status.success() && said.contains("race: 0 watched"), "{said}");
+    }
+
+    fn race(program: &std::ffi::OsStr) {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        const TRIES: u64 = 40;
+        const SIZE: usize = 64 << 20;
+        let stop = AtomicBool::new(false);
+        let tid = std::fs::read_link("/proc/thread-self").unwrap();
+        let children = std::path::Path::new("/proc").join(tid).join("children");
+        let (mut watched, mut protected, mut denied) = (0, 0, 0);
+        std::thread::scope(|s| {
+            // A child shares this program's memory until it has become Chatty. Changing that
+            // memory all the time holds the kernel up just where it is switching.
+            s.spawn(|| {
+                // SAFETY: a new private mapping, which nothing else uses and which is never read.
+                let area = unsafe {
+                    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE;
+                    libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0)
+                };
+                assert_ne!(area, libc::MAP_FAILED);
+                while !stop.load(SeqCst) {
+                    // SAFETY: changes only the mapping made above.
+                    unsafe {
+                        libc::mprotect(area, SIZE, libc::PROT_READ);
+                        libc::mprotect(area, SIZE, libc::PROT_READ | libc::PROT_WRITE);
+                    }
+                }
+            });
+            s.spawn(|| {
+                let mut last = String::new();
+                let mut events = Vec::new();
+                let mut n = 0;
+                while !stop.load(SeqCst) {
+                    let now = std::fs::read_to_string(&children).unwrap_or_default();
+                    let Some(pid) = now.split_whitespace().next().filter(|p| **p != *last) else { continue };
+                    n += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(n % 20 * 1000)); // a different moment each time
+                    events.clear();
+                    events.extend(profile(pid.parse().unwrap(), 0, STACK_USER, false));
+                    last = pid.to_owned();
+                }
+            });
+            for _ in 0..TRIES {
+                let test = "guard::tests::linux::the_kernel_guard_stops_root_reading_chattys_memory";
+                let mut command = Command::new(program);
+                command.args(["--exact", test, "--nocapture"]).env_remove(RACE).env(VICTIM, "1").stdin(Stdio::null());
+                match command.output() {
+                    Ok(output) => match String::from_utf8_lossy(&output.stdout) {
+                        said if said.contains("victim: Watched") => watched += 1,
+                        said if said.contains("victim: Protected") => protected += 1,
+                        _ => denied += 1, // ended before it ran
+                    },
+                    Err(_) => denied += 1,
+                }
+            }
+            stop.store(true, SeqCst);
+        });
+        println!("race: {watched} watched, {protected} protected, {denied} refused");
+    }
+
+    /// Someone else's folder is not taken for the guard's.
+    #[test]
+    fn only_an_administrators_folder_is_the_guards() {
+        use guard::imp::pinned;
+        use std::os::unix::fs::{chown, symlink, PermissionsExt};
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().join("guard");
+        assert!(!pinned(&dir).unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(pinned(&dir).is_err(), "an ordinary user's folder");
+            return;
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(pinned(&dir).unwrap());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(pinned(&dir).is_err(), "a folder anyone may change");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = folder.path().join("link");
+        symlink(&dir, &link).unwrap();
+        assert!(pinned(&link).is_err(), "a link");
+        chown(&dir, Some(65534), None).unwrap();
+        assert!(pinned(&dir).is_err(), "another user's folder");
+    }
+
     /// Root's profiler, once Chatty runs.
     fn profiling_is_refused(pid: u32, bystander: u32) {
         assert!(refused(profile(pid as i32, -1, 0, false)), "root profiled a protected process");
         assert!(refused(profile(pid as i32, 0, STACK_USER, false)), "root profiled a protected process on one processor");
         assert!(refused(profile(-1, 0, STACK_USER, false)), "root copied every program's stack");
+        assert!(refused(profile(-1, 0, CALLCHAIN, false)), "root followed every program's stack");
         profile(-1, 0, 0, false).expect("profiling the computer without copying anything still works");
         profile(bystander as i32, -1, STACK_USER, false).expect("an unprotected process can still be profiled");
     }
@@ -254,6 +357,10 @@ mod linux {
             }
             return;
         }
+        if let Some(program) = std::env::var_os(RACE) {
+            race(&program);
+            return;
+        }
         if let Some(program) = std::env::var_os(TRACED) {
             // The launcher: start Chatty in a process that asked to be traced. Prints why that failed.
             let mut command = Command::new(program);
@@ -309,6 +416,7 @@ mod linux {
         read_memory(bystander.id(), address).expect("an unprotected process is still readable");
         profiling_is_refused(pid, bystander.id());
         capture_prepared_before_the_start_is_refused();
+        no_profiler_gets_in_during_the_start();
 
         // Unloaded, the same reads work again: it was the guard that refused.
         drop(loaded);
@@ -317,6 +425,7 @@ mod linux {
         read_memory(pid, address).expect("memory readable without the guard");
         attach(pid).expect("attach works without the guard");
         drop(profile(pid as i32, -1, STACK_USER, false).expect("profiling works without the guard"));
+        drop(profile(-1, 0, STACK_USER | CALLCHAIN, false).expect("so does copying every program's stack"));
         a_late_profiler_ends_chatty_before_it_runs();
         an_earlier_profiler_is_shut_out();
         assert_eq!(guard::status(), Status::Off);
@@ -333,6 +442,11 @@ mod linux {
         // Installing again (an upgrade) keeps it on throughout.
         guard::install(&dir).expect("reinstall the guard");
         assert_eq!(guard::status(), Status::Protected);
+        // Also after one that was cut short between the old guard and the new.
+        std::fs::rename(&dir, guard::imp::new_dir(&dir)).unwrap();
+        guard::install(&dir).expect("install the guard after an install that was cut short");
+        assert_eq!(guard::status(), Status::Protected);
+        assert!(dir.exists() && !guard::imp::new_dir(&dir).exists());
         // Not even root can strike Chatty off the list.
         let data = aya::maps::MapData::from_pin(dir.join("protected")).unwrap();
         const BPF_F_RDONLY_PROG: u32 = 1 << 7;
@@ -368,7 +482,7 @@ mod linux {
 
 #[test]
 fn the_guard_reports_its_status_without_rights() {
-    // Any process may ask; the answer is one of the four, never a panic.
+    // Any process may ask, and gets an answer, never a panic.
     let status = crate::guard::status();
     assert!(!status.to_string().is_empty());
 }

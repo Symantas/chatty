@@ -22,7 +22,10 @@
 //     profile a Chatty process. The kernel does not ask ptrace_access_check
 //     about an administrator's perf, so these do. Nor may anyone profile a
 //     whole processor in the ways that copy the stack or registers of
-//     whatever runs there, Chatty included. Other profiling is not affected.
+//     whatever runs there, or follow its stack, Chatty's included. Other
+//     profiling is not affected.
+//   * capable: closes the gap between perf_event_alloc and the moment the event
+//     is attached, in which its target may have become Chatty.
 //   * task_prctl: a harmless question any Chatty process can ask the kernel,
 //     "am I protected?", and the one way the loader enrols Chatty's binary.
 //
@@ -49,7 +52,10 @@ typedef long long __s64;
 
 #define BPF_MAP_TYPE_HASH 1
 #define BPF_MAP_TYPE_ARRAY 2
+#define BPF_MAP_TYPE_TASK_STORAGE 29
 #define BPF_ANY 0
+#define BPF_F_NO_PREALLOC (1U << 0)
+#define BPF_LOCAL_STORAGE_GET_F_CREATE 1
 #define BPF_F_RDONLY_PROG (1U << 7) // BPF programs may only read the map
 
 #define EPERM 1
@@ -70,12 +76,18 @@ typedef long long __s64;
 #define PRCTL_PASS (-ENOSYS)
 #define PTRACE_MODE_ATTACH 0x02
 #define SIGKILL 9
+#define CAP_SYS_ADMIN 21
+#define CAP_PERFMON 38
 
 // What a perf sample may hold of the interrupted program's own data.
 #define PERF_SAMPLE_REGS_USER (1U << 12)
 #define PERF_SAMPLE_STACK_USER (1U << 13)
 #define PERF_SAMPLE_REGS_INTR (1U << 18)
 #define PERF_COPIES_DATA (PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER | PERF_SAMPLE_REGS_INTR)
+// The kernel follows the chain of saved frame pointers. In a program built
+// without them, as Chatty is, it follows and copies whatever is there instead.
+#define PERF_SAMPLE_CALLCHAIN (1U << 5)
+#define PERF_EXCLUDE_CALLCHAIN_USER (1ULL << 22) // in the attr's flags, the word after read_format
 
 #define EVENTS 32
 #define KIND_PTRACE 1
@@ -84,18 +96,23 @@ typedef long long __s64;
 #define KIND_PERF 4
 #define KIND_PERF_CPU 5
 
+struct task_struct;
+
 // Helpers, by their stable numbers in the kernel's UAPI.
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static long (*bpf_map_update_elem)(void *map, const void *key, const void *value, __u64 flags) = (void *)2;
 static __u64 (*bpf_ktime_get_ns)(void) = (void *)5;
 static __u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
 static long (*bpf_get_current_comm)(void *buf, __u32 size) = (void *)16;
+static long (*bpf_probe_read_kernel)(void *to, __u32 size, const void *from) = (void *)113;
+static void *(*bpf_task_storage_get)(void *map, struct task_struct *task, void *value, __u64 flags) = (void *)156;
+static long (*bpf_task_storage_delete)(void *map, struct task_struct *task) = (void *)157;
 static long (*bpf_send_signal)(__u32 sig) = (void *)109;
 static struct task_struct *(*bpf_get_current_task_btf)(void) = (void *)158;
 
 // Only the fields we read. preserve_access_index makes these CO-RE relocations:
 // the loader fixes each offset against the running kernel's BTF, so one build
-// works on every kernel with BPF LSM.
+// works on every kernel with BPF LSM from Linux 5.11 on.
 struct super_block {
 	__u32 s_dev;
 } __attribute__((preserve_access_index));
@@ -138,6 +155,7 @@ struct linux_binprm {
 
 struct perf_event_attr {
 	__u64 sample_type;
+	__u64 read_format;
 } __attribute__((preserve_access_index));
 
 struct hw_perf_event {
@@ -147,6 +165,7 @@ struct hw_perf_event {
 struct perf_event {
 	struct perf_event_attr attr;
 	struct hw_perf_event hw;
+	struct perf_event *parent;
 } __attribute__((preserve_access_index));
 
 // Whether the running kernel's struct has this field, with this type.
@@ -189,6 +208,15 @@ struct {
 	__type(key, __u32);
 	__type(value, struct exe_id);
 } enrolled SEC(".maps");
+
+// For a thread that is opening a perf event on another: that other thread (a
+// struct task_struct *, which may be gone by the time it is looked at).
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u64);
+} opening SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -234,6 +262,30 @@ static __attribute__((always_inline)) int is_protected(struct task_struct *task)
 	struct exe_id id = {};
 	if (!exe_of(task, &id))
 		return 0;
+	return bpf_map_lookup_elem(&protected, &id) != 0;
+}
+
+// Read a field of a kernel struct that may have been freed: 0 if it cannot be read.
+#define read_stale(from, field)                                                             \
+	({                                                                                  \
+		typeof((from)->field) value = 0;                                            \
+		bpf_probe_read_kernel(&value, sizeof(value),                                \
+				      __builtin_preserve_access_index(&(from)->field));     \
+		value;                                                                      \
+	})
+
+// As is_protected, for a task that may be gone.
+static __attribute__((always_inline)) int is_protected_stale(struct task_struct *task)
+{
+	struct mm_struct *mm = read_stale(task, mm);
+	struct file *exe = mm ? read_stale(mm, exe_file) : 0;
+	struct inode *inode = exe ? read_stale(exe, f_inode) : 0;
+	struct super_block *sb = inode ? read_stale(inode, i_sb) : 0;
+	if (!sb)
+		return 0;
+	struct exe_id id = {};
+	id.dev = read_stale(sb, s_dev);
+	id.ino = read_stale(inode, i_ino);
 	return bpf_map_lookup_elem(&protected, &id) != 0;
 }
 
@@ -315,7 +367,8 @@ static __attribute__((always_inline)) int decide_start(struct linux_binprm *bprm
 
 // void bprm_committed_creds(const struct linux_binprm *bprm): the caller has
 // become the new program, but not yet run any of it. The kernel holds off new
-// debuggers and profilers from before this until ptrace_access_check covers it.
+// debuggers from before this until ptrace_access_check covers it, and new
+// profilers until decide_capable does.
 static __attribute__((always_inline)) int decide_started(void)
 {
 	struct task_struct *self = bpf_get_current_task_btf();
@@ -342,12 +395,50 @@ static __attribute__((always_inline)) int decide_perf_use(struct perf_event *eve
 // process (the target) or, without a target, on all that a processor runs.
 static __attribute__((always_inline)) int decide_perf_open(struct perf_event *event)
 {
-	if (event->hw.target)
-		return decide_perf_use(event);
-	if (!(event->attr.sample_type & PERF_COPIES_DATA))
+	struct task_struct *target = event->hw.target;
+	if (target) {
+		int refused = decide_perf_use(event);
+		// An event with a parent is a copy for a new thread or process: attached already.
+		if (refused || event->parent)
+			return refused;
+		// Not Chatty, but the kernel attaches the event only later: decide_capable looks again.
+		__u64 *entry = bpf_task_storage_get(&opening, bpf_get_current_task_btf(), 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+		if (!entry)
+			return -EPERM;
+		*entry = (__u64)target;
 		return 0;
+	}
+	__u64 sampled = event->attr.sample_type;
+	if (!(sampled & PERF_COPIES_DATA)) {
+		if (!(sampled & PERF_SAMPLE_CALLCHAIN))
+			return 0;
+		__u64 flags = 0;
+		bpf_probe_read_kernel(&flags, sizeof(flags), __builtin_preserve_access_index(&event->attr.read_format) + 1);
+		if (flags & PERF_EXCLUDE_CALLCHAIN_USER)
+			return 0;
+	}
 	record(KIND_PERF_CPU, 0, 0);
 	return -EPERM;
+}
+
+// int capable(const struct cred *cred, struct user_namespace *ns, int cap, ...):
+// asked only about a capability that the caller has. Just before the kernel
+// attaches a perf event, and with the target kept from becoming another program,
+// it asks whether the caller has CAP_PERFMON, or else CAP_SYS_ADMIN. If the
+// target is Chatty by now, say no: then it asks ptrace_access_check.
+static __attribute__((always_inline)) int decide_capable(int cap)
+{
+	if (cap != CAP_PERFMON && cap != CAP_SYS_ADMIN)
+		return 0;
+	struct task_struct *self = bpf_get_current_task_btf();
+	__u64 *entry = bpf_task_storage_get(&opening, self, 0, 0);
+	if (!entry)
+		return 0;
+	int refused = is_protected_stale((struct task_struct *)*entry);
+	// CAP_SYS_ADMIN is the last question; so is CAP_PERFMON where the answer is yes.
+	if (!refused || cap == CAP_SYS_ADMIN)
+		bpf_task_storage_delete(&opening, self);
+	return refused ? -EPERM : 0;
 }
 
 // int task_prctl(int option, unsigned long arg2, ...)
@@ -426,6 +517,12 @@ SEC("lsm/perf_event_write")
 int chatty_perf_event_write(__u64 *ctx)
 {
 	return decide_perf_use((struct perf_event *)ctx[0]);
+}
+
+SEC("lsm/capable")
+int chatty_capable(__u64 *ctx)
+{
+	return decide_capable((int)ctx[2]);
 }
 
 SEC("lsm/task_prctl")
