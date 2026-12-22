@@ -41,6 +41,7 @@ fi
 tag=$1
 echo "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || fail "$tag is not a release such as v0.5.0"
 [ -f "$key" ] || fail "there is no key in $key"
+key=$(cd "$(dirname "$key")" && pwd)/$(basename "$key") # (this changes folders below)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -68,6 +69,8 @@ for file in *; do
 done
 echo "All files of $tag were built by release.yml from this commit:"
 echo "    https://github.com/$repo/commit/$commit"
+echo "Everything that changed since the last release:"
+echo "    https://github.com/$repo/compare/$(gh api "repos/$repo/releases/latest" --jq .tag_name)...$commit"
 printf 'Is that the code you want everyone to run? Type %s to sign and publish it: ' "$tag"
 read -r answer
 [ "$answer" = "$tag" ] || fail "nothing was signed"

@@ -64,7 +64,7 @@ function Check($what, $served, $want, $after, $installer, $options = '') {
     # In place of Invoke-WebRequest: takes the files from that folder.
     $run = "function Invoke-WebRequest([switch]`$UseBasicParsing, `$Uri, `$OutFile) { " +
         "Copy-Item -ErrorAction Stop (Join-Path '$t/$served' (`$Uri -split '/')[-1]) `$OutFile }; " +
-        "& '$installer' -NoSetup $options *>&1 | Out-String -Width 1000; exit `$LASTEXITCODE"
+        "& '$installer' -NoSetup -AllowAdmin $options *>&1 | Out-String -Width 1000; exit `$LASTEXITCODE"
     # Elsewhere than on Windows, Expand-Archive makes files that are no programs.
     if ($env:OS -ne 'Windows_NT') { $run = "function Expand-Archive([switch]`$Force, `$Path, `$DestinationPath) { unzip -qo `$Path -d `$DestinationPath; chmod -R +x `$DestinationPath }; $run" }
     $said = (& $shell -NoProfile -ExecutionPolicy Bypass -Command $run) -join "`n"
@@ -112,7 +112,7 @@ try {
     Check 'an older release in place of the latest' '0.9' 'older than the 0.10.0 you have' 'chatty 0.10.0' $kept
     Check 'a changed archive' 'archive' 'does not match its SHA-256' 'chatty 0.10.0' $kept
     Check 'a changed archive and list' 'list' $unsigned 'chatty 0.10.0' $kept
-    Check 'no signature' 'no-signature' $unsigned 'chatty 0.10.0' $kept
+    Check 'no signature' 'no-signature' 'signature could not be downloaded' 'chatty 0.10.0' $kept
     Check 'a list signed with another key' 'other-key' $unsigned 'chatty 0.10.0' $kept
     Check 'an unsigned list that says it is 0.4.2' 'claims-0.4.2' $unsigned 'chatty 0.10.0' $kept
     Check 'a signed list without a version' 'no-version' 'does not say which version' 'chatty 0.10.0' $kept
@@ -124,6 +124,11 @@ try {
     Check 'an older version, asked for by name only' '0.9' 'older than the 0.10.0 you have' 'chatty 0.10.0' $kept
     Check 'an older version, with -AllowOlder' '0.9' 'accepted' 'chatty 0.9.0' $kept '-AllowOlder'
     $env:CHATTY_VERSION = ''
+    # The kept installer, with its key, is not replaced by one without.
+    Copy-Item -Recurse (Join-Path $t "0.9/$name") (Join-Path $t 'no-key')
+    Copy-Item -Force (Join-Path $t 'no-key.ps1') (Join-Path $t 'no-key/install.ps1')
+    Check 'an unpacked archive without a key' 'nowhere' 'accepted' 'chatty 0.9.0' (Join-Path $t 'no-key/install.ps1')
+    if ((Get-FileHash $kept).Hash -ne (Get-FileHash $installer).Hash) { throw 'FAILED: the kept installer lost its key' }
     Check 'an unpacked archive' 'nowhere' 'accepted' 'chatty 0.11.0' (Join-Path $t "0.11/$name/install.ps1")
     Check 'an unpacked older archive' 'nowhere' 'older than the 0.11.0 you have' 'chatty 0.11.0' (Join-Path $t "0.10/$name/install.ps1")
     Write-Host "all $tests tests of install.ps1 passed"

@@ -23,7 +23,8 @@ Pass options with `sh -s --` when piping:
 `--no-modify-path` and `--no-setup` (`install.bat /quiet` on Windows).
 
 They never replace Chatty with an older version, unless you add
-`--allow-older` (`install.bat /older`).
+`--allow-older` (`install.bat /older`). A build from source isn't signed.
+Run them as yourself, not with `sudo` or in an administrator's window.
 
 ## Without an installer
 
@@ -44,9 +45,9 @@ older than your Chatty, and the SHA-256 of what they download. They stop if
 anything is wrong. (They know 0.4.2 itself by its checksums.) On Linux this
 needs `openssl`.
 
-The very first time, you still trust GitHub for the installer itself. It
-leaves a copy on your computer that has the key: [upgrade](#upgrading) with
-that copy.
+The very first time, you still trust GitHub for the installer itself. After
+installing a signed release, it leaves a copy on your computer that has the
+key: [upgrade](#upgrading) with that copy.
 
 To check an archive yourself, download it with `SHA256SUMS` and
 `SHA256SUMS.sig` from the same release. With the installer you already have:

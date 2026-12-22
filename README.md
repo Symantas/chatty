@@ -43,8 +43,9 @@ Windows, in PowerShell:
 irm https://raw.githubusercontent.com/Symantas/chatty/main/install.ps1 | iex
 ```
 
-The installer downloads the release for your computer, checks its SHA-256,
-puts `chatty` on your PATH and starts it. Run it again to upgrade.
+The installer downloads the release for your computer, checks it, puts
+`chatty` on your PATH and starts it. To upgrade, see
+[Upgrading](docs/installing.md#upgrading).
 
 [Installing Chatty](docs/installing.md) has the other ways: without piping a
 script into your shell, or from source. It also says where Chatty keeps its

@@ -49,7 +49,7 @@ an installer that has a new key.
 Building runs code of every dependency, so those jobs can't write anything.
 A separate job makes the draft, and it runs none of that code. It also has
 GitHub attest which workflow made each file. Keep the two apart when you
-change `release.yml`. The Rust version there is fixed: raise it by hand.
+change `release.yml`. The Rust version in `build.yml` is fixed: raise it by hand.
 
 `.github/test-installers.sh` and `test-installers.ps1` test which releases the
 installers accept.

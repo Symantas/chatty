@@ -105,9 +105,9 @@ jobs:
       - name: install.bat from source, twice (the second time upgrades), started from two folders
         shell: cmd
         run: |
-          call install.bat /quiet /source || exit /b 1
+          call install.bat /quiet /source /admin || exit /b 1
           cd /d "%RUNNER_TEMP%"
-          call "%GITHUB_WORKSPACE%\install.bat" /quiet /source || exit /b 1
+          call "%GITHUB_WORKSPACE%\install.bat" /quiet /source /admin || exit /b 1
       - name: The chatty.exe built from another folder does not need Microsoft's C++ runtime either
         shell: pwsh
         run: |
@@ -126,7 +126,7 @@ jobs:
           $archive = Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc'
           New-Item -ItemType Directory -Path $archive | Out-Null
           Copy-Item -Path install.bat, install.ps1, (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') -Destination $archive
-          & (Join-Path $archive 'install.bat') /quiet
+          & (Join-Path $archive 'install.bat') /quiet /admin
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: A new terminal finds chatty (on the user PATH, once)
         shell: pwsh
@@ -178,7 +178,7 @@ jobs:
           for ($try = 1; ; $try++) { # Windows can hold a program for a moment after it ends
             try { Set-Content -Path $locked -Value 'old' -ErrorAction Stop; break } catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
           }
-          & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet
+          & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet /admin
           Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
           Check 'and upgrades the locked one' ((& $locked guard) -match 'Program file: locked')
           & $locked guard lock --undo --yes
@@ -191,7 +191,7 @@ jobs:
           New-Item -ItemType Directory -Path $source | Out-Null
           Copy-Item -Recurse -Path src, build.rs, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
-          & (Join-Path $source 'install.bat') /quiet /source
+          & (Join-Path $source 'install.bat') /quiet /source /admin
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') --help
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -203,7 +203,7 @@ jobs:
           New-Item -ItemType Directory -Path $gh | Out-Null
           Set-Content -Path (Join-Path $gh 'gh.cmd') -Value '@if "%1 %2"=="auth token" (exit 0) else (exit 1)'
           $env:Path = "$gh;$env:Path"
-          $output = & ./install.bat /quiet
+          $output = & ./install.bat /quiet /admin /older # (the latest release may be older than the source)
           $output
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if (-not ($output -match 'and it is genuine')) { throw 'the release was not downloaded' }
@@ -214,7 +214,7 @@ jobs:
         shell: pwsh
         run: |
           # In place of Get-FileHash, an error. (An alias, as Windows PowerShell brings its own function back.)
-          $command = "function Broken { [int]::Parse('x') }; Set-Alias Get-FileHash Broken; & ./install.ps1 -NoSetup; exit `$LASTEXITCODE"
+          $command = "function Broken { [int]::Parse('x') }; Set-Alias Get-FileHash Broken; & ./install.ps1 -NoSetup -AllowAdmin; exit `$LASTEXITCODE"
           $output = powershell -NoProfile -ExecutionPolicy Bypass -Command $command
           $output
           if ($LASTEXITCODE -ne 1 -or $output -match 'installed chatty|Done') { throw 'it says that it installed Chatty' }
@@ -289,5 +289,6 @@ jobs:
           mkdir "$RUNNER_TEMP/gh"
           printf '#!/bin/sh\n[ "$1 $2" = "auth token" ]\n' > "$RUNNER_TEMP/gh/gh"
           chmod +x "$RUNNER_TEMP/gh/gh"
-          PATH=$RUNNER_TEMP/gh:$PATH sh install.sh | grep "and it is genuine"
+          PATH=$RUNNER_TEMP/gh:$PATH sh install.sh --allow-older >"$RUNNER_TEMP/said" # (the latest release may be older than the source)
+          grep "and it is genuine" "$RUNNER_TEMP/said"
           ~/.local/bin/chatty --version

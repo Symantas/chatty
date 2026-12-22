@@ -17,6 +17,7 @@
 #   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
 #   install.ps1 -AllowOlder   replace Chatty even with an older version
+#   install.ps1 -AllowAdmin   install even from an administrator's window
 #
 # $env:CHATTY_VERSION = 'v0.3.0' installs that release instead of the latest.
 # For a private copy of the repository, log in with GitHub's gh command first
@@ -27,7 +28,10 @@
 # cargo, using exactly the dependency versions and checksums in Cargo.lock).
 # Nothing outside your user profile is touched; no administrator rights needed.
 # (Plain ASCII on purpose: Windows PowerShell 5.1 reads this file in the ANSI code page.)
-param([switch]$Source, [switch]$NoSetup, [switch]$AllowOlder)
+param([switch]$Source, [switch]$NoSetup, [switch]$AllowOlder, [switch]$AllowAdmin)
+
+# Piped into iex, this has the settings of your PowerShell: with SilentlyContinue, 'throw' would not stop it.
+$ErrorActionPreference = 'Continue'
 
 # The public half of the key that signs releases (RSA, 4096 bits), the same as in
 # install.sh. The private half is kept offline: see "Checks and releases" in
@@ -51,6 +55,17 @@ function Fail([string]$message) {
 }
 
 function Say([string]$message) { Write-Host "chatty: $message" }
+
+# Chatty is installed for one user, and needs no administrator rights.
+$admin = $false
+try {
+    $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+    $admin = $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch { }
+if ($admin -and -not $AllowAdmin) {
+    Fail ("this window has administrator rights, which Chatty does not need: run this again in an ordinary one. " +
+          "If all your windows have them, download install.ps1 and add -AllowAdmin (install.bat /admin)")
+}
 
 if ($Version -eq 'latest') { $ReleaseUrl = "https://github.com/$Repo/releases/latest/download" }
 elseif ($Version -match '^v[0-9]') { $ReleaseUrl = "https://github.com/$Repo/releases/download/$Version" }
@@ -80,7 +95,7 @@ function UseGh {
 # The version that a chatty.exe says it is, such as 0.4.2 ($null if it does not say).
 function VersionOf([string]$program) {
     $said = $null
-    try { $said = & $program --version 2>$null | Select-Object -First 1 } catch { }
+    try { $said = @(& $program --version 2>$null)[0] } catch { } # (all of it, so that the program has ended)
     if ("$said" -match '^chatty ([0-9]+\.[0-9]+\.[0-9]+)\s*$') { return [version]$Matches[1] }
     return $null
 }
@@ -109,6 +124,9 @@ function Signed([string]$file, [string]$signature) {
 function CheckSums([string]$sums) {
     if ((Get-FileHash -Algorithm SHA256 -Path $sums).Hash -eq $UnsignedSums) { return $Unsigned }
     if (-not $SigningKey) { Fail 'this installer is too old, or unfinished: it has no key to check that release with. Nothing was installed' }
+    if (-not (Test-Path "$sums.sig")) {
+        Fail "the release's signature could not be downloaded: not installed. Try again later; if it stays so, the release is not genuine"
+    }
     if ((Signed $sums "$sums.sig") -ne $true) {
         Fail ("the release is not signed with Chatty's key: not installed. Someone may have tampered with it. " +
               "Please report it: https://github.com/$Repo/security/advisories/new")
@@ -151,7 +169,7 @@ function Download {
     }
     $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash
     if (-not $expected -or $expected -ne $actual) { # -ne ignores case, as hex digits may differ in it
-        Fail "the download of $name.zip does not match its SHA-256 checksum: not installed. Try again later, or build from source with: install.bat /source"
+        Fail "the download of $name.zip does not match its SHA-256 checksum: not installed. Try again later"
     }
     Expand-Archive -Force -Path $zip -DestinationPath $work
     Copy-Item -Force -Path (Join-Path $work "$name\chatty.exe") -Destination $new -ErrorAction Stop
@@ -247,8 +265,7 @@ try {
         $release = Download
         if (-not $release) {
             Fail ("could not download Chatty: nothing was installed. Check your internet connection (or $ReleaseUrl), " +
-                  "then run this again. To build Chatty from its newest source code instead, which needs Rust, " +
-                  "download the source code from https://github.com/$Repo and run: install.bat /source")
+                  "then run this again.")
         }
         Say "downloaded $release, and it is genuine"
         $installer = Join-Path $work "chatty-$Target\install.ps1"
@@ -260,17 +277,18 @@ try {
     foreach ($program in $command, $locked) {
         if ($AllowOlder -or -not (Test-Path $program)) { continue }
         $installed = VersionOf $program
+        if (-not $installed) { Say "the Chatty in $program does not say its version, so this may be an older one: $newVersion" }
         if ($installed -and $newVersion -lt $installed) {
             Fail "this is Chatty $newVersion, older than the $installed you have: not installed. If you do want the older one, add -AllowOlder (install.bat /older)"
         }
     }
-    try {
-        Move-Item -Force -Path $new -Destination $command -ErrorAction Stop
-    } catch {
-        Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again."
+    $moved = $false
+    for ($try = 1; -not $moved -and $try -le 10; $try++) { # Windows can hold a program for a moment after it ends
+        try { Move-Item -Force -Path $new -Destination $command -ErrorAction Stop; $moved = $true } catch { Start-Sleep -Milliseconds 300 }
     }
+    if (-not $moved) { Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again." }
     # Keep the installer that came with it, if it can check the next release.
-    if ($installer -and (Test-Path $installer) -and (Select-String -Quiet -Pattern "^\`$SigningKey = '." -Path $installer)) {
+    if ($installer -and (Test-Path $installer) -and (Select-String -Quiet -Pattern "^\`$SigningKey = '[^']" -Path $installer)) {
         if ($installer -ne $kept) { Copy-Item -Force -Path $installer -Destination $kept }
         Say "to upgrade later, run: powershell -ExecutionPolicy Bypass -File `"$kept`""
     }

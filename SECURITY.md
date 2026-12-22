@@ -25,8 +25,8 @@ Please give a reasonable time for a fix before publishing details.
 
 ## Supported versions
 
-Only the newest release gets security fixes. Upgrading is running the
-installer again.
+Only the newest release gets security fixes. See
+[how to upgrade](docs/installing.md#upgrading).
 
 ## Known limitations
 

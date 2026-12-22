@@ -33,12 +33,9 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  CHATTY_NO_KEYRING: "1"
-  # Exactly this Rust makes the programs: raise it by hand, not whenever a new one is out.
-  RUSTUP_TOOLCHAIN: "1.100.1"
-  CARGO_PROFILE_RELEASE_STRIP: symbols # nothing in the programs needs them
+concurrency: # one at a time, so that an older commit's draft never replaces a newer one
+  group: release
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -93,74 +90,27 @@ jobs:
             install.ps1
           if-no-files-found: error
 
-  build:
+  # A job of its own for each platform, so that none can report a file for another.
+  linux_x86_64:
     needs: check
     if: needs.check.outputs.tag != ''
-    name: build (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: windows-2025, target: x86_64-pc-windows-msvc }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    # Each build reports the SHA-256 of its own archive only. (One that is empty does not
-    # replace what another build reported.)
-    outputs:
-      linux_x86_64: ${{ matrix.target == 'x86_64-unknown-linux-musl' && steps.sum.outputs.sha256 || '' }}
-      linux_aarch64: ${{ matrix.target == 'aarch64-unknown-linux-musl' && steps.sum.outputs.sha256 || '' }}
-      windows_x86_64: ${{ matrix.target == 'x86_64-pc-windows-msvc' && steps.sum.outputs.sha256 || '' }}
-    steps:
-      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false # (the commit that triggered this: the one the release's tag will point at)
-      - name: Install Rust for ${{ matrix.target }}
-        shell: bash
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
-      - name: Install the musl C library (a static program that runs on every Linux)
-        if: contains(matrix.target, 'linux-musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build (with exactly the dependencies in Cargo.lock)
-        shell: bash
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Test the build
-        shell: bash
-        run: cargo test --release --locked --target ${{ matrix.target }}
-      - name: Pack (Linux)
-        if: runner.os != 'Windows'
-        run: |
-          name=chatty-${{ matrix.target }}
-          mkdir "$name"
-          cp target/${{ matrix.target }}/release/chatty install.sh README.md LICENSE "$name/"
-          python3 .github/notices.py ${{ matrix.target }} "$name/THIRD-PARTY-NOTICES.txt"
-          tar -czf "$name.tar.gz" "$name"
-      - name: Pack (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $name = "chatty-${{ matrix.target }}"
-          New-Item -ItemType Directory -Path $name | Out-Null
-          Copy-Item -Path "target/${{ matrix.target }}/release/chatty.exe", install.bat, install.ps1, README.md, LICENSE -Destination $name
-          python .github/notices.py ${{ matrix.target }} "$name/THIRD-PARTY-NOTICES.txt"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Compress-Archive -Path $name -DestinationPath "$name.zip"
-      - name: Report its SHA-256
-        id: sum
-        shell: bash
-        run: echo "sha256=$(sha256sum < chatty-${{ matrix.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }} | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      # Pinned as above. (v7.0.2)
-      - name: Hand the archive to the job that makes the release
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: chatty-${{ matrix.target }}
-          path: chatty-${{ matrix.target }}.*
-          if-no-files-found: error
+    uses: ./.github/workflows/build.yml
+    with: { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+
+  linux_aarch64:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    uses: ./.github/workflows/build.yml
+    with: { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+
+  windows_x86_64:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    uses: ./.github/workflows/build.yml
+    with: { os: windows-2025, target: x86_64-pc-windows-msvc }
 
   draft:
-    needs: [check, build]
+    needs: [check, linux_x86_64, linux_aarch64, windows_x86_64]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -196,9 +146,9 @@ jobs:
         env:
           INSTALL_SH: ${{ needs.check.outputs.install_sh }}
           INSTALL_PS1: ${{ needs.check.outputs.install_ps1 }}
-          LINUX_X86_64: ${{ needs.build.outputs.linux_x86_64 }}
-          LINUX_AARCH64: ${{ needs.build.outputs.linux_aarch64 }}
-          WINDOWS_X86_64: ${{ needs.build.outputs.windows_x86_64 }}
+          LINUX_X86_64: ${{ needs.linux_x86_64.outputs.sha256 }}
+          LINUX_AARCH64: ${{ needs.linux_aarch64.outputs.sha256 }}
+          WINDOWS_X86_64: ${{ needs.windows_x86_64.outputs.sha256 }}
         run: |
           mkdir files
           mv from/linux_aarch64/chatty-aarch64-unknown-linux-musl.tar.gz from/windows_x86_64/chatty-x86_64-pc-windows-msvc.zip \

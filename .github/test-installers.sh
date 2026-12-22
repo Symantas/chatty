@@ -90,9 +90,9 @@ check "an upgrade, with the installer kept from last time" 0.10 accepted "chatty
 check "an older release in place of the latest" 0.9 "older than the 0.10.0 you have" "chatty 0.10.0" "$kept"
 check "a changed archive" archive "does not match its SHA-256" "chatty 0.10.0" "$kept"
 check "a changed archive and list" list "$unsigned" "chatty 0.10.0" "$kept"
-check "no signature" no-signature "$unsigned" "chatty 0.10.0" "$kept"
+check "no signature" no-signature "signature could not be downloaded" "chatty 0.10.0" "$kept"
 check "a list signed with another key" other-key "$unsigned" "chatty 0.10.0" "$kept"
-check "an unsigned list that says it is 0.4.2" claims-0.4.2 "$unsigned" "chatty 0.10.0" "$kept"
+check "an unsigned list that says it is 0.4.2" claims-0.4.2 "signature could not be downloaded" "chatty 0.10.0" "$kept"
 check "a signed list without a version" no-version "does not say which version" "chatty 0.10.0" "$kept"
 check "a program of another version than the list" lies "is another version" "chatty 0.10.0" "$kept"
 check "nothing to download" nowhere "could not download" "chatty 0.10.0" "$kept"
@@ -102,8 +102,18 @@ CHATTY_VERSION=v0.9.0
 check "an older version, asked for by name only" 0.9 "older than the 0.10.0 you have" "chatty 0.10.0" "$kept"
 check "an older version, with --allow-older" 0.9 accepted "chatty 0.9.0" "$kept" --allow-older
 unset CHATTY_VERSION
+# The kept installer, with its key, is not replaced by one without.
+cp -r "$t/0.9/$name" "$t/no-key"
+cp "$t/no-key.sh" "$t/no-key/install.sh"
+check "an unpacked archive without a key" nowhere accepted "chatty 0.9.0" "$t/no-key/install.sh"
+cmp "$t/install.sh" "$kept"
 check "an unpacked archive" nowhere accepted "chatty 0.11.0" "$t/0.11/$name/install.sh"
 check "an unpacked older archive" nowhere "older than the 0.11.0 you have" "chatty 0.11.0" "$t/0.10/$name/install.sh"
+if [ "$(id -u)" = 0 ]; then
+    chown 65534 "$HOME"
+    check "root, in the home folder of another user" 0.11 "without sudo" "chatty 0.11.0" "$kept"
+    chown 0 "$HOME"
+fi
 # Piped into sh, and cut short at any of these places, it must do nothing.
 rm -rf "$HOME/.local"
 size=$(wc -c <"$t/install.sh")

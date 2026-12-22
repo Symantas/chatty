@@ -57,6 +57,9 @@ for option in "$@"; do
     esac
 done
 
+# Chatty is installed for one user, by that user.
+[ "$(id -u)" != 0 ] || [ "$(ls -ldn "$HOME/" | awk '{ print $3 }')" = 0 ] || fail "run this as yourself, without sudo: Chatty installs for one user, and $HOME is not root's"
+
 # Run from a file (an archive or the source), or piped into sh (then there is no folder of its own).
 case "$0" in
     *install.sh) here=$(cd "$(dirname "$0")" && pwd) ;;
@@ -133,6 +136,7 @@ check_sums() {
     command -v openssl >/dev/null 2>&1 ||
         fail "cannot check the download's signature: install openssl (on Debian/Ubuntu: sudo apt install openssl; on Fedora: sudo dnf install openssl), then run this again"
     { echo "-----BEGIN PUBLIC KEY-----" && echo "$SIGNING_KEY" | fold -w 64 && echo "-----END PUBLIC KEY-----"; } >"$work/key.pem"
+    [ -f "$work/SHA256SUMS.sig" ] || fail "the release's signature could not be downloaded: not installed. Try again later; if it stays so, the release is not genuine"
     openssl dgst -sha256 -verify "$work/key.pem" -signature "$work/SHA256SUMS.sig" "$work/SHA256SUMS" >/dev/null 2>&1 ||
         fail "the release is not signed with Chatty's key: not installed. Someone may have tampered with it. Please report it: https://github.com/$REPO/security/advisories/new"
     release=$(sed -n '1s/^# Chatty \(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$work/SHA256SUMS")
@@ -155,7 +159,7 @@ download() {
     [ "$version" = latest ] || [ "$version" = "$release" ] || fail "asked for $version, but got $release: not installed"
     expected=$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")
     if [ -z "$expected" ] || [ "$expected" != "$(sha256 "$work/$name.tar.gz")" ]; then
-        fail "the download of $name.tar.gz does not match its SHA-256 checksum: not installed. Try again later, or build from source: add --source"
+        fail "the download of $name.tar.gz does not match its SHA-256 checksum: not installed. Try again later"
     fi
     # (set -e does not apply inside a function called as a condition: check each step.)
     tar -xzf "$work/$name.tar.gz" -C "$work" && cp "$work/$name/chatty" "$1" || return 1
@@ -207,8 +211,8 @@ build() { # into $1
 
 # --- get the program -------------------------------------------------------------------
 
-# Never without being asked: a build runs newer code than any release, and may install Rust.
-from_source="To build Chatty from its newest source code instead (this installs Rust in ~/.cargo if you do not have it), add --source:
+# Never without being asked: a build runs newer code than any release, which no signature covers, and may install Rust.
+from_source="To build Chatty from its newest source code instead (it is not signed, and this installs Rust in ~/.cargo if you do not have it), add --source:
     curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --source"
 
 if [ "$(uname -s)" = Darwin ] && [ -n "$source_only" ]; then
@@ -227,13 +231,16 @@ elif ! target >/dev/null; then
     fail "there is no ready-made Chatty for this computer ($(uname -s) on $(uname -m)). $from_source"
 else
     say "downloading Chatty ($version) for this computer ..."
-    download "$new" || fail "could not download Chatty: nothing was installed. Check your internet connection (or $release_url), then run this again. $from_source"
+    download "$new" || fail "could not download Chatty: nothing was installed. Check your internet connection (or $release_url), then run this again."
     say "downloaded $release, and it is genuine"
 fi
 chmod 755 "$new"
 "$new" --version >/dev/null 2>&1 || fail "the program does not run on this computer"
 installed=
-[ ! -x "$bin/chatty" ] || installed=$(version_of "$bin/chatty")
+if [ -e "$bin/chatty" ]; then
+    installed=$(version_of "$bin/chatty")
+    [ -n "$installed" ] || say "the Chatty you have does not say its version, so this may be an older one: $("$new" --version)"
+fi
 if [ -n "$installed" ] && [ -z "$allow_older" ] && older "$(version_of "$new")" "$installed"; then
     fail "this is Chatty $(version_of "$new"), older than the $installed you have: not installed. If you do want the older one, add --allow-older"
 fi
