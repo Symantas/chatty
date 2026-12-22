@@ -2756,8 +2756,13 @@ else works as before. It reads no files, watches no other program and sends
 nothing anywhere.
 
 It needs administrator rights once, to load: Chatty asks for them with sudo,
-so you type your own password. It changes no files, and is gone at the next
-restart or with 'chatty guard remove'.";
+so you type your own password. Loading it changes no files, and it is gone at
+the next restart or with 'chatty guard remove'.";
+
+const GUARD_COPY_EXPLANATION: &str = "\
+Your programs can change the file Chatty runs from, so one of them could put
+itself in its place. So Chatty first moves to a folder that only an
+administrator can change: to /usr/local/bin/chatty. You start it as before.";
 
 const GUARD_BOOT_EXPLANATION: &str = "\
 With --boot, Chatty also installs a system service (/etc/systemd/system/chatty-guard.service)
@@ -3060,9 +3065,12 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
         return fail(format!("the kernel guard cannot run here: {reason}"));
     }
     let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
-    only_root_can_change(&exe, "install")?;
+    let movable = changeable_by_others(&exe)?.is_some();
     if !yes {
         println!("{GUARD_EXPLANATION}");
+        if movable {
+            println!("\n{GUARD_COPY_EXPLANATION}");
+        }
         if boot {
             println!("\n{GUARD_BOOT_EXPLANATION}");
         }
@@ -3072,12 +3080,18 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
             return Ok(());
         }
     }
-    if !is_root() {
+    if !is_root() || movable {
         let mut args = vec!["guard", "install", "--yes"];
         if boot {
             args.push("--boot");
         }
-        return elevate(&exe, &args);
+        elevate(&exe, &args, true)?;
+        if movable {
+            let moved = crate::install::moved_to(Path::new(ROOT_COPY)).map_err(CliError::Message)?;
+            let how = if moved { "as before, with: chatty" } else { "with: /usr/local/bin/chatty" };
+            println!("Chatty is now in {ROOT_COPY}. Close any Chatty that is open, and start it {how}");
+        }
+        return Ok(());
     }
     guard::install(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
     println!("Kernel guard: {}", guard::status());
@@ -3101,8 +3115,7 @@ fn guard_remove(yes: bool) -> Result<()> {
     }
     if !is_root() {
         let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
-        only_root_can_change(&exe, "remove")?;
-        return elevate(&exe, &["guard", "remove", "--yes"]);
+        return elevate(&exe, &["guard", "remove", "--yes"], false);
     }
     let had_service = remove_boot_service()?;
     let removed = guard::remove(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
@@ -3130,25 +3143,36 @@ fn is_root() -> bool {
     false
 }
 
-/// Run `exe`, this program, again with `args` as administrator. sudo (or
-/// pkexec) asks for the password itself: Chatty never sees it. Only after
-/// [`only_root_can_change`].
-fn elevate(exe: &Path, args: &[&str]) -> Result<()> {
+/// Run Chatty again with `args` as administrator. One that others can change
+/// is not run: a copy is, which stays at [`ROOT_COPY`] if `keep`.
+fn elevate(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
+    if changeable_by_others(exe)?.is_some() {
+        return run_copy_as_root(exe, args, keep);
+    }
+    let mut command = ask_for_root(exe, &format!("{} {}", exe.display(), args.join(" ")))?;
+    finished(command.args(args).status().map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?)
+}
+
+/// A command that runs `program` as root. sudo (or pkexec) asks for the
+/// password itself: Chatty never sees it. Without them, says to run `instead`.
+fn ask_for_root(program: &Path, instead: &str) -> Result<std::process::Command> {
     let on_path =
         |tool: &str| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()));
     let mut command = if on_path("sudo") {
         let mut c = std::process::Command::new("sudo");
-        c.arg("--").arg(exe);
+        c.arg("--");
         c
     } else if on_path("pkexec") {
-        let mut c = std::process::Command::new("pkexec");
-        c.arg(exe);
-        c
+        std::process::Command::new("pkexec")
     } else {
-        return fail(format!("this needs administrator rights: run 'sudo {} {}' as an administrator", exe.display(), args.join(" ")));
+        return fail(format!("this needs administrator rights: run '{instead}' as an administrator"));
     };
+    command.arg(program);
     println!("This needs administrator rights; your system will ask for your password.");
-    let status = command.args(args).status().map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?;
+    Ok(command)
+}
+
+fn finished(status: std::process::ExitStatus) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
@@ -3156,35 +3180,73 @@ fn elevate(exe: &Path, args: &[&str]) -> Result<()> {
     }
 }
 
-/// Refuse to run `exe` as root (now, or at every boot with `--boot`) unless
-/// only root can change it: malware running as you could put its own program
-/// there and wait for you to type your password.
-fn only_root_can_change(exe: &Path, action: &str) -> Result<()> {
+/// The file, or a folder it is in, that lets someone other than root change
+/// `exe`. Such a program is never run as root: malware running as you could put
+/// its own there, and wait for you to type your password.
+fn changeable_by_others(exe: &Path) -> Result<Option<PathBuf>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         for path in exe.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             let meta = std::fs::metadata(path).map_err(|e| CliError::Message(format!("{}: {e}", path.display())))?;
             if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-                return fail(format!(
-                    "the kernel guard needs administrator rights, and Chatty does not run {} with them: {} can be changed without them, \
-                     so another program could have put itself in Chatty's place. Put a copy where only an administrator can change it, \
-                     and start Chatty from there from now on:\n  \
-                     sudo install -D -m 755 '{}' {ROOT_COPY}\n  {ROOT_COPY} guard {action}",
-                    exe.display(),
-                    path.display(),
-                    exe.display(),
-                ));
+                return Ok(Some(path.to_owned()));
             }
         }
     }
-    let _ = (exe, action);
-    Ok(())
+    let _ = exe;
+    Ok(None)
 }
 
-/// Where a copy of Chatty that only root can change goes.
-#[cfg(unix)]
+/// Where the copy of Chatty goes that only root can change.
 const ROOT_COPY: &str = "/usr/local/bin/chatty";
+
+/// Puts the program on its input ($1 bytes of it) at $2, owned by root, and
+/// runs it with the other arguments; if $2 is empty, runs it and leaves no copy.
+const COPY_AND_RUN: &str = r#"set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+size=$1 to=$2
+shift 2
+umask 022
+mkdir -p /usr/local/bin
+new=$(mktemp /usr/local/bin/.chatty.XXXXXX)
+trap 'rm -f "$new"' EXIT
+cat > "$new"
+[ "$(wc -c < "$new")" -eq "$size" ] || { echo "error: the copy of Chatty is not whole" >&2; exit 1; }
+chown 0:0 "$new"
+chmod 755 "$new"
+if [ -n "$to" ]; then
+    mv -fT "$new" "$to"
+    new=$to
+    trap - EXIT
+fi
+"$new" "$@""#;
+
+/// Run Chatty with `args` as root although others can change its file `exe`:
+/// from a copy that only root can change, which stays at [`ROOT_COPY`] if
+/// `keep`. What is copied is this very program, handed over by itself: not
+/// whatever is in its file when the copy is made. Root runs only the system's
+/// own shell until then.
+fn run_copy_as_root(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
+    if let (true, Some(path)) = (exe == Path::new(ROOT_COPY), changeable_by_others(exe)?) {
+        return fail(format!(
+            "{} can be changed by someone other than root, so Chatty is not run as administrator from there. \
+             To correct that: sudo chown root:root '{0}' && sudo chmod go-w '{0}'",
+            path.display()
+        ));
+    }
+    let cannot = |e: std::io::Error| CliError::Message(format!("cannot copy Chatty: {e}"));
+    // Not `exe`, which may have been replaced: the file this program was started from.
+    let program = std::fs::read(if cfg!(target_os = "linux") { Path::new("/proc/self/exe") } else { exe }).map_err(cannot)?;
+    let size = program.len().to_string();
+    let mut command =
+        if is_root() { std::process::Command::new("/bin/sh") } else { ask_for_root(Path::new("/bin/sh"), "chatty guard install")? };
+    command.args(["-c", COPY_AND_RUN, "chatty", &size, if keep { ROOT_COPY } else { "" }]).args(args);
+    let mut child = command.stdin(std::process::Stdio::piped()).spawn().map_err(cannot)?;
+    // An error here means that it ended early, and it says why.
+    let _ = child.stdin.take().map(|mut input| input.write_all(&program));
+    finished(child.wait().map_err(cannot)?)
+}
 
 fn install_boot_service(exe: &Path) -> Result<()> {
     let unit = format!(

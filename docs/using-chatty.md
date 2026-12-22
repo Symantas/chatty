@@ -88,7 +88,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty guard` | see how Chatty's memory is protected |
 | `chatty guard watch on`, `chatty guard watch off` | whether Chatty may look at other programs for spy tools |
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
-| `chatty guard install`, `chatty guard remove` | turn the kernel guard on or off (Linux; it needs [a copy of Chatty that only root can change](memory-protection.md#4-the-kernel-guard-linux)) |
+| `chatty guard install`, `chatty guard remove` | turn the kernel guard on or off (Linux) |
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 
 `chatty help COMMAND` shows a command's options. The connecting commands are

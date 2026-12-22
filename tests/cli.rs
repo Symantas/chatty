@@ -447,8 +447,7 @@ fn guard_shows_the_protections_and_asks_before_loading() {
             "{said}"
         );
     } else {
-        // Or that this program (built by you, not root) is not one to run as administrator.
-        assert!(said.contains("the kernel guard cannot run here") || said.contains("sudo install -D -m 755"), "{said}");
+        assert!(said.contains("the kernel guard cannot run here"), "{said}");
     }
 }
 
@@ -469,6 +468,14 @@ fn guard_asks_sudo_for_administrator_rights() {
     let sudo = bin.join("sudo");
     std::fs::write(&sudo, "#!/bin/sh\necho \"sudo was asked to run: $*\"\n").unwrap();
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Installed for one user, whose programs can all change it.
+    let exe = dir.path().join("chatty");
+    std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &exe).unwrap();
+    let chatty = |home: &Path| {
+        let mut command = Command::new(&exe);
+        command.arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+        command
+    };
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
 
     let refuse = chatty(dir.path())
@@ -494,8 +501,9 @@ fn guard_asks_sudo_for_administrator_rights() {
         .unwrap();
     agree.stdin.take().unwrap().write_all(b"y\n").unwrap();
     let said = text(&agree.wait_with_output().unwrap());
-    let exe = env!("CARGO_BIN_EXE_chatty");
-    assert!(said.contains(&format!("sudo was asked to run: -- {exe} guard remove --yes")), "{said}");
+    // So root is not asked to run it, but the system's shell, to run a copy.
+    assert!(said.contains("sudo was asked to run: -- /bin/sh -c ") && said.contains(" guard remove --yes"), "{said}");
+    assert!(!said.contains(exe.to_str().unwrap()), "{said}");
 }
 
 /// Code preloaded into Chatty could read the passphrase: it asks before unlocking.

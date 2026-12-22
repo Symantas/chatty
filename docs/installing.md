@@ -67,6 +67,7 @@ everyone has to upgrade at the same time.
   delete Chatty from your Start menu.
 - **Linux:** if you turned on the kernel guard, run `chatty guard remove` first.
   Then delete `~/.local/share/chatty`, `~/.local/bin/chatty`,
+  `/usr/local/bin/chatty` (if the guard moved it there; this needs `sudo`),
   `~/.local/share/applications/chatty.desktop` and the "Chatty" line in your
   shell's startup file.
 

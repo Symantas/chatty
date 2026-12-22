@@ -167,6 +167,37 @@ pub fn installed() -> bool {
     folder.is_some_and(|folder| std::env::split_paths(&path).any(|p| p.canonicalize().is_ok_and(|p| p == folder)))
 }
 
+/// The running program was copied to `copy`, for everyone's use: if it is the
+/// one installed for you, make that name lead to the copy. False if it is not.
+pub fn moved_to(copy: &Path) -> Result<bool, String> {
+    let program = std::env::current_exe().map_err(|e| format!("cannot find the running program: {e}"))?;
+    match Place::here() {
+        Some(place) if same_file(&program, &place.program) => {
+            lead_to(&place.program, copy).map_err(|e| format!("cannot replace {}: {e}", place.program.display()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Make `name` a link to `target`, in one step.
+fn lead_to(name: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let folder = name.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        // A link made in a folder of its own cannot be there already, then moved over `name`.
+        let made = tempfile::Builder::new().prefix(".chatty-").tempdir_in(folder)?;
+        let link = made.path().join("chatty");
+        std::os::unix::fs::symlink(target, &link)?;
+        std::fs::rename(link, name)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, target);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Install the running program.
 pub fn install() -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| format!("cannot find the running program: {e}"))?;

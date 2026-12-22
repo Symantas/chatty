@@ -123,17 +123,11 @@ chatty guard remove
 ```
 
 - **It asks first.** Chatty says what the guard does, then loads it through
-  `sudo` (or `pkexec`), so you never give your password to Chatty. It changes no
-  files.
-- **It needs a Chatty that only root can change.** Otherwise malware could swap
-  the program and be started as root. The installer puts Chatty in your home
-  folder, so make a copy first, and start Chatty from there from then on (after
-  each upgrade, copy it again):
-
-  ```sh
-  sudo install -D -m 755 ~/.local/bin/chatty /usr/local/bin/chatty
-  /usr/local/bin/chatty guard install
-  ```
+  `sudo` (or `pkexec`), so you never give your password to Chatty.
+- **It moves Chatty to where only an administrator can change it,** to
+  `/usr/local/bin/chatty`. In your home folder, malware could swap the program
+  and be started as root. `~/.local/bin/chatty` then leads there, so you start
+  Chatty as before.
 - **The kernel checks it first.** An eBPF program runs only after the kernel has
   made sure that it ends and touches no memory it wasn't given. A kernel module
   gets no such check, so a bug in one can take the computer down.

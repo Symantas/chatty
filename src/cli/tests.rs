@@ -807,13 +807,10 @@ fn a_new_address_nobody_could_check_is_asked_about() {
 /// What runs as administrator must be a file that nobody else can change.
 #[test]
 #[cfg(unix)]
-fn only_a_program_that_root_alone_can_change_runs_as_administrator() {
-    use std::os::unix::fs::PermissionsExt;
-    only_root_can_change(&std::fs::canonicalize("/bin/sh").unwrap(), "install").unwrap();
+fn a_program_that_others_can_change_is_told_from_one_that_only_root_can() {
+    assert_eq!(changeable_by_others(&std::fs::canonicalize("/bin/sh").unwrap()).unwrap(), None);
     let dir = tempfile::tempdir().unwrap(); // under /tmp, where anyone can write
     let program = dir.path().join("chatty");
     std::fs::write(&program, "").unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let said = only_root_can_change(&program, "remove").unwrap_err().to_string();
-    assert!(said.contains("sudo install -D -m 755") && said.ends_with("/usr/local/bin/chatty guard remove"), "{said}");
+    assert!(changeable_by_others(&program).unwrap().is_some());
 }
