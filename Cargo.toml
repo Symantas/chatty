@@ -44,7 +44,7 @@ rustls-native-certs = "0.8"
 # use the assembly objects aws-lc-sys ships, made from the same source, instead of failing.
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
-roxmltree = "0.20"
+roxmltree = "0.21"
 # Files, OS keyring, terminal
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 fs4 = { version = "0.13", features = ["sync"] }

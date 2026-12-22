@@ -48,7 +48,8 @@ const MAX_CANDIDATES: usize = 4;
 const PER_ROUTER: Duration = Duration::from_secs(2);
 
 /// How deep a router's XML may be nested. A real one needs about ten levels;
-/// the parser calls itself for each, so enough of them would exhaust the stack.
+/// enough of them exhaust the stack of a parser that calls itself for each, as
+/// roxmltree did before 0.21.2.
 const MAX_NESTING: usize = 32;
 
 /// The router did not do what was asked; the message says why.
@@ -1264,7 +1265,7 @@ mod tests {
     #[test]
     fn xml_nested_without_end_does_not_exhaust_the_stack() {
         let nested = |levels: usize| format!("{}{}", "<a>".repeat(levels), "</a>".repeat(levels));
-        // On a small stack, as on another system: the parser itself would crash there.
+        // On a small stack, as on another system: a parser that calls itself for each level would crash there.
         let deep = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
             [
                 nested(200_000),
