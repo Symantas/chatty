@@ -589,7 +589,9 @@ fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
         return;
     }
     let chatty = |home: &Path| {
+        #[allow(unused_mut)] // (elsewhere than on Linux)
         let mut command = chatty(home);
+        #[cfg(target_os = "linux")]
         if own {
             command.env("XDG_DATA_HOME", common::data_with_tor());
         }
