@@ -518,3 +518,27 @@ fn a_friend_who_is_back_in_your_list_is_dialed_again() {
         bob.stop(&tor).await;
     });
 }
+
+#[test]
+fn an_inbox_that_is_your_own_or_two_friends_is_never_dialed() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        let (carol, dave) = (Person::new("carol"), Person::new("dave"));
+        friends(&[&alice, &bob]);
+        alice.add_as("mallory", *Identity::generate().public(), alice.own.clone());
+        alice.add_as("carol", carol.key(), carol.own.clone());
+        alice.add_as("dave", dave.key(), carol.own.clone());
+        bob.start(&tor).await;
+        alice.start(&tor).await;
+        alice.linked_with(&["bob"]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await; // several checks of the list later
+        let asked = tor.asked.lock().unwrap().iter().filter(|n| **n == carol.own.host).count();
+        assert_eq!((alice.mesh().is_closed(), asked), (false, 0));
+        assert!(alice.mesh().dialed().iter().all(|name| name == "bob"));
+        alice.say("bob", "still here").await;
+        assert_eq!(bob.recorder.next_text().await, "still here");
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}

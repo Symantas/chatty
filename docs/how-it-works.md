@@ -178,6 +178,12 @@ version.
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
    `chatty reanchor` (it asks you to confirm, and for your passphrase).
+   It says what the backup changes, compared with `store.last`, a copy of
+   the newest list that Chatty keeps beside it, or lists all it holds if
+   that copy is gone too. The backup is then saved as the newest version,
+   so every older copy stays refused.
+   If only `identity.key` is missing, Chatty makes no new identity over
+   your list: put the key back from a backup, or move the list away first.
    If the copy is exactly one change behind, the likely cause is a power
    cut that lost your last change: Chatty says so (reanchor, then redo
    it); saves now also flush the folder (Unix) or move write-through
@@ -247,6 +253,8 @@ version.
    whose inbox you do not know cannot be dialed, and Chatty never falls
    back to a shared relay for them: otherwise someone who strips the inbox
    from an invite could move your chat back to a relay that sees it.
+   An inbox belongs to one person, so Chatty neither saves nor dials one
+   that is your own or that another contact has already.
 
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
