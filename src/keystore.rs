@@ -1561,14 +1561,15 @@ mod acl {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        EqualSid, GetAce, GetTokenInformation, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid,
-        WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, PSECURITY_DESCRIPTOR, PSID,
-        TOKEN_QUERY, TOKEN_USER,
+        EqualSid, GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, PSECURITY_DESCRIPTOR, PSID,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    use crate::winapi::User;
 
     /// `ACCESS_ALLOWED_ACE_TYPE` (in SystemServices, a feature not otherwise needed).
     const ACCESS_ALLOWED: u8 = 0;
@@ -1578,7 +1579,8 @@ mod acl {
     /// True if an entry of `path`'s access list allows someone else in.
     /// None if the list cannot be read (then nothing is said).
     pub fn open_to_others(path: &Path) -> Option<bool> {
-        let user = current_user()?;
+        // SAFETY: a pseudo-handle for this process, which needs no closing.
+        let user = User::of(unsafe { GetCurrentProcess() })?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -1635,33 +1637,6 @@ mod acl {
             }
         }
         false
-    }
-
-    /// This process's user SID, in a buffer that keeps it alive.
-    struct User(Vec<u64>);
-
-    impl User {
-        fn sid(&self) -> PSID {
-            // SAFETY: the buffer holds a TOKEN_USER (aligned: u64s), written by GetTokenInformation.
-            unsafe { (*(self.0.as_ptr() as *const TOKEN_USER)).User.Sid }
-        }
-    }
-
-    fn current_user() -> Option<User> {
-        let mut token: HANDLE = std::ptr::null_mut();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` receives a handle closed below.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return None;
-        }
-        let mut needed = 0u32;
-        // SAFETY: asking for the size only (null buffer of length 0).
-        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
-        let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
-        // SAFETY: `buffer` has room for `needed` bytes.
-        let ok = unsafe { GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut needed) };
-        // SAFETY: `token` was opened above and is closed once.
-        unsafe { CloseHandle(token) };
-        (ok != 0).then_some(User(buffer))
     }
 }
 
@@ -2390,6 +2365,22 @@ pub(crate) mod tests {
         assert!(warnings.iter().any(|w| w.contains("identity.key") && w.contains("mode 644") && w.contains("guess your passphrase")));
         assert!(warnings.iter().any(|w| w.contains("mode 777") && w.contains("replaced files")));
         assert!(fresh.take_warnings().is_empty()); // told once
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_home_that_other_accounts_can_open_is_told() {
+        let (_d, anchor, store) = setup();
+        let access = |change: &[&str]| {
+            let done = std::process::Command::new("icacls").arg(&store.home).args(change).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+        };
+        let me = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap(), std::env::var("USERNAME").unwrap());
+        access(&["/inheritance:r", "/grant:r", &format!("{me}:(OI)(CI)F")]);
+        assert_eq!(reopen(&store, &anchor).take_warnings(), Vec::<String>::new());
+        access(&["/grant", "*S-1-1-0:(OI)(CI)R"]); // everyone
+        let warnings = reopen(&store, &anchor).take_warnings();
+        assert!(warnings.len() == 1 && warnings[0].contains("other accounts"), "{warnings:?}");
     }
 
     #[cfg(unix)]

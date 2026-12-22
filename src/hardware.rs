@@ -314,13 +314,14 @@ mod imp {
     use super::*;
     use crate::winapi::*;
 
-    /// `SYSTEM_INFORMATION_CLASS` values, and the length of what each writes.
-    const KERNEL_DEBUGGER: u32 = 35;
-    const CODE_INTEGRITY: u32 = 103;
-    const SECURE_BOOT: u32 = 145;
-    const DMA_GUARD_POLICY: u32 = 202;
+    /// What Windows can be asked about itself (most of it missing in windows-sys).
+    const KERNEL_DEBUGGER: SYSTEM_INFORMATION_CLASS = 35;
+    const CODE_INTEGRITY: SYSTEM_INFORMATION_CLASS = SystemCodeIntegrityInformation;
+    const SECURE_BOOT: SYSTEM_INFORMATION_CLASS = 145;
+    const DMA_GUARD_POLICY: SYSTEM_INFORMATION_CLASS = 202;
 
-    fn query<const N: usize>(class: u32) -> Option<[u8; N]> {
+    /// One of those answers, `N` bytes long.
+    fn query<const N: usize>(class: SYSTEM_INFORMATION_CLASS) -> Option<[u8; N]> {
         #[repr(align(8))]
         struct Aligned<const N: usize>([u8; N]);
         let mut out = Aligned([0u8; N]);

@@ -584,7 +584,8 @@ mod windows {
     use crate::winapi::*;
     use std::collections::{BTreeMap, HashSet};
     use std::ffi::c_void;
-    use std::mem::{size_of, zeroed};
+    use std::mem::size_of;
+    use std::ptr::null_mut;
 
     /// Read our own memory without crashing if it is gone (a module unloaded).
     fn read_own(address: u64, buffer: &mut [u8]) -> bool {
@@ -608,8 +609,6 @@ mod windows {
 
     /// The executable sections of the image loaded at `base`, from its PE headers.
     fn image_code(base: u64, module: &str) -> Vec<CodeRegion> {
-        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-        const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
         let sections = || -> Option<Vec<CodeRegion>> {
             if read_u16(base)? != 0x5a4d {
                 return None; // no "MZ"
@@ -652,11 +651,10 @@ mod windows {
         let mut at = start;
         let mut image = None;
         while at < end {
-            // SAFETY: plain old data; all zeros is a valid value.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+            let mut info = MEMORY_BASIC_INFORMATION::default();
             // SAFETY: VirtualQuery only describes our address space, into a struct we own.
             if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
-                || info.State != MEM_COMMIT_STATE
+                || info.State != MEM_COMMIT
                 || info.Type != MEM_IMAGE
                 || *image.get_or_insert(info.AllocationBase) != info.AllocationBase
             {
@@ -699,11 +697,10 @@ mod windows {
         // SAFETY: a module snapshot of our own process, walked with a correctly sized entry.
         unsafe {
             let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0));
-            if snapshot.0 == INVALID_HANDLE_VALUE {
+            if !snapshot.is_open() {
                 return out;
             }
-            let mut entry: MODULEENTRY32W = zeroed();
-            entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+            let mut entry = MODULEENTRY32W { dwSize: size_of::<MODULEENTRY32W>() as u32, ..Default::default() };
             let mut more = Module32FirstW(snapshot.0, &mut entry);
             while more != 0 {
                 out.push((entry.modBaseAddr as u64, from_wide(&entry.szExePath)));
@@ -744,11 +741,10 @@ mod windows {
         // SAFETY: a process snapshot, walked with a correctly sized entry.
         unsafe {
             let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-            if snapshot.0 == INVALID_HANDLE_VALUE {
+            if !snapshot.is_open() {
                 return out;
             }
-            let mut entry: PROCESSENTRY32W = zeroed();
-            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut more = Process32FirstW(snapshot.0, &mut entry);
             while more != 0 {
                 out.push((entry.th32ProcessID, vec![from_wide(&entry.szExeFile)]));
@@ -761,19 +757,16 @@ mod windows {
     /// Executable memory that no program file backs: shellcode, a manually
     /// mapped DLL. Chatty makes none itself (and cannot: Arbitrary Code Guard).
     fn executable_unbacked_memory() -> Option<String> {
+        const EXECUTABLE: u32 = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
         let mut address: usize = 0;
         loop {
-            // SAFETY: plain old data; all zeros is a valid value.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+            let mut info = MEMORY_BASIC_INFORMATION::default();
             // SAFETY: VirtualQuery only describes our address space, into a struct we own.
             if unsafe { VirtualQuery(address as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
                 return None;
             }
             let base = info.BaseAddress as usize;
-            if info.State == MEM_COMMIT_STATE
-                && info.Protect & PAGE_EXECUTE_ANY != 0
-                && (info.Type == MEM_PRIVATE || info.Type == MEM_MAPPED)
-            {
+            if info.State == MEM_COMMIT && info.Protect & EXECUTABLE != 0 && (info.Type == MEM_PRIVATE || info.Type == MEM_MAPPED) {
                 return Some(format!("{base:#x} ({} bytes) is executable but no program file backs it (injected code?)", info.RegionSize));
             }
             let next = base.checked_add(info.RegionSize)?;
@@ -792,27 +785,26 @@ mod windows {
         // thread opened only to ask where it started, then closed.
         unsafe {
             let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-            if snapshot.0 == INVALID_HANDLE_VALUE {
+            if !snapshot.is_open() {
                 return None;
             }
-            let mut entry: THREADENTRY32 = zeroed();
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
             let mut more = Thread32First(snapshot.0, &mut entry);
             while more != 0 {
                 if entry.th32OwnerProcessID == own {
                     let thread = Owned(OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID));
                     let mut start: usize = 0;
-                    if thread.0 != 0
+                    if thread.is_open()
                         && NtQueryInformationThread(
                             thread.0,
-                            THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                            ThreadQuerySetWin32StartAddress,
                             (&mut start as *mut usize).cast(),
                             size_of::<usize>() as u32,
-                            std::ptr::null_mut(),
+                            null_mut(),
                         ) == 0
                         && start != 0
                     {
-                        let mut info: MEMORY_BASIC_INFORMATION = zeroed();
+                        let mut info = MEMORY_BASIC_INFORMATION::default();
                         if VirtualQuery(start as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0
                             && info.Type != MEM_IMAGE
                         {
@@ -849,16 +841,31 @@ mod windows {
     /// Access that reads or changes a process's memory, or gets it some other way.
     const MEMORY_ACCESS: u32 = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE;
 
+    /// What Windows writes for each open handle on the system
+    /// (SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX, missing in windows-sys).
+    #[allow(non_snake_case)]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct HandleEntry {
+        Object: *mut c_void,
+        UniqueProcessId: usize,
+        HandleValue: usize,
+        GrantedAccess: u32,
+        CreatorBackTraceIndex: u16,
+        ObjectTypeIndex: u16,
+        HandleAttributes: u32,
+        Reserved: u32,
+    }
+
     /// Every open handle on the system.
     fn handle_table() -> Option<Vec<HandleEntry>> {
+        const EXTENDED_HANDLES: SYSTEM_INFORMATION_CLASS = 64; // SystemExtendedHandleInformation
         let mut size: usize = 4 << 20;
         loop {
             let mut buffer = vec![0u64; size / 8]; // 8-byte aligned
             let mut needed = 0u32;
             // SAFETY: the buffer is `size` bytes; the call writes at most that.
-            let status = unsafe {
-                NtQuerySystemInformation(SYSTEM_EXTENDED_HANDLE_INFORMATION, buffer.as_mut_ptr().cast(), size as u32, &mut needed)
-            };
+            let status = unsafe { NtQuerySystemInformation(EXTENDED_HANDLES, buffer.as_mut_ptr().cast(), size as u32, &mut needed) };
             if status == STATUS_INFO_LENGTH_MISMATCH {
                 size = (needed as usize).max(size * 2) + (1 << 16);
                 if size > 1 << 30 {
@@ -879,36 +886,6 @@ mod windows {
         }
     }
 
-    /// The user a process runs as (a TOKEN_USER buffer; its first word points at the SID inside it).
-    fn token_user(process: HANDLE) -> Option<Vec<usize>> {
-        // SAFETY: a token opened for query only, read into a buffer of the size given, then closed.
-        unsafe {
-            let mut token = 0;
-            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-                return None;
-            }
-            let token = Owned(token);
-            let mut buffer = vec![0usize; 64];
-            let mut returned = 0;
-            if GetTokenInformation(
-                token.0,
-                TOKEN_USER,
-                buffer.as_mut_ptr().cast(),
-                (buffer.len() * size_of::<usize>()) as u32,
-                &mut returned,
-            ) == 0
-            {
-                return None;
-            }
-            Some(buffer)
-        }
-    }
-
-    fn same_user(a: &[usize], b: &[usize]) -> bool {
-        // SAFETY: both point at SIDs inside their own live buffers.
-        unsafe { EqualSid(a[0] as *mut c_void, b[0] as *mut c_void) != 0 }
-    }
-
     /// Processes of the same user, other than this one, holding a handle to
     /// this process with memory access, by process id. Processes of other
     /// users (SYSTEM: Windows itself, antivirus) are left out: they are outside
@@ -920,7 +897,7 @@ mod windows {
         // SAFETY: handles are opened only to query or duplicate, and closed by Owned.
         unsafe {
             let me = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, own));
-            let (Some(table), Some(own_user)) = (handle_table(), token_user(GetCurrentProcess())) else { return found };
+            let (Some(table), Some(own_user)) = (handle_table(), User::of(GetCurrentProcess())) else { return found };
             let Some(mine) = table.iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == me.0 as usize) else {
                 return found;
             };
@@ -942,15 +919,15 @@ mod windows {
                 processes().into_iter().map(|(pid, names)| (pid, names.into_iter().next().unwrap_or_default())).collect();
             for (pid, handles) in candidates {
                 let mut holder = Owned(OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
-                if holder.0 == 0 {
+                if !holder.is_open() {
                     holder = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
                 }
-                if holder.0 == 0 || !token_user(holder.0).is_some_and(|user| same_user(&user, &own_user)) {
+                if !holder.is_open() || User::of(holder.0).as_ref() != Some(&own_user) {
                     continue;
                 }
                 let holds_ours = by_address
                     || handles.iter().any(|&value| {
-                        let mut copy = 0;
+                        let mut copy = null_mut();
                         DuplicateHandle(holder.0, value as HANDLE, GetCurrentProcess(), &mut copy, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0)
                             != 0
                             && {
