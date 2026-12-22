@@ -41,7 +41,11 @@ const ONION: &str = ".onion";
 const ONION_V3_LENGTH: usize = 56;
 
 /// Whether `host` is a Tor onion service, which only Tor can reach.
+///
+/// A dot at the end is the same name to a DNS resolver, so it counts too: such
+/// a name is refused ([`check_onion`]), never looked up outside Tor.
 pub fn is_onion(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
     host.len() > ONION.len() && host.ends_with(ONION)
 }
 
@@ -423,6 +427,9 @@ mod tests {
     fn onion_names() {
         assert!(is_onion(ONION_EXAMPLE));
         assert!(!is_onion(".onion"));
+        // the same name to a resolver: known for what it is, and refused
+        let dotted = format!("{ONION_EXAMPLE}.");
+        assert!(is_onion(&dotted) && check_onion(&dotted).is_err());
         assert!(!is_onion("relay.example.org"));
         assert_eq!(check_onion(ONION_EXAMPLE), Ok(()));
         // a version 2 name, a wrong letter, a wrong length, a wrong version
