@@ -461,6 +461,52 @@ fn guard_lock_asks_first() {
     assert!(said.contains("only an administrator can change") && said.contains("Nothing changed."), "{said}");
 }
 
+/// By the time Chatty asks, your other programs cannot reach into it any more:
+/// what an administrator gets from it is what you agreed to.
+#[test]
+#[cfg(target_os = "linux")]
+fn guard_lock_protects_itself_before_it_asks() {
+    use std::io::Read;
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("skipped: root can reach into every program");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lock = |preload: &str| {
+        let mut command = chatty(dir.path());
+        command.args(["guard", "lock"]).env("LD_PRELOAD", preload).env("CHATTY_ALLOW_DEBUGGING", "0");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let mut child = lock("");
+    let mut said = Vec::new();
+    while !String::from_utf8_lossy(&said).contains("[y/N]") {
+        let mut byte = [0];
+        assert_eq!(child.stdout.as_mut().unwrap().read(&mut byte).unwrap(), 1, "it did not ask");
+        said.push(byte[0]);
+    }
+    // What asks is a process of its own: one that opened the first one's memory in time has nothing in it.
+    let parent = child.id().to_string();
+    let asks = std::fs::read_dir("/proc").unwrap().filter_map(|entry| entry.ok()?.file_name().into_string().ok()).find(|pid| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        stat.rsplit(')').next().unwrap().split_whitespace().nth(1) == Some(parent.as_str())
+    });
+    let asks = asks.expect("it asks from the process that was started");
+    for (pid, file) in [(&parent, "mem"), (&parent, "fd"), (&asks, "mem"), (&asks, "fd")] {
+        let path = format!("/proc/{pid}/{file}");
+        let error = if file == "mem" { std::fs::File::open(&path).err() } else { std::fs::read_dir(&path).err() };
+        assert_eq!(error.map(|e| e.kind()), Some(std::io::ErrorKind::PermissionDenied), "{path}");
+    }
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let mut child = lock("/nonexistent/spy.so"); // the loader skips it, with a warning
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let said = text(&output);
+    assert!(!output.status.success() && said.contains("spy.so") && said.contains("Ask for administrator rights anyway?"), "{said}");
+}
+
 /// Windows takes the DLLs Chatty is linked with from its own folder only: fakes
 /// next to chatty.exe (not even DLLs, so loading one would fail) are not looked at.
 #[test]
