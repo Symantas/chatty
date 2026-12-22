@@ -27,10 +27,10 @@ scrypt = "0.12"
 getrandom = "0.4"
 zeroize = { version = "1.7", features = ["derive"] }
 subtle = "2.5"
-# Encoding
+# Encoding (base64 without its faster engines, which need unsafe code)
 serde = "1"
 serde_json = "1"
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 hex = "0.4"
 unicode-general-category = "1"
 unicode-normalization = "0.1"
@@ -43,7 +43,7 @@ rustls-native-certs = "0.8"
 # Only for a build option: on 64-bit Windows without NASM (rustup does not install it),
 # use the assembly objects aws-lc-sys ships, made from the same source, instead of failing.
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 roxmltree = "0.21"
 # Files, OS keyring, terminal
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
