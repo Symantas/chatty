@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::chats::Conversation;
 use crate::client::{not_sent_to, Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
@@ -64,11 +64,8 @@ use crate::keystore::{plausible_inboxes, Relay};
 use crate::server::{RelayConfig, RelayServer, StartError};
 use crate::tor;
 
-/// When your own login to your inbox has dropped, wait each of these in turn
-/// and log in again, until one succeeds. It is on this computer, so soon.
-/// Drops in a row count as in [`Timing::redial`].
-const RETURNS: [Duration; 5] =
-    [Duration::ZERO, Duration::from_millis(250), Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(10)];
+/// How long a message waits for your own login to your inbox to be renewed.
+const RETURN_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Your contacts' inboxes, by contact name. May change while the mesh runs
 /// (a contact added, removed, or with a new address).
@@ -99,6 +96,10 @@ pub struct Timing {
     /// Else someone who answers and hangs up would be dialed without end.
     pub redial: Vec<Duration>,
     pub lasted: Duration,
+    /// After your own login to your inbox drops, wait each of these in turn and
+    /// log in again, until one succeeds. It is on this computer, so soon.
+    /// Drops in a row count as in `redial`; when none is left, the chat ends.
+    pub returns: Vec<Duration>,
     /// A link closed for the one-link-per-pair rule stays open this long, for
     /// acknowledgements still on their way over it.
     pub retire_after: Duration,
@@ -115,6 +116,7 @@ impl Default for Timing {
             first: [10, 20, 30, 60, 60, 120, 120, 180].map(Duration::from_secs).to_vec(),
             redial: vec![Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)],
             lasted: Duration::from_secs(60),
+            returns: [0, 250, 1000, 3000, 10_000].map(Duration::from_millis).to_vec(),
             retire_after: Duration::from_secs(30),
             check_every: Duration::from_secs(5),
             dial_timeout: tor::CONNECT_TIMEOUT,
@@ -270,7 +272,7 @@ impl Mesh {
             config,
             server: inbox.server,
             pin,
-            returning: false,
+            returning: None,
             returned: Instant::now(),
             short_returns: 0,
             routes: routes.clone(),
@@ -332,9 +334,20 @@ impl Mesh {
         }
     }
 
+    /// Wait, but not for long, while your own login to your inbox is being
+    /// renewed: what is sent there until then would fail.
+    async fn at_home(&self) {
+        let deadline = Instant::now() + RETURN_PATIENCE;
+        let away = || self.inner.routes.lock().unwrap().local.is_closed() && !self.is_closed();
+        while away() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Send a text: one encrypted copy per recipient, each over its link. An
     /// error means nobody was sent it; who alone was not is said in a notice.
     pub async fn send(&self, conversation: &Conversation, text: &str) -> Result<(), ClientError> {
+        self.at_home().await;
         let (mut failed, mut sent) = (Vec::new(), false);
         for (client, part) in self.split(conversation) {
             match client.send(&part, text).await {
@@ -359,6 +372,7 @@ impl Mesh {
         file: &OutgoingFile,
         progress: Box<dyn FnMut(&FilePart) + Send>,
     ) -> Result<(), ClientError> {
+        self.at_home().await;
         let mut sending = JoinSet::new();
         let mut progress = Some(progress);
         for (client, part) in self.split(conversation) {
@@ -443,7 +457,7 @@ struct Coordinator {
     /// Your inbox's certificate.
     pin: [u8; 32],
     /// Your own login to your inbox has dropped, and is being renewed.
-    returning: bool,
+    returning: Option<AbortHandle>,
     /// When you last logged in there, and how many such logins in a row dropped soon.
     returned: Instant,
     short_returns: usize,
@@ -480,12 +494,12 @@ impl Coordinator {
                         Ok(client) => self.on_returned(client),
                         Err(_) => {
                             if !self.schedule_return(waits) {
-                                return self.end().await;
+                                return self.end(&mut events).await;
                             }
                         }
                     },
                     Event::Close(done) => {
-                        self.shutdown().await;
+                        self.shutdown(&mut events).await;
                         if let Some(done) = done {
                             let _ = done.send(());
                         }
@@ -493,10 +507,10 @@ impl Coordinator {
                     }
                 },
                 _ = checking.tick() => self.check(),
-                _ = local.closed(), if !self.returning => {
+                _ = local.closed(), if self.returning.is_none() => {
                     let waits = self.waits_to_return();
                     if !self.schedule_return(waits) {
-                        return self.end().await;
+                        return self.end(&mut events).await;
                     }
                 }
             }
@@ -505,16 +519,16 @@ impl Coordinator {
     }
 
     /// Your inbox does not take you back.
-    async fn end(&mut self) {
+    async fn end(&mut self, events: &mut mpsc::UnboundedReceiver<Event>) {
         self.config.listener.on_notice("your inbox stopped: relay-free chat has ended");
-        self.shutdown().await;
+        self.shutdown(events).await;
     }
 
     fn waits_to_return(&mut self) -> Vec<Duration> {
         if self.returned.elapsed() >= self.config.timing.lasted {
             self.short_returns = 0;
         }
-        let waits = RETURNS.iter().skip(self.short_returns).copied().collect();
+        let waits = self.config.timing.returns.iter().skip(self.short_returns).copied().collect();
         self.short_returns += 1;
         waits
     }
@@ -525,22 +539,23 @@ impl Coordinator {
         if waits.is_empty() {
             return false;
         }
-        self.returning = true;
         let wait = waits.remove(0);
         let login = log_in_at_home(&self.config, self.server.port(), self.pin);
         let events = self.events.clone();
-        tokio::spawn(async move {
+        let renewing = tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             let result = login.await;
             let _ = events.send(Event::Returned { waits, result });
         });
+        self.returning = Some(renewing.abort_handle());
         true
     }
 
     fn on_returned(&mut self, client: Client) {
-        self.returning = false;
+        self.returning = None;
         self.returned = Instant::now();
         self.routes.lock().unwrap().local = client;
+        self.config.listener.on_notice("connected to your inbox again: the chat goes on");
     }
 
     /// Your contacts' inboxes that can be theirs. The store refuses the others,
@@ -750,7 +765,16 @@ impl Coordinator {
         });
     }
 
-    async fn shutdown(&mut self) {
+    async fn shutdown(&mut self, events: &mut mpsc::UnboundedReceiver<Event>) {
+        if let Some(renewing) = self.returning.take() {
+            renewing.abort();
+        }
+        // Logins that succeeded just now: closed as the others are, not cut off.
+        while let Ok(event) = events.try_recv() {
+            if let Event::Returned { result: Ok(client), .. } | Event::Dialed { result: Ok(client), .. } = event {
+                self.retiring.push(client);
+            }
+        }
         let (local, dialed) = {
             let mut routes = self.routes.lock().unwrap();
             (routes.local.clone(), std::mem::take(&mut routes.dialed).into_values())
@@ -804,26 +828,27 @@ mod tests {
             listener: notices.clone(),
             files: Arc::new(|| None),
             options: Options::default(),
-            timing: Timing::default(),
+            timing: Timing { returns: vec![Duration::ZERO, Duration::from_millis(100)], ..Timing::default() },
             own,
             proxy: "127.0.0.1:9".parse().unwrap(),
         };
         let mesh = Mesh::start(config, Inbox::start(relay, "alice", 0).await.unwrap()).await.unwrap();
         let login = || mesh.inner.routes.lock().unwrap().local.clone();
-        // none of these lasted, so each drop leaves one try less
-        for _ in 0..2 {
-            let before = login();
-            before.close().await;
-            let renewed = async {
-                while login().is_closed() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(10), renewed).await.expect("logged in again");
-            assert!(!mesh.is_closed() && notices.0.lock().unwrap().is_empty());
+        // none of these lasts, so each drop leaves one try less
+        for drops in 1..=2 {
+            login().close().await;
+            // what is sent meanwhile waits for the new login: that bob is offline is said in a notice
+            let sent = mesh.send(&Conversation::Direct("bob".into()), "hi").await;
+            assert!(sent.as_ref().err().is_none_or(|e| !e.0.contains("not connected")), "{sent:?}");
+            assert!(!mesh.is_closed() && !login().is_closed());
+            let again = notices.0.lock().unwrap().iter().filter(|n| n.contains("connected to your inbox again")).count();
+            assert_eq!(again, drops);
         }
-        mesh.close().await;
-        assert!(mesh.is_closed() && login().is_closed() && notices.0.lock().unwrap().is_empty());
+        login().close().await;
+        tokio::time::timeout(Duration::from_secs(10), mesh.closed()).await.expect("ended");
+        assert!(notices.0.lock().unwrap().iter().any(|n| n.contains("relay-free chat has ended")));
+        assert!(mesh.linked().is_empty());
+        mesh.close().await; // returns at once
     }
 
     #[test]

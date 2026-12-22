@@ -289,6 +289,24 @@ struct State {
 }
 
 impl State {
+    /// A new identity's: nobody, and nothing chosen yet.
+    fn new(username: &str, public_key: PublicIdentity) -> State {
+        State {
+            username: username.to_owned(),
+            public_key,
+            contacts: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            relay: None,
+            tor: None,
+            inboxes: BTreeMap::new(),
+            direct: None,
+            watch: true,
+            devices: false,
+            version: 0,
+            left_out: Vec::new(),
+        }
+    }
+
     /// The signed part of the file.
     fn payload(&self) -> Value {
         let mut fields = vec![
@@ -811,10 +829,15 @@ impl KeyStore {
     }
 
     /// Whether store.json is only the first one of a setup that ended before it
-    /// wrote the key: it is still at version 1.
+    /// wrote the key: still at version 1, and too short to name anyone. (One
+    /// from before versions may be at version 1 with contacts in it.)
     fn setup_was_cut_short(&self) -> bool {
-        let data = self.read(STORE).ok().and_then(|raw| json::parse(&raw).ok());
-        data.is_some_and(|data| data.get("sealed").is_some() && data.get("version") == Some(&Value::Int(1)))
+        let Ok(raw) = self.read(STORE) else { return false };
+        let first = json::parse(&raw).is_ok_and(|data| data.get("sealed").is_some() && data.get("version") == Some(&Value::Int(1)));
+        // The longest name makes it 31 characters longer than the shortest; a contact's key alone is 64.
+        let identity = Identity::generate();
+        let longest = State { version: 1, ..State::new(&"a".repeat(32), *identity.public()) };
+        first && sign_and_seal(&longest, &identity, &store_key(&identity)).is_ok_and(|longest| raw.len() <= longest.len())
     }
 
     /// Move what an earlier identity left out of a new one's way, never over
@@ -846,20 +869,7 @@ impl KeyStore {
         self.can_create()?;
         self.set_aside_leftovers()?;
         self.set_unlocked(Some(identity.clone()));
-        let state = State {
-            username: username.to_owned(),
-            public_key: *identity.public(),
-            contacts: BTreeMap::new(),
-            groups: BTreeMap::new(),
-            relay: None,
-            tor: None,
-            inboxes: BTreeMap::new(),
-            direct: None,
-            watch: true,
-            devices: false,
-            version: 0,
-            left_out: Vec::new(),
-        };
+        let state = State::new(username, *identity.public());
         let created = self.save(state).and_then(|()| {
             // Last, and never over another: its presence marks a complete store.
             write_private_new(&self.home.join(IDENTITY), &blob).map_err(|e| match e.kind() {
@@ -883,15 +893,19 @@ impl KeyStore {
     pub fn unlock(&self, passphrase: &[u8]) -> Result<Arc<Identity>, KeyStoreError> {
         self.open(passphrase, |store| {
             let state = store.load()?; // checks signature and anchor
-            if !state.left_out.is_empty() {
-                store.warn(format!(
-                    "the inbox saved for {} is not used: it is your own or another contact's. Ask them for their invite code \
-                     again, and check it with them on a call",
-                    state.left_out.join(" and ")
-                ));
-            }
+            store.warn_left_out(&state);
             Ok(())
         })
+    }
+
+    fn warn_left_out(&self, state: &State) {
+        if !state.left_out.is_empty() {
+            self.warn(format!(
+                "no inbox is used for {}: the one saved was your own, or the same for two contacts. Ask them for their invite \
+                 codes again, and check them on a call",
+                state.left_out.join(" and ")
+            ));
+        }
     }
 
     /// Seal your identity under `passphrase`, the whole of it, instead of `before`: how an
@@ -947,6 +961,9 @@ impl KeyStore {
             if newest < u64::MAX / 2 {
                 state.version = state.version.max(newest);
             }
+            // Your signature says that this one existed, even where the anchor is damaged or missed it.
+            state.version = state.version.max(store.last_copy().map_or(0, |(last, _)| last.version));
+            store.warn_left_out(&state);
             store.save(state)
         })
     }
@@ -964,16 +981,13 @@ impl KeyStore {
     /// What trusting `state`, whose file has this `digest`, would change.
     fn compare(&self, state: &State, digest: &str) -> Result<Restored, KeyStoreError> {
         let newest = self.newest_known(&state.public_key)?;
-        let last = match &newest {
-            Some((_, known)) if known == digest => Some(state.clone()), // it is the newest
-            _ => self
-                .last_copy()
-                .filter(|(last, copy)| match &newest {
-                    Some((version, known)) => last.version == *version && copy == known,
-                    // Nothing else remembers the newest, but this one is signed and newer.
-                    None => last.version > state.version,
-                })
-                .map(|(last, _)| last),
+        let last = self.last_copy().filter(|(last, copy)| match &newest {
+            Some((version, known)) => last.version > *version || (last.version == *version && copy == known),
+            None => last.version > state.version || copy == digest,
+        });
+        let last = match last {
+            Some((last, _)) => Some(last),
+            None => newest.filter(|(_, known)| known == digest).map(|_| state.clone()), // it is the newest itself
         };
         let restored = Snapshot::of(state);
         Ok(match last {
@@ -990,19 +1004,27 @@ impl KeyStore {
 
     /// Bring [`LAST`] up to date, where an earlier version of Chatty saved
     /// store.json. Only a help for later, so a failure is not one of unlocking.
+    ///
+    /// A newer one is kept, and told: without an anchor, only it shows that
+    /// store.json is an old copy.
     fn refresh_last(&self) {
-        let differs = || {
+        let same = || {
             let read = |name| read_private(&self.home.join(name)).ok().map(|(raw, _)| raw);
-            read(STORE).filter(|newest| read(LAST).as_ref() != Some(newest))
+            read(STORE) == read(LAST)
         };
-        if differs().is_none() {
+        if same() {
             return;
         }
         let Ok(_lock) = self.lock(true) else { return };
-        if self.load_locked().is_ok() {
-            if let Some(newest) = differs() {
-                let _ = self.write(LAST, &newest);
-            }
+        let (Ok(raw), Ok(state)) = (self.read(STORE), self.load_locked()) else { return };
+        if self.last_copy().is_some_and(|(last, _)| last.version > state.version) {
+            self.warn(
+                "store.json is older than the last one saved here, so it may bring back contacts you removed. Run 'chatty reanchor' \
+                 to see what is different. If you did not restore a backup, someone may have put back an old copy"
+                    .into(),
+            );
+        } else {
+            let _ = self.write(LAST, &raw);
         }
     }
 
@@ -1182,17 +1204,17 @@ impl KeyStore {
         match inbox {
             Some(inbox) => {
                 inbox.check_inbox().map_err(KeyStoreError::refused)?;
-                let wrong = |whose: &str| {
-                    err(format!(
-                        "the inbox in {name}'s invite code is {whose}, so it was not saved. Ask {name} for their code again, \
-                         and check it with them on a call"
-                    ))
-                };
                 if state.direct.as_ref().is_some_and(|own| own.same_inbox(&inbox)) {
-                    return wrong("your own");
+                    return err(format!(
+                        "the inbox in {name}'s invite code is your own, so it was not saved. Ask {name} for their code again, \
+                         and check it with them on a call"
+                    ));
                 }
                 if let Some((other, _)) = state.inboxes.iter().find(|(other, known)| *other != name && known.same_inbox(&inbox)) {
-                    return wrong(&format!("{other}'s"));
+                    return err(format!(
+                        "the inbox in {name}'s invite code is the one saved for {other}, so it was not saved: one of the two is wrong. \
+                         Check with both on a call. If it is {name}'s, run 'chatty remove-contact {other}', then add {name}'s code again"
+                    ));
                 }
                 state.inboxes.insert(name.to_owned(), inbox);
             }
@@ -1461,12 +1483,7 @@ impl KeyStore {
             }
         };
         state.version = state.version.checked_add(1).ok_or_else(|| KeyStoreError::refused("store.json cannot be changed any more"))?;
-        let payload = state.payload();
-        let signature = identity.sign(&signed_bytes(&payload)?);
-        let Value::Object(mut members) = payload else { unreachable!() };
-        members.push(("signature".into(), Value::str(hex::encode(signature))));
-        let document = Zeroizing::new(json::dumps_pretty(&Value::Object(members)).map_err(|e| KeyStoreError::refused(e.0))?);
-        let blob = store_key.with(|key| seal(document.as_bytes(), state.version, key))?;
+        let blob = sign_and_seal(&state, &identity, &store_key)?;
         self.write(STORE, blob.as_bytes())?;
         *self.cache.lock().unwrap() = None;
         let digest = hex::encode(crypto::sha256(blob.as_bytes()));
@@ -1559,8 +1576,8 @@ pub struct Restored {
 impl fmt::Display for Restored {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.compared, self.lines.is_empty()) {
-            (true, true) => return f.write_str("this store.json has the same contacts, groups and settings as your newest"),
-            (true, false) => f.write_str("compared with your newest contact list, this store.json changes:")?,
+            (true, true) => return f.write_str("this store.json has the same contacts, groups and settings as the newest one found here"),
+            (true, false) => f.write_str("compared with the newest contact list found here, this store.json changes:")?,
             (false, _) => f.write_str("your newest contact list is gone, so nothing can be compared. This store.json holds:")?,
         }
         self.lines.iter().try_for_each(|line| write!(f, "\n  {line}"))
@@ -1681,6 +1698,16 @@ fn store_key(identity: &Identity) -> Locked<32> {
     Locked::new(|key| {
         hkdf::Hkdf::<sha2::Sha256>::new(None, secret.as_ref()).expand(SEAL_DOMAIN, key).expect("32 bytes is a valid HKDF length")
     })
+}
+
+/// store.json for `state`, as written.
+fn sign_and_seal(state: &State, identity: &Identity, store_key: &Locked<32>) -> Result<String, KeyStoreError> {
+    let payload = state.payload();
+    let signature = identity.sign(&signed_bytes(&payload)?);
+    let Value::Object(mut members) = payload else { unreachable!() };
+    members.push(("signature".into(), Value::str(hex::encode(signature))));
+    let document = Zeroizing::new(json::dumps_pretty(&Value::Object(members)).map_err(|e| KeyStoreError::refused(e.0))?);
+    store_key.with(|key| seal(document.as_bytes(), state.version, key))
 }
 
 const SEAL_DOMAIN: &[u8] = b"chatty/store-enc/v1";
@@ -2504,7 +2531,7 @@ pub(crate) mod tests {
         }
         store.set_inbox("bob", Some(other_inbox(1))).unwrap();
         for bobs in [other_inbox(1), same_certificate(&other_inbox(1))] {
-            assert!(store.set_inbox("carol", Some(bobs)).unwrap_err().0.contains("bob's"));
+            assert!(store.set_inbox("carol", Some(bobs)).unwrap_err().0.contains("saved for bob"));
         }
         assert_eq!(store.inboxes().unwrap(), BTreeMap::from([("bob".to_string(), other_inbox(1))]));
         // bob's own again, on another port: his to change
@@ -2578,8 +2605,18 @@ pub(crate) mod tests {
             assert_eq!(fs::read(store.home.join(format!("store.json.old{round}"))).unwrap(), left);
             assert!(again.take_warnings()[0].contains("store.json.old"));
         }
-        // a store from before versions became version 1 when it was sealed: not to be thrown away
-        // unseen, so it is moved, never removed (above); a plain one is not taken for a cut-short setup
+        // a list from before versions is at version 1 once sealed, and one with contacts is no leftover
+        let own = store_at(&store.home, &anchor);
+        let identity = own.unlock(b"secret passphrase").unwrap();
+        for (name, contacts) in [("a", BTreeMap::from([("b".to_string(), key())])), ("a", BTreeMap::new())] {
+            let nobody = contacts.is_empty();
+            let state = State { version: 1, contacts, ..State::new(name, *identity.public()) };
+            fs::write(store.home.join(STORE), sign_and_seal(&state, &identity, &store_key(&identity)).unwrap()).unwrap();
+            let saved = fs::read(store.home.join(IDENTITY)).unwrap();
+            fs::remove_file(store.home.join(IDENTITY)).unwrap();
+            assert_eq!(store_at(&store.home, &anchor).can_create().is_ok(), nobody);
+            fs::write(store.home.join(IDENTITY), saved).unwrap();
+        }
         fs::remove_file(store.home.join(IDENTITY)).unwrap();
         fs::write(store.home.join(STORE), b"{\"version\": 1}").unwrap();
         assert!(store_at(&store.home, &anchor).can_create().is_err());
@@ -2668,6 +2705,35 @@ pub(crate) mod tests {
         reopen_after_reanchor(&store, &anchor);
         let same = shown(&anchor);
         assert!(same.compared && same.lines.is_empty(), "{same}");
+    }
+
+    #[test]
+    fn the_copy_alone_shows_an_old_list_and_keeps_older_ones_out() {
+        let (_d, _a, store) = setup();
+        let path = store.home.join(STORE);
+        let mut lists = Vec::new();
+        for name in ["bob", "carol", "dave"] {
+            store.add_contact(name, key()).unwrap();
+            lists.push(fs::read(&path).unwrap());
+        }
+        let last = fs::read(store.home.join(LAST)).unwrap();
+        // no anchor remembers anything: the old list opens, but you are told, and the copy stays
+        fs::write(&path, &lists[0]).unwrap();
+        let anchor = MemoryAnchor::default();
+        assert!(reopen(&store, &anchor).take_warnings()[0].contains("older than the last one saved here"));
+        assert!(fs::read(store.home.join(LAST)).unwrap() == last);
+        let again = store_at(&store.home, &anchor);
+        again.reanchor(b"secret passphrase").unwrap();
+        assert!(again.take_warnings()[0].contains("carol is no longer a contact"));
+        // an anchor that had missed the newest does not let the one between back in
+        fs::write(&path, &lists[1]).unwrap();
+        assert!(store_at(&store.home, &anchor).unlock(b"secret passphrase").is_err());
+        // without any anchor, the newest itself is not called old
+        fs::write(&path, &last).unwrap();
+        fs::write(store.home.join(LAST), &last).unwrap();
+        let again = store_at(&store.home, &MemoryAnchor::default());
+        again.reanchor(b"secret passphrase").unwrap();
+        assert!(again.take_warnings()[0].contains("has the same contacts"));
     }
 
     fn reopen_after_reanchor(store: &KeyStore, anchor: &MemoryAnchor) {

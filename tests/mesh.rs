@@ -139,6 +139,7 @@ impl Person {
                 first: self.first.clone(),
                 redial: vec![Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(1000)],
                 lasted: self.lasted,
+                returns: Timing::default().returns,
                 retire_after: Duration::from_millis(300),
                 check_every: Duration::from_millis(100),
                 dial_timeout: Duration::from_secs(3),
@@ -405,7 +406,7 @@ fn a_removed_contact_is_unlinked_on_both_sides_and_not_let_back_in() {
         bob.linked_with(&["alice"]).await;
         bob.remove("alice");
         bob.linked_with(&[]).await;
-        assert!(bob.mesh().dialed().is_empty());
+        assert!(until(|| bob.mesh().dialed().is_empty()).await);
         alice.linked_with(&[]).await;
         alice.stop(&tor).await;
         bob.stop(&tor).await;
