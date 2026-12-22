@@ -25,8 +25,13 @@ test the kernel guard for real, so run `sudo cargo test guard` yourself after
 changing it.
 
 To release, bump `version` in `Cargo.toml` and merge to `main`.
-`release.yml` tags it, builds and tests Linux (x86-64, ARM64) and Windows
-binaries, and publishes them with their `SHA256SUMS`.
+`release.yml` then builds and tests Linux (x86-64, ARM64) and Windows
+binaries, tags the version, and publishes them with their `SHA256SUMS`.
+
+Building runs code of every dependency, so those jobs can't publish anything.
+A separate job does, and it runs none of that code. It also has GitHub attest
+which workflow made each file. Keep the two apart when you change
+`release.yml`.
 
 ## Rules of the code
 

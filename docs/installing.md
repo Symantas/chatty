@@ -32,6 +32,17 @@ itself, on the first page.
 Chatty isn't signed with a paid certificate, so Windows may stop a
 downloaded copy: click "More info", then "Run anyway".
 
+## Checking a download
+
+The installers compare what they download with the release's `SHA256SUMS`.
+From version 0.4.0 on, you can also check that a file comes from this
+repository's own release workflow, with
+[GitHub's command line program](https://cli.github.com):
+
+```sh
+gh attestation verify chatty-x86_64-unknown-linux-musl.tar.gz -R Symantas/chatty
+```
+
 ## Building from source
 
 Source builds use `cargo build --release --locked`, so every dependency is
