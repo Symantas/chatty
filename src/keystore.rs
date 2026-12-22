@@ -10,7 +10,7 @@
 //! ```
 //!
 //! (Windows has no such modes: there the files are as private as the folder
-//! they are in, your user profile by default. See the README.)
+//! they are in, your user profile by default. See docs/installing.md.)
 //!
 //! Contacts are *pinned*: once a friend's key is stored, a different key for the
 //! same name is refused until the old one is removed on purpose.
@@ -37,6 +37,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use zeroize::Zeroizing;
@@ -596,6 +597,9 @@ struct Cached {
 
 /// How long a verified store is trusted without asking the rollback anchor again.
 const RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long it stays in use without asking, while the store cannot be read:
+/// each time may put your keyring's prompt on the screen.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 type AnchorFactory = Box<dyn Fn(&Path) -> Box<dyn RollbackAnchor> + Send + Sync>;
 
@@ -609,6 +613,8 @@ pub struct KeyStore {
     /// The newest `(version, digest)` this process has seen: anything older is
     /// refused even without a rollback anchor (unless the anchor vouches for it).
     newest_seen: Mutex<Option<(u64, String)>>,
+    /// The store cannot be read just now: `cache` is used instead, and you were told.
+    behind: AtomicBool,
     /// Problems found and fixed while opening the store, for the user (see [`KeyStore::take_warnings`]).
     warnings: Mutex<Vec<String>>,
 }
@@ -645,6 +651,7 @@ impl KeyStore {
             kdf_log_n: PRODUCTION_SCRYPT_LOG_N,
             cache: Mutex::new(None),
             newest_seen: Mutex::new(None),
+            behind: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
         }
     }
@@ -732,6 +739,21 @@ impl KeyStore {
     /// sealed is sealed now.
     pub fn unlock(&self, passphrase: &[u8]) -> Result<Arc<Identity>, KeyStoreError> {
         self.open(passphrase, |store| store.load().map(|_| ())) // checks signature and anchor
+    }
+
+    /// Seal your identity under `passphrase`, the whole of it, instead of `before`: how an
+    /// older Chatty saved it, with characters missing.
+    pub fn reseal(&self, before: &[u8], passphrase: &[u8]) -> Result<(), KeyStoreError> {
+        crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
+        self.check_home()?;
+        let _lock = self.lock(true)?;
+        let blob = Identity::import_encrypted(&self.read(IDENTITY)?, before)
+            .and_then(|identity| identity.export_encrypted(passphrase, self.kdf_log_n))
+            .map_err(|e| KeyStoreError::refused(e.0));
+        crate::hardening::scrub_stack(); // as when it is opened
+        self.write(IDENTITY, &blob?)?;
+        self.warn("your passphrase was saved without the characters you type with AltGr, such as @. It is saved in full now".into());
+        Ok(())
     }
 
     /// Trust the store.json on disk as the newest, e.g. a backup restored on purpose.
@@ -864,6 +886,10 @@ impl KeyStore {
         if state.groups.contains_key(name) {
             return err(format!("group {name:?} already exists"));
         }
+        if name == state.username || state.contacts.contains_key(name) {
+            // One name for both: a message meant for one could go to the other.
+            return err(format!("{name:?} is a person's name already; give the group another one"));
+        }
         let members = verified_members(&state, members)?;
         state.groups.insert(name.to_owned(), members);
         self.save(state)
@@ -994,17 +1020,37 @@ impl KeyStore {
     /// asked at most once a second unless the contents changed. A copy older
     /// than one this process has seen is refused, anchor or not.
     ///
-    /// Errors: [`Failure::Unavailable`] when the store could not be read just
-    /// now (pause and retry), [`Failure::Refused`] when it cannot be trusted.
+    /// While the store cannot be read ([`Failure::Unavailable`], such as a locked
+    /// keyring), that is the last copy this process verified, if it has one, and
+    /// a warning says so once: nobody was removed, so a chat goes on. Nothing can
+    /// be changed until it can be read again.
+    ///
+    /// Errors: [`Failure::Refused`] when the store cannot be trusted.
     /// A contact that was removed is simply missing from the snapshot.
     pub fn snapshot(&self) -> Result<Arc<Snapshot>, KeyStoreError> {
-        let path = self.home.join(STORE);
-        let before = self.cached();
-        if let Some(cached) = &before {
-            if file_stamp(&path).is_ok_and(|stamp| stamp == cached.stamp) && cached.checked.elapsed() < RECHECK {
-                return Ok(cached.snapshot.clone());
+        let stamp = file_stamp(&self.home.join(STORE)).ok();
+        let known = self.cached();
+        if let Some(known) = known.as_ref().filter(|known| stamp.as_ref() == Some(&known.stamp) && known.checked.elapsed() < RECHECK) {
+            return Ok(known.snapshot.clone());
+        }
+        match (self.read_snapshot(known.clone()), known) {
+            (Err(e), Some(known)) if e.is_unavailable() => {
+                if !self.behind.swap(true, Ordering::SeqCst) {
+                    self.warn(format!("your contact list cannot be read just now, so the last one read stays in use: {e}"));
+                }
+                // As it was before reading: a change made since then is read at once.
+                let stamp = stamp.unwrap_or(known.stamp);
+                Ok(self.remember(Cached { stamp, checked: std::time::Instant::now() + RETRY, ..known }))
+            }
+            (read, _) => {
+                self.behind.store(false, Ordering::SeqCst);
+                read
             }
         }
+    }
+
+    fn read_snapshot(&self, before: Option<Cached>) -> Result<Arc<Snapshot>, KeyStoreError> {
+        let path = self.home.join(STORE);
         let _lock = self.lock(false)?;
         let stamp = file_stamp(&path).map_err(|e| self.read_error(STORE, e))?;
         let raw = self.read(STORE)?;
@@ -1704,6 +1750,19 @@ pub(crate) mod tests {
         fresh
     }
 
+    #[test]
+    fn a_passphrase_saved_with_characters_missing_is_saved_in_full() {
+        let (_d, anchor, store) = setup();
+        let whole = b"secret@passphrase";
+        assert!(store.reseal(b"another", whole).is_err());
+        reopen(&store, &anchor); // nothing changed
+        store.reseal(b"secret passphrase", whole).unwrap();
+        assert!(store.take_warnings()[0].contains("AltGr"));
+        let fresh = store_at(&store.home, &anchor);
+        assert!(fresh.unlock(b"secret passphrase").is_err());
+        assert_eq!(fresh.unlock(whole).unwrap().public().raw(), store.snapshot().unwrap().public_key.raw());
+    }
+
     fn sealing_key(store: &KeyStore) -> Zeroizing<[u8; 32]> {
         store.unlocked.lock().unwrap().store_key.as_ref().unwrap().with(|key| Zeroizing::new(*key))
     }
@@ -1824,6 +1883,9 @@ pub(crate) mod tests {
         assert!(store.create_group("friends", &["bob".into()]).is_err());
         assert!(store.create_group("x", &[]).is_err());
         assert!(store.create_group("x", &["dave".into()]).unwrap_err().0.contains("dave"));
+        for person in ["bob", "alice"] {
+            assert!(store.create_group(person, &["carol".into()]).unwrap_err().0.contains("a person's name"));
+        }
         assert!(store.add_group_member("nope", "bob").is_err());
         store.remove_contact("bob").unwrap();
         assert_eq!(store.group("friends").unwrap().unwrap(), ["carol"]);
@@ -2325,6 +2387,50 @@ pub(crate) mod tests {
         edit_store(&fresh, |m| m.retain(|(k, _)| k != "signature"));
         let e = fresh.contacts().unwrap_err();
         assert!(!e.is_unavailable(), "{e:?}");
+    }
+
+    #[test]
+    fn a_chat_keeps_its_contacts_while_the_keyring_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = CountingAnchor::default();
+        let store = KeyStore::with_anchor(dir.path().join("home"), Box::new(anchor.clone())).with_kdf_cost(SCRYPT_LOG_N_MIN);
+        store.create("alice", b"pw").unwrap();
+        let bob = key();
+        store.add_contact("bob", bob).unwrap();
+        assert_eq!(store.contact("bob").unwrap(), Some(bob));
+        let old = fs::read(store.home.join(STORE)).unwrap();
+        let elsewhere = KeyStore::with_anchor(&store.home, Box::new(anchor.clone()));
+        elsewhere.unlock(b"pw").unwrap();
+        let lock = |locked| anchor.failing.store(locked, Ordering::SeqCst);
+        let a_while_later = || store.cache.lock().unwrap().as_mut().unwrap().checked -= RECHECK + RETRY;
+
+        lock(true);
+        a_while_later();
+        let before = anchor.loads.load(Ordering::SeqCst);
+        for _ in 0..100 {
+            assert_eq!(store.contact("bob").unwrap(), Some(bob));
+        }
+        assert_eq!(anchor.loads.load(Ordering::SeqCst), before + 1, "each time could show a prompt");
+        a_while_later();
+        store.contacts().unwrap();
+        let warnings = store.take_warnings();
+        assert!(warnings.len() == 1 && warnings[0].contains("the keyring is locked"), "said once: {warnings:?}");
+
+        // Open again, a change made elsewhere counts at once.
+        lock(false);
+        elsewhere.remove_contact("bob").unwrap();
+        assert_eq!(store.contact("bob").unwrap(), None);
+        // A copy that cannot be compared now is not used, whatever it is...
+        lock(true);
+        fs::write(store.home.join(STORE), &old).unwrap();
+        assert_eq!(store.contact("bob").unwrap(), None);
+        lock(false);
+        a_while_later();
+        assert!(store.contacts().unwrap_err().0.contains("one change behind"));
+        // ...and one that cannot be trusted is refused, as ever.
+        lock(true);
+        fs::write(store.home.join(STORE), b"{}").unwrap();
+        assert!(!store.contacts().unwrap_err().is_unavailable());
     }
 
     #[test]

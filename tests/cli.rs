@@ -190,6 +190,126 @@ fn a_relay_with_another_certificate_is_refused() {
     assert!(said.contains("someone may be posing as the relay"), "{said}");
 }
 
+/// The program at a terminal, which `script` (util-linux) makes for it.
+#[cfg(target_os = "linux")]
+struct Terminal {
+    child: Child,
+    keys: ChildStdin,
+    shown: Receiver<Vec<u8>>,
+    seen: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl Terminal {
+    fn start(home: &Path, args: &str) -> Terminal {
+        let command = format!("'{}' --home '{}' {args}", env!("CARGO_BIN_EXE_chatty"), home.display());
+        let mut script = Command::new("script");
+        script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+        let mut child = script.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (sender, shown) = channel();
+        let mut stream = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            let mut part = [0; 1024];
+            while let Ok(count @ 1..) = stream.read(&mut part) {
+                if sender.send(part[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Terminal { keys: child.stdin.take().unwrap(), child, shown, seen: vec![] }
+    }
+
+    fn type_keys(&mut self, keys: &str) {
+        self.keys.write_all(keys.as_bytes()).unwrap();
+        self.keys.flush().unwrap();
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.seen).into_owned()
+    }
+
+    /// Wait until it shows `text`.
+    fn expect(&mut self, text: &str) {
+        while !self.text().contains(text) {
+            let more = self.shown.recv_timeout(WAIT);
+            self.seen.extend(more.unwrap_or_else(|_| panic!("no {text:?} in {}", self.text())));
+        }
+    }
+
+    /// Wait until the program ends; everything it showed.
+    fn finish(mut self) -> String {
+        loop {
+            match self.shown.recv_timeout(WAIT) {
+                Ok(more) => self.seen.extend(more),
+                Err(RecvTimeoutError::Disconnected) => return self.text(),
+                Err(RecvTimeoutError::Timeout) => panic!("it goes on: {}", self.text()),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_typed_ahead_of_a_question_does_not_answer_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let code = set_up(&bob, "bob", BOB_PW);
+    // As a paste does that goes on after the code: a new line, and a yes.
+    let mut terminal = Terminal::start(&alice, &format!("add {code}"));
+    terminal.type_keys("y\ry\r");
+    terminal.expect("[y/N]");
+    terminal.type_keys("n\r");
+    let shown = terminal.finish();
+    assert!(shown.contains("contact not added"), "{shown}");
+    // A yes after the question is one.
+    let mut terminal = Terminal::start(&alice, &format!("add {code}"));
+    terminal.expect("[y/N]");
+    terminal.type_keys("y\r");
+    terminal.expect("Passphrase:");
+    terminal.type_keys(&format!("{ALICE_PW}\r"));
+    let shown = terminal.finish();
+    assert!(shown.contains("Added bob") && !shown.contains(ALICE_PW), "{shown}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_alt_gr_types_is_in_your_passphrase() {
+    // As Windows reports it: Control and Alt with the character.
+    const TYPED: &str = "p\x1b[64;7uss w\x1b[50;7uord horse\r";
+    const WHOLE: &str = "p@ss w2ord horse";
+    let dir = tempfile::tempdir().unwrap();
+    let (new, old) = (dir.path().join("new"), dir.path().join("old"));
+    let opens = |home: &Path, passphrase: &str| run(home, &["contacts"], &format!("{passphrase}\n")).status.success();
+    let mut terminal = Terminal::start(&new, "setup");
+    terminal.expect("name");
+    terminal.type_keys("alice\r");
+    terminal.expect("Passphrase: ");
+    terminal.type_keys(TYPED);
+    terminal.expect("Repeat passphrase: ");
+    terminal.type_keys(TYPED);
+    terminal.expect("invite code");
+    assert!(!terminal.text().contains("horse"), "{}", terminal.text());
+    drop(terminal);
+    assert!(opens(&new, WHOLE));
+    // Saved without them, by an older Chatty: it opens, and is saved in full.
+    set_up(&old, "alice", "pss word horse");
+    let mut terminal = Terminal::start(&old, "contacts");
+    terminal.expect("Passphrase: ");
+    terminal.type_keys(TYPED);
+    let shown = terminal.finish();
+    assert!(shown.contains("No contacts yet") && shown.contains("saved in full now"), "{shown}");
+    assert!(opens(&old, WHOLE) && !opens(&old, "pss word horse"));
+}
+
 #[test]
 fn commands_without_an_identity_say_to_set_up() {
     let dir = tempfile::tempdir().unwrap();
@@ -209,6 +329,23 @@ fn a_wrong_passphrase_gets_a_hint() {
     let said = text(&output);
     assert!(said.contains("wrong passphrase") && said.contains("Caps Lock") && said.contains("keyboard layout"), "{said}");
     assert!(said.contains("cannot be recovered"), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn files_others_could_read_are_closed_and_you_are_told() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let alice = dir.path().join("alice");
+    set_up(&alice, "alice", ALICE_PW);
+    let open = || std::fs::set_permissions(alice.join("identity.key"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    open();
+    let said = text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n")));
+    assert!(said.contains("warning: ") && said.contains("identity.key") && said.contains("mode 644"), "{said}");
+    assert!(!text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n"))).contains("mode 644"), "it was put right");
+    open();
+    let said = text(&run(&alice, &["contacts"], "not the passphrase\n"));
+    assert!(said.contains("mode 644") && said.contains("wrong passphrase"), "{said}");
 }
 
 #[test]

@@ -39,7 +39,7 @@
 //! A pace well under the relay's rate limit bounds it on fast links.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -806,7 +806,10 @@ impl Actor {
                         close_done = Some(done);
                         break;
                     }
-                    None => break,
+                    None => {
+                        self.closing = true; // nobody is left to use it
+                        break;
+                    }
                 },
                 _ = sleep_until(wake.unwrap_or_else(far_future)), if wake.is_some() => self.fire_timers().await,
             }
@@ -817,6 +820,9 @@ impl Actor {
         }
         if self.broken {
             self.listener.on_notice("disconnected from the server");
+        }
+        if !self.closing {
+            self.report_lost();
         }
         self.closing = true;
         self.links.clear();
@@ -972,10 +978,7 @@ impl Actor {
             return Err(ClientError(format!("too many unsent messages for {peer}")));
         }
         outbox.push(body);
-        if !self.handshaking(peer) {
-            self.start_handshake(peer).await?;
-        }
-        Ok(())
+        self.start_handshake(peer).await
     }
 
     /// Encrypt and send `body` with the accounting it carries.
@@ -1002,7 +1005,7 @@ impl Actor {
             self.watch_confirmations(peer);
         }
         self.write(&Message::Cipher { peer: peer.to_owned(), counter, ciphertext }).await?;
-        if !self.closing && !self.handshaking(peer) && rekey {
+        if !self.closing && rekey {
             self.start_handshake(peer).await?; // keep sending on this session until it completes
         }
         Ok(())
@@ -1039,7 +1042,15 @@ impl Actor {
         }
     }
 
+    /// Start a handshake with `peer`, unless one of ours is under way.
+    ///
+    /// One that the peer started does not count: it may be an old one that the
+    /// relay plays back, over and over, and it must not hold ours up. If it is
+    /// real, whichever is completed first counts, for both sides (see `on_init`).
     async fn start_handshake(&mut self, peer: &str) -> Result<(), ClientError> {
+        if self.pending.contains_key(peer) {
+            return Ok(());
+        }
         let key = *self.keys.get(peer).ok_or_else(|| ClientError(format!("not verified contacts: {peer}")))?;
         let (handshake, init) = Handshake::initiate(&self.identity, key, self.context(peer)).map_err(|e| ClientError(e.to_string()))?;
         let id = self.new_id();
@@ -1134,9 +1145,7 @@ impl Actor {
             "WARNING: could not decrypt a message from {peer}; earlier messages may have been lost or withheld. \
              Re-establishing a secure session."
         ));
-        if !self.handshaking(peer) {
-            let _ = self.start_handshake(peer).await;
-        }
+        let _ = self.start_handshake(peer).await;
     }
 
     /// Anyone can claim to be anyone through a relay: say so at most once per [`NOTICE_INTERVAL`].
@@ -1161,8 +1170,9 @@ impl Actor {
             Ok(answer) => answer,
             Err(_) => return self.warn_invalid_handshake(peer),
         };
-        // Verified: answer it (if we had started too, ours is given up, see above).
-        self.pending.remove(peer);
+        // Verified, so answer it. If we had started too, the peer ignores ours (see
+        // above). Ours stays all the same, until the peer confirms this one: an
+        // old one that the relay plays back must not be able to end ours.
         let id = self.new_id();
         self.responding.insert(peer.to_owned(), Responding { id, responder });
         self.schedule(self.options.confirm_timeout, Timer::ConfirmOverdue { peer: peer.to_owned(), handshake: id });
@@ -1200,6 +1210,7 @@ impl Actor {
         match responding.responder.confirm(&confirm) {
             Ok(session) => {
                 self.responding.remove(peer);
+                self.pending.remove(peer); // both had started: this one it is
                 self.install(peer, session, false).await;
             }
             Err(HandshakeError::Invalid) => self.warn_invalid_handshake(peer),
@@ -1390,13 +1401,30 @@ impl Actor {
         // An ack only confirms messages with nothing missing before it, so after
         // a gap this session would never confirm anything again: re-key to start afresh.
         let current = self.current_key(peer).is_some() && self.links.get(peer).is_some_and(|link| link.id == link_id);
-        if current && !self.handshaking(peer) {
+        if current {
             let _ = self.start_handshake(peer).await;
         }
     }
 
     fn report_unconfirmed(&self, peer: &str, count: usize, reason: &str) {
         self.listener.on_notice(&unconfirmed_text(peer, count, reason));
+    }
+
+    /// The connection ended by itself, so nothing more is sent or confirmed on
+    /// it: say to whom the last messages may be lost. A relay could otherwise
+    /// hold them back and hang up, and they would look sent.
+    fn report_lost(&self) {
+        let peers: BTreeSet<&String> = self.links.keys().chain(self.outbox.keys()).collect();
+        for peer in peers {
+            let unconfirmed = self.links.get(peer).map_or(0, |link| link.unconfirmed.len());
+            if unconfirmed > 0 {
+                self.report_unconfirmed(peer, unconfirmed, "the connection ended first");
+            }
+            let queued = self.outbox.get(peer).map_or(0, Vec::len);
+            if queued > 0 {
+                self.listener.on_notice(&format!("{queued} message(s) to {peer} not sent: the connection ended first"));
+            }
+        }
     }
 
     /// The peer has not answered our Init in time: say so, and let the next message retry.
@@ -1428,7 +1456,7 @@ impl Actor {
         }
         self.responding.remove(peer);
         let waiting = self.outbox.get(peer).is_some_and(|queued| !queued.is_empty());
-        if waiting && !self.closing && !self.pending.contains_key(peer) && self.current_key(peer).is_some() {
+        if waiting && !self.closing && self.current_key(peer).is_some() {
             let _ = self.start_handshake(peer).await;
         }
     }

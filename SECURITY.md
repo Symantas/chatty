@@ -30,10 +30,9 @@ installer again.
 
 ## Known limitations
 
-Gaps that are already known, with what would close them, are listed in
-the README's threat model, in
-[`reports/Chatty remaining security gaps.md`](reports/Chatty%20remaining%20security%20gaps.md),
-and, for memory protection, the kernel guard and the checks for memory tools
-(known tools, open handles, injected code, hooks), in
-[`reports/Kernel guard and memory protection.md`](reports/Kernel%20guard%20and%20memory%20protection.md).
-They don't need reporting again, but new ways to exploit them do.
+What Chatty doesn't protect against is listed in its
+[threat model](docs/how-it-works.md#threat-model), with the
+[known gaps](docs/how-it-works.md#known-gaps) and what would close them.
+[How Chatty protects its memory](docs/memory-protection.md#what-this-cant-stop)
+has the same for malware and administrators on your own computer. These don't
+need reporting again, but new ways to exploit them do.

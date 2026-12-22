@@ -245,6 +245,10 @@ impl SimpleScreen {
         let (requests, waiting) = std::sync::mpsc::channel::<Request>();
         std::thread::spawn(move || {
             while let Ok((prompt, answer)) = waiting.recv() {
+                if prompt == YES_OR_NO && !crate::window::quiet() {
+                    let _ = answer.send(None);
+                    continue;
+                }
                 let line = match editor.readline(&prompt) {
                     Ok(line) => {
                         let _ = editor.add_history_entry(line.as_str());

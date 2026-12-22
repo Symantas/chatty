@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
+use crossterm::event::KeyEvent;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -33,6 +34,7 @@ use crate::tls::{
 use crate::tor;
 use crate::tor_bundle;
 use crate::welcome::{self, Allowed, End, Me, Trouble};
+use crate::window;
 
 pub const DEFAULT_PORT: u16 = 7878;
 pub const MIN_PASSPHRASE: usize = 8;
@@ -76,7 +78,7 @@ type Result<T> = std::result::Result<T, CliError>;
 // --- helpers --------------------------------------------------------------------------
 
 #[allow(deprecated)] // fixed on Windows since Rust 1.85, which this needs
-fn user_home() -> PathBuf {
+pub fn user_home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -110,6 +112,9 @@ fn ask(prompt: &str) -> Result<String> {
 }
 
 fn confirm(question: &str) -> Result<bool> {
+    if std::io::stdin().is_terminal() && !window::quiet() {
+        return Err(CliError::Interrupted);
+    }
     Ok(["y", "yes"].contains(&ask(&format!("{question} [y/N] "))?.to_lowercase().as_str()))
 }
 
@@ -128,6 +133,11 @@ fn confirm_default_yes(question: &str) -> bool {
 /// allocation and frees the old one *without* wiping it, which would leave
 /// pieces of the passphrase in freed memory.
 pub const MAX_SECRET_BYTES: usize = 1024;
+
+/// Where a passphrase is typed into.
+pub fn empty_secret() -> Zeroizing<String> {
+    Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES))
+}
 
 /// Add `text` to a secret without reallocating it; false (and nothing added) if it does not fit.
 pub fn push_secret(secret: &mut String, text: &str) -> bool {
@@ -166,24 +176,68 @@ pub fn read_secret_line<R: BufRead>(input: &mut R) -> Result<Zeroizing<String>> 
     Ok(secret)
 }
 
+/// A passphrase as it was typed.
+#[derive(Default)]
+pub struct Typed {
+    pub text: Zeroizing<String>,
+    /// The characters in it that AltGr typed.
+    pub alt_gr: Zeroizing<String>,
+}
+
+impl Typed {
+    /// Remember what AltGr typed (once each; the buffer never grows, as with [`push_secret`]).
+    pub fn heard(alt_gr: &mut String, key: &KeyEvent) {
+        if let Some(c) = window::alt_gr(key).filter(|c| !alt_gr.contains(*c)) {
+            push_secret(alt_gr, c.encode_utf8(&mut [0; 4]));
+        }
+    }
+
+    /// As Chatty up to 0.3 heard it, and so saved it: on Windows it missed what
+    /// AltGr types (@ on many keyboards, digits on some). None if it missed nothing.
+    fn before(&self) -> Option<Zeroizing<String>> {
+        let mut before = Zeroizing::new(String::with_capacity(self.text.len()));
+        before.extend(self.text.chars().filter(|c| !self.alt_gr.contains(*c)));
+        (before.len() < self.text.len()).then_some(before)
+    }
+
+    /// Open `store` with it, by `open`. If it was saved with characters missing, it is saved in full first.
+    fn open<T>(
+        &self,
+        store: &KeyStore,
+        open: impl Fn(&[u8]) -> std::result::Result<T, KeyStoreError>,
+    ) -> std::result::Result<T, KeyStoreError> {
+        let text = self.text.as_bytes();
+        open(text).or_else(|wrong| match self.before() {
+            Some(before) if store.reseal(before.as_bytes(), text).is_ok() => open(text),
+            _ => Err(wrong),
+        })
+    }
+}
+
 /// Read a passphrase without showing it, at a terminal; from standard input otherwise (scripts).
-fn read_secret(prompt: &str) -> Result<Zeroizing<String>> {
+fn read_secret(prompt: &str) -> Result<Typed> {
     if !std::io::stdin().is_terminal() {
         eprint!("{prompt}");
         let secret = read_secret_line(&mut std::io::stdin().lock());
         if secret.is_ok() {
             eprintln!();
         }
-        return secret;
+        return secret.map(|text| Typed { text, ..Typed::default() });
     }
     use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    // The terminal stops showing what you type before you are asked, not just after.
+    crossterm::terminal::enable_raw_mode()?;
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
-    crossterm::terminal::enable_raw_mode()?;
-    let mut secret = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES));
+    let mut secret = empty_secret();
+    let mut alt_gr = empty_secret();
     let too_long = || fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
     let result = loop {
-        match read() {
+        let event = read();
+        if let Ok(Event::Key(key)) = &event {
+            Typed::heard(&mut alt_gr, key);
+        }
+        match event {
             Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Enter => break Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break Err(CliError::Interrupted),
@@ -191,7 +245,7 @@ fn read_secret(prompt: &str) -> Result<Zeroizing<String>> {
                     break fail("stopped: no passphrase")
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => secret.clear(),
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c) if window::alt_gr(&key).is_some() || !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     if !push_secret(&mut secret, c.encode_utf8(&mut [0; 4])) {
                         break too_long();
                     }
@@ -213,7 +267,7 @@ fn read_secret(prompt: &str) -> Result<Zeroizing<String>> {
     };
     let _ = crossterm::terminal::disable_raw_mode();
     eprintln!();
-    result.map(|()| secret)
+    result.map(|()| Typed { text: secret, alt_gr })
 }
 
 /// Code loaded into Chatty as it started (LD_PRELOAD and the like) could read
@@ -238,19 +292,19 @@ fn check_startup_risks() -> Result<()> {
 }
 
 /// Every command that handles secrets starts here, so harden the process first.
-fn ask_passphrase(confirm_it: bool) -> Result<Zeroizing<Vec<u8>>> {
+fn ask_passphrase(confirm_it: bool) -> Result<Typed> {
     harden_process();
     check_startup_risks()?;
     let passphrase = read_secret("Passphrase: ")?;
     if confirm_it {
-        if passphrase.chars().count() < MIN_PASSPHRASE {
+        if passphrase.text.chars().count() < MIN_PASSPHRASE {
             return fail(format!("use a passphrase of at least {MIN_PASSPHRASE} characters"));
         }
-        if *read_secret("Repeat passphrase: ")? != *passphrase {
+        if *read_secret("Repeat passphrase: ")?.text != *passphrase.text {
             return fail("passphrases do not match");
         }
     }
-    Ok(Zeroizing::new(passphrase.as_bytes().to_vec()))
+    Ok(passphrase)
 }
 
 /// Ask for the passphrase; needed before anything in the store is trusted.
@@ -264,7 +318,9 @@ fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         return fail(format!("no Chatty identity in {}; run 'chatty setup' first", store.home.display()));
     }
     await_permission(store);
-    let identity = store.unlock(&ask_passphrase(false)?)?;
+    let identity = ask_passphrase(false)?.open(store, |passphrase| store.unlock(passphrase));
+    say_warnings(store);
+    let identity = identity?;
     follow_permission(store)?;
     if !quiet {
         warn_if_unanchored(store);
@@ -273,6 +329,11 @@ fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         eprintln!("warning: rollback protection is off (no OS keyring found)");
     }
     Ok(identity)
+}
+
+/// What was found wrong with your files on the way, such as a key file others could read.
+fn say_warnings(store: &KeyStore) {
+    store.take_warnings().iter().for_each(|warning| eprintln!("warning: {warning}"));
 }
 
 /// In your Chatty home while you do not let Chatty look at other programs: the
@@ -419,7 +480,7 @@ fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
     let username = ask_username()?;
     println!("\n2/3  Your passphrase: at least 8 characters. It locks your keys on this computer,");
     println!("     and Chatty asks for it each time you start. Nobody can recover it for you.");
-    let identity = store.create(&username, &ask_passphrase(true)?)?;
+    let identity = store.create(&username, ask_passphrase(true)?.text.as_bytes())?;
     warn_if_unanchored(store);
     println!("Created your identity in {}.\n", store.home.display());
     println!("3/3  Your relay: the small server you and your friends chat through. It passes");
@@ -559,8 +620,8 @@ impl welcome::Host for Pages {
         install::copy(code)
     }
 
-    fn unlock(&self, passphrase: Zeroizing<String>) -> std::result::Result<(), Trouble> {
-        let identity = self.store.unlock(passphrase.as_bytes()).map_err(|e| e.to_string())?;
+    fn unlock(&self, passphrase: Typed) -> std::result::Result<(), Trouble> {
+        let identity = passphrase.open(&self.store, |passphrase| self.store.unlock(passphrase)).map_err(|e| e.to_string())?;
         *self.identity.lock().unwrap() = Some(identity);
         Ok(())
     }
@@ -933,7 +994,9 @@ fn cmd_reanchor(store: &Arc<KeyStore>) -> Result<()> {
     if !confirm("Trust the contacts and groups in this file?")? {
         return fail("nothing changed");
     }
-    store.reanchor(&ask_passphrase(false)?)?;
+    let trusted = ask_passphrase(false)?.open(store, |passphrase| store.reanchor(passphrase));
+    say_warnings(store);
+    trusted?;
     warn_if_unanchored(store);
     let contacts: Vec<String> = store.contacts()?.into_keys().collect();
     let contacts = if contacts.is_empty() { "none".to_owned() } else { contacts.join(", ") };
@@ -1275,7 +1338,8 @@ impl RelayNotices {
 ///
 /// A chat can run for hours: removing or re-keying a compromised contact in
 /// another terminal must take effect in it at once, not after a restart.
-/// Fails closed: a store that cannot be trusted has no contacts.
+/// Fails closed: a store that cannot be trusted has no contacts. (One that only
+/// cannot be read just now has those it had, see [`KeyStore::snapshot`].)
 pub struct LiveContacts(pub Arc<KeyStore>);
 
 impl Contacts for LiveContacts {
@@ -1288,7 +1352,7 @@ impl Contacts for LiveContacts {
 /// re-read at every login, so adding or removing a friend takes effect at once.
 ///
 /// Fails closed: while the store cannot be trusted (tampered with, rolled back,
-/// unreadable), nobody is admitted, the operator included, and the reason is
+/// missing), nobody is admitted, the operator included, and the reason is
 /// logged. The relay keeps running so that a fixed store (or 'chatty
 /// reanchor') brings it back without a restart.
 pub struct LiveMembers {
@@ -1446,19 +1510,42 @@ pub struct ChatState {
     pub linked: Option<watch::Receiver<BTreeSet<String>>>,
 }
 
+/// Who a typed name means.
+enum Named {
+    Chat(Conversation),
+    Nobody,
+    /// A contact and a group: a message for one must not go to the other.
+    Both,
+}
+
+/// How to say which of the two you mean.
+fn which(name: &str) -> String {
+    format!("you have a contact and a group called {name}: write @{name} for the contact, or [{name}] for the group")
+}
+
 impl ChatState {
-    /// The group or contact called `name` (a group first, as /to always did);
-    /// `group` Some(true) or Some(false) asks for only that kind.
-    fn resolve(&self, name: &str, group: Option<bool>) -> std::result::Result<Option<Conversation>, KeyStoreError> {
-        if group != Some(false) {
-            if let Some(members) = self.store.group(name)?.filter(|m| !m.is_empty()) {
-                return Ok(Conversation::group_chat(name, members).ok());
-            }
+    /// The group, or the contact, called `name`.
+    fn find(&self, name: &str, group: bool) -> std::result::Result<Option<Conversation>, KeyStoreError> {
+        if group {
+            let members = self.store.group(name)?.filter(|members| !members.is_empty());
+            return Ok(members.and_then(|members| Conversation::group_chat(name, members).ok()));
         }
-        if group != Some(true) && self.store.contact(name)?.is_some() {
-            return Ok(Some(Conversation::Direct(name.to_owned())));
-        }
-        Ok(None)
+        Ok(self.store.contact(name)?.map(|_| Conversation::Direct(name.to_owned())))
+    }
+
+    /// Who `typed` means: a name, or @name for only a contact and [name] for only a group.
+    fn named(&self, typed: &str) -> std::result::Result<Named, KeyStoreError> {
+        let group = typed.strip_prefix('[').and_then(|name| name.strip_suffix(']'));
+        let (contact, group) = match (typed.strip_prefix('@'), group) {
+            (Some(name), _) => (self.find(name, false)?, None),
+            (_, Some(name)) => (None, self.find(name, true)?),
+            _ => (self.find(typed, false)?, self.find(typed, true)?),
+        };
+        Ok(match (contact, group) {
+            (Some(_), Some(_)) => Named::Both,
+            (Some(chat), None) | (None, Some(chat)) => Named::Chat(chat),
+            (None, None) => Named::Nobody,
+        })
     }
 
     fn set_current(&self, conversation: Option<Conversation>) {
@@ -1494,7 +1581,7 @@ impl ChatList for ChatState {
 
     /// Talk to `conversation` from now on (None: nobody), as it is now in your store.
     fn open(&self, conversation: Option<Conversation>) {
-        let conversation = conversation.and_then(|c| self.resolve(c.name(), Some(c.group().is_some())).ok().flatten());
+        let conversation = conversation.and_then(|c| self.find(c.name(), c.group().is_some()).ok().flatten());
         self.set_current(conversation);
     }
 
@@ -1742,9 +1829,10 @@ impl ChatShell {
             self.say("usage: /to <contact|group>");
             return Ok(());
         }
-        match self.state.resolve(rest, None)? {
-            None => self.say(&format!("unknown contact or group '{rest}'")),
-            Some(conversation) => {
+        match self.state.named(rest)? {
+            Named::Nobody => self.say(&format!("unknown contact or group '{rest}'")),
+            Named::Both => self.say(&which(rest)),
+            Named::Chat(conversation) => {
                 self.say(&format!("now talking to {conversation}"));
                 self.state.set_current(Some(conversation));
             }
@@ -1758,9 +1846,10 @@ impl ChatShell {
             self.say("usage: /msg <contact|group> <text>");
             return Ok(());
         }
-        match self.state.resolve(name, None)? {
-            None => self.say(&format!("unknown contact or group '{name}'")),
-            Some(conversation) => self.send(&conversation, text.trim()).await,
+        match self.state.named(name)? {
+            Named::Nobody => self.say(&format!("unknown contact or group '{name}'")),
+            Named::Both => self.say(&format!("not sent: {}", which(name))),
+            Named::Chat(conversation) => self.send(&conversation, text.trim()).await,
         }
         Ok(())
     }
@@ -1771,10 +1860,14 @@ impl ChatShell {
             return Ok(());
         }
         let (name, path) = rest.split_once(' ').unwrap_or((rest, ""));
-        let named = if path.trim().is_empty() { None } else { self.state.resolve(name, None)? };
+        let named = if path.trim().is_empty() { Named::Nobody } else { self.state.named(name)? };
         let (conversation, path) = match named {
-            Some(conversation) => (Some(conversation), path),
-            None => (self.current(), rest), // the whole line is the file
+            Named::Chat(conversation) => (Some(conversation), path),
+            Named::Nobody => (self.current(), rest), // the whole line is the file
+            Named::Both => {
+                self.say(&format!("not sent: {}", which(name)));
+                return Ok(());
+            }
         };
         let Some(conversation) = conversation else {
             self.say("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>");
@@ -2160,7 +2253,7 @@ fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<Arc<Identit
         }
         return runtime()?.block_on(chat_direct(own, store.clone(), identity, args.max_file_size * (1 << 20), args.simple));
     }
-    crate::window::release(); // from here on, there may be something to say or ask first
+    window::release(); // from here on, there may be something to say or ask first
     if full_screen && !set_up_now {
         warn_if_unanchored(store);
     }
@@ -2538,20 +2631,22 @@ async fn chat_until_done(
         }
     }
     shell.greet();
-    let devices = tokio::spawn(tell_about_devices(screen.clone()));
+    let noticing = tokio::spawn(tell_what_was_noticed(screen.clone(), store.clone()));
     converse(&screen, &mut shell, &connection).await;
-    devices.abort();
+    noticing.abort();
     shell.close().await;
     connection.close().await;
     screen.close().await;
 }
 
-/// Show what the watchdog noticed about this computer's devices.
-async fn tell_about_devices(screen: Arc<dyn Screen>) {
+/// Show what was noticed: about your files when they were read, and by the
+/// watchdog about this computer's devices.
+async fn tell_what_was_noticed(screen: Arc<dyn Screen>, store: Arc<KeyStore>) {
     let mut every = tokio::time::interval(Duration::from_secs(1));
     loop {
         every.tick().await;
-        for text in crate::hardware::take_notices() {
+        let warnings = store.take_warnings().into_iter().map(|warning| format!("WARNING: {warning}"));
+        for text in warnings.chain(crate::hardware::take_notices()) {
             screen.show(notice(&text));
         }
     }
@@ -3285,7 +3380,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
     };
-    crate::window::release();
+    window::release();
     match result {
         Ok(()) => 0,
         Err(CliError::Interrupted) => {

@@ -742,6 +742,37 @@ fn a_withheld_last_message_is_reported_as_not_confirmed() {
 }
 
 #[test]
+fn messages_lost_with_the_connection_are_reported_by_friend() {
+    // A relay can hold back the last messages and hang up: they must not look sent.
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol", "dave"]).await;
+        let (alice, alice_inbox) = net.join("alice", Options::default()).await;
+        let (_, bob_inbox) = net.join("bob", Options { ack_delay: Duration::from_millis(50), ..Options::default() }).await;
+        let (_, dave_inbox) = net.join("dave", Options { ack_delay: Duration::from_millis(50), ..Options::default() }).await;
+        let _silent_carol = raw_login(&net, "carol", &net.identities["carol"].clone()).await; // answers no handshake
+        for (friend, inbox) in [("bob", &bob_inbox), ("dave", &dave_inbox)] {
+            alice.send(&direct(friend), "hi").await.unwrap();
+            assert_eq!(inbox.next_text().await, "hi");
+        }
+        assert!(until(|| net.spy.ciphers("bob").len() == 1 && net.spy.ciphers("dave").len() == 1).await, "both confirmed it");
+        sleep(Duration::from_millis(50)).await;
+        net.spy.set(|sender, m| if sender == "alice" && is_cipher_from(&m) { None } else { Some(m) });
+        for text in ["running late", "start without me"] {
+            alice.send(&direct("bob"), text).await.unwrap();
+        }
+        alice.send(&direct("carol"), "are you there?").await.unwrap();
+        assert!(until(|| offers_from(&net, "alice", Stage::Init).len() == 3).await, "carol was asked, and does not answer");
+        net.server.stop().await;
+        alice_inbox.wait_for_notice(&["1 message(s) to carol not sent", "the connection ended"]).await;
+        let notices = alice_inbox.notices();
+        assert!(notices[0].contains("disconnected"), "{notices:?}");
+        assert!(notices[1].contains("2 message(s) to bob not confirmed delivered: the connection ended first"), "{notices:?}");
+        assert_eq!(notices.len(), 3, "nothing about dave, who confirmed his: {notices:?}");
+        net.close().await;
+    });
+}
+
+#[test]
 fn normal_traffic_is_confirmed_without_warnings() {
     run(async {
         let mut net = Network::new(&["alice", "bob", "carol"]).await;
@@ -1105,12 +1136,14 @@ fn a_file_travels_whole_and_is_checked() {
         let mut net = Network::with_limits(&["alice", "bob"], UNLIMITED, None).await;
         let folder = tempfile::tempdir().unwrap();
         let downloads = folder.path().join("downloads");
-        let (alice, _) = net.join("alice", Options { file_rate: 200.0, ..fast() }).await;
+        // Not `fast()`: a busy computer takes longer than that to encrypt or save
+        // a part, and Alice would renew the keys in the middle of the file.
+        let (alice, alice_inbox) = net.join("alice", Options { file_rate: 200.0, file_window: 4, ..Options::default() }).await;
         let contacts = net.everyone_but("bob");
         let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> =
             Box::new(move |recorder| FileInbox::new(downloads, recorder, InboxLimits { keep_free: 0, ..InboxLimits::default() }));
-        let (_, bob_inbox) = net.join_with("bob", fast(), contacts, Some(make)).await.unwrap();
-        // More parts than the window: the last ones wait for confirmations.
+        let (_, bob_inbox) = net.join_with("bob", Options::default(), contacts, Some(make)).await.unwrap();
+        // More parts than the window: the last one waits for a confirmation.
         let size = 4 * chatty::files::CHUNK_SIZE + 1000;
         let data: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
         let source = folder.path().join("holiday.jpg");
@@ -1119,7 +1152,8 @@ fn a_file_travels_whole_and_is_checked() {
         let mut progress = 0;
         alice.send_file(&direct("bob"), file.parts().unwrap(), |_| progress += 1).await.unwrap();
         assert_eq!(progress, 5);
-        assert!(until(|| !bob_inbox.files.lock().unwrap().is_empty()).await, "{:?}", bob_inbox.notices());
+        let arrived = until(|| !bob_inbox.files.lock().unwrap().is_empty()).await;
+        assert!(arrived, "Alice was told {:?}, Bob {:?}", alice_inbox.notices(), bob_inbox.notices());
         let (sender, name, size, path, group) = bob_inbox.files.lock().unwrap()[0].clone();
         assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", size, None));
         assert_eq!(std::fs::read(path).unwrap(), data);
@@ -1175,6 +1209,46 @@ fn a_forged_undeliverable_and_a_replayed_init_install_nothing() {
         sleep(Duration::from_millis(100)).await;
         assert!(!relay.recorder.has_notice(&["impersonating"]), "{:?}", relay.recorder.notices());
     });
+}
+
+#[test]
+fn an_old_init_played_back_does_not_hold_up_a_rekey() {
+    // A relay that wants bob to keep his keys plays back an Init that alice
+    // signed long ago, again and again: he answers it, but renews all the same.
+    for bob_is_lower in [false, true] {
+        run(async {
+            let bob = Arc::new(Identity::generate());
+            let alice = loop {
+                let alice = Identity::generate();
+                if (bob.public().raw() < alice.public().raw()) == bob_is_lower {
+                    break alice;
+                }
+            };
+            let options = Options { rekey_after_messages: 2, ..fast() };
+            let mut relay = FakeRelay::start("bob", bob, &[("alice", *alice.public())], options).await;
+            let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+            let (_, old) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
+            raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+            relay.send(&init_message("alice", &old)).await;
+            next_offer(&mut relay.reader, Stage::Reply).await;
+            for text in ["one", "two"] {
+                relay.client.send(&direct("alice"), text).await.unwrap();
+            }
+            next_offer(&mut relay.reader, Stage::Init).await;
+            // Withheld, it is reported, whatever else the relay sends.
+            for _ in 0..4 {
+                relay.send(&init_message("alice", &old)).await;
+                sleep(fast().confirm_timeout / 3).await;
+            }
+            relay.recorder.wait_for_notice(&["could not renew the session keys with alice"]).await;
+            // The next one goes through, if the relay lets it.
+            relay.client.send(&direct("alice"), "three").await.unwrap();
+            relay.send(&init_message("alice", &old)).await;
+            let mut session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+            relay.send(&cipher_from_alice(&mut session, &ChatBody::text("new keys", None).unwrap())).await;
+            assert_eq!(relay.recorder.next_text().await, "new keys");
+        });
+    }
 }
 
 /// What bob is told when alice re-keys after the relay withheld her third
