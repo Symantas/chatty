@@ -26,7 +26,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use zeroize::Zeroizing;
 
-use crate::cli::{push_secret, MAX_SECRET_BYTES, MIN_PASSPHRASE};
+use crate::cli::{empty_secret, push_secret, Typed, MAX_SECRET_BYTES, MIN_PASSPHRASE};
 use crate::crypto::PublicIdentity;
 use crate::invite::Invite;
 use crate::look::{bold, color, columns, finish, ink, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME};
@@ -81,7 +81,7 @@ pub trait Host: Send + Sync + 'static {
     /// Put your code on the clipboard; false if that is not possible here.
     fn copy(&self, code: &str) -> bool;
     /// Open your keys.
-    fn unlock(&self, passphrase: Zeroizing<String>) -> Result<(), Trouble>;
+    fn unlock(&self, passphrase: Typed) -> Result<(), Trouble>;
 }
 
 /// How it ended.
@@ -155,10 +155,6 @@ impl Motion {
     }
 }
 
-fn empty_secret() -> Zeroizing<String> {
-    Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES))
-}
-
 struct Pages {
     host: Arc<dyn Host>,
     page: Page,
@@ -173,6 +169,8 @@ struct Pages {
     field: usize,
     secret: Zeroizing<String>,
     again: Zeroizing<String>,
+    /// What AltGr typed on these pages (see [`Typed`]).
+    alt_gr: Zeroizing<String>,
     /// What is wrong, or happened, in one sentence.
     said: String,
     me: Option<Me>,
@@ -206,6 +204,7 @@ impl Pages {
             field: 0,
             secret: empty_secret(),
             again: empty_secret(),
+            alt_gr: empty_secret(),
             said: String::new(),
             me: None,
             troubles: Vec::new(),
@@ -329,6 +328,7 @@ impl Pages {
 
     /// What came from the terminal at once.
     fn take(&mut self, events: Vec<Event>) {
+        events.iter().filter_map(Event::as_key_event).for_each(|key| Typed::heard(&mut self.alt_gr, &key));
         for event in gather(events) {
             match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
@@ -650,8 +650,8 @@ impl Pages {
             KeyCode::Enter if self.secret.is_empty() => {}
             KeyCode::Enter => {
                 self.said.clear();
-                let passphrase = std::mem::replace(&mut self.secret, empty_secret());
-                self.ask("Unlocking", move |host, _| Told::Unlocked(host.unlock(passphrase)));
+                let typed = Typed { text: std::mem::replace(&mut self.secret, empty_secret()), alt_gr: self.alt_gr.clone() };
+                self.ask("Unlocking", move |host, _| Told::Unlocked(host.unlock(typed)));
             }
             _ => self.secret_key(key, control),
         }

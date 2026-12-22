@@ -159,16 +159,22 @@ pub fn quiet() -> bool {
     !stopped
 }
 
+/// The character, if AltGr typed it: many keyboards need it for @, and some even
+/// for digits. Windows says Control and Alt are down then, but it is text, and no
+/// shortcut. (Not a letter from a to z: where AltGr types nothing, Windows names the key.)
+pub fn alt_gr(key: &KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Char(c) if key.modifiers.contains(ALT_GR) && !c.is_ascii_alphabetic() => Some(c),
+        _ => None,
+    }
+}
+
+const ALT_GR: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::ALT);
+
 /// What a key types, if it types anything.
 fn text_of(key: &KeyEvent) -> Option<char> {
     match key.code {
-        // (AltGr is how many keyboards type @ and the like: Windows says Control and Alt)
-        KeyCode::Char(c)
-            if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
-                || key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            Some(c)
-        }
+        KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() || key.modifiers.contains(ALT_GR) => Some(c),
         KeyCode::Enter => Some('\n'),
         KeyCode::Tab => Some('\t'),
         _ => None,
@@ -178,9 +184,17 @@ fn text_of(key: &KeyEvent) -> Option<char> {
 /// Keys that came at once, sooner than anyone types, are something pasted: on
 /// Windows the terminal passes it on key by key. All of them are: Enter and Tab
 /// are text in it, and other keys do nothing. Only an Enter at its end stays one.
+/// And what AltGr typed is a character like any other from here on.
 pub fn gather(mut events: Vec<Event>) -> Vec<Event> {
     const PASTED: usize = 8;
     events.retain(|event| !matches!(event, Event::Key(KeyEvent { kind: KeyEventKind::Release, .. })));
+    for event in &mut events {
+        if let Event::Key(key) = event {
+            if alt_gr(key).is_some() {
+                key.modifiers.remove(ALT_GR);
+            }
+        }
+    }
     let keys = || events.iter().filter_map(|event| if let Event::Key(key) = event { Some(key) } else { None });
     let mut text: String = keys().filter_map(text_of).collect();
     text.truncate(text.trim_end_matches('\n').len());
@@ -221,6 +235,18 @@ mod tests {
         let typed = gather(keys("ok\n"));
         assert!(typed.len() == 3 && typed[2] == enter);
         assert!(gather(vec![]).is_empty());
+    }
+
+    #[test]
+    fn what_alt_gr_types_is_text() {
+        let key = |c, modifiers| Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers));
+        for c in ['@', '€', '2', 'ą'] {
+            assert_eq!(gather(vec![key(c, ALT_GR)]), [key(c, KeyModifiers::NONE)]);
+        }
+        // Shortcuts stay what they are, and so does a key where AltGr types nothing.
+        for shortcut in [key('c', KeyModifiers::CONTROL), key('2', KeyModifiers::CONTROL), key('n', KeyModifiers::ALT), key('c', ALT_GR)] {
+            assert_eq!(gather(vec![shortcut.clone()]), [shortcut]);
+        }
     }
 
     #[test]
