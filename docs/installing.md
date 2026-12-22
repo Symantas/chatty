@@ -6,14 +6,17 @@ options, where Chatty keeps things, and how to remove it.
 ## What the installers do
 
 The installers never touch anything outside your home folder and don't
-need administrator rights. They get Chatty from, in order:
+need administrator rights. They get Chatty from:
 
 1. the program next to them, if they came in a release archive;
 2. the latest release, downloaded and checked against its `SHA256SUMS`
    (set `CHATTY_VERSION=v0.3.0` to pick a version);
-3. a build from source, if there's no release for your computer, or always
-   with `--source` (`install.bat /source`). On Linux, Rust is installed
-   for you if it's missing. On Windows, install it yourself.
+3. a build from source, only if you ask for it with `--source`
+   (`install.bat /source`). It has changes that are in no release yet. On
+   Linux, Rust is installed for you if it's missing. On Windows, install it
+   yourself.
+
+If there's nothing to download, they say so and install nothing.
 
 Pass options with `sh -s --` when piping:
 `curl -fsSL .../install.sh | sh -s -- --source`. Other options are
@@ -37,8 +40,8 @@ for the TLS library: `build-essential` or `gcc` on Linux, the Visual Studio
 C++ build tools on Windows (`rustup-init.exe` offers them).
 
 macOS is deprecated: there are no builds for it, it isn't tested, and
-Mac-only bugs won't be fixed. `install.sh` will still build it from source
-on a Mac.
+Mac-only bugs won't be fixed. `install.sh --source` will still build it from
+source on a Mac.
 
 ## Upgrading
 
