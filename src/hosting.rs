@@ -28,8 +28,6 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-use url::Url;
-
 use crate::protocol::printable;
 
 pub const SSDP_ADDRESS: &str = "239.255.255.250:1900";
@@ -183,7 +181,8 @@ impl Gateway {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .unwrap_or(location);
-        let location_host = Url::parse(location).map_err(|e| e.to_string())?.host_str().map(str::to_owned);
+        let location = Link::parse(location).ok_or("not a web address")?;
+        let base = Link::parse(base).ok_or("its base is not a web address")?;
         for service in document.descendants().filter(|n| n.tag_name().name() == "service") {
             let field = |name: &str| {
                 service.children().find(|c| c.tag_name().name() == name).and_then(|c| c.text()).map(str::trim).unwrap_or("").to_owned()
@@ -192,11 +191,12 @@ impl Gateway {
             if !SERVICES.iter().any(|s| kind.starts_with(s)) || control.is_empty() {
                 continue;
             }
-            let Ok(control) = Url::parse(base).and_then(|base| base.join(&control)) else { continue };
-            if control.host_str().map(str::to_owned) != location_host {
+            let Some(control) = base.join(&control) else { continue };
+            if control.host != location.host {
                 continue; // a router may only point at itself
             }
-            return Ok(Some(Gateway::new(control.as_str(), &kind, PER_ROUTER))); // each later request: its own time
+            return Ok(Some(Gateway::new(&control.to_string(), &kind, PER_ROUTER)));
+            // each later request: its own time
         }
         Ok(None)
     }
@@ -383,8 +383,7 @@ fn header(response: &[u8], name: &str) -> Option<String> {
 }
 
 fn points_at(url: &str, host: &IpAddr) -> bool {
-    Url::parse(url)
-        .is_ok_and(|url| url.scheme() == "http" && url.host_str().map(|h| h.trim_matches(['[', ']'])) == Some(host.to_string().as_str()))
+    Link::parse(url).is_some_and(|link| !link.https && link.host == host.to_string())
 }
 
 /// Parse what a device on the network sent, unless it is nested too deeply.
@@ -457,6 +456,94 @@ fn escape(text: &str) -> String {
 // cookies. Plain HTTP goes only to a local address; HTTPS is checked against
 // the system's certificate authorities, with TLS 1.3.
 
+/// A web address in its parts: `http://192.168.1.1:5000/igd.xml?x=1`.
+///
+/// Only the plain form is taken: a name or a number as the host, and no
+/// username before it. Whatever else a router sends is not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link {
+    https: bool,
+    /// A name in lower case, or an IP address (without the brackets of IPv6).
+    host: String,
+    port: u16,
+    /// What is asked for: the path and the query.
+    target: String,
+}
+
+impl Link {
+    fn parse(text: &str) -> Option<Link> {
+        let (scheme, rest) = text.split_once("://")?;
+        let https = match scheme.to_ascii_lowercase().as_str() {
+            "http" => false,
+            "https" => true,
+            _ => return None,
+        };
+        let (place, target) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        let (host, port) = match place.strip_prefix('[') {
+            Some(v6) => {
+                let (host, port) = v6.split_once(']')?;
+                let port = if port.is_empty() { port } else { port.strip_prefix(':')? };
+                (host.parse::<Ipv6Addr>().ok()?.to_string(), port)
+            }
+            None => {
+                let (host, port) = place.split_once(':').unwrap_or((place, ""));
+                let plain = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+                (plain.then(|| host.to_ascii_lowercase())?, port)
+            }
+        };
+        let port = match port {
+            "" if https => 443,
+            "" => 80,
+            port => port.bytes().all(|b| b.is_ascii_digit()).then(|| port.parse().ok())??,
+        };
+        Some(Link { https, host, port, target: target_of(target)? })
+    }
+
+    /// Where `to` leads from here: a whole address, a path on the same host, or
+    /// one that starts at the folder of this one.
+    fn join(&self, to: &str) -> Option<Link> {
+        if let Some(link) = Link::parse(to) {
+            return Some(link);
+        }
+        let path = self.target.split('?').next()?;
+        let folder = if to.starts_with('/') { "" } else { &path[..=path.rfind('/')?] };
+        Some(Link { target: target_of(&format!("{folder}{to}"))?, ..self.clone() })
+    }
+
+    /// The host as it stands in an address, and the port where it isn't the usual one.
+    fn place(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        match (self.https, self.port) {
+            (false, 80) | (true, 443) => host,
+            (_, port) => format!("{host}:{port}"),
+        }
+    }
+}
+
+impl fmt::Display for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}{}", if self.https { "https" } else { "http" }, self.place(), self.target)
+    }
+}
+
+/// A path and query as a request has them: from the first `/`, without the
+/// part after `#`, and with `%20` for a space. None if it holds a control
+/// character, such as a line break.
+fn target_of(text: &str) -> Option<String> {
+    let text = text.split('#').next()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let mut target = String::from(if text.starts_with('/') { "" } else { "/" });
+    for byte in text.bytes() {
+        match byte {
+            b if b.is_ascii_graphic() => target.push(b as char),
+            b => target.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Some(target)
+}
+
 /// The headers of an answer: never more bytes, or lines, than this.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
@@ -505,22 +592,20 @@ fn fetch_trusting(
     trust: impl FnOnce() -> std::sync::Arc<rustls::ClientConfig>,
 ) -> Result<String, FetchError> {
     let deadline = Instant::now() + timeout;
-    let url = Url::parse(url).map_err(|e| other(format!("invalid address: {e}")))?;
-    let host = url.host_str().ok_or_else(|| other("no host in the address"))?.trim_matches(['[', ']']).to_owned();
-    let port = url.port_or_known_default().ok_or_else(|| other("no port in the address"))?;
-    match (reach, url.scheme()) {
-        (Reach::Lan, "http") if host.parse::<IpAddr>().is_ok_and(|ip| !is_public(&ip.to_string())) => {}
+    let link = Link::parse(url).ok_or_else(|| other("not a web address"))?;
+    match (reach, link.https) {
+        (Reach::Lan, false) if link.host.parse::<IpAddr>().is_ok_and(|ip| !is_public(&ip.to_string())) => {}
         (Reach::Lan, _) => return Err(other("a router is only asked over plain HTTP, at an address on your own network")),
-        (Reach::Web, "https") => {}
-        (Reach::Web, _) => return Err(other("a web service is only asked over HTTPS")),
+        (Reach::Web, true) => {}
+        (Reach::Web, false) => return Err(other("a web service is only asked over HTTPS")),
     }
-    let request = request_bytes(&url, body)?;
-    let tcp = connect(&host, port, deadline)?;
+    let request = request_bytes(&link, body)?;
+    let tcp = connect(&link.host, link.port, deadline)?;
     let stream = Timed { tcp, deadline };
     if reach == Reach::Lan {
         exchange(stream, &request)
     } else {
-        let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| other("invalid host name"))?;
+        let name = rustls::pki_types::ServerName::try_from(link.host).map_err(|_| other("invalid host name"))?;
         let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| other(e.to_string()))?;
         exchange(rustls::StreamOwned::new(connection, stream), &request)
     }
@@ -540,13 +625,10 @@ fn download_trusting(
     trust: impl FnOnce() -> std::sync::Arc<rustls::ClientConfig>,
 ) -> Result<Vec<u8>, FetchError> {
     let deadline = Instant::now() + timeout;
-    let url = Url::parse(url).map_err(|e| other(format!("invalid address: {e}")))?;
-    let (Some(host), Some(port), "https") = (url.host_str().map(str::to_owned), url.port_or_known_default(), url.scheme()) else {
-        return Err(other("files are only downloaded over HTTPS"));
-    };
-    let request = request_bytes(&url, None)?;
-    let tcp = connect(&host, port, deadline)?;
-    let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| other("invalid host name"))?;
+    let link = Link::parse(url).filter(|link| link.https).ok_or_else(|| other("files are only downloaded over HTTPS"))?;
+    let request = request_bytes(&link, None)?;
+    let tcp = connect(&link.host, link.port, deadline)?;
+    let name = rustls::pki_types::ServerName::try_from(link.host).map_err(|_| other("invalid host name"))?;
     let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| other(e.to_string()))?;
     let mut stream = rustls::StreamOwned::new(connection, Timed { tcp, deadline });
     let failed = |e: std::io::Error| other(e.to_string());
@@ -579,16 +661,8 @@ fn download_trusting(
 }
 
 /// The request, refusing anything that would break out of its line.
-fn request_bytes(url: &Url, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
-    let mut target = url.path().to_owned();
-    if let Some(query) = url.query() {
-        target.push('?');
-        target.push_str(query);
-    }
-    let host = match url.port() {
-        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
-        None => url.host_str().unwrap_or_default().to_owned(),
-    };
+fn request_bytes(link: &Link, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
+    let (target, host) = (&link.target, link.place());
     let method = if body.is_some() { "POST" } else { "GET" };
     let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Chatty\r\nAccept: */*\r\nConnection: close\r\n");
     let (data, headers) = body.unwrap_or((&[], &[]));
@@ -1267,6 +1341,55 @@ mod tests {
     }
 
     #[test]
+    fn a_web_address_is_taken_apart_and_put_together_again() {
+        for (text, host, port, target) in [
+            ("http://192.168.1.1:5000/igd.xml?x=1#top", "192.168.1.1", 5000, "/igd.xml?x=1"),
+            ("HTTP://Router.Home", "router.home", 80, "/"),
+            ("https://api.ipify.org", "api.ipify.org", 443, "/"),
+            ("http://[FE80:0::1]:49000/a b/ž.xml", "fe80::1", 49000, "/a%20b/%C5%BE.xml"),
+            ("http://192.168.1.1?ip", "192.168.1.1", 80, "/?ip"),
+        ] {
+            let link = Link::parse(text).unwrap();
+            assert_eq!((link.host.as_str(), link.port, link.target.as_str()), (host, port, target));
+            assert_eq!(Link::parse(&link.to_string()), Some(link), "{text}");
+        }
+        for text in [
+            "",
+            "192.168.1.1/igd.xml",
+            "ftp://192.168.1.1/",
+            "http://",
+            "http:///igd.xml",
+            "http://192.168.1.1@evil.example/",
+            "http://192.168.1.1\\@evil.example/",
+            "http://192.168.1.1:80:80/",
+            "http://192.168.1.1:+80/",
+            "http://192.168.1.1:65536/",
+            "http://[192.168.1.1]/",
+            "http://[::1/",
+            "http://[::1]80/",
+            "http://192.168.1.1/a\r\nHost: evil.example",
+        ] {
+            assert_eq!(Link::parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_router_names_its_control_address_in_full_or_from_where_it_is() {
+        let base = Link::parse("http://192.168.1.1:5000/upnp/igd.xml?x=/1").unwrap();
+        for (to, leads_to) in [
+            ("http://192.168.1.1:80/ctl", "http://192.168.1.1/ctl"),
+            ("/ctl/IPConn?a", "http://192.168.1.1:5000/ctl/IPConn?a"),
+            ("ctl/IPConn", "http://192.168.1.1:5000/upnp/ctl/IPConn"),
+            ("ctl?from=http://x/", "http://192.168.1.1:5000/upnp/ctl?from=http://x/"),
+            // Two slashes start the name of another host in a browser. Here, the router stays the host.
+            ("//evil.example/ctl", "http://192.168.1.1:5000//evil.example/ctl"),
+        ] {
+            assert_eq!(base.join(to).unwrap().to_string(), leads_to, "{to}");
+        }
+        assert_eq!(base.join("ctl\r\nX: y"), None);
+    }
+
+    #[test]
     fn a_router_without_port_forwarding_or_with_a_broken_description_is_no_gateway() {
         let router = Router::start("84.15.1.2");
         router.state.lock().unwrap().description = description("/ctl", "urn:schemas-upnp-org:service:Layer3Forwarding:1");
@@ -1489,7 +1612,7 @@ mod tests {
     fn plain_http_only_on_the_local_network_and_https_only_on_the_web() {
         let (url, hits) = raw_server(b"HTTP/1.1 200 OK\r\n\r\nx".to_vec(), Duration::ZERO);
         assert!(fetch(&url, None, Duration::from_secs(1), Reach::Web).unwrap_err().to_string().contains("only asked over HTTPS"));
-        for refused in ["http://8.8.8.8/", "https://127.0.0.1/", "http://router.example/", "ftp://192.168.1.1/"] {
+        for refused in ["http://8.8.8.8/", "https://127.0.0.1/", "http://router.example/", "http://0x7f.1/", "http://127.0.0.1./"] {
             let error = fetch(refused, None, Duration::from_secs(1), Reach::Lan).unwrap_err().to_string();
             assert!(error.contains("own network"), "{refused}: {error}");
         }
@@ -1677,7 +1800,7 @@ mod tests {
         });
         let found = search(Instant::now() + Duration::from_millis(500), &ssdp, &|_| true);
         assert_eq!(found.len(), MAX_CANDIDATES, "{found:?}");
-        let hosts: Vec<_> = found.iter().map(|l| Url::parse(l).unwrap().host_str().unwrap().to_owned()).collect();
+        let hosts: Vec<_> = found.iter().map(|l| Link::parse(l).unwrap().host).collect();
         assert!(hosts.iter().enumerate().all(|(i, h)| !hosts[..i].contains(h)), "{hosts:?}");
     }
 
