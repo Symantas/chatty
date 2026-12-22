@@ -339,7 +339,9 @@ fn send_a_file_to_the_current_chat_or_to_someone_named() {
         vec![("bob".to_owned(), "file.txt".to_owned()), ("friends".to_owned(), "file.txt".to_owned())]
     );
     let text = sh.screen.texts().join("\n");
-    assert!(text.contains("sending file.txt (5 bytes) to bob as it is") && text.contains("sent file.txt to friends"));
+    assert!(
+        text.contains("sending my notes.txt (5 bytes) to bob, NOT cleaned, as file.txt") && text.contains("sent my notes.txt to friends")
+    );
 }
 
 #[test]
@@ -350,7 +352,7 @@ fn a_photo_is_sent_clean() {
     sh.feed(&[&format!("/send bob {}", file.display())]);
     assert_eq!(*sh.client.files.lock().unwrap(), vec![("bob".to_owned(), "photo.png".to_owned())]);
     let text = sh.screen.texts().join("\n");
-    assert!(text.contains("to bob; you can go on chatting") && !text.contains("Vilnius"), "{text}");
+    assert!(text.contains("sending Anna in Vilnius.png (") && text.contains("to bob, cleaned, as photo.png;"), "{text}");
 }
 
 #[test]

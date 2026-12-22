@@ -515,7 +515,7 @@ impl State {
         }
         if let Some(current) = self.current() {
             choices.push((
-                format!("Send a file to {}", label(Some(&current))),
+                format!("Send a photo to {}", label(Some(&current))),
                 Action::Fill("/send ".into(), "type or drop the photo here (Tab completes its name), then press Enter".into()),
             ));
         }

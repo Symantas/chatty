@@ -13,7 +13,8 @@
 //! photos look a little duller.
 //!
 //! What the picture shows stays, of course, and so do traces in the picture
-//! itself: the noise of a camera's sensor, and how strongly it compresses.
+//! itself: the noise of a camera's sensor, how strongly it compresses, and
+//! marks hidden in the picture or in its compressed data.
 
 use std::fmt;
 
@@ -111,7 +112,7 @@ fn ensure(condition: bool) -> Result<()> {
 const ORIENTATION: u16 = 0x0112;
 const EXIF_HEADER: &[u8] = b"Exif\0\0";
 
-/// Which way up the picture is, if this Exif block says it has to be turned.
+/// Which way up the picture is, if this Exif block says it: 1 is upright.
 /// A damaged block counts as none: nothing else of it is used.
 fn orientation(exif: &[u8]) -> Option<u8> {
     let tiff = exif.strip_prefix(EXIF_HEADER).unwrap_or(exif);
@@ -131,11 +132,22 @@ fn orientation(exif: &[u8]) -> Option<u8> {
     let directory = usize::try_from(u32_at(4)?).ok()?;
     let entries = usize::from(u16_at(directory)?);
     let entry = (0..entries).map_while(|n| directory.checked_add(2 + 12 * n)).find(|at| u16_at(*at) == Some(ORIENTATION))?;
-    // One number of 16 bits.
-    if u16_at(entry + 2)? != 3 || u32_at(entry + 4)? != 1 {
+    if u32_at(entry + 4)? != 1 {
         return None;
     }
-    u16_at(entry + 8)?.try_into().ok().filter(|turned| (2..=8).contains(turned))
+    // A number of 16 bits; some programs write 8 or 32.
+    let turned = match u16_at(entry + 2)? {
+        1 => u32::from(*tiff.get(entry + 8)?),
+        3 => u32::from(u16_at(entry + 8)?),
+        4 => u32_at(entry + 8)?,
+        _ => return None,
+    };
+    u8::try_from(turned).ok().filter(|turned| (1..=8).contains(turned))
+}
+
+/// The first Exif block that says it decides; a picture that is upright needs none.
+fn to_turn(turned: Option<u8>) -> Option<u8> {
+    turned.filter(|turned| *turned != 1)
 }
 
 /// An Exif block that says which way up the picture is, and nothing else.
@@ -178,14 +190,10 @@ fn jpeg(data: &[u8]) -> Result<Vec<u8>> {
         let length = input.u16()?.checked_sub(2).ok_or(Unreadable)?;
         let content = input.take(length)?;
         match marker {
-            0xE0 if content.starts_with(b"JFIF\0") => jfif = true,
+            0xE0 if content.starts_with(b"JFIF\0") && content.len() >= 14 => jfif = true,
             0xE1 if content.starts_with(EXIF_HEADER) => turned = turned.or(orientation(content)),
             // How the colours are stored: without it, some pictures come out in the wrong ones.
-            0xEE if content.starts_with(b"Adobe") => {
-                let transform = *content.get(11).ok_or(Unreadable)?;
-                ensure(transform <= 2)?;
-                adobe = Some(transform);
-            }
+            0xEE if content.starts_with(b"Adobe") => adobe = content.get(11).copied().filter(|transform| *transform <= 2).or(adobe),
             0xE0..=0xEF | 0xFE => {} // everything else that programs add, and comments
             0xDB => {
                 check_quantization(content)?;
@@ -224,7 +232,7 @@ fn jpeg(data: &[u8]) -> Result<Vec<u8>> {
         // Version 1.1, no resolution, no small copy of the picture.
         segment(&mut out, 0xE0, &[b"JFIF\0", &[1, 1, 0, 0, 1, 0, 1, 0, 0]])?;
     }
-    if let Some(turned) = turned {
+    if let Some(turned) = to_turn(turned) {
         segment(&mut out, 0xE1, &[EXIF_HEADER, &exif_with(turned)])?;
     }
     if let Some(transform) = adobe {
@@ -242,6 +250,7 @@ fn scan_length(data: &[u8]) -> Result<usize> {
         at += data.get(at..).and_then(|rest| rest.iter().position(|b| *b == 0xFF)).ok_or(Unreadable)?;
         match data.get(at + 1).ok_or(Unreadable)? {
             0x00 | 0xD0..=0xD7 => at += 2, // an FF in the data, or a restart
+            0xFF => at += 1,               // any number of FF may come before a marker
             _ => return Ok(at),
         }
     }
@@ -280,6 +289,7 @@ fn png(data: &[u8]) -> Result<Vec<u8>> {
     let mut header = PNG_SIGNATURE.to_vec();
     let mut picture = Vec::with_capacity(data.len());
     let (mut turned, mut animated, mut pixels) = (None, false, false);
+    let mut colours = 0; // how the picture stores them
     loop {
         let before = input.0;
         let length = usize::try_from(u32::from_be_bytes(input.array()?)).map_err(|_| Unreadable)?;
@@ -291,16 +301,19 @@ fn png(data: &[u8]) -> Result<Vec<u8>> {
         let keep = match &name {
             b"IHDR" => {
                 ensure(length == 13)?;
+                colours = content[9];
                 true
             }
             b"PLTE" => {
                 ensure(length <= 768 && length.is_multiple_of(3))?;
-                true
+                colours == 3 // for the others it is only a hint
             }
-            b"tRNS" => {
-                ensure(length <= 256)?;
-                true
-            }
+            b"tRNS" => match colours {
+                0 => length == 2,
+                2 => length == 6,
+                3 => length <= 256,
+                _ => false, // it means nothing there
+            },
             b"IDAT" => {
                 pixels = true;
                 true
@@ -340,7 +353,7 @@ fn png(data: &[u8]) -> Result<Vec<u8>> {
         }
     }
     ensure(pixels)?;
-    if let Some(turned) = turned {
+    if let Some(turned) = to_turn(turned) {
         let exif = exif_with(turned);
         header.extend_from_slice(&(exif.len() as u32).to_be_bytes());
         header.extend_from_slice(b"eXIf");
@@ -414,12 +427,13 @@ fn webp(data: &[u8]) -> Result<Vec<u8>> {
         b"VP8 " | b"VP8L" => put_webp_chunk(&mut out, &name, content)?, // only a picture
         b"VP8X" => {
             let mut header: [u8; 10] = content.try_into().map_err(|_| Unreadable)?;
-            let (mut parts, mut pixels, mut turned) = (Vec::with_capacity(data.len()), false, None);
+            let (mut parts, mut pixels, mut frames, mut turned) = (Vec::with_capacity(data.len()), false, false, None);
             while !input.0.is_empty() {
                 let (name, content) = webp_chunk(&mut input)?;
                 match &name {
                     b"VP8 " | b"VP8L" | b"ALPH" => {
-                        pixels |= &name != b"ALPH";
+                        ensure(!pixels)?; // one picture, its transparency before it
+                        pixels = &name != b"ALPH";
                         put_webp_chunk(&mut parts, &name, content)?;
                     }
                     b"ANIM" => {
@@ -427,14 +441,16 @@ fn webp(data: &[u8]) -> Result<Vec<u8>> {
                         put_webp_chunk(&mut parts, &name, content)?;
                     }
                     b"ANMF" => {
-                        pixels = true;
+                        ensure(header[0] & WEBP_ANIMATED != 0)?;
+                        frames = true;
                         put_webp_chunk(&mut parts, &name, &webp_frame(content)?)?;
                     }
                     b"EXIF" => turned = turned.or(orientation(content)),
                     _ => {}
                 }
             }
-            ensure(pixels)?;
+            ensure(pixels != frames)?;
+            let turned = to_turn(turned);
             header[0] = header[0] & (WEBP_ALPHA | WEBP_ANIMATED) | if turned.is_some() { WEBP_EXIF } else { 0 };
             header[1..4].fill(0); // reserved
             put_webp_chunk(&mut out, b"VP8X", &header)?;
@@ -458,7 +474,8 @@ fn webp_frame(content: &[u8]) -> Result<Vec<u8>> {
     while !input.0.is_empty() {
         let (name, content) = webp_chunk(&mut input)?;
         if [b"VP8 ", b"VP8L", b"ALPH"].contains(&&name) {
-            pixels |= &name != b"ALPH";
+            ensure(!pixels)?;
+            pixels = &name != b"ALPH";
             put_webp_chunk(&mut out, &name, content)?;
         }
     }
@@ -610,6 +627,51 @@ pub(crate) mod tests {
         let mut kept = Vec::new();
         segment(&mut kept, 0xEE, &[b"Adobe", &[0, 100, 0, 0, 0, 0, 2]]).unwrap();
         assert!(holds(&cleaned(&photo), &kept));
+    }
+
+    #[test]
+    fn the_first_exif_block_that_says_it_decides_which_way_up() {
+        let (upright, turned) = (camera_exif(true, 1), camera_exif(true, 6));
+        let mut photo = vec![0xFF, 0xD8];
+        segment(&mut photo, 0xE1, &[&upright]).unwrap();
+        photo.extend_from_slice(&jpeg_photo(6)[2..]);
+        assert!(!holds(&cleaned(&photo), EXIF_HEADER));
+        // Written with 8 or 32 bits, as some programs do.
+        let entry = turned.windows(4).position(|w| w == [0x12, 1, 3, 0]).unwrap();
+        for kind in [1, 4] {
+            let mut odd = turned.clone();
+            odd[entry + 2] = kind;
+            assert_eq!(orientation(&odd), Some(6));
+        }
+    }
+
+    #[test]
+    fn unusual_but_valid_jpegs_are_cleaned() {
+        let mut photo = vec![0xFF, 0xD8];
+        segment(&mut photo, 0xEE, &[b"Adobe\0"]).unwrap(); // too short to say anything
+        photo.extend_from_slice(&jpeg_photo(1)[2..]);
+        let at = photo.windows(2).position(|w| w == [0xFF, 0xD0]).unwrap();
+        photo.insert(at, 0xFF); // before a restart
+        assert!(holds(&cleaned(&photo), &[0x34, 0xFF, 0xFF, 0xD0, 0x56]) && !holds(&cleaned(&photo), b"Adobe"));
+    }
+
+    #[test]
+    fn parts_that_mean_nothing_are_not_sent() {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png_chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        png_chunk(&mut png, b"PLTE", &SECRET[..30]);
+        png_chunk(&mut png, b"tRNS", SECRET);
+        png_chunk(&mut png, b"IDAT", &[1, 2, 3]);
+        png_chunk(&mut png, b"IEND", &[]);
+        assert!(!holds(&cleaned(&png), &SECRET[..30]));
+        // A second picture in a WebP that shows one.
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        put_webp_chunk(&mut webp, b"VP8X", &[0; 10]).unwrap();
+        put_webp_chunk(&mut webp, b"VP8 ", &[1, 2]).unwrap();
+        put_webp_chunk(&mut webp, b"VP8 ", SECRET).unwrap();
+        let length = webp.len() as u32 - 8;
+        webp[4..8].copy_from_slice(&length.to_le_bytes());
+        assert_eq!(clean(Kind::WebP, &webp), Err(Unreadable));
     }
 
     #[test]

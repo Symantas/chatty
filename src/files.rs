@@ -453,7 +453,7 @@ pub struct OutgoingFile {
     content: Content,
 }
 
-/// What is sent is what was checked, even if another file takes its place meanwhile.
+/// What is sent comes from the file that was checked, even if another takes its place meanwhile.
 #[derive(Clone)]
 enum Content {
     /// The file, opened once, for all who get it.
@@ -483,10 +483,7 @@ impl OutgoingFile {
     /// that says nothing (`file.pdf`). A photo is cleaned even then, if it can be.
     pub fn for_sending(path: &Path, max_size: u64, insist: bool) -> Result<OutgoingFile, FileError> {
         let mut outgoing = Self::open(path, max_size)?;
-        let refused = match outgoing.clean() {
-            Ok(()) => return Ok(outgoing),
-            Err(reason) => reason,
-        };
+        let Some(refused) = outgoing.clean()? else { return Ok(outgoing) };
         if !insist {
             return Err(FileError(format!("{refused}. To send it as it is, with all it says about you, use /send! instead of /send")));
         }
@@ -517,28 +514,33 @@ impl OutgoingFile {
         Ok(OutgoingFile { path: path.to_owned(), name, size, cleaned: false, content: Content::File(Arc::new(file)) })
     }
 
-    /// Clean a photo and name it; the reason if it cannot be done.
-    fn clean(&mut self) -> Result<(), FileError> {
+    /// Clean a photo and name it; the reason if it cannot be done. (An error is one of reading the file.)
+    fn clean(&mut self) -> Result<Option<String>, FileError> {
         let read = |length: usize| {
             let mut data = vec![0; length];
-            let got = self.content.read_at(&mut data, 0)?;
+            let got = self
+                .content
+                .read_at(&mut data, 0)
+                .map_err(|e| FileError(format!("cannot read {}: {}", self.path.display(), io_reason(&e))))?;
             data.truncate(got);
             Ok::<_, FileError>(data)
         };
         let Some(kind) = Kind::of(&read(clean::KIND_BYTES)?) else {
-            return Err(FileError(
-                "only JPEG, PNG and WebP photos can be cleaned; other files can hold your name, your place or your device".into(),
-            ));
+            let why = "only JPEG, PNG and WebP photos can be cleaned; other files can hold your name, your place or your device";
+            return Ok(Some(why.into()));
         };
         if self.size > MAX_PHOTO {
-            return Err(FileError(format!("only photos up to {} can be cleaned", human_size(MAX_PHOTO))));
+            return Ok(Some(format!("only photos up to {} can be cleaned", human_size(MAX_PHOTO))));
         }
-        let photo = clean::clean(kind, &read(self.size as usize)?).map_err(|e| FileError(format!("it cannot be cleaned: {e}")))?;
+        let photo = match clean::clean(kind, &read(self.size as usize)?) {
+            Ok(photo) => photo,
+            Err(e) => return Ok(Some(format!("it cannot be cleaned: {e}"))),
+        };
         self.name = format!("photo.{}", kind.extension());
         self.size = photo.len() as u64;
         self.cleaned = true;
         self.content = Content::Memory(Arc::new(photo));
-        Ok(())
+        Ok(None)
     }
 
     /// The file's parts, read as they are sent: only a cleaned photo is all in memory.
@@ -555,11 +557,20 @@ impl OutgoingFile {
     }
 }
 
+/// Extensions that a file keeps when it is sent: they say what opens it, and nothing about you.
+const PLAIN_EXTENSIONS: &[&str] = &[
+    "7z", "aac", "avi", "bmp", "bz2", "csv", "doc", "docx", "epub", "exe", "flac", "gif", "gz", "heic", "heif", "ico", "jpeg", "jpg",
+    "json", "log", "m4a", "md", "mkv", "mov", "mp3", "mp4", "mpeg", "mpg", "odp", "ods", "odt", "ogg", "opus", "pdf", "png", "ppt", "pptx",
+    "psd", "rar", "rtf", "svg", "tar", "tif", "tiff", "toml", "txt", "wav", "webm", "webp", "wma", "wmv", "xls", "xlsx", "xml", "xz",
+    "yaml", "yml", "zip", "zst", "apk", "avif", "bat", "c", "cpp", "deb", "dmg", "h", "html", "ics", "iso", "jar", "java", "js", "msi",
+    "ps1", "py", "rs", "sh", "srt", "ts", "ttf", "vcf",
+];
+
 /// `file` with the extension of `name`, so that it still opens: the name you
-/// gave a file can say who you are. An unusual extension is a name, too.
+/// gave a file can say who you are. So can an extension that is not a usual one.
 fn neutral_name(name: &str) -> String {
     let extension = split_suffix(name).1.trim_start_matches('.').to_lowercase();
-    if (1..=5).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if PLAIN_EXTENSIONS.contains(&extension.as_str()) {
         format!("file.{extension}")
     } else {
         "file".into()
@@ -1012,8 +1023,13 @@ fn preallocate(file: &File, size: u64) -> Result<bool, FileError> {
 /// anything there, a symlink to nowhere included.
 fn persist_new(mut temp: tempfile::NamedTempFile, folder: &Path, name: &str) -> Result<PathBuf, FileError> {
     let (stem, suffix) = split_suffix(name);
-    for n in 0..1000 {
-        let path = folder.join(if n == 0 { name.to_owned() } else { format!("{stem} ({n}){suffix}") });
+    for n in 0..1100 {
+        let path = folder.join(match n {
+            0 => name.to_owned(),
+            1..1000 => format!("{stem} ({n}){suffix}"),
+            // Every photo a friend sends is a photo.jpg: do not stop at a thousand.
+            _ => format!("{stem} ({}){suffix}", u32::from_be_bytes(random_bytes())),
+        });
         if fs::symlink_metadata(&path).is_ok() {
             continue;
         }
@@ -1637,13 +1653,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_friend_can_send_more_than_a_thousand_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..1005 {
+            persist_new(tempfile::NamedTempFile::new_in(dir.path()).unwrap(), dir.path(), "photo.jpg").unwrap();
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1005);
+        assert!(dir.path().join("photo (999).jpg").exists());
+    }
+
+    #[test]
     fn names_that_say_nothing() {
         for (name, neutral) in [
             ("Anna CV.pdf", "file.pdf"),
             ("anna.tar.gz", "file.gz"),
             ("anna", "file"),
             ("cv.anna-petraite", "file"),
-            ("cv.petraite", "file"),
+            ("cv.anna", "file"),
+            ("Letter to Dr.Smith", "file"),
             ("cv.\u{e4}", "file"),
         ] {
             assert_eq!(neutral_name(name), neutral);
@@ -1651,7 +1678,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_was_checked_is_what_is_sent() {
+    fn a_file_that_takes_its_name_is_not_sent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.bin");
         let data: Vec<u8> = (0..THREE_PARTS).map(|i| (i % 251) as u8).collect();

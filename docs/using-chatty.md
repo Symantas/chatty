@@ -63,22 +63,25 @@ A JPEG, PNG or WebP photo (up to 100 MB) goes out without what its file says
 about you: where and when it was taken, the camera, the author, small copies
 and videos inside it. Your own file stays as it is. Colour profiles go too, so
 some photos look a little duller. What can't be removed is what the picture
-shows, and traces of the camera in the picture itself.
+shows, and traces in the picture itself, such as those of the camera or a
+hidden watermark.
 
 Chatty can't clean other kinds of files (documents, videos, iPhone's HEIC
 photos), and they can hold your name, your place or your device. `/send`
-refuses them. If you want to send one anyway, use `/send!`: it goes out as it
-is. For a HEIC photo, save it as a JPEG first.
+refuses them, and also a photo it can't clean because it is damaged, unusual or
+too large. If you want to send one anyway, use `/send!`: it goes out as it is,
+with all its hidden details. For a HEIC photo, save it as a JPEG first.
 
 Your friend never sees the file's name on your computer: it arrives as
-`photo.jpg`, or as `file.pdf` for a PDF.
+`photo.jpg`, or as `file.pdf` for a PDF. A document can still hold its name, or
+yours, inside.
 
 Files from friends are saved to `Downloads/chatty/<friend>/` in your home
 folder (or `~/.chatty/received` if you have no Downloads folder). Chatty
 never opens or runs them, and never overwrites anything: a second
 `photo.jpg` becomes `photo (1).jpg`. The usual kinds of files that run
-something when opened, such as programs, installers and web pages, get a `_` added
-(`setup.exe_`), and on Windows every file is marked as downloaded from the
+something when opened, such as programs, installers, web pages and older Office
+documents, get a `_` added (`setup.exe_`, `letter.doc_`), and on Windows every file is marked as downloaded from the
 internet, so Windows warns before opening it. Treat them like email
 attachments.
 

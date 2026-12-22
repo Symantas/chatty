@@ -16,7 +16,7 @@ use crate::app::{ChatApp, ChatList};
 use crate::chats::Conversation;
 use crate::client::{Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
 use crate::crypto::{Identity, PublicIdentity};
-use crate::files::{file_saved, human_size, FileInbox, FilePart, InboxLimits, OutgoingFile, SentLately, MAX_FILE_SIZE};
+use crate::files::{clean_name, file_saved, human_size, FileInbox, FilePart, InboxLimits, OutgoingFile, SentLately, MAX_FILE_SIZE};
 use crate::guard;
 use crate::hardening::harden_process;
 use crate::hosting::{self, Address};
@@ -1681,9 +1681,10 @@ impl ChatList for ChatState {
 pub const HELP: &str = "  Talking
   /to <contact|group>          talk to someone; then just type your messages
   /msg <contact|group> <text>  send one message elsewhere, staying where you are
-  /send [<name>] <file>        send a photo, to the current chat or to <name>,
-                               without its place, camera and name
-  /send! [<name>] <file>       send any file, with all it says about you
+  /send [<name>] <file>        send a JPEG, PNG or WebP photo, to the current chat
+                               or to <name>, without its place, camera and name
+  /send! [<name>] <file>       send any file; what can't be cleaned goes as it is,
+                               with all it says about you
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
@@ -1929,7 +1930,8 @@ impl ChatShell {
     /// A photo is cleaned first; any other file is sent only if you `insist`.
     fn send_file(&mut self, rest: &str, insist: bool) -> std::result::Result<(), KeyStoreError> {
         if rest.is_empty() {
-            self.say("usage: /send <file>, or /send <contact|group> <file>");
+            let send = if insist { "/send!" } else { "/send" };
+            self.say(&format!("usage: {send} <file>, or {send} <contact|group> <file>"));
             return Ok(());
         }
         let (name, path) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -1953,12 +1955,18 @@ impl ChatShell {
                 return Ok(());
             }
         };
-        let how = if outgoing.cleaned { "" } else { " as it is" };
-        self.say(&format!("sending {} ({}) to {conversation}{how}; you can go on chatting", outgoing.name, human_size(outgoing.size)));
+        // You see your own name for it, your friend the one that says nothing.
+        let own_name = clean_name(&outgoing.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let how = if outgoing.cleaned { "cleaned" } else { "NOT cleaned" };
+        self.say(&format!(
+            "sending {own_name} ({}) to {conversation}, {how}, as {}; you can go on chatting",
+            human_size(outgoing.size),
+            outgoing.name
+        ));
         let (client, screen, mut closing) = (self.client.clone(), self.screen.clone(), self.closing.subscribe());
         self.transfers.retain(|t| !t.is_finished());
         self.transfers.push(tokio::spawn(async move {
-            let (name, to) = (outgoing.name.clone(), conversation.to_string());
+            let (name, to) = (own_name, conversation.to_string());
             let mut shown = 0; // percent
             let (progress_screen, progress_name, progress_to) = (screen.clone(), name.clone(), to.clone());
             let progress = Box::new(move |part: &FilePart| {
