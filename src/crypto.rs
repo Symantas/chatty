@@ -33,7 +33,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey as XPublic};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::json::{self, Value};
 use crate::locked::Locked;
@@ -612,14 +612,50 @@ pub struct Session {
     send_counter: u64,
     recv_chain: Locked<KEY_SIZE>,
     recv_counter: u64,
-    /// Receiving chain keys already derived past `recv_counter`: `ahead[i]`
-    /// is the one for counter `recv_counter + 1 + i`. A message that skips
-    /// ahead costs up to [`Session::MAX_SKIP`] steps once; forged messages
-    /// that claim far-ahead counters again and again reuse them instead of
-    /// costing that much each. Keeping them reveals nothing the current
-    /// chain key does not: each follows from it. Usually empty, and on the
-    /// ordinary heap: a guarded page for each would cost too much memory.
-    ahead: Vec<Zeroizing<[u8; KEY_SIZE]>>,
+    /// Usually none: see [`Ahead`].
+    ahead: Option<Ahead>,
+}
+
+/// Every so many messages past the next expected one, a receiving chain key is kept.
+const AHEAD_STEP: u64 = 8;
+const AHEAD_KEYS: usize = (Session::MAX_SKIP / AHEAD_STEP) as usize;
+
+/// Receiving chain keys derived past the next expected message, one in every
+/// [`AHEAD_STEP`]. A message that skips ahead costs up to
+/// [`Session::MAX_SKIP`] steps once; forged messages that claim far-ahead
+/// counters again and again start from these instead of costing that much each.
+///
+/// They stay when the message turns out to be forged, so they are guarded like
+/// the current chain key, from which each follows: all on one page. One is
+/// wiped as soon as the session has moved up to it.
+struct Ahead {
+    /// The counter of the first key; the others follow [`AHEAD_STEP`] apart.
+    first: u64,
+    count: usize,
+    keys: Locked<{ AHEAD_KEYS * KEY_SIZE }>,
+}
+
+impl Ahead {
+    /// The counter of the key after the last.
+    fn end(&self) -> u64 {
+        self.first + self.count as u64 * AHEAD_STEP
+    }
+
+    /// Wipe the keys up to `counter`. False if none is left.
+    fn forget_until(&mut self, counter: u64) -> bool {
+        if counter < self.first {
+            return true;
+        }
+        let gone = ((counter - self.first) / AHEAD_STEP + 1).min(self.count as u64) as usize;
+        self.count -= gone;
+        self.first += gone as u64 * AHEAD_STEP;
+        let kept = self.count * KEY_SIZE;
+        self.keys.update(|keys| {
+            keys.copy_within(gone * KEY_SIZE..gone * KEY_SIZE + kept, 0);
+            keys[kept..].zeroize();
+        });
+        self.count > 0
+    }
 }
 
 const NONCE: [u8; 12] = [0; 12]; // safe: every message key is used exactly once
@@ -633,7 +669,7 @@ impl Session {
             send_counter: 0,
             recv_chain: Locked::from_bytes(&recv_chain),
             recv_counter: 0,
-            ahead: Vec::new(),
+            ahead: None,
         }
     }
 
@@ -649,6 +685,8 @@ impl Session {
 
     /// Return (message key, next chain key).
     fn step(chain: &[u8; KEY_SIZE]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        #[cfg(test)]
+        tests::STEPS.with(|steps| steps.set(steps.get() + 1));
         let derive = |label: u8| {
             let mut mac = Hmac::<Sha256>::new_from_slice(chain).expect("HMAC takes any key size");
             mac.update(&[label]);
@@ -687,36 +725,58 @@ impl Session {
         }
         // Look ahead without moving; only commit once the message is authentic,
         // so forged messages cannot desynchronise the session.
-        let skip = (counter - self.recv_counter) as usize;
-        let (message_key, next) = self.step_ahead(skip);
+        let (message_key, next) = self.step_at(counter);
         let plaintext = ChaCha20Poly1305::new((&*message_key).into())
             .decrypt((&NONCE).into(), Payload { msg: ciphertext, aad: &Self::ad(counter, associated_data) })
             .map_err(|_| CryptoError::new("message failed authentication"))?;
         self.recv_chain.update(|chain| *chain = *next);
         self.recv_counter = counter + 1;
-        self.ahead.drain(..(skip + 1).min(self.ahead.len())); // now behind, or the new current one
+        if self.ahead.as_mut().is_some_and(|ahead| !ahead.forget_until(counter + 1)) {
+            self.ahead = None;
+        }
         Ok(plaintext)
     }
 
-    /// `step` from the receiving chain key `skip` messages past the next expected one.
-    fn step_ahead(&mut self, skip: usize) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
-        while self.ahead.len() < skip {
-            let next = match self.ahead.last() {
-                Some(last) => Self::step(last).1,
-                None => self.recv_chain.with(Self::step).1,
-            };
-            self.ahead.push(next);
+    /// `step` from the receiving chain key for `counter`, which is not behind the next expected one.
+    fn step_at(&mut self, counter: u64) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        // From the last key known before it, or at it.
+        let (mut at, (mut message_key, mut next)) = match &self.ahead {
+            Some(ahead) if ahead.first <= counter => {
+                let nearest = ((counter - ahead.first) / AHEAD_STEP).min(ahead.count as u64 - 1) as usize;
+                let chain = |keys: &[u8; AHEAD_KEYS * KEY_SIZE]| Self::step(keys[nearest * KEY_SIZE..].first_chunk().expect("a whole key"));
+                (ahead.first + nearest as u64 * AHEAD_STEP, ahead.keys.with(chain))
+            }
+            _ => (self.recv_counter, self.recv_chain.with(Self::step)),
+        };
+        let first = self.ahead.as_ref().map_or(self.recv_counter.saturating_add(AHEAD_STEP), Ahead::end);
+        // All the room it can need: growing would leave copies behind.
+        let mut found = Zeroizing::new(Vec::with_capacity(if counter < first { 0 } else { AHEAD_KEYS * KEY_SIZE }));
+        while at < counter {
+            at += 1;
+            if at >= first && (at - first).is_multiple_of(AHEAD_STEP) {
+                found.extend_from_slice(next.as_slice());
+            }
+            (message_key, next) = Self::step(&next);
         }
-        match skip {
-            0 => self.recv_chain.with(Self::step),
-            _ => Self::step(&self.ahead[skip - 1]),
+        if !found.is_empty() {
+            let ahead = self.ahead.get_or_insert_with(|| Ahead { first, count: 0, keys: Locked::new(|keys| keys.fill(0)) });
+            let start = ahead.count * KEY_SIZE;
+            // It fits: the keys kept are all past `recv_counter`, and no more than MAX_SKIP past it.
+            ahead.keys.update(|keys| keys[start..start + found.len()].copy_from_slice(&found));
+            ahead.count += found.len() / KEY_SIZE;
         }
+        (message_key, next)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times [`Session::step`] ran.
+        pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn bytes32(text: &str) -> [u8; 32] {
         hex::decode(text).unwrap().try_into().unwrap()
@@ -1109,23 +1169,74 @@ mod tests {
         assert!(sb.decrypt(4 + Session::MAX_SKIP + 1, &msgs[4].1, b"ad").is_err());
     }
 
+    /// The chain key for each counter from 0 on, computed the plain way.
+    fn chain_keys(session: &Session, count: usize) -> Vec<[u8; 32]> {
+        let mut keys = vec![session.recv_chain.with(|chain| *chain)];
+        while keys.len() < count {
+            keys.push(*Session::step(&keys[keys.len() - 1]).1);
+        }
+        keys
+    }
+
+    /// The keys kept ahead are the right ones, and none is behind: that would undo forward secrecy.
+    fn check_ahead(session: &Session, chain: &[[u8; 32]]) {
+        assert_eq!(session.recv_chain.with(|key| *key), chain[session.recv_counter as usize]);
+        let Some(ahead) = &session.ahead else { return };
+        assert!(ahead.count > 0 && ahead.first > session.recv_counter);
+        ahead.keys.with(|keys| {
+            let (kept, rest) = keys.split_at(ahead.count * KEY_SIZE);
+            for (i, key) in kept.chunks(KEY_SIZE).enumerate() {
+                assert_eq!(key, chain[ahead.first as usize + i * AHEAD_STEP as usize]);
+            }
+            assert!(rest.iter().all(|byte| *byte == 0), "what is behind is wiped");
+        });
+    }
+
     #[test]
     fn far_ahead_forgeries_cost_their_steps_once() {
         let (a, b) = pair();
         let (mut sa, mut sb) = sessions(&a, &b);
-        let msgs: Vec<_> = (0..6).map(|i| sa.encrypt(format!("m{i}").as_bytes(), b"").unwrap()).collect();
+        let chain = chain_keys(&sb, 3000);
+        let msgs: Vec<_> = (0..1200).map(|i| sa.encrypt(format!("m{i}").as_bytes(), b"").unwrap()).collect();
         for _ in 0..3 {
             assert!(sb.decrypt(Session::MAX_SKIP, &[0; 40], b"").is_err());
+            assert_eq!(sb.ahead.as_ref().unwrap().count, AHEAD_KEYS); // derived once, kept
+            check_ahead(&sb, &chain);
         }
-        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize); // derived once, kept
-                                                                // Genuine messages still decrypt, skipping ahead or not, and the cache follows.
-        assert_eq!(sb.decrypt(2, &msgs[2].1, b"").unwrap(), b"m2");
-        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize - 3);
-        assert_eq!(sb.decrypt(3, &msgs[3].1, b"").unwrap(), b"m3");
-        assert_eq!(sb.decrypt(5, &msgs[5].1, b"").unwrap(), b"m5");
-        assert_eq!(sb.next_receive_counter(), 6);
-        assert_eq!(sb.ahead.len(), Session::MAX_SKIP as usize - 6);
-        let (c, ct) = sa.encrypt(b"later", b"").unwrap();
-        assert_eq!(sb.decrypt(c, &ct, b"").unwrap(), b"later");
+        // Genuine messages still decrypt, skipping ahead or not, and forgeries in between change nothing.
+        for i in [2, 3, 5, 6, 7, 8, 9, 16, 23, 24, 100, 1099, 1100, 1108, 1199] {
+            assert_eq!(sb.decrypt(i, &msgs[i as usize].1, b"").unwrap(), format!("m{i}").as_bytes());
+            check_ahead(&sb, &chain);
+            for skip in [Session::MAX_SKIP, i % 9, i % 1000, 999, Session::MAX_SKIP] {
+                assert!(sb.decrypt(i + 1 + skip, &[0; 40], b"").is_err());
+                check_ahead(&sb, &chain);
+            }
+            // All are known by now: what is forged from here on costs a few steps, wherever it claims to be.
+            for skip in 0..=Session::MAX_SKIP {
+                STEPS.set(0);
+                assert!(sb.decrypt(i + 1 + skip, &[0; 40], b"").is_err());
+                assert!(STEPS.get() <= AHEAD_STEP as usize, "{} steps to skip {skip}", STEPS.get());
+            }
+        }
+    }
+
+    #[test]
+    fn no_key_is_kept_ahead_in_an_ordinary_session() {
+        let (a, b) = pair();
+        let (mut sa, mut sb) = sessions(&a, &b);
+        for i in 0..50 {
+            let (counter, ct) = sa.encrypt(b"x", b"").unwrap();
+            if i % 20 != 0 {
+                sb.decrypt(counter, &ct, b"").unwrap();
+                assert!(sb.ahead.is_none());
+            }
+        }
+        // Nor after a real gap.
+        for _ in 0..500 {
+            sa.encrypt(b"lost", b"").unwrap();
+        }
+        let (counter, ct) = sa.encrypt(b"x", b"").unwrap();
+        sb.decrypt(counter, &ct, b"").unwrap();
+        assert!(sb.ahead.is_none());
     }
 }

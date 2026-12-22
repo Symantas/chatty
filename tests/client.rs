@@ -3,11 +3,11 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chatty::chats::{pad, ChatBody, PADDED_SIZES};
+use chatty::chats::{open_body, pad, seal_body, ChatBody, PADDED_SIZES};
 use chatty::client::{Client, LoginFailure, Options, Security, Target};
 use chatty::crypto::{
     handshake_payload, Confirm, Context, Handshake, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage, TAG_SIZE,
@@ -978,7 +978,82 @@ fn a_rekey_after_some_time_in_use() {
         alice.send(&direct("bob"), "fresh keys").await.unwrap();
         assert_eq!(bob_inbox.next_text().await, "later");
         assert_eq!(bob_inbox.next_text().await, "fresh keys");
+        // What was written after the pause waited for the new keys.
+        assert_eq!(counters(&net, "alice")[..3], [0, 0, 1]);
         assert!(alice_inbox.notices().is_empty() && bob_inbox.notices().is_empty());
+        net.close().await;
+    });
+}
+
+/// The counters of the encrypted messages the relay saw from `sender`: each session starts at 0.
+fn counters(net: &Network, sender: &str) -> Vec<u64> {
+    let counter = |m: &Message| if let Message::Cipher { counter, .. } = m { *counter } else { unreachable!() };
+    net.spy.ciphers(sender).iter().map(counter).collect()
+}
+
+/// The relay drops handshakes from alice while the flag is set.
+fn block_handshakes(net: &Network) -> Arc<AtomicBool> {
+    let blocked = Arc::new(AtomicBool::new(true));
+    let block = blocked.clone();
+    net.spy.set(move |sender, m| (sender != "alice" || !matches!(m, Message::Offer { .. }) || !block.load(Ordering::SeqCst)).then_some(m));
+    blocked
+}
+
+#[test]
+fn blocking_the_renewal_does_not_keep_the_old_keys_in_use() {
+    for idle in [true, false] {
+        run(async move {
+            let mut net = Network::new(&["alice", "bob"]).await;
+            let options = if idle {
+                Options { rekey_after: Duration::from_millis(200), ..fast() }
+            } else {
+                Options { rekey_after_messages: 3, ..fast() }
+            };
+            let (alice, alice_inbox) = net.join("alice", options).await;
+            let (_, bob_inbox) = net.join("bob", fast()).await;
+            alice.send(&direct("bob"), "m0").await.unwrap();
+            assert_eq!(bob_inbox.next_text().await, "m0");
+            let blocked = block_handshakes(&net);
+            if idle {
+                sleep(Duration::from_millis(300)).await;
+            }
+            for i in 1..10 {
+                alice.send(&direct("bob"), &format!("m{i}")).await.unwrap();
+            }
+            alice_inbox.wait_for_notice(&["not sent yet", "could not renew the session keys with bob", "Sending again retries"]).await;
+            let sent = if idle { 1 } else { 6 };
+            assert_eq!(counters(&net, "alice"), (0..sent).collect::<Vec<u64>>());
+            // The relay lets the next one through: everything arrives, in order.
+            blocked.store(false, Ordering::SeqCst);
+            alice.send(&direct("bob"), "m10").await.unwrap();
+            for i in 1..=10 {
+                assert_eq!(bob_inbox.next_text().await, format!("m{i}"));
+            }
+            assert!(bob_inbox.notices().is_empty(), "{:?}", bob_inbox.notices());
+            net.close().await;
+        });
+    }
+}
+
+#[test]
+fn quitting_right_after_a_pause_still_sends_the_last_message() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob"]).await;
+        let (alice, _) = net.join("alice", Options { rekey_after: Duration::from_millis(200), ..Options::default() }).await;
+        let (_, bob_inbox) = net.join("bob", Options::default()).await;
+        alice.send(&direct("bob"), "hi").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "hi");
+        sleep(Duration::from_millis(300)).await;
+        // A slow network: a handshake takes seconds, as over Tor.
+        net.spy.set(|_, m| {
+            if matches!(m, Message::Offer { .. }) {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Some(m)
+        });
+        alice.send(&direct("bob"), "bye").await.unwrap(); // waits for new keys
+        alice.close().await;
+        assert_eq!(bob_inbox.next_text().await, "bye");
         net.close().await;
     });
 }
@@ -1121,8 +1196,10 @@ fn nothing_is_reported_after_closing() {
         let _silent_bob = raw_login(&net, "bob", &bob).await;
         alice.send(&direct("bob"), "one").await.unwrap();
         alice.close().await;
+        let notices = alice_inbox.notices();
+        assert!(notices.last().unwrap().starts_with("1 message(s) to bob not sent: you left"), "{notices:?}");
         sleep(2 * fast().confirm_timeout).await;
-        assert!(alice_inbox.notices().is_empty(), "{:?}", alice_inbox.notices());
+        assert_eq!(alice_inbox.notices(), notices);
         net.close().await;
     });
 }
@@ -1633,6 +1710,342 @@ fn a_flood_of_forged_messages_gives_one_warning_and_one_rekey() {
         // The real session still works.
         relay.send(&cipher_from_alice(&mut session, &ChatBody::text("still here", None).unwrap())).await;
         assert_eq!(relay.recorder.next_text().await, "still here");
+    });
+}
+
+#[test]
+fn a_flood_of_handshakes_is_answered_at_a_pace_and_the_newest_wins() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let mut newest = None;
+        for _ in 0..500 {
+            let (handshake, init) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
+            relay.send(&init_message("alice", &init)).await;
+            newest = Some((handshake, init));
+        }
+        let (mut handshake, init) = newest.unwrap();
+        let mut answers = 0;
+        let reply = loop {
+            let (ephemeral, answered, signature) = next_offer(&mut relay.reader, Stage::Reply).await;
+            answers += 1;
+            if answered == Some(init.ephemeral) {
+                break Reply { ephemeral, answers: init.ephemeral, signature };
+            }
+        };
+        assert!(answers < 30, "{answers} answers");
+        // It is a handshake like any other.
+        let (mut session, confirm) = handshake.complete(&alice, &reply).unwrap();
+        relay.send(&confirm_message("alice", &confirm)).await;
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("hi", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "hi");
+        assert!(relay.recorder.notices().is_empty(), "{:?}", relay.recorder.notices());
+    });
+}
+
+#[test]
+fn a_flood_of_file_parts_is_confirmed_at_a_pace() {
+    use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
+    run(async {
+        let alice = Identity::generate();
+        let mut relay =
+            bob_on_a_fake_relay(&alice, Options { ack_delay: Duration::from_secs(20), file_ack_rate: 4.0, ..Options::default() }).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("a.txt");
+        std::fs::write(&source, "small").unwrap();
+        let part = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap().parts().unwrap().next().unwrap().unwrap();
+        let plaintext = seal_body(&ChatBody::file(part, None).unwrap()).unwrap();
+        let started = tokio::time::Instant::now();
+        for _ in 0..20 {
+            let (counter, ciphertext) = session.encrypt(&plaintext, &ad("alice", "bob")).unwrap();
+            relay.send(&Message::Cipher { peer: "alice".into(), counter, ciphertext }).await;
+            // each is a last part, confirmed at once
+        }
+        let (mut acked, mut acks) = (None, 0);
+        while acked != Some(19) {
+            let message = tokio::time::timeout(TIMEOUT, relay.reader.receive()).await.expect("the rest is confirmed later").unwrap();
+            if let Message::Cipher { counter, ciphertext, .. } = message {
+                let body = session.decrypt(counter, &ciphertext, &ad("bob", "alice")).unwrap();
+                acked = open_body(&body).unwrap().acked;
+                acks += 1;
+            }
+        }
+        let allowed = 5 + (started.elapsed().as_secs_f64() * 4.0) as usize;
+        assert!(acks <= allowed, "{acks} acks, {allowed} allowed");
+    });
+}
+
+/// The relay keeps alice's Inits, to pass them on later.
+fn withhold_inits(net: &Network) -> Arc<Mutex<Vec<Message>>> {
+    let withheld = Arc::new(Mutex::new(Vec::new()));
+    let keep = withheld.clone();
+    net.spy.set(move |sender, m| {
+        if sender == "alice" && matches!(m, Message::Offer { stage: Stage::Init, .. }) {
+            keep.lock().unwrap().push(m);
+            return None;
+        }
+        Some(m)
+    });
+    withheld
+}
+
+#[test]
+fn friends_who_let_messages_pile_up_and_then_all_answer_cannot_end_the_chat() {
+    run(async {
+        let friends = ["a", "b", "c", "d", "e"];
+        let mut net = Network::new(&["alice", "a", "b", "c", "d", "e"]).await;
+        let (alice, alice_inbox) = net.join("alice", Options::default()).await;
+        let withheld = withhold_inits(&net);
+        let mut inboxes = Vec::new();
+        for name in friends {
+            inboxes.push(net.join(name, Options::default()).await.1);
+        }
+        for i in 0..90 {
+            alice.send(&group("all", &friends), &format!("m{i}")).await.unwrap();
+        }
+        assert!(until(|| withheld.lock().unwrap().len() == friends.len()).await);
+        let started = tokio::time::Instant::now();
+        for init in withheld.lock().unwrap().iter() {
+            net.server.inject("alice", init);
+        }
+        sleep(Duration::from_secs(1)).await;
+        assert!(!alice.is_closed(), "{:?}", alice_inbox.notices());
+        let sent = net.spy.ciphers("alice").len();
+        let allowed = 110 + (started.elapsed().as_secs_f64() * 20.0) as usize;
+        assert!(sent <= allowed, "{sent} at once, {allowed} allowed");
+        // In order, also what is written meanwhile.
+        alice.send(&direct("a"), "last").await.unwrap();
+        for i in 0..90 {
+            assert_eq!(inboxes[0].next_text().await, format!("m{i}"));
+        }
+        assert_eq!(inboxes[0].next_text().await, "last");
+        net.close().await;
+    });
+}
+
+#[test]
+fn a_flood_while_closing_is_not_confirmed_message_by_message() {
+    run(async {
+        let alice = Identity::generate();
+        let carol = Identity::generate();
+        let contacts = [("alice", *alice.public()), ("carol", *carol.public())];
+        let mut relay = FakeRelay::start("bob", Arc::new(Identity::generate()), &contacts, Options::default()).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+        relay.client.send(&direct("carol"), "waits").await.unwrap(); // carol never answers
+        let client = relay.client.clone();
+        let closing = tokio::spawn(async move { client.close().await });
+        for _ in 0..100 {
+            relay.send(&cipher_from_alice(&mut session, &ChatBody::text("x", None).unwrap())).await;
+        }
+        closing.await.unwrap();
+        let mut acks = 0;
+        while let Ok(message) = relay.reader.receive().await {
+            acks += is_cipher_from(&message) as usize;
+        }
+        assert!((1..=4).contains(&acks), "{acks} acks");
+    });
+}
+
+#[test]
+fn a_session_can_be_set_up_before_the_first_message() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let (alice, alice_inbox) = net.join("alice", fast()).await;
+        let (_, bob_inbox) = net.join("bob", fast()).await;
+        let carol = net.identities["carol"].clone();
+        let _silent_carol = raw_login(&net, "carol", &carol).await;
+        for name in ["bob", "carol"] {
+            alice.start_session(name).await.unwrap();
+        }
+        assert!(alice.start_session("nobody").await.is_err());
+        assert!(until(|| offers_from(&net, "alice", Stage::Confirm).len() == 1).await);
+        alice.start_session("bob").await.unwrap(); // there is one
+        alice.send(&direct("bob"), "hi").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "hi");
+        sleep(2 * fast().confirm_timeout).await;
+        assert_eq!(inits_from(&net, "alice"), 2);
+        assert!(alice_inbox.notices().is_empty(), "{:?}", alice_inbox.notices());
+        net.close().await;
+    });
+}
+
+// --- nothing is lost in silence -----------------------------------------------------
+
+/// How many messages the notices say were not sent or not confirmed.
+fn reported(recorder: &Recorder) -> usize {
+    let count = |n: &String| n.split(' ').next().and_then(|n| n.parse::<usize>().ok());
+    recorder.notices().iter().filter(|n| n.contains("not confirmed") || n.contains("not sent")).filter_map(count).sum()
+}
+
+#[test]
+fn what_waited_for_a_session_is_reported_when_the_connection_fails_midway() {
+    run(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind((HOST.parse::<std::net::IpAddr>().unwrap(), 0).into()).unwrap();
+        let alice = Identity::generate();
+        let options = Options { write_timeout: Duration::from_millis(500), ..Options::default() };
+        let contacts = [("alice", *alice.public())];
+        let mut relay = FakeRelay::start_on(socket.listen(1).unwrap(), "bob", Arc::new(Identity::generate()), &contacts, options).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let large = "\u{1f600}".repeat(chatty::chats::MAX_TEXT);
+        for _ in 0..60 {
+            relay.client.send(&direct("alice"), &large).await.unwrap(); // queued: there is no session yet
+        }
+        raw_answer(&mut relay.reader, &mut relay.writer, &alice, &who).await; // and then the relay reads no more
+        assert!(wait_long_for(|| relay.client.is_closed()).await);
+        assert_eq!(reported(&relay.recorder), 60, "{:?}", relay.recorder.notices());
+    });
+}
+
+#[test]
+fn a_link_closed_with_a_report_says_what_was_not_confirmed() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let (alice, alice_inbox) = net.join("alice", Options::default()).await;
+        let (_, bob_inbox) = net.join("bob", Options { ack_delay: Duration::from_secs(20), ..Options::default() }).await;
+        let carol = net.identities["carol"].clone();
+        let _silent_carol = raw_login(&net, "carol", &carol).await;
+        alice.send(&direct("bob"), "one").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "one");
+        alice.send(&direct("carol"), "two").await.unwrap();
+        alice.close_and_report().await;
+        let notices = alice_inbox.notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].starts_with("1 message(s) to bob not confirmed delivered"), "{notices:?}");
+        assert!(notices[1].starts_with("1 message(s) to carol not sent"), "{notices:?}");
+        net.close().await;
+    });
+}
+
+#[test]
+fn a_link_closed_by_force_is_reported_too() {
+    run(async {
+        let (relay, _session) = bob_with_a_session_on_a_stingy_relay(Options::default()).await; // writes wait 30 s
+        send_many_large_messages(&relay.client);
+        sleep(Duration::from_secs(2)).await; // a write waits
+        relay.client.close_and_report().await;
+        assert!(until(|| reported(&relay.recorder) > 1).await, "{:?}", relay.recorder.notices());
+    });
+}
+
+#[test]
+fn what_waits_is_reported_when_closing_by_force() {
+    run(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind((HOST.parse::<std::net::IpAddr>().unwrap(), 0).into()).unwrap();
+        let (alice, carol) = (Identity::generate(), Identity::generate());
+        let contacts = [("alice", *alice.public()), ("carol", *carol.public())];
+        let bob = Arc::new(Identity::generate());
+        let mut relay = FakeRelay::start_on(socket.listen(1).unwrap(), "bob", bob, &contacts, Options::default()).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+        relay.client.send(&direct("carol"), "waits").await.unwrap();
+        send_many_large_messages(&relay.client);
+        sleep(Duration::from_secs(2)).await; // a write waits
+        relay.client.close().await;
+        relay.recorder.wait_for_notice(&["1 message(s) to carol not sent"]).await;
+    });
+}
+
+#[test]
+fn nothing_that_waits_goes_to_a_contact_who_was_removed() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let friends = ["bob", "carol"];
+        let contacts = live_contacts(&friends.map(|name| (name, *net.identities[name].public())));
+        let (alice, alice_inbox) = net.join_with("alice", Options::default(), contacts.clone(), None).await.unwrap();
+        let withheld = withhold_inits(&net);
+        let quiet = Options { ack_delay: Duration::from_secs(60), confirm_timeout: Duration::from_secs(600), ..Options::default() };
+        for name in friends {
+            net.join(name, quiet).await;
+        }
+        for i in 0..90 {
+            alice.send(&group("all", &friends), &format!("m{i}")).await.unwrap();
+            // more than goes out at once
+        }
+        assert!(until(|| withheld.lock().unwrap().len() == 2).await);
+        for init in withheld.lock().unwrap().iter() {
+            net.server.inject("alice", init);
+        }
+        assert!(until(|| net.spy.ciphers("alice").len() >= 100).await);
+        contacts.lock().unwrap().clear();
+        alice_inbox.wait_for_notice(&["queued message(s)", "were not sent", "removed or changed"]).await;
+        sleep(Duration::from_millis(200)).await;
+        let sent = net.spy.ciphers("alice").len();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(net.spy.ciphers("alice").len(), sent);
+        assert_eq!(sent + reported_queued(&alice_inbox), 180, "{:?}", alice_inbox.notices());
+        net.close().await;
+    });
+}
+
+/// How many messages the notices say were dropped with a contact's key.
+fn reported_queued(recorder: &Recorder) -> usize {
+    recorder
+        .notices()
+        .iter()
+        .filter(|n| n.contains("queued message(s)"))
+        .map(|n| n.split(' ').next().unwrap().parse::<usize>().unwrap())
+        .sum()
+}
+
+#[test]
+fn closing_waits_for_a_renewal_that_waits_for_the_peer() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob"]).await;
+        let options = Options { rekey_after_messages: 20, ack_delay: Duration::from_millis(500), ..Options::default() };
+        let (alice, alice_inbox) = net.join("alice", options).await;
+        let (_, bob_inbox) = net.join("bob", options).await;
+        for i in 0..70 {
+            alice.send(&direct("bob"), &format!("m{i}")).await.unwrap(); // several renewals' worth
+            sleep(Duration::from_millis(2)).await;
+        }
+        alice.close().await;
+        assert!(alice_inbox.notices().is_empty(), "{:?}", alice_inbox.notices());
+        for i in 0..70 {
+            assert_eq!(bob_inbox.next_text().await, format!("m{i}"));
+        }
+        net.close().await;
+    });
+}
+
+#[test]
+fn unconfirmed_messages_to_a_contact_who_is_removed_are_reported() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob"]).await;
+        let contacts = live_contacts(&[("bob", *net.identities["bob"].public())]);
+        let (alice, alice_inbox) = net.join_with("alice", Options::default(), contacts.clone(), None).await.unwrap();
+        let (_, bob_inbox) = net.join("bob", Options { ack_delay: Duration::from_secs(20), ..Options::default() }).await;
+        alice.send(&direct("bob"), "one").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "one");
+        contacts.lock().unwrap().remove("bob");
+        alice.send(&direct("bob"), "two").await.unwrap_err();
+        assert!(alice_inbox.has_notice(&["1 message(s) to bob not confirmed", "removed or changed"]), "{:?}", alice_inbox.notices());
+        net.close().await;
+    });
+}
+
+#[test]
+fn two_renewals_in_a_row_do_not_hide_what_the_first_session_lost() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        // The relay withholds all of alice's messages in the first two sessions.
+        let mut sessions = Vec::new();
+        for _ in 0..3 {
+            sessions.push(raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await);
+        }
+        let mut body = ChatBody::text("hello", None).unwrap();
+        body.prev_sent = Some(1); // of the second session: that of the first was withheld with it
+        relay.send(&cipher_from_alice(&mut sessions[2], &body)).await;
+        assert_eq!(relay.recorder.next_text().await, "hello");
+        relay.recorder.wait_for_notice(&["1 message(s) from alice", "never delivered", "the session before that"]).await;
     });
 }
 
