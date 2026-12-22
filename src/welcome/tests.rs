@@ -10,6 +10,8 @@ struct Stub {
     troubles: Mutex<Vec<Vec<Trouble>>>,
     added: Mutex<Vec<String>>,
     copied: Mutex<Vec<String>>,
+    /// What AltGr typed in the last passphrase.
+    alt_gr: Mutex<String>,
 }
 
 fn friend(name: &str) -> Invite {
@@ -46,8 +48,9 @@ impl Host for Stub {
         self.copied.lock().unwrap().push(code.to_owned());
         true
     }
-    fn unlock(&self, passphrase: Zeroizing<String>) -> Result<(), Trouble> {
-        if *passphrase == "right one" {
+    fn unlock(&self, passphrase: Typed) -> Result<(), Trouble> {
+        *self.alt_gr.lock().unwrap() = passphrase.alt_gr.to_string();
+        if *passphrase.text == "right one" || *passphrase.text == "right@1" {
             Ok(())
         } else {
             Err("wrong passphrase".into())
@@ -203,6 +206,17 @@ fn unlocking_says_what_is_wrong_and_lets_you_try_again() {
     type_in(&mut p, "right one");
     press(&mut p, KeyCode::Enter);
     assert_eq!(p.end, Some(End::Done));
+}
+
+#[test]
+fn what_alt_gr_types_is_in_your_passphrase() {
+    let (mut p, host) = pages(Page::Unlock);
+    let alt_gr = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    p.paste(Zeroizing::new("right".into()));
+    p.take(vec![alt_gr('@')]);
+    p.take(vec![alt_gr('1')]);
+    press(&mut p, KeyCode::Enter);
+    assert_eq!((p.end, host.alt_gr.lock().unwrap().as_str()), (Some(End::Done), "@1"));
 }
 
 #[test]

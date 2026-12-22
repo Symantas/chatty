@@ -280,6 +280,35 @@ fn what_is_typed_ahead_of_a_question_does_not_answer_it() {
     assert!(shown.contains("Added bob"), "{shown}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn what_alt_gr_types_is_in_your_passphrase() {
+    // As Windows reports it: Control and Alt with the character.
+    const TYPED: &str = "p\x1b[64;7uss w\x1b[50;7uord horse\r";
+    const WHOLE: &str = "p@ss w2ord horse";
+    let dir = tempfile::tempdir().unwrap();
+    let (new, old) = (dir.path().join("new"), dir.path().join("old"));
+    let opens = |home: &Path, passphrase: &str| run(home, &["contacts"], &format!("{passphrase}\n")).status.success();
+    let mut terminal = Terminal::start(&new, "setup");
+    terminal.expect("name");
+    terminal.type_keys("alice\r");
+    terminal.expect("Passphrase: ");
+    terminal.type_keys(TYPED);
+    terminal.expect("Repeat passphrase: ");
+    terminal.type_keys(TYPED);
+    terminal.expect("invite code");
+    drop(terminal);
+    assert!(opens(&new, WHOLE));
+    // Saved without them, by an older Chatty: it opens, and is saved in full.
+    set_up(&old, "alice", "pss word horse");
+    let mut terminal = Terminal::start(&old, "contacts");
+    terminal.expect("Passphrase: ");
+    terminal.type_keys(TYPED);
+    let shown = terminal.finish();
+    assert!(shown.contains("No contacts yet") && shown.contains("saved in full now"), "{shown}");
+    assert!(opens(&old, WHOLE) && !opens(&old, "pss word horse"));
+}
+
 #[test]
 fn commands_without_an_identity_say_to_set_up() {
     let dir = tempfile::tempdir().unwrap();

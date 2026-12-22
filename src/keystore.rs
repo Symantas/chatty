@@ -734,6 +734,21 @@ impl KeyStore {
         self.open(passphrase, |store| store.load().map(|_| ())) // checks signature and anchor
     }
 
+    /// Seal your identity under `passphrase`, the whole of it, instead of `before`: how an
+    /// older Chatty saved it, with characters missing.
+    pub fn reseal(&self, before: &[u8], passphrase: &[u8]) -> Result<(), KeyStoreError> {
+        crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
+        self.check_home()?;
+        let _lock = self.lock(true)?;
+        let blob = Identity::import_encrypted(&self.read(IDENTITY)?, before)
+            .and_then(|identity| identity.export_encrypted(passphrase, self.kdf_log_n))
+            .map_err(|e| KeyStoreError::refused(e.0));
+        crate::hardening::scrub_stack(); // as when it is opened
+        self.write(IDENTITY, &blob?)?;
+        self.warn("your passphrase was saved without the characters you type with AltGr, such as @. It is saved in full now".into());
+        Ok(())
+    }
+
     /// Trust the store.json on disk as the newest, e.g. a backup restored on purpose.
     ///
     /// It must still be signed by your identity; only the rollback check is reset.
@@ -1702,6 +1717,19 @@ pub(crate) mod tests {
         let fresh = store_at(&store.home, anchor);
         fresh.unlock(b"secret passphrase").unwrap();
         fresh
+    }
+
+    #[test]
+    fn a_passphrase_saved_with_characters_missing_is_saved_in_full() {
+        let (_d, anchor, store) = setup();
+        let whole = b"secret@passphrase";
+        assert!(store.reseal(b"another", whole).is_err());
+        reopen(&store, &anchor); // nothing changed
+        store.reseal(b"secret passphrase", whole).unwrap();
+        assert!(store.take_warnings()[0].contains("AltGr"));
+        let fresh = store_at(&store.home, &anchor);
+        assert!(fresh.unlock(b"secret passphrase").is_err());
+        assert_eq!(fresh.unlock(whole).unwrap().public().raw(), store.snapshot().unwrap().public_key.raw());
     }
 
     fn sealing_key(store: &KeyStore) -> Zeroizing<[u8; 32]> {
