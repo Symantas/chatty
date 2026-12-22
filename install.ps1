@@ -164,6 +164,7 @@ function Build {
     Copy-Item -Force -Path (Join-Path $build 'release\chatty.exe') -Destination $new
 }
 
+$finished = $false
 try {
     if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
         Say "installing the ready-made Chatty from $here"
@@ -188,9 +189,12 @@ try {
     } catch {
         Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again."
     }
+    $finished = $true
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
+# PowerShell shows an unexpected error, leaves the block above and goes on here.
+if (-not $finished) { Fail 'Chatty was not installed (see the error above)' }
 # Chatty 0.1 (in Python) kept its environment here; chatty.exe replaces it.
 $venv = Join-Path $data 'venv'
 if (Test-Path $venv) { Remove-Item -Recurse -Force $venv -ErrorAction SilentlyContinue }

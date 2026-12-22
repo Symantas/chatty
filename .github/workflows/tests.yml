@@ -149,6 +149,14 @@ jobs:
           $output
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if (-not ($output -match 'its checksum matches')) { throw 'the release was not downloaded' }
+      - name: install.ps1 does not say that it installed Chatty when something failed on the way
+        shell: pwsh
+        run: |
+          $command = "function Get-FileHash { [int]::Parse('x') }; & ./install.ps1 -NoSetup; exit `$LASTEXITCODE"
+          $output = powershell -NoProfile -ExecutionPolicy Bypass -Command $command
+          $output
+          if ($LASTEXITCODE -ne 1 -or $output -match 'installed chatty|Done') { throw 'it says that it installed Chatty' }
+          exit 0
 
   install-unix:
     runs-on: ubuntu-latest
