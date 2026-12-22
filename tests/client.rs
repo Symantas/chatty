@@ -1250,6 +1250,49 @@ fn what_a_relay_or_a_friend_can_repeat_is_shown_a_few_times() {
     });
 }
 
+/// The next part of a file that arrives at alice: its counter.
+async fn next_part(relay: &mut FakeRelay) -> u64 {
+    match tokio::time::timeout(TIMEOUT, relay.reader.receive()).await {
+        Ok(Ok(Message::Cipher { counter, .. })) => counter,
+        other => panic!("no part of the file: {other:?}"),
+    }
+}
+
+#[test]
+fn only_so_much_of_a_file_is_on_the_way_as_arrives_soon() {
+    // More would keep a renewal of the keys waiting on a slow connection, until
+    // it all looks withheld and the file is lost.
+    use chatty::files::{OutgoingFile, CHUNK_SIZE, MAX_FILE_SIZE};
+    run(async {
+        let alice = Identity::generate();
+        let soon = Duration::from_secs(3);
+        let options = Options { confirm_timeout: 6 * soon, ..Options::default() };
+        let mut relay = bob_on_a_fake_relay(&alice, options).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("film.mkv");
+        std::fs::write(&source, vec![7; 20 * CHUNK_SIZE as usize]).unwrap();
+        let bob = relay.client.clone();
+        tokio::spawn(async move {
+            let file = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap();
+            let _ = bob.send_file(&direct("alice"), file.parts().unwrap(), |_| ()).await;
+        });
+        let mut session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+        // Two at first, to see how fast they arrive. They take so long that two more are enough.
+        for wait in [soon * 3 / 2, Duration::ZERO] {
+            next_part(&mut relay).await;
+            let acked = Some(next_part(&mut relay).await);
+            assert!(relay.next().await.is_none(), "more than two parts are on the way");
+            sleep(wait).await;
+            relay.send(&cipher_from_alice(&mut session, &ChatBody { acked, ..ChatBody::ack() })).await;
+        }
+        // Those were fast.
+        for _ in 0..3 {
+            next_part(&mut relay).await;
+        }
+    });
+}
+
 // --- a relay that claims a peer went offline -------------------------------------
 
 fn cipher_from_alice(session: &mut Session, body: &ChatBody) -> Message {
