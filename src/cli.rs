@@ -78,7 +78,7 @@ type Result<T> = std::result::Result<T, CliError>;
 // --- helpers --------------------------------------------------------------------------
 
 #[allow(deprecated)] // fixed on Windows since Rust 1.85, which this needs
-fn user_home() -> PathBuf {
+pub fn user_home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
