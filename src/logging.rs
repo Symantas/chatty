@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
+use jiff::tz::TimeZone;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Debug,
@@ -66,7 +68,18 @@ fn to_writer(min: Level, out: impl Write + Send + 'static, backlog: usize) -> Lo
 }
 
 fn now() -> String {
-    jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S,%3f").to_string()
+    local_time().strftime("%Y-%m-%d %H:%M:%S,%3f").to_string()
+}
+
+/// The time where this computer is.
+pub fn local_time() -> jiff::ZonedDateTime {
+    jiff::ZonedDateTime::now().with_time_zone(time_zone(TimeZone::try_system()))
+}
+
+/// Other programs read more forms of TZ than jiff does ("CET-1CEST", on Windows).
+/// With one of those, it is the time zone set for the whole computer that counts.
+fn time_zone(from_tz: Result<TimeZone, jiff::Error>) -> TimeZone {
+    from_tz.or_else(|_| TimeZone::try_system_with_tz_env(None)).unwrap_or(TimeZone::UTC)
 }
 
 /// No log at all.
@@ -136,5 +149,12 @@ mod tests {
         assert!(text.contains("log record(s) dropped"), "{text}");
         assert!(!text.contains("below the level") && !text.contains('\u{1b}'));
         assert!(text.lines().count() < 20, "{text}");
+    }
+
+    #[test]
+    fn a_time_zone_that_only_other_programs_read_does_not_change_the_time() {
+        let with_tz = |tz: Option<&[u8]>| time_zone(TimeZone::try_system_with_tz_env(tz));
+        assert_eq!(with_tz(Some(b"CET-1CEST")), with_tz(None));
+        assert_eq!(with_tz(Some(b"Europe/Vilnius")).iana_name(), Some("Europe/Vilnius"));
     }
 }

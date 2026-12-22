@@ -1441,7 +1441,7 @@ impl Contacts for LiveMembers {
 }
 
 fn clock() -> String {
-    jiff::ZonedDateTime::now().strftime("%H:%M").to_string()
+    crate::logging::local_time().strftime("%H:%M").to_string()
 }
 
 pub struct TerminalListener {
