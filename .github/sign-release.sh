@@ -13,6 +13,9 @@ set -eu
 
 repo=Symantas/chatty
 
+# Git Bash brings two: the other one cannot ask for a passphrase in its window.
+case "$(uname -s)" in MINGW* | MSYS*) PATH=/usr/bin:$PATH ;; esac
+
 fail() {
     echo "error: $*" >&2
     exit 1
