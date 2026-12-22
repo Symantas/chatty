@@ -28,8 +28,6 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-use url::Url;
-
 use crate::protocol::printable;
 
 pub const SSDP_ADDRESS: &str = "239.255.255.250:1900";
@@ -49,6 +47,11 @@ const MAX_CANDIDATES: usize = 4;
 /// How long to wait for a fetch from one router candidate, at most.
 const PER_ROUTER: Duration = Duration::from_secs(2);
 
+/// How deep a router's XML may be nested. A real one needs about ten levels;
+/// enough of them exhaust the stack of a parser that calls itself for each, as
+/// roxmltree did before 0.21.2.
+const MAX_NESTING: usize = 32;
+
 /// The router did not do what was asked; the message says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpnpError(pub String);
@@ -62,7 +65,7 @@ impl fmt::Display for UpnpError {
 impl std::error::Error for UpnpError {}
 
 /// Where friends reach a relay on this computer, and what to tell its operator.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Address {
     /// The address friends dial.
     pub public: Option<String>,
@@ -171,7 +174,7 @@ impl Gateway {
 
     fn from_description(location: &str, timeout: Duration) -> Result<Option<Gateway>, String> {
         let text = fetch(location, None, timeout, Reach::Lan).map_err(|e| e.to_string())?;
-        let document = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
+        let document = parse_xml(&text).ok_or("not valid XML")?;
         let base = document
             .descendants()
             .find(|n| n.tag_name().name() == "URLBase")
@@ -179,7 +182,8 @@ impl Gateway {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .unwrap_or(location);
-        let location_host = Url::parse(location).map_err(|e| e.to_string())?.host_str().map(str::to_owned);
+        let location = Link::parse(location).ok_or("not a web address")?;
+        let base = Link::parse(base).ok_or("its base is not a web address")?;
         for service in document.descendants().filter(|n| n.tag_name().name() == "service") {
             let field = |name: &str| {
                 service.children().find(|c| c.tag_name().name() == name).and_then(|c| c.text()).map(str::trim).unwrap_or("").to_owned()
@@ -188,11 +192,12 @@ impl Gateway {
             if !SERVICES.iter().any(|s| kind.starts_with(s)) || control.is_empty() {
                 continue;
             }
-            let Ok(control) = Url::parse(base).and_then(|base| base.join(&control)) else { continue };
-            if control.host_str().map(str::to_owned) != location_host {
+            let Some(control) = base.join(&control) else { continue };
+            if control.host != location.host {
                 continue; // a router may only point at itself
             }
-            return Ok(Some(Gateway::new(control.as_str(), &kind, PER_ROUTER))); // each later request: its own time
+            return Ok(Some(Gateway::new(&control.to_string(), &kind, PER_ROUTER)));
+            // each later request: its own time
         }
         Ok(None)
     }
@@ -260,7 +265,7 @@ impl Gateway {
             Err(e) => return Err(UpnpError(format!("the router did not answer: {}", printable(&e.to_string(), 200)))),
         };
         let invalid = || UpnpError("the router's answer is not valid".into());
-        let document = roxmltree::Document::parse(&answer).map_err(|_| invalid())?;
+        let document = parse_xml(&answer).ok_or_else(invalid)?;
         let response_tag = format!("{action}Response");
         let Some(response) = document.descendants().find(|n| n.tag_name().name() == response_tag) else {
             return Err(UpnpError(fault(&answer).unwrap_or_else(|| invalid().0)));
@@ -379,12 +384,59 @@ fn header(response: &[u8], name: &str) -> Option<String> {
 }
 
 fn points_at(url: &str, host: &IpAddr) -> bool {
-    Url::parse(url)
-        .is_ok_and(|url| url.scheme() == "http" && url.host_str().map(|h| h.trim_matches(['[', ']'])) == Some(host.to_string().as_str()))
+    Link::parse(url).is_some_and(|link| !link.https && link.host == host.to_string())
+}
+
+/// Parse what a device on the network sent, unless it is nested too deeply.
+fn parse_xml(text: &str) -> Option<roxmltree::Document<'_>> {
+    nested_at_most(text, MAX_NESTING).then(|| roxmltree::Document::parse(text).ok()).flatten()
+}
+
+/// Whether no element of `xml` is more than `most` levels deep, found without
+/// going deeper itself. Text that is not well-formed may pass, as the parser
+/// stops where this does, but never with more levels than counted here.
+fn nested_at_most(xml: &str, most: usize) -> bool {
+    let (mut rest, mut depth) = (xml, 0usize);
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        // What these hold is not markup, whatever it looks like.
+        let skipped = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")].into_iter().find(|(start, _)| rest.starts_with(start));
+        if let Some((start, end)) = skipped {
+            let Some(length) = rest[start.len()..].find(end) else { return true };
+            rest = &rest[start.len() + length + end.len()..];
+            continue;
+        }
+        if rest.starts_with("<!") {
+            return false; // a document type: no router needs one
+        }
+        // The tag ends at the first '>' outside quotes.
+        let mut quote = None;
+        let end = rest.bytes().position(|b| {
+            match quote {
+                Some(open) if b == open => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None => return b == b'>',
+            }
+            false
+        });
+        let Some(end) = end else { return true };
+        let tag = &rest[..end];
+        if tag.starts_with("</") {
+            depth = depth.saturating_sub(1);
+        } else if !tag.ends_with('/') {
+            depth += 1;
+            if depth > most {
+                return false;
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    true
 }
 
 fn fault(answer: &str) -> Option<String> {
-    let document = roxmltree::Document::parse(answer).ok()?;
+    let document = parse_xml(answer)?;
     let field = |name: &str| document.descendants().find(|n| n.tag_name().name() == name).map(|n| n.text().unwrap_or("").trim().to_owned());
     // Whatever answers on the local network wrote this: never show it raw.
     let code = printable(&field("errorCode")?, 16);
@@ -404,6 +456,94 @@ fn escape(text: &str) -> String {
 // deadline, small caps on headers and body, no redirects, no proxies, no
 // cookies. Plain HTTP goes only to a local address; HTTPS is checked against
 // the system's certificate authorities, with TLS 1.3.
+
+/// A web address in its parts: `http://192.168.1.1:5000/igd.xml?x=1`.
+///
+/// Only the plain form is taken: a name or a number as the host, and no
+/// username before it. Whatever else a router sends is not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link {
+    https: bool,
+    /// A name in lower case, or an IP address (without the brackets of IPv6).
+    host: String,
+    port: u16,
+    /// What is asked for: the path and the query.
+    target: String,
+}
+
+impl Link {
+    fn parse(text: &str) -> Option<Link> {
+        let (scheme, rest) = text.split_once("://")?;
+        let https = match scheme.to_ascii_lowercase().as_str() {
+            "http" => false,
+            "https" => true,
+            _ => return None,
+        };
+        let (place, target) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        let (host, port) = match place.strip_prefix('[') {
+            Some(v6) => {
+                let (host, port) = v6.split_once(']')?;
+                let port = if port.is_empty() { port } else { port.strip_prefix(':')? };
+                (host.parse::<Ipv6Addr>().ok()?.to_string(), port)
+            }
+            None => {
+                let (host, port) = place.split_once(':').unwrap_or((place, ""));
+                let plain = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+                (plain.then(|| host.to_ascii_lowercase())?, port)
+            }
+        };
+        let port = match port {
+            "" if https => 443,
+            "" => 80,
+            port => port.bytes().all(|b| b.is_ascii_digit()).then(|| port.parse().ok())??,
+        };
+        Some(Link { https, host, port, target: target_of(target)? })
+    }
+
+    /// Where `to` leads from here: a whole address, a path on the same host, or
+    /// one that starts at the folder of this one.
+    fn join(&self, to: &str) -> Option<Link> {
+        if let Some(link) = Link::parse(to) {
+            return Some(link);
+        }
+        let path = self.target.split('?').next()?;
+        let folder = if to.starts_with('/') { "" } else { &path[..=path.rfind('/')?] };
+        Some(Link { target: target_of(&format!("{folder}{to}"))?, ..self.clone() })
+    }
+
+    /// The host as it stands in an address, and the port where it isn't the usual one.
+    fn place(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        match (self.https, self.port) {
+            (false, 80) | (true, 443) => host,
+            (_, port) => format!("{host}:{port}"),
+        }
+    }
+}
+
+impl fmt::Display for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}{}", if self.https { "https" } else { "http" }, self.place(), self.target)
+    }
+}
+
+/// A path and query as a request has them: from the first `/`, without the
+/// part after `#`, and with `%20` for a space. None if it holds a control
+/// character, such as a line break.
+fn target_of(text: &str) -> Option<String> {
+    let text = text.split('#').next()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let mut target = String::from(if text.starts_with('/') { "" } else { "/" });
+    for byte in text.bytes() {
+        match byte {
+            b if b.is_ascii_graphic() => target.push(b as char),
+            b => target.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Some(target)
+}
 
 /// The headers of an answer: never more bytes, or lines, than this.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -453,22 +593,20 @@ fn fetch_trusting(
     trust: impl FnOnce() -> std::sync::Arc<rustls::ClientConfig>,
 ) -> Result<String, FetchError> {
     let deadline = Instant::now() + timeout;
-    let url = Url::parse(url).map_err(|e| other(format!("invalid address: {e}")))?;
-    let host = url.host_str().ok_or_else(|| other("no host in the address"))?.trim_matches(['[', ']']).to_owned();
-    let port = url.port_or_known_default().ok_or_else(|| other("no port in the address"))?;
-    match (reach, url.scheme()) {
-        (Reach::Lan, "http") if host.parse::<IpAddr>().is_ok_and(|ip| !is_public(&ip.to_string())) => {}
+    let link = Link::parse(url).ok_or_else(|| other("not a web address"))?;
+    match (reach, link.https) {
+        (Reach::Lan, false) if link.host.parse::<IpAddr>().is_ok_and(|ip| !is_public(&ip.to_string())) => {}
         (Reach::Lan, _) => return Err(other("a router is only asked over plain HTTP, at an address on your own network")),
-        (Reach::Web, "https") => {}
-        (Reach::Web, _) => return Err(other("a web service is only asked over HTTPS")),
+        (Reach::Web, true) => {}
+        (Reach::Web, false) => return Err(other("a web service is only asked over HTTPS")),
     }
-    let request = request_bytes(&url, body)?;
-    let tcp = connect(&host, port, deadline)?;
+    let request = request_bytes(&link, body)?;
+    let tcp = connect(&link.host, link.port, deadline)?;
     let stream = Timed { tcp, deadline };
     if reach == Reach::Lan {
         exchange(stream, &request)
     } else {
-        let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| other("invalid host name"))?;
+        let name = rustls::pki_types::ServerName::try_from(link.host).map_err(|_| other("invalid host name"))?;
         let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| other(e.to_string()))?;
         exchange(rustls::StreamOwned::new(connection, stream), &request)
     }
@@ -488,13 +626,10 @@ fn download_trusting(
     trust: impl FnOnce() -> std::sync::Arc<rustls::ClientConfig>,
 ) -> Result<Vec<u8>, FetchError> {
     let deadline = Instant::now() + timeout;
-    let url = Url::parse(url).map_err(|e| other(format!("invalid address: {e}")))?;
-    let (Some(host), Some(port), "https") = (url.host_str().map(str::to_owned), url.port_or_known_default(), url.scheme()) else {
-        return Err(other("files are only downloaded over HTTPS"));
-    };
-    let request = request_bytes(&url, None)?;
-    let tcp = connect(&host, port, deadline)?;
-    let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| other("invalid host name"))?;
+    let link = Link::parse(url).filter(|link| link.https).ok_or_else(|| other("files are only downloaded over HTTPS"))?;
+    let request = request_bytes(&link, None)?;
+    let tcp = connect(&link.host, link.port, deadline)?;
+    let name = rustls::pki_types::ServerName::try_from(link.host).map_err(|_| other("invalid host name"))?;
     let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| other(e.to_string()))?;
     let mut stream = rustls::StreamOwned::new(connection, Timed { tcp, deadline });
     let failed = |e: std::io::Error| other(e.to_string());
@@ -527,16 +662,8 @@ fn download_trusting(
 }
 
 /// The request, refusing anything that would break out of its line.
-fn request_bytes(url: &Url, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
-    let mut target = url.path().to_owned();
-    if let Some(query) = url.query() {
-        target.push('?');
-        target.push_str(query);
-    }
-    let host = match url.port() {
-        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
-        None => url.host_str().unwrap_or_default().to_owned(),
-    };
+fn request_bytes(link: &Link, body: Option<(&[u8], &[(&str, &str)])>) -> Result<Vec<u8>, FetchError> {
+    let (target, host) = (&link.target, link.place());
     let method = if body.is_some() { "POST" } else { "GET" };
     let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Chatty\r\nAccept: */*\r\nConnection: close\r\n");
     let (data, headers) = body.unwrap_or((&[], &[]));
@@ -922,6 +1049,15 @@ fn forward_port(address: &mut Address, gateway: Gateway, port: u16) {
     }
 }
 
+/// Close the port a router opened for good, now that the relay has stopped. (One
+/// it opened for an hour closes by itself.) Err: it stays open, and why.
+pub fn close_port(address: &Address, port: u16) -> Result<(), UpnpError> {
+    match &address.gateway {
+        Some(gateway) if address.forwarded && address.lease == 0 => gateway.unforward(port),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,6 +1249,45 @@ mod tests {
     }
 
     #[test]
+    fn a_port_opened_for_good_is_closed_when_the_relay_stops() {
+        for refuse in [vec![Some(LEASE)], vec![]] {
+            let router = Router::start("84.15.1.2");
+            let for_good = !refuse.is_empty();
+            router.state.lock().unwrap().refuse = refuse;
+            let address = find_address_with(7777, || router.discover(), || None, || Some("127.0.0.1".into()));
+            assert!(address.forwarded && (address.lease == 0) == for_good);
+            close_port(&address, 7777).unwrap();
+            // One for an hour closes by itself, and may still be wanted by a relay started since.
+            assert_eq!(router.state.lock().unwrap().mappings.is_empty(), for_good);
+        }
+    }
+
+    #[test]
+    fn xml_nested_without_end_does_not_exhaust_the_stack() {
+        let nested = |levels: usize| format!("{}{}", "<a>".repeat(levels), "</a>".repeat(levels));
+        // On a small stack, as on another system: a parser that calls itself for each level would crash there.
+        let deep = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+            [
+                nested(200_000),
+                "<a>".repeat(200_000),
+                format!("<r><!-- > -->{}</r>", nested(100_000)),
+                format!("<r x='>' y=\"'>\">{}</r>", nested(100_000)),
+                format!("<r><![CDATA[</a>]]>{}</r>", nested(100_000)),
+                format!("<r>{}</r>", "<a x='/>'>".repeat(100_000)),
+                format!("<!DOCTYPE r [<!ENTITY e '{}'>]><r>&e;</r>", nested(100)),
+            ]
+            .iter()
+            .all(|xml| parse_xml(xml).is_none())
+        });
+        assert!(deep.unwrap().join().unwrap());
+        assert!(parse_xml(&nested(MAX_NESTING)).is_some() && parse_xml(&nested(MAX_NESTING + 1)).is_none());
+        // Many elements side by side, or closed at once, are not deep; nor is what only looks like one.
+        for flat in ["<a/>", "<a></a>", "<!-- <a> -->", "<![CDATA[<a>]]>", "<?a <a> ?>", "<a b=\"/>\"/>"] {
+            assert!(parse_xml(&format!("<r>{}</r>", flat.repeat(100))).is_some(), "{flat}");
+        }
+    }
+
+    #[test]
     fn a_router_s_refusal_says_why() {
         let router = Router::start("84.15.1.2");
         router.state.lock().unwrap().refuse = vec![None];
@@ -1164,6 +1339,55 @@ mod tests {
         let router = Router::start("84.15.1.2");
         router.state.lock().unwrap().description = description("http://192.0.2.7/ctl", SERVICE);
         assert!(router.discover().is_none());
+    }
+
+    #[test]
+    fn a_web_address_is_taken_apart_and_put_together_again() {
+        for (text, host, port, target) in [
+            ("http://192.168.1.1:5000/igd.xml?x=1#top", "192.168.1.1", 5000, "/igd.xml?x=1"),
+            ("HTTP://Router.Home", "router.home", 80, "/"),
+            ("https://api.ipify.org", "api.ipify.org", 443, "/"),
+            ("http://[FE80:0::1]:49000/a b/ž.xml", "fe80::1", 49000, "/a%20b/%C5%BE.xml"),
+            ("http://192.168.1.1?ip", "192.168.1.1", 80, "/?ip"),
+        ] {
+            let link = Link::parse(text).unwrap();
+            assert_eq!((link.host.as_str(), link.port, link.target.as_str()), (host, port, target));
+            assert_eq!(Link::parse(&link.to_string()), Some(link), "{text}");
+        }
+        for text in [
+            "",
+            "192.168.1.1/igd.xml",
+            "ftp://192.168.1.1/",
+            "http://",
+            "http:///igd.xml",
+            "http://192.168.1.1@evil.example/",
+            "http://192.168.1.1\\@evil.example/",
+            "http://192.168.1.1:80:80/",
+            "http://192.168.1.1:+80/",
+            "http://192.168.1.1:65536/",
+            "http://[192.168.1.1]/",
+            "http://[::1/",
+            "http://[::1]80/",
+            "http://192.168.1.1/a\r\nHost: evil.example",
+        ] {
+            assert_eq!(Link::parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_router_names_its_control_address_in_full_or_from_where_it_is() {
+        let base = Link::parse("http://192.168.1.1:5000/upnp/igd.xml?x=/1").unwrap();
+        for (to, leads_to) in [
+            ("http://192.168.1.1:80/ctl", "http://192.168.1.1/ctl"),
+            ("/ctl/IPConn?a", "http://192.168.1.1:5000/ctl/IPConn?a"),
+            ("ctl/IPConn", "http://192.168.1.1:5000/upnp/ctl/IPConn"),
+            ("ctl?from=http://x/", "http://192.168.1.1:5000/upnp/ctl?from=http://x/"),
+            // Two slashes start the name of another host in a browser. Here, the router stays the host.
+            ("//evil.example/ctl", "http://192.168.1.1:5000//evil.example/ctl"),
+        ] {
+            assert_eq!(base.join(to).unwrap().to_string(), leads_to, "{to}");
+        }
+        assert_eq!(base.join("ctl\r\nX: y"), None);
     }
 
     #[test]
@@ -1389,7 +1613,7 @@ mod tests {
     fn plain_http_only_on_the_local_network_and_https_only_on_the_web() {
         let (url, hits) = raw_server(b"HTTP/1.1 200 OK\r\n\r\nx".to_vec(), Duration::ZERO);
         assert!(fetch(&url, None, Duration::from_secs(1), Reach::Web).unwrap_err().to_string().contains("only asked over HTTPS"));
-        for refused in ["http://8.8.8.8/", "https://127.0.0.1/", "http://router.example/", "ftp://192.168.1.1/"] {
+        for refused in ["http://8.8.8.8/", "https://127.0.0.1/", "http://router.example/", "http://0x7f.1/", "http://127.0.0.1./"] {
             let error = fetch(refused, None, Duration::from_secs(1), Reach::Lan).unwrap_err().to_string();
             assert!(error.contains("own network"), "{refused}: {error}");
         }
@@ -1577,7 +1801,7 @@ mod tests {
         });
         let found = search(Instant::now() + Duration::from_millis(500), &ssdp, &|_| true);
         assert_eq!(found.len(), MAX_CANDIDATES, "{found:?}");
-        let hosts: Vec<_> = found.iter().map(|l| Url::parse(l).unwrap().host_str().unwrap().to_owned()).collect();
+        let hosts: Vec<_> = found.iter().map(|l| Link::parse(l).unwrap().host).collect();
         assert!(hosts.iter().enumerate().all(|(i, h)| !hosts[..i].contains(h)), "{hosts:?}");
     }
 

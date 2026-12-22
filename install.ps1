@@ -6,11 +6,12 @@
 #
 # It gets the ready-made chatty.exe: the one next to this file (in a release
 # archive), else the latest release, downloaded and checked against the
-# release's SHA-256 checksums. Only without one is Chatty built from source
-# (the source next to this file, or downloaded), which needs Rust. Then it puts
-# chatty.exe on your PATH and, the first time, starts Chatty's setup.
+# release's SHA-256 checksums. Without one it stops and says so. With -Source,
+# it builds Chatty instead, from the source next to this file or the newest,
+# downloaded, which needs Rust. Then it puts chatty.exe on your PATH and, the
+# first time, starts Chatty's setup.
 #
-#   install.ps1 -Source    always build from source
+#   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
 #
 # $env:CHATTY_VERSION = 'v0.3.0' installs that release instead of the latest.
@@ -54,6 +55,8 @@ $new = Join-Path $work 'chatty.exe'
 $ProgressPreference = 'SilentlyContinue' # otherwise Windows PowerShell 5.1 downloads very slowly
 
 # gh, if it is installed and logged in: it can download from a private repository too.
+# (It says that it is logged in even when GitHub no longer accepts the login. So where
+# it fails, the ordinary download still gets its turn.)
 function UseGh {
     if ($env:CHATTY_RELEASE_URL -or -not (Get-Command gh -ErrorAction SilentlyContinue)) { return $false }
     gh auth token *> $null
@@ -61,17 +64,19 @@ function UseGh {
 }
 
 # The release's chatty.exe, into $new, checked against the release's SHA256SUMS.
-# Returns $false if there is none (or no network).
+# Returns $false if it cannot be downloaded.
 function Download {
     $name = "chatty-$Target"
     $zip = Join-Path $work "$name.zip"
     $sums = Join-Path $work 'SHA256SUMS'
+    $downloaded = $false
     if (UseGh) {
         $tag = @()
         if ($Version -ne 'latest') { $tag = @($Version) }
         gh release download @tag --repo $Repo --dir $work --pattern "$name.zip" --pattern SHA256SUMS *> $null
-        if ($LASTEXITCODE -ne 0) { return $false }
-    } else {
+        $downloaded = ($LASTEXITCODE -eq 0)
+    }
+    if (-not $downloaded) {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/$name.zip" -OutFile $zip
             Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS" -OutFile $sums
@@ -99,14 +104,17 @@ function SourceDir {
     $ref = if ($Version -eq 'latest') { 'refs/heads/main' } else { "refs/tags/$Version" }
     $zip = Join-Path $work 'source.zip'
     Say 'downloading the source code ...'
+    $downloaded = $false
     if (UseGh) {
         $token = gh auth token
         try {
             Invoke-WebRequest -UseBasicParsing -Headers @{ Authorization = "Bearer $token" } -Uri "https://api.github.com/repos/$Repo/zipball/$ref" -OutFile $zip
+            $downloaded = $true
         } catch {
-            Fail "could not download the source code of $Repo ($_)"
+            $downloaded = $false
         }
-    } else {
+    }
+    if (-not $downloaded) {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/$Repo/zip/$ref" -OutFile $zip
         } catch {
@@ -130,9 +138,9 @@ function Build {
         if (Test-Path $rustup) { $cargo = $rustup }
     }
     if (-not $cargo) {
-        Fail ("there is no ready-made Chatty to download, so it is built with Rust, and 'cargo' was not found. " +
+        Fail ("a build from source needs Rust, and 'cargo' was not found. " +
               "Install Rust from https://rustup.rs (run rustup-init.exe and accept what it offers, the Visual Studio " +
-              "C++ build tools included), then run install.bat again.")
+              "C++ build tools included), then run this again.")
     }
     $version = & $cargo --version 2>$null
     if ($LASTEXITCODE -ne 0) { Fail "'$cargo --version' failed: is Rust installed correctly? Try 'rustup update'." }
@@ -147,8 +155,11 @@ function Build {
     }
 
     # Cargo.lock pins every dependency and its checksum: a tampered download is refused.
+    # In the folder of the source code, as only there cargo finds .cargo\config.toml, which
+    # makes a chatty.exe that needs nothing else installed.
     $env:CARGO_TARGET_DIR = $build
-    & $cargo build --release --locked --manifest-path (Join-Path $src 'Cargo.toml')
+    Push-Location $src
+    try { & $cargo build --release --locked } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) {
         Fail ("the build failed (see above). Chatty needs Rust 1.89 or newer ('rustup update' upgrades it) " +
               "and the Visual Studio C++ build tools, which rustup-init.exe offers to install.")
@@ -156,19 +167,22 @@ function Build {
     Copy-Item -Force -Path (Join-Path $build 'release\chatty.exe') -Destination $new
 }
 
+$finished = $false
 try {
     if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
         Say "installing the ready-made Chatty from $here"
         Copy-Item -Force -Path (Join-Path $here 'chatty.exe') -Destination $new
+    } elseif ($Source) {
+        Build
     } else {
-        $downloaded = $false
-        if (-not $Source) {
-            Say "downloading Chatty ($Version) ..."
-            $downloaded = Download
-            if ($downloaded) { Say 'downloaded, and its checksum matches' }
-            else { Say 'no ready-made Chatty to download: building it from source' }
+        Say "downloading Chatty ($Version) ..."
+        # Never build without being asked: that runs newer code than any release.
+        if (-not (Download)) {
+            Fail ("could not download Chatty: nothing was installed. Check your internet connection (or $ReleaseUrl), " +
+                  "then run this again. To build Chatty from its newest source code instead, which needs Rust, " +
+                  "download the source code from https://github.com/$Repo and run: install.bat /source")
         }
-        if (-not $downloaded) { Build }
+        Say 'downloaded, and its checksum matches'
     }
     $runs = $false
     try { & $new --version *> $null; $runs = ($LASTEXITCODE -eq 0) } catch { }
@@ -178,11 +192,15 @@ try {
     } catch {
         Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again."
     }
+    $finished = $true
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
+# PowerShell shows an unexpected error, leaves the block above and goes on here.
+if (-not $finished) { Fail 'Chatty was not installed (see the error above)' }
 # Locked ('chatty guard lock'): the locked program is the one that starts, so upgrade it too.
-$locked = Join-Path $env:ProgramFiles 'Chatty\chatty.exe'
+# (Not $env:ProgramFiles, which your other programs can change.)
+$locked = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Chatty\chatty.exe'
 if (Test-Path $locked) {
     & $command guard lock --yes
     if ($LASTEXITCODE -eq 0) {

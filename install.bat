@@ -2,12 +2,12 @@
 rem Install Chatty for you on Windows, or upgrade it: double-click this file,
 rem or run it in a terminal. It installs the ready-made chatty.exe (next to
 rem this file in a release archive, or the latest release, downloaded and
-rem checked); only without one is Chatty built from source, which needs Rust,
+rem checked). With /source it builds Chatty from source instead, which needs Rust,
 rem from https://rustup.rs (with the Visual Studio C++ build tools it offers).
 rem
 rem   install.bat          waits for a key at the end, so the window stays open
 rem   install.bat /quiet   does not wait, nor start Chatty's setup (for scripts)
-rem   install.bat /source  always builds from source (may be combined with /quiet)
+rem   install.bat /source  builds from source (may be combined with /quiet)
 rem
 rem The work is done by install.ps1, next to this file. Windows does not run
 rem PowerShell scripts by default; -ExecutionPolicy Bypass allows this one run.
@@ -32,6 +32,9 @@ if not exist "%here%install.ps1" (
     set "status=1"
     goto end
 )
+rem From PowerShell 7, this inherits a list of modules that Windows PowerShell
+rem cannot use, and then lacks Get-FileHash. Without the list, it makes its own.
+set "PSModulePath="
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%here%install.ps1" %options%
 set "status=%errorlevel%"
 :end

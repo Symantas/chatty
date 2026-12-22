@@ -45,6 +45,9 @@ fn known_tools_are_recognised_by_their_program_files() {
     assert_eq!(known_tool("frida-server"), Some("Frida"));
     assert_eq!(known_tool("chatty"), None);
     assert_eq!(known_tool("gdbus"), None); // whole names only
+    assert_eq!(known_tool("scylla_x64.exe"), Some("Scylla"));
+    assert_eq!(known_tool("/usr/bin/scylla"), None); // the ScyllaDB database
+    assert_eq!(known_tool("r2"), None); // many tools; radare2's own program is "radare2"
     let extra = vec!["mytool".to_owned()];
     assert_eq!(tool_named(r"D:\x\MyTool.exe", &extra).as_deref(), Some("mytool"));
     assert_eq!(tool_named("other", &extra), None);
@@ -103,7 +106,7 @@ mod windows_only {
         let Ok(target) = std::env::var("CHATTY_HOLD") else { return };
         // SAFETY: a plain open; the handle stays open until this process ends.
         let handle = unsafe { crate::winapi::OpenProcess(crate::winapi::PROCESS_VM_READ, 0, target.parse().unwrap()) };
-        assert_ne!(handle, 0);
+        assert!(!handle.is_null());
         println!("holding");
         std::thread::sleep(Duration::from_secs(30));
     }
@@ -147,7 +150,7 @@ mod windows_only {
             use crate::winapi::*;
             // SAFETY: executable memory no file backs, as injected shellcode is.
             // Made before hardening: afterwards, Arbitrary Code Guard forbids it.
-            let p = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, 0x40) };
+            let p = unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) };
             assert!(!p.is_null());
             crate::hardening::harden_process(); // the first check stops the process
             std::process::exit(1);
@@ -369,9 +372,11 @@ mod linux_only {
 7f00ae000000-7f00ae001000 r-xp 00000000 fd:01 5555 /tmp/evil.so
 7fff00000000-7fff00002000 r-xp 00000000 00:00 0 [vdso]
 7fff00010000-7fff00011000 r-xp 00000000 00:00 0 [uprobes]
+7fff00020000-7fff00021000 r-xp 00000000 00:00 0 [sigpage]
+ffff0000-ffff1000 r-xp 00000000 00:00 0 [vectors]
 ";
         let m = parse_maps(maps);
-        assert_eq!(m.len(), 9);
+        assert_eq!(m.len(), 11);
         assert_eq!(
             (m[1].start, m[1].end, m[1].inode, m[1].path.as_str()),
             (0x55d0c0a20000, 0x55d0c0b00000, 1311, "/home/me/.local/bin/chatty")
@@ -380,8 +385,8 @@ mod linux_only {
         let known = [CodeRegion { start: m[1].start, end: m[1].end, inode: 1311, name: "chatty".into(), hash: [0; 32], pristine: true }];
         let verdicts: Vec<bool> = m.iter().map(|m| foreign(m, &known).is_some()).collect();
         // data; chatty (known); libc and a late NSS module (system); anonymous rwx;
-        // memfd; /tmp library; vdso; uprobes
-        assert_eq!(verdicts, [false, false, false, false, true, true, true, false, true]);
+        // memfd; /tmp library; vdso; uprobes; 32-bit ARM's two
+        assert_eq!(verdicts, [false, false, false, false, true, true, true, false, true, false, false]);
         // A known region split by mprotect is still known (and its hash checked).
         let mut part = m[1].clone();
         part.start += 0x1000;

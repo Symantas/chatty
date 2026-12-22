@@ -23,18 +23,25 @@ use std::sync::Mutex;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::protocol::is_printable_char;
+use crate::protocol::{is_blank, shown};
 
 /// `text` as it may be written to a terminal: escape sequences, other control
 /// and format characters (such as right-to-left overrides) become U+FFFD.
-/// Line breaks stay: only Chatty's own texts have them, as the checks upstream
+/// Characters that look like nothing become the space they look like (so they
+/// cannot push what follows to the start of a row, where it would look like
+/// someone else's line). Line breaks stay: only Chatty's own texts have them, as the checks upstream
 /// refuse them in anything a friend, a relay or a router sends.
 pub fn displayable(text: &str) -> std::borrow::Cow<'_, str> {
-    let keep = |c: char| c == '\n' || is_printable_char(c);
-    if text.chars().all(keep) {
+    let as_shown = |(c, fine): (char, bool)| match c {
+        '\n' => c,
+        c if is_blank(c) => ' ',
+        c if fine => c,
+        _ => char::REPLACEMENT_CHARACTER,
+    };
+    if shown(text).all(|(c, fine)| as_shown((c, fine)) == c) {
         return std::borrow::Cow::Borrowed(text);
     }
-    text.chars().map(|c| if keep(c) { c } else { char::REPLACEMENT_CHARACTER }).collect::<String>().into()
+    shown(text).map(as_shown).collect::<String>().into()
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -48,7 +55,8 @@ pub enum Style {
     Group,
     Notice,
     Warning,
-    Prompt,
+    /// What Chatty says of a file that a friend sent: never looks like their words.
+    File,
     /// What you type, and so your sent lines.
     Own,
 }
@@ -63,7 +71,7 @@ impl Style {
             Style::Group => "\x1b[35m",
             Style::Notice => "\x1b[33m",
             Style::Warning => "\x1b[1;31m",
-            Style::Prompt => "\x1b[1m",
+            Style::File => "\x1b[3;33m",
             Style::Own => "\x1b[32m",
         }
     }
@@ -245,6 +253,10 @@ impl SimpleScreen {
         let (requests, waiting) = std::sync::mpsc::channel::<Request>();
         std::thread::spawn(move || {
             while let Ok((prompt, answer)) = waiting.recv() {
+                if prompt == YES_OR_NO && !crate::window::quiet() {
+                    let _ = answer.send(None);
+                    continue;
+                }
                 let line = match editor.readline(&prompt) {
                     Ok(line) => {
                         let _ = editor.add_history_entry(line.as_str());

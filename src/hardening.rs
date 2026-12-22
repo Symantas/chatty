@@ -1,12 +1,12 @@
 //! Best-effort protection of this process's memory (keys, passphrase).
 //!
 //! It narrows cheap attacks; on its own it cannot stop malware running as you
-//! (see README). Two more layers sit on top: `integrity` watches for tampering
-//! while Chatty runs, and the optional kernel guard (`guard`) shuts other
-//! processes, administrator included, out of Chatty's memory altogether.
-//! Rust also wipes every secret from memory when it is dropped (see `crypto`),
-//! the allocator wipes every block freed (see `alloc`), and the identity key
-//! lives in guarded memory (`locked`).
+//! (see docs/memory-protection.md). Two more layers sit on top: `integrity`
+//! watches for tampering while Chatty runs, and the optional kernel guard
+//! (`guard`) shuts other processes, administrator included, out of Chatty's
+//! memory altogether. Rust also wipes every secret from memory when it is
+//! dropped (see `crypto`), the allocator wipes every block freed (see `alloc`),
+//! and the identity key lives in guarded memory (`locked`).
 
 use std::sync::Once;
 
@@ -156,7 +156,7 @@ mod unix {
 #[allow(unsafe_code)]
 mod windows {
     use crate::winapi::*;
-    use std::ffi::c_void;
+    use std::ptr::null_mut;
 
     /// Everyone, the owner included (OW limits the owner's implicit rights,
     /// WRITE_DAC among them, so it cannot undo this): SYNCHRONIZE,
@@ -179,12 +179,12 @@ mod windows {
         let image_load: u32 = 0b111; // NoRemoteImages, NoLowMandatoryLabelImages, PreferSystem32Images
                                      // SAFETY: each policy is a single DWORD of flags, passed by pointer with its size.
         unsafe {
-            SetProcessMitigationPolicy(PROCESS_DYNAMIC_CODE_POLICY, (&on as *const u32).cast(), 4);
-            SetProcessMitigationPolicy(PROCESS_EXTENSION_POINT_DISABLE_POLICY, (&on as *const u32).cast(), 4);
-            SetProcessMitigationPolicy(PROCESS_IMAGE_LOAD_POLICY, (&image_load as *const u32).cast(), 4);
+            SetProcessMitigationPolicy(ProcessDynamicCodePolicy, (&on as *const u32).cast(), 4);
+            SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, (&on as *const u32).cast(), 4);
+            SetProcessMitigationPolicy(ProcessImageLoadPolicy, (&image_load as *const u32).cast(), 4);
             if !debugger_allowed {
                 // MicrosoftSignedOnly. DLLs already loaded stay; Chatty itself needs no signature.
-                SetProcessMitigationPolicy(PROCESS_SIGNATURE_POLICY, (&on as *const u32).cast(), 4);
+                SetProcessMitigationPolicy(ProcessSignaturePolicy, (&on as *const u32).cast(), 4);
             }
         }
         if !debugger_allowed {
@@ -199,11 +199,10 @@ mod windows {
         // SAFETY: a thread snapshot, walked with a correctly sized entry.
         unsafe {
             let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-            if snapshot.0 == INVALID_HANDLE_VALUE {
+            if !snapshot.is_open() {
                 return found;
             }
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
             let mut more = Thread32First(snapshot.0, &mut entry);
             while more != 0 {
                 if entry.th32OwnerProcessID == own {
@@ -217,19 +216,17 @@ mod windows {
 
     pub fn protect_threads() {
         let sddl = wide(THREAD_SDDL);
-        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let mut descriptor = null_mut();
         // SAFETY: a NUL-terminated SDDL string in, a LocalAlloc'd descriptor out, freed
         // below; each thread of ours is opened only to set its access list, then closed.
         // One closed earlier refuses WRITE_DAC, and needs nothing.
         unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut())
-                == 0
-            {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
                 return;
             }
             for id in threads() {
                 let thread = Owned(OpenThread(WRITE_DAC, 0, id));
-                if thread.0 != 0 {
+                if thread.is_open() {
                     SetKernelObjectSecurity(thread.0, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
                 }
             }
@@ -239,24 +236,22 @@ mod windows {
 
     fn restrict_access() {
         let sddl = wide(PROCESS_SDDL);
-        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let mut descriptor = null_mut();
         // SAFETY: a NUL-terminated SDDL string in; a LocalAlloc'd descriptor out, freed below.
         unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut())
-                == 0
-            {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
                 return;
             }
-            let (mut present, mut defaulted, mut dacl) = (0, 0, std::ptr::null_mut());
+            let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
             if GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) != 0 && present != 0 {
                 SetSecurityInfo(
                     GetCurrentProcess(),
                     SE_KERNEL_OBJECT,
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    null_mut(),
+                    null_mut(),
                     dacl,
-                    std::ptr::null_mut(),
+                    null_mut(),
                 );
             }
             LocalFree(descriptor);
@@ -309,24 +304,21 @@ mod tests {
     #[allow(unsafe_code)]
     fn other_programs_cannot_take_over_chattys_threads() {
         use crate::winapi::*;
-        const THREAD_SET_CONTEXT: u32 = 0x10;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Security::{AdjustTokenPrivileges, TOKEN_ADJUST_PRIVILEGES};
+        use windows_sys::Win32::System::Threading::THREAD_SET_CONTEXT;
         if std::env::var_os("CHATTY_HARDENING_CHILD").is_none() {
             return in_child("other_programs_cannot_take_over_chattys_threads");
         }
         // SAFETY: opens one of our threads and closes it again.
-        let opens = |id: u32, access: u32| Owned(unsafe { OpenThread(access, 0, id) }).0 != 0;
+        let opens = |id: u32, access: u32| Owned(unsafe { OpenThread(access, 0, id) }).is_open();
         // Without the right that lets an administrator past every access list, as an ordinary program.
-        let mut token = 0;
+        let mut token = null_mut();
         // SAFETY: our own token, with all privileges turned off, then closed.
         unsafe {
-            #[link(name = "advapi32")]
-            extern "system" {
-                fn AdjustTokenPrivileges(token: HANDLE, all: BOOL, new: usize, length: u32, old: usize, returned: usize) -> BOOL;
-            }
-            const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
             assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &mut token), 0);
             let token = Owned(token);
-            assert_ne!(AdjustTokenPrivileges(token.0, 1, 0, 0, 0, 0), 0);
+            assert_ne!(AdjustTokenPrivileges(token.0, 1, null(), 0, null_mut(), null_mut()), 0);
         }
         assert!(super::windows::threads().iter().all(|&id| opens(id, THREAD_SET_CONTEXT)), "open to begin with");
         super::harden_process();
@@ -346,11 +338,8 @@ mod tests {
         if std::env::var_os("CHATTY_HARDENING_CHILD").is_none() {
             return in_child("only_dlls_signed_by_microsoft_load_once_hardened");
         }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn LoadLibraryW(path: *const u16) -> *mut std::ffi::c_void;
-            fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
-        }
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
         // SAFETY: loads a copy of a small system DLL, and lets it go again.
         let loads = |path: &std::path::Path| unsafe {
             let module = LoadLibraryW(crate::winapi::wide(path.to_str().unwrap()).as_ptr());

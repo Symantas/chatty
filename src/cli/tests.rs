@@ -164,6 +164,30 @@ fn shell_msg_goes_to_a_contact_or_a_group() {
 }
 
 #[test]
+fn a_name_that_two_have_is_nobody_s_until_you_say_which() {
+    let mut sh = Shell::new();
+    sh.store.create_group("dave", &["bob".into(), "carol".into()]).unwrap();
+    sh.store.add_contact("dave", *Identity::generate().public()).unwrap(); // his name, so it cannot be refused
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("photo.png");
+    std::fs::write(&file, b"png").unwrap();
+    let file = file.display();
+    sh.feed(&["/msg dave between us", "/to dave", "just text", &format!("/send dave {file}")]);
+    assert!(sh.sent().is_empty() && sh.client.files.lock().unwrap().is_empty(), "a guess could send it to everyone");
+    let told = sh.screen.texts().into_iter().filter(|line| line.contains("@dave for the contact, or [dave] for the group"));
+    assert_eq!(told.count(), 3);
+    sh.feed(&["/msg @dave between us", "/msg [dave] hi all", "/to [dave]", "both of you", "/to @dave", "you"]);
+    let sent: Vec<_> = sh.sent().into_iter().map(|(to, _, text)| (to, text)).collect();
+    let both = names(&["bob", "carol"]);
+    let expected = [(names(&["dave"]), "between us"), (both.clone(), "hi all"), (both, "both of you"), (names(&["dave"]), "you")];
+    assert_eq!(sent, expected.map(|(to, text)| (to, text.to_owned())));
+    // Only one of them: any way to say it that fits.
+    sh.feed(&["/msg [bob] x", "/msg @friends x", "/msg @bob y"]);
+    assert_eq!(sh.sent().last().unwrap(), &(names(&["bob"]), None, "y".into()));
+    assert_eq!(sh.sent().len(), 5);
+}
+
+#[test]
 fn shell_to_sets_the_current_conversation() {
     let mut sh = Shell::new();
     sh.feed(&["just text"]);
@@ -481,20 +505,43 @@ fn friends_who_ask_to_join_are_kept_for_accept_without_flooding_you() {
     notices.knock("dave", other); // the same name with another key: the latest is what /accept shows
     assert_eq!(*notices.requests.lock().unwrap(), vec![("dave".to_owned(), other)]);
     assert_eq!(screen.texts().len(), 1);
-    for number in 0..50 {
-        notices.knock(&format!("x{number}"), *Identity::generate().public()); // a different stranger each time
+    let strangers = RelayNotices::MOST_REQUESTS + 50;
+    for number in 0..strangers {
+        notices.knock(&format!("x{number}"), other); // a different name each time
     }
-    assert_eq!(screen.texts().len(), RelayNotices::MOST_PER_MINUTE);
+    assert_eq!(screen.texts().len(), RelayNotices::MOST_PER_MINUTE + 1); // and one line for the rest
+    assert_eq!(screen.last(), "* more people ask to join your relay; not all are shown. /accept lists them");
+    notices.log(Level::Warning, "the disk is full"); // is not lost among them
+    assert_eq!(screen.last(), "* your relay: the disk is full");
     let requests = notices.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), RelayNotices::MOST_REQUESTS);
-    assert_eq!(requests.last().unwrap().0, "x49");
+    let last = format!("x{}", strangers - 1);
+    assert_eq!(requests.last().unwrap().0, last);
     // A minute later:
     let long_ago = Instant::now().checked_sub(RelayNotices::REPEAT_AFTER + Duration::from_secs(1));
     if let Some(long_ago) = long_ago {
         notices.shown.lock().unwrap().iter_mut().for_each(|(_, at)| *at = long_ago);
-        notices.knock("x49", *Identity::generate().public());
-        assert!(screen.last().ends_with("/accept x49"));
+        notices.knock(&last, *Identity::generate().public());
+        assert!(screen.last().ends_with(&format!("/accept {last}")));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_chat_says_that_others_could_read_your_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    alice(dir.path());
+    std::fs::set_permissions(dir.path().join("identity.key"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (store, screen) = (store_at(dir.path()), Arc::new(Recording::default()));
+    store.unlock(PW).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let noticing = tell_what_was_noticed(screen.clone(), store);
+        let _ = tokio::time::timeout(Duration::from_millis(100), noticing).await;
+    });
+    let lines = screen.lines.lock().unwrap();
+    assert!(lines.iter().any(|line| line.is_warning() && line.text().contains("mode 644")));
 }
 
 #[test]
@@ -722,4 +769,50 @@ fn typed_and_pasted_secrets_never_grow_their_buffer() {
     assert!(secret.len() <= MAX_SECRET_BYTES && secret.len() >= MAX_SECRET_BYTES - 1);
     assert!(!push_secret(&mut secret, &"x".repeat(MAX_SECRET_BYTES)));
     assert_eq!(secret.as_ptr(), start, "reallocated");
+}
+
+#[test]
+fn a_login_name_becomes_a_username_letter_by_letter() {
+    for (login, name) in [("Dvořák", "dvorak"), ("Šarūnas", "sarunas"), ("Yücel", "yucel"), ("Ýmir", "ymir"), ("Ŵyn", "wyn")] {
+        assert_eq!(suggested_username(Some(login)).as_deref(), Some(name));
+    }
+}
+
+/// An address that only the router vouches for replaces a saved one only if you say so.
+#[test]
+fn a_new_address_nobody_could_check_is_asked_about() {
+    let home = tempfile::tempdir().unwrap();
+    let store = alice(home.path());
+    let saved = Relay::new("84.15.1.2", 7777, None).unwrap();
+    store.set_relay(Some(saved.clone())).unwrap();
+    let address = |confirmed| Address { public: Some("84.15.9.9".into()), confirmed, ..Address::default() };
+    let host = || store.relay().unwrap().unwrap().host;
+    // No (or nobody there to ask): the saved one stays.
+    assert_eq!(follow_address(&store, &saved, 7777, &address(false), |_| false).unwrap(), "84.15.1.2");
+    assert_eq!(host(), "84.15.1.2");
+    let asked = std::cell::RefCell::new(String::new());
+    let yes = |question: &str| {
+        *asked.borrow_mut() = question.to_owned();
+        true
+    };
+    assert_eq!(follow_address(&store, &saved, 7777, &address(false), yes).unwrap(), "84.15.9.9");
+    assert!(asked.borrow().contains("84.15.1.2") && asked.borrow().contains("84.15.9.9"));
+    assert_eq!(host(), "84.15.9.9");
+    // One that was checked is followed without a question.
+    store.set_relay(Some(saved.clone())).unwrap();
+    follow_address(&store, &saved, 7777, &address(true), |_| panic!("asked")).unwrap();
+    assert_eq!(host(), "84.15.9.9");
+}
+
+/// What asks for your password must be a file that nobody else can change.
+#[test]
+#[cfg(unix)]
+fn a_sudo_that_others_can_change_is_passed_over() {
+    let dir = tempfile::tempdir().unwrap(); // under /tmp, where anyone can write
+    std::fs::write(dir.path().join("sh"), "").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("sh"), dir.path().join("linked")).unwrap();
+    let path = std::env::join_paths([dir.path(), Path::new("bin"), Path::new("/bin")]).unwrap();
+    assert_eq!(root_tool("sh", &path), Some("/bin/sh".into()));
+    assert_eq!(root_tool("linked", &path), None);
+    assert_eq!(root_tool("sh", dir.path().as_os_str()), None);
 }

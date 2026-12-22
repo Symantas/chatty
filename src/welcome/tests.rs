@@ -10,6 +10,8 @@ struct Stub {
     troubles: Mutex<Vec<Vec<Trouble>>>,
     added: Mutex<Vec<String>>,
     copied: Mutex<Vec<String>>,
+    /// What AltGr typed in the last passphrase.
+    alt_gr: Mutex<String>,
 }
 
 fn friend(name: &str) -> Invite {
@@ -29,7 +31,7 @@ impl Host for Stub {
         self.made.lock().unwrap().push((you.map(|(n, p)| (n, p.to_string())), allowed));
         let me = friend("alice");
         let mut troubles = self.troubles.lock().unwrap();
-        Ok((Me { name: "alice".into(), key: me.key, code: me.encode() }, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
+        Ok((Me { key: me.key, code: me.encode() }, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
     }
     fn check(&self, invite: &Invite) -> Result<(), Trouble> {
         if invite.username == "alice" {
@@ -46,8 +48,9 @@ impl Host for Stub {
         self.copied.lock().unwrap().push(code.to_owned());
         true
     }
-    fn unlock(&self, passphrase: Zeroizing<String>) -> Result<(), Trouble> {
-        if *passphrase == "right one" {
+    fn unlock(&self, passphrase: Typed) -> Result<(), Trouble> {
+        *self.alt_gr.lock().unwrap() = passphrase.alt_gr.to_string();
+        if *passphrase.text == "right one" || *passphrase.text == "right@1" {
             Ok(())
         } else {
             Err("wrong passphrase".into())
@@ -113,6 +116,7 @@ fn from_opening_chatty_to_chatting() {
     assert_eq!(p.page, Page::Compare);
     let text = shown(&mut p, 80, 24);
     assert!(text.contains("Call bob") && text.contains(&p.me.as_ref().unwrap().key.fingerprint()), "{text}");
+    p.asked.later();
     press(&mut p, KeyCode::Right);
     press(&mut p, KeyCode::Enter);
     assert_eq!((p.page, host.added.lock().unwrap().clone()), (Page::Joined, vec!["bob".to_owned()]));
@@ -123,9 +127,9 @@ fn from_opening_chatty_to_chatting() {
 #[test]
 fn enter_alone_never_says_that_numbers_match() {
     let (mut p, host) = pages(Page::Friend);
-    p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: "chatty2.x".into() });
+    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty2.x".into() });
     p.paste(Zeroizing::new(friend("bob").encode()));
-    p.pasted = None; // some time later
+    p.asked.later();
     press(&mut p, KeyCode::Enter);
     assert!(host.added.lock().unwrap().is_empty());
     assert_eq!(p.page, Page::Friend);
@@ -205,12 +209,23 @@ fn unlocking_says_what_is_wrong_and_lets_you_try_again() {
 }
 
 #[test]
+fn what_alt_gr_types_is_in_your_passphrase() {
+    let (mut p, host) = pages(Page::Unlock);
+    let alt_gr = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    p.paste(Zeroizing::new("right".into()));
+    p.take(vec![alt_gr('@')]);
+    p.take(vec![alt_gr('1')]);
+    press(&mut p, KeyCode::Enter);
+    assert_eq!((p.end, host.alt_gr.lock().unwrap().as_str()), (Some(End::Done), "@1"));
+}
+
+#[test]
 fn every_page_fits_the_smallest_window_and_others() {
     let bob = friend("a_name_as_long_as_names_can_be_32");
     for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Joined, Page::Unlock] {
         for (width, height) in [SMALLEST, (80, 24), (120, 30), (200, 60)] {
             let (mut p, _) = pages(page);
-            p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: friend("alice").encode() });
+            p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
             p.friend = Some(bob.clone());
             p.field = 2;
             if page == Page::Making {
@@ -239,7 +254,7 @@ fn draw_the_pages() {
         for (width, height) in [(120, 34), (120, 30), (80, 24)] {
             let (mut p, _) = pages(page);
             if !matches!(page, Page::Allow | Page::You) {
-                p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: friend("alice").encode() });
+                p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
             }
             p.friend = Some(friend("bob"));
             p.name = "alice".chars().collect();
@@ -298,20 +313,52 @@ fn the_mouse_can_do_all_of_it() {
     assert_eq!(host.copied.lock().unwrap().len(), 2);
     p.paste(Zeroizing::new(friend("bob").encode()));
     click(&mut p, "Yes, it matches");
+    assert_eq!(p.page, Page::Compare, "that click was meant for the page before");
+    p.asked.later();
+    click(&mut p, "Yes, it matches");
     click(&mut p, "Start chatting");
     assert_eq!((p.end, host.added.lock().unwrap().len()), (Some(End::Done), 1));
 }
 
+/// `text` as keys, all at once: how a paste arrives on Windows.
+fn at_once(text: &str) -> Vec<Event> {
+    let code = |c| match c {
+        '\n' => KeyCode::Enter,
+        '\t' => KeyCode::Tab,
+        c => KeyCode::Char(c),
+    };
+    text.chars().map(|c| Event::Key(KeyEvent::new(code(c), KeyModifiers::NONE))).collect()
+}
+
 #[test]
-fn an_enter_at_the_end_of_a_paste_answers_nothing() {
+fn nothing_that_comes_with_a_code_says_that_the_numbers_match() {
     let (mut p, host) = pages(Page::Friend);
-    p.me = Some(Me { name: "alice".into(), key: *Identity::generate().public(), code: "chatty2.x".into() });
-    p.paste(Zeroizing::new(friend("bob").encode()));
+    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty2.x".into() });
+    let code = friend("mallory").encode();
+    // Tab moves to "Yes, it matches", and Enter would press it.
+    for keys in ["\n", "\t\n", "\t\n\n"] {
+        p.go(Page::Friend);
+        p.take(at_once(&format!("{code}{keys}")));
+        assert_eq!((p.page, p.chosen), (Page::Compare, 0));
+        // The rest of a paste that stops on its way.
+        p.take(at_once("\t\n"));
+        p.take(vec![Event::Paste("\t\n".into())]);
+        assert_eq!((p.page, p.chosen), (Page::Compare, 0));
+    }
+    // Ctrl-C always works, and later so does every key.
+    p.asked.later();
     press(&mut p, KeyCode::Enter);
-    assert_eq!(p.page, Page::Compare, "not a No");
-    p.pasted = Some(Instant::now() - AFTER_PASTE);
-    press(&mut p, KeyCode::Enter);
-    assert!(p.page == Page::Friend && host.added.lock().unwrap().is_empty());
+    assert!(p.page == Page::Friend && p.friend.is_none() && host.added.lock().unwrap().is_empty());
+    p.take(at_once(&code));
+    p.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(p.end, Some(End::Left));
+}
+
+#[test]
+fn a_pasted_name_is_only_the_first_line() {
+    let (mut p, _) = pages(Page::You);
+    p.take(at_once("\nalice\ta long passphrase\n"));
+    assert_eq!(p.name.iter().collect::<String>(), "alice", "what follows is not shown as part of the name");
 }
 
 #[test]

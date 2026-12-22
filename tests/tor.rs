@@ -4,6 +4,7 @@ mod common;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chatty::client::{Client, Security, Target};
 use chatty::crypto::{Identity, PublicIdentity};
@@ -191,10 +192,10 @@ fn live() -> Arc<Mutex<HashMap<String, chatty::crypto::PublicIdentity>>> {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// A relay behind Tor, where a network may open one connection (and hardly another).
+/// A relay behind Tor, where a network, or a circuit, may open one connection (and hardly another).
 async fn onion_relay() -> (RelayServer, u16) {
     let mut config = RelayConfig::new(RELAY_NAME, None, logging::silent());
-    config.limits = Limits { connect_rate: 0.001, connect_burst: 1, ..Limits::default() };
+    config.limits = Limits { connect_rate: 0.001, connect_burst: 1, circuit_rate: 0.001, circuit_burst: 1, ..Limits::default() };
     let mut server = RelayServer::start(config, HOST, 0).await.unwrap();
     let tor_port = server.accept_from_tor().await.unwrap();
     (server, tor_port)
@@ -239,6 +240,31 @@ fn behind_tor_one_circuit_is_limited_like_one_network() {
         assert!(join("alice", &first, live(), &target).await.is_some());
         let second = Arc::new(Identity::generate());
         assert!(join("bob", &second, live(), &target).await.is_none(), "a second connection on the same circuit, past its limit");
+        server.stop().await;
+    });
+}
+
+/// Through Tor every step takes longer, so a login may.
+#[test]
+fn a_login_through_tor_has_more_time() {
+    run(async {
+        let mut config = RelayConfig::new(RELAY_NAME, None, logging::silent());
+        let (short, long) = (Duration::from_millis(200), Duration::from_millis(1200));
+        config.limits = Limits { login_timeout: short, onion_login_timeout: long, ..Limits::default() };
+        assert!(Limits::default().onion_login_timeout > Limits::default().login_timeout);
+        let mut server = RelayServer::start(config, HOST, 0).await.unwrap();
+        let tor_port = server.accept_from_tor().await.unwrap();
+        // Says nothing, and waits until the relay hangs up.
+        let silent = |port, header: &'static str| async move {
+            let mut tcp = TcpStream::connect((HOST, port)).await.unwrap();
+            tcp.write_all(header.as_bytes()).await.unwrap();
+            let start = std::time::Instant::now();
+            let _ = tokio::time::timeout(TIMEOUT, tcp.read_to_end(&mut Vec::new())).await.expect("the relay hangs up");
+            start.elapsed()
+        };
+        let (direct, onion) =
+            tokio::join!(silent(server.port(), ""), silent(tor_port, "PROXY TCP6 fc00:dead:beef:4dad::0:7 ::1 65535 42\r\n"));
+        assert!(direct < long && onion >= long - short, "{direct:?} {onion:?}");
         server.stop().await;
     });
 }

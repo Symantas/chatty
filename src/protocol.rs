@@ -105,7 +105,50 @@ pub fn is_printable_char(c: char) -> bool {
 }
 
 pub fn is_printable(text: &str) -> bool {
-    text.chars().all(is_printable_char)
+    shown(text).all(|(_, fine)| fine)
+}
+
+/// Each character of `text`, and whether it may be shown where it stands:
+/// [`is_printable_char`], and the two joiners where they do their work. These
+/// are invisible, so anywhere else they could only hide something.
+///
+/// * after a letter of a script whose letters join (Persian, Hindi, ...),
+///   where they say how it joins the next one;
+/// * the zero-width joiner between two emoji, which makes one of them.
+pub fn shown(text: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut before = None;
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        let fine = match c {
+            '\u{200c}' | '\u{200d}' if before.is_some_and(in_joining_script) => true,
+            '\u{200d}' => before.is_some_and(part_of_emoji) && chars.peek().copied().is_some_and(is_emoji),
+            _ => is_printable_char(c),
+        };
+        before = Some(c);
+        Some((c, fine))
+    })
+}
+
+/// Arabic, Syriac and their neighbours, the scripts of India, Burmese, Khmer, Mongolian: their letters and marks.
+fn in_joining_script(c: char) -> bool {
+    use GeneralCategory::*;
+    matches!(c as u32, 0x0600..=0x0DFF | 0x1000..=0x109F | 0x1780..=0x18AF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFC)
+        && matches!(get_general_category(c), OtherLetter | ModifierLetter | NonspacingMark | SpacingMark)
+}
+
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x2190..=0x21FF | 0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF)
+}
+
+/// An emoji, or what may follow one before the next: its colour style. (Skin tones are emoji themselves.)
+fn part_of_emoji(c: char) -> bool {
+    is_emoji(c) || c == '\u{fe0f}'
+}
+
+/// Letters and symbols that look like a space: blank Braille, and the Hangul fillers.
+pub fn is_blank(c: char) -> bool {
+    matches!(c, '\u{2800}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
 }
 
 /// Untrusted text made safe to show: every character that is not printable
@@ -114,8 +157,7 @@ pub fn is_printable(text: &str) -> bool {
 /// that was never checked by [`check_text`], such as what a device on the
 /// local network sends.
 pub fn printable(text: &str, max_chars: usize) -> String {
-    let mut out: String =
-        text.chars().take(max_chars).map(|c| if is_printable_char(c) { c } else { char::REPLACEMENT_CHARACTER }).collect();
+    let mut out: String = shown(text).take(max_chars).map(|(c, fine)| if fine { c } else { char::REPLACEMENT_CHARACTER }).collect();
     if text.chars().nth(max_chars).is_some() {
         out.push('…');
     }
@@ -206,13 +248,6 @@ impl<'a> Fields<'a> {
 
     pub fn int(&self, name: &str, low: u64, high: u64) -> Result<u64, ProtocolError> {
         int_value(name, self.present(name)?, low, high)
-    }
-
-    pub fn bool(&self, name: &str) -> Result<bool, ProtocolError> {
-        match self.present(name)? {
-            Value::Bool(b) => Ok(*b),
-            _ => Err(ProtocolError::invalid(format!("{name}: expected true or false"))),
-        }
     }
 
     pub fn blob_exact<const N: usize>(&self, name: &str) -> Result<[u8; N], ProtocolError> {
@@ -702,6 +737,25 @@ mod tests {
             assert!(Message::Error { reason: bad.into() }.encode().is_err(), "{bad:?}");
         }
         assert!(Message::Error { reason: "ünïcödé 😀 ok".into() }.encode().is_ok());
+        // Joiners, only where they do their work: a family, a woman at a laptop, a rainbow flag, Persian, Hindi.
+        for good in ["👨\u{200d}👩\u{200d}👧", "👩🏽\u{200d}💻", "🏳\u{fe0f}\u{200d}🌈", "می\u{200c}خواهم", "क्\u{200d}ष"]
+        {
+            assert!(is_printable(good), "{good:?}");
+            assert_eq!(printable(good, 50), good);
+        }
+        let bad = [
+            "a\u{200d}b",
+            "\u{200d}a",
+            "😀\u{200d}",
+            "😀\u{200d}a",
+            "😀\u{200c}😀",
+            "م\u{200c}\u{200c}م",
+            "a\u{200c}",
+            "1\u{fe0f}\u{200d}1",
+        ];
+        for bad in bad {
+            assert!(!is_printable(bad), "{bad:?}");
+        }
         assert!(Message::Error { reason: "x".repeat(201) }.encode().is_err());
         assert!(Message::Error { reason: "x".repeat(200) }.encode().is_ok());
     }

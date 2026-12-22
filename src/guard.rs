@@ -14,10 +14,11 @@
 //! * **Nothing happens without your consent.** `chatty guard install` says what
 //!   it will do and asks first; it needs administrator rights only once, to
 //!   load, and asks for those through `sudo`, so you type your own password.
+//!   As administrator it runs only a Chatty that nobody else can change.
 //!   It is off again at the next restart, unless you ask for `--boot`, or
 //!   with `chatty guard remove`.
 //! * It does one thing: it stops other processes from debugging Chatty or
-//!   reading or writing its memory (see `bpf/chatty_guard.bpf.c`). Newer
+//!   opening its memory (see `bpf/chatty_guard.bpf.c`). Newer
 //!   kernels still show an administrator which addresses are in use, not what
 //!   is in them. It does not
 //!   scan your files or other programs, and sends nothing anywhere.
@@ -26,7 +27,8 @@
 //! frozen, so not even an administrator can strike Chatty off them, and every
 //! Chatty that starts while the guard is loaded [holds](hold) it: removing the
 //! guard then takes effect only when that Chatty closes and its keys are gone.
-//! An administrator who loads kernel code of their own is still not stopped.
+//! An administrator who loads kernel code of their own, or uses the kernel's
+//! tracing tools (perf), is still not stopped.
 //!
 //! Linux only, on kernels with BPF LSM enabled (`bpf` in
 //! /sys/kernel/security/lsm). On Windows the same needs a kernel driver signed
@@ -63,7 +65,7 @@ pub enum Status {
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Status::Protected => "on: no other program, administrator included, can debug Chatty or read or change its memory",
+            Status::Protected => "on: no other program, administrator included, can debug Chatty or open its memory",
             Status::NotThisBinary => "loaded, but not for this copy of Chatty (installed since?): run 'chatty guard install' again",
             Status::Off => "off ('chatty guard install' turns it on)",
             Status::Unsupported => "not available on this system",

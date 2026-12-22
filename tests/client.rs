@@ -458,7 +458,7 @@ fn withheld_messages_are_detected() {
         }
         assert_eq!(bob_inbox.next_text().await, "meet at 8");
         assert_eq!(bob_inbox.next_text().await, "see you");
-        assert!(bob_inbox.has_notice(&["1 message", "missing"]));
+        assert!(bob_inbox.has_notice(&["1 message", "missing", "the relay lost or withheld them, or alice never sent them"]));
         net.close().await;
     });
 }
@@ -737,6 +737,37 @@ fn a_withheld_last_message_is_reported_as_not_confirmed() {
         assert_eq!(accounting.len(), 1, "{accounting:?}");
         assert!(accounting[0].contains("1 message(s) to bob"));
         assert!(bob_inbox.no_messages() && bob_inbox.notices().is_empty());
+        net.close().await;
+    });
+}
+
+#[test]
+fn messages_lost_with_the_connection_are_reported_by_friend() {
+    // A relay can hold back the last messages and hang up: they must not look sent.
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol", "dave"]).await;
+        let (alice, alice_inbox) = net.join("alice", Options::default()).await;
+        let (_, bob_inbox) = net.join("bob", Options { ack_delay: Duration::from_millis(50), ..Options::default() }).await;
+        let (_, dave_inbox) = net.join("dave", Options { ack_delay: Duration::from_millis(50), ..Options::default() }).await;
+        let _silent_carol = raw_login(&net, "carol", &net.identities["carol"].clone()).await; // answers no handshake
+        for (friend, inbox) in [("bob", &bob_inbox), ("dave", &dave_inbox)] {
+            alice.send(&direct(friend), "hi").await.unwrap();
+            assert_eq!(inbox.next_text().await, "hi");
+        }
+        assert!(until(|| net.spy.ciphers("bob").len() == 1 && net.spy.ciphers("dave").len() == 1).await, "both confirmed it");
+        sleep(Duration::from_millis(50)).await;
+        net.spy.set(|sender, m| if sender == "alice" && is_cipher_from(&m) { None } else { Some(m) });
+        for text in ["running late", "start without me"] {
+            alice.send(&direct("bob"), text).await.unwrap();
+        }
+        alice.send(&direct("carol"), "are you there?").await.unwrap();
+        assert!(until(|| offers_from(&net, "alice", Stage::Init).len() == 3).await, "carol was asked, and does not answer");
+        net.server.stop().await;
+        alice_inbox.wait_for_notice(&["1 message(s) to carol not sent", "the connection ended"]).await;
+        let notices = alice_inbox.notices();
+        assert!(notices[0].contains("disconnected"), "{notices:?}");
+        assert!(notices[1].contains("2 message(s) to bob not confirmed delivered: the connection ended first"), "{notices:?}");
+        assert_eq!(notices.len(), 3, "nothing about dave, who confirmed his: {notices:?}");
         net.close().await;
     });
 }
@@ -1105,12 +1136,14 @@ fn a_file_travels_whole_and_is_checked() {
         let mut net = Network::with_limits(&["alice", "bob"], UNLIMITED, None).await;
         let folder = tempfile::tempdir().unwrap();
         let downloads = folder.path().join("downloads");
-        let (alice, _) = net.join("alice", Options { file_rate: 200.0, ..fast() }).await;
+        // Not `fast()`: a busy computer takes longer than that to encrypt or save
+        // a part, and Alice would renew the keys in the middle of the file.
+        let (alice, alice_inbox) = net.join("alice", Options { file_rate: 200.0, file_window: 4, ..Options::default() }).await;
         let contacts = net.everyone_but("bob");
         let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> =
             Box::new(move |recorder| FileInbox::new(downloads, recorder, InboxLimits { keep_free: 0, ..InboxLimits::default() }));
-        let (_, bob_inbox) = net.join_with("bob", fast(), contacts, Some(make)).await.unwrap();
-        // More parts than the window: the last ones wait for confirmations.
+        let (_, bob_inbox) = net.join_with("bob", Options::default(), contacts, Some(make)).await.unwrap();
+        // More parts than the window: the last one waits for a confirmation.
         let size = 4 * chatty::files::CHUNK_SIZE + 1000;
         let data: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
         let source = folder.path().join("holiday.jpg");
@@ -1119,7 +1152,8 @@ fn a_file_travels_whole_and_is_checked() {
         let mut progress = 0;
         alice.send_file(&direct("bob"), file.parts().unwrap(), |_| progress += 1).await.unwrap();
         assert_eq!(progress, 5);
-        assert!(until(|| !bob_inbox.files.lock().unwrap().is_empty()).await, "{:?}", bob_inbox.notices());
+        let arrived = until(|| !bob_inbox.files.lock().unwrap().is_empty()).await;
+        assert!(arrived, "Alice was told {:?}, Bob {:?}", alice_inbox.notices(), bob_inbox.notices());
         let (sender, name, size, path, group) = bob_inbox.files.lock().unwrap()[0].clone();
         assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", size, None));
         assert_eq!(std::fs::read(path).unwrap(), data);
@@ -1135,6 +1169,127 @@ fn a_file_travels_whole_and_is_checked() {
             .collect();
         assert_eq!(sizes.into_iter().collect::<Vec<_>>(), vec![chatty::protocol::MAX_CIPHERTEXT]);
         net.close().await;
+    });
+}
+
+#[test]
+fn a_file_to_someone_who_does_not_answer_holds_up_no_other_file() {
+    use chatty::files::{FileInbox, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
+    run(async {
+        let mut net = Network::with_limits(&["alice", "bob", "carol"], UNLIMITED, None).await;
+        let folder = tempfile::tempdir().unwrap();
+        let downloads = folder.path().join("downloads");
+        // One part at a time, so each waits for the one before to be confirmed.
+        let options = Options { file_rate: 200.0, file_window: 1, ack_delay: fast().ack_delay, ..Options::default() };
+        let (alice, _) = net.join("alice", options).await;
+        let carol = net.identities["carol"].clone();
+        let _silent_carol = raw_login(&net, "carol", &carol).await;
+        let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> =
+            Box::new(move |recorder| FileInbox::new(downloads, recorder, InboxLimits { keep_free: 0, ..InboxLimits::default() }));
+        let contacts = net.everyone_but("bob");
+        let (_bob, bob_inbox) = net.join_with("bob", fast(), contacts, Some(make)).await.unwrap();
+        let source = folder.path().join("holiday.jpg");
+        std::fs::write(&source, vec![7; 2 * chatty::files::CHUNK_SIZE as usize + 1000]).unwrap();
+        let file = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap();
+        let (to_carol, to_bob) = (direct("carol"), direct("bob"));
+        let carols = alice.send_file(&to_carol, file.parts().unwrap(), |_| ());
+        let bobs = async {
+            sleep(Duration::from_millis(300)).await; // Carol's second part waits by now
+            alice.send_file(&to_bob, file.parts().unwrap(), |_| ()).await
+        };
+        tokio::select! {
+            result = carols => panic!("Carol confirmed nothing: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), bobs) => result.expect("Bob's file waits for Carol's").unwrap(),
+        }
+        assert!(until(|| !bob_inbox.files.lock().unwrap().is_empty()).await, "{:?}", bob_inbox.notices());
+        net.close().await;
+    });
+}
+
+#[test]
+fn a_group_text_reaches_the_others_when_one_cannot_be_sent_it() {
+    run(async {
+        let mut net = Network::with_limits(&["alice", "bob", "carol"], UNLIMITED, None).await;
+        let (alice, alice_inbox) = net.join("alice", Options::default()).await;
+        let (_bob, bob_inbox) = net.join("bob", Options::default()).await;
+        let carol = net.identities["carol"].clone();
+        let _silent_carol = raw_login(&net, "carol", &carol).await;
+        let mut sent = 0; // to Carol, who never answers, until no more can wait for her
+        while alice.send(&direct("carol"), "hello?").await.is_ok() {
+            sent += 1;
+            assert!(sent < 10_000);
+        }
+        alice.send(&group("friends", &["carol", "bob"]), "dinner at 8").await.unwrap();
+        assert_eq!(bob_inbox.next_text().await, "dinner at 8");
+        alice_inbox.wait_for_notice(&["not sent to carol", "The others in the group were sent it"]).await;
+        net.close().await;
+    });
+}
+
+#[test]
+fn what_a_relay_or_a_friend_can_repeat_is_shown_a_few_times() {
+    run(async {
+        let alice = Identity::generate();
+        let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+        for n in 0..50 {
+            relay.send(&Message::Error { reason: format!("trouble {n}") }).await;
+            relay.send(&Message::Undeliverable { peer: format!("nobody{n}") }).await;
+            let (counter, ciphertext) = session.encrypt(&text_body("unpadded"), &ad("alice", "bob")).unwrap();
+            relay.send(&Message::Cipher { peer: "alice".into(), counter, ciphertext }).await;
+        }
+        relay.send(&cipher_from_alice(&mut session, &ChatBody::text("the end", None).unwrap())).await;
+        assert_eq!(relay.recorder.next_text().await, "the end");
+        let notices = relay.recorder.notices();
+        for kind in ["the relay says", "malformed"] {
+            let shown: Vec<_> = notices.iter().filter(|n| n.contains(kind)).collect();
+            assert!(shown.len() == 5 && shown[4].contains("not shown for a minute"), "{shown:?}");
+        }
+        assert!(!relay.recorder.has_notice(&["nobody"]), "bob has no contact of that name: {notices:?}");
+    });
+}
+
+/// The next part of a file that arrives at alice: its counter.
+async fn next_part(relay: &mut FakeRelay) -> u64 {
+    match tokio::time::timeout(TIMEOUT, relay.reader.receive()).await {
+        Ok(Ok(Message::Cipher { counter, .. })) => counter,
+        other => panic!("no part of the file: {other:?}"),
+    }
+}
+
+#[test]
+fn only_so_much_of_a_file_is_on_the_way_as_arrives_soon() {
+    // More would keep a renewal of the keys waiting on a slow connection, until
+    // it all looks withheld and the file is lost.
+    use chatty::files::{OutgoingFile, CHUNK_SIZE, MAX_FILE_SIZE};
+    run(async {
+        let alice = Identity::generate();
+        let soon = Duration::from_secs(3);
+        let options = Options { confirm_timeout: 6 * soon, ..Options::default() };
+        let mut relay = bob_on_a_fake_relay(&alice, options).await;
+        let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("film.mkv");
+        std::fs::write(&source, vec![7; 20 * CHUNK_SIZE as usize]).unwrap();
+        let bob = relay.client.clone();
+        tokio::spawn(async move {
+            let file = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap();
+            let _ = bob.send_file(&direct("alice"), file.parts().unwrap(), |_| ()).await;
+        });
+        let mut session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+        // Two at first, to see how fast they arrive. They take so long that two more are enough.
+        for wait in [soon * 3 / 2, Duration::ZERO] {
+            next_part(&mut relay).await;
+            let acked = Some(next_part(&mut relay).await);
+            assert!(relay.next().await.is_none(), "more than two parts are on the way");
+            sleep(wait).await;
+            relay.send(&cipher_from_alice(&mut session, &ChatBody { acked, ..ChatBody::ack() })).await;
+        }
+        // Those were fast.
+        for _ in 0..3 {
+            next_part(&mut relay).await;
+        }
     });
 }
 
@@ -1175,6 +1330,46 @@ fn a_forged_undeliverable_and_a_replayed_init_install_nothing() {
         sleep(Duration::from_millis(100)).await;
         assert!(!relay.recorder.has_notice(&["impersonating"]), "{:?}", relay.recorder.notices());
     });
+}
+
+#[test]
+fn an_old_init_played_back_does_not_hold_up_a_rekey() {
+    // A relay that wants bob to keep his keys plays back an Init that alice
+    // signed long ago, again and again: he answers it, but renews all the same.
+    for bob_is_lower in [false, true] {
+        run(async {
+            let bob = Arc::new(Identity::generate());
+            let alice = loop {
+                let alice = Identity::generate();
+                if (bob.public().raw() < alice.public().raw()) == bob_is_lower {
+                    break alice;
+                }
+            };
+            let options = Options { rekey_after_messages: 2, ..fast() };
+            let mut relay = FakeRelay::start("bob", bob, &[("alice", *alice.public())], options).await;
+            let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+            let (_, old) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
+            raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+            relay.send(&init_message("alice", &old)).await;
+            next_offer(&mut relay.reader, Stage::Reply).await;
+            for text in ["one", "two"] {
+                relay.client.send(&direct("alice"), text).await.unwrap();
+            }
+            next_offer(&mut relay.reader, Stage::Init).await;
+            // Withheld, it is reported, whatever else the relay sends.
+            for _ in 0..4 {
+                relay.send(&init_message("alice", &old)).await;
+                sleep(fast().confirm_timeout / 3).await;
+            }
+            relay.recorder.wait_for_notice(&["could not renew the session keys with alice"]).await;
+            // The next one goes through, if the relay lets it.
+            relay.client.send(&direct("alice"), "three").await.unwrap();
+            relay.send(&init_message("alice", &old)).await;
+            let mut session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+            relay.send(&cipher_from_alice(&mut session, &ChatBody::text("new keys", None).unwrap())).await;
+            assert_eq!(relay.recorder.next_text().await, "new keys");
+        });
+    }
 }
 
 /// What bob is told when alice re-keys after the relay withheld her third

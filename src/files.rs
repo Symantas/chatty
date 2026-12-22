@@ -11,11 +11,12 @@
 //! memory) and only gets its name once its SHA-256 matches. Nothing is ever
 //! overwritten, opened or made executable.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -231,6 +232,9 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "scpt",
     "applescript",
     "workflow",
+    "action",
+    "prefpane",
+    "mobileconfig", // settings that can send all your traffic elsewhere
     // Linux desktops and shells
     "desktop",
     "sh",
@@ -239,6 +243,14 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "csh",
     "run",
     "appimage",
+    "deb",
+    "rpm",
+    "snap",
+    "flatpak",
+    "flatpakref",
+    "flatpakrepo",
+    "ksh",
+    "fish",
     // disk images, which open as a drive (and once escaped the mark of the web)
     "iso",
     "img",
@@ -255,6 +267,31 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "ppam",
     "ppsm",
     "sldm",
+    // documents that can hold programs, or fetch data and commands
+    "one",
+    "onepkg",
+    "iqy",
+    "slk",
+    "rdp",
+    // scripts and programs for what is often installed: Python, Ruby, Perl, Java
+    "pyw",
+    "pyc",
+    "pyz",
+    "pyzw",
+    "py",
+    "rb",
+    "pl",
+    "jnlp",
+    // pages and pictures that can run scripts, in your browser, as a file of yours
+    "html",
+    "htm",
+    "xhtml",
+    "xht",
+    "shtml",
+    "mht",
+    "mhtml",
+    "svg",
+    "svgz",
 ];
 
 /// Names that Windows Explorer acts on by themselves in a folder.
@@ -541,12 +578,16 @@ pub type FreeSpace = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
 
 /// What one friend sent lately: for the hourly budget and the refusal notices.
 #[derive(Default)]
-struct SenderHistory {
+pub struct SenderHistory {
     /// When each file of the last hour started, and its size.
     started: Vec<(Instant, u64)>,
     /// The minute refusal notices are counted in, and how many fell in it.
     refusals: Option<(Instant, u32)>,
 }
+
+/// What each friend sent lately, by name. Inboxes that share one (see
+/// [`FileInbox::counting_in`]) count together.
+pub type SentLately = Arc<Mutex<HashMap<String, SenderHistory>>>;
 
 /// Saves the files friends send, each friend's into their own folder under
 /// `folder` (made, private, at the first one): `folder/bob/photo.jpg`.
@@ -569,7 +610,7 @@ pub struct FileInbox {
     listener: Arc<dyn Listener>,
     limits: InboxLimits,
     transfers: Vec<Transfer>,
-    history: std::collections::HashMap<String, SenderHistory>,
+    history: SentLately,
     free_space: FreeSpace,
     /// Set aside each file's space when it starts (off in some tests).
     preallocate: bool,
@@ -588,6 +629,13 @@ impl FileInbox {
             free_space: Arc::new(|path: &Path| fs4::available_space(path)),
             preallocate: true,
         }
+    }
+
+    /// Count towards the hourly limits in `history`, together with the other
+    /// inboxes that do, before and after this one.
+    pub fn counting_in(mut self, history: SentLately) -> FileInbox {
+        self.history = history;
+        self
     }
 
     /// Ask `free_space` how much disk space is free, instead of the file system.
@@ -680,7 +728,7 @@ impl FileInbox {
         // Readable only by you (0600), in the folder the file will be saved in.
         let temp = tempfile::Builder::new().prefix(PART_PREFIX).suffix(PART_SUFFIX).tempfile_in(&folder)?;
         let preallocated = self.preallocate && preallocate(temp.as_file(), part.size)?;
-        self.history.entry(sender.to_owned()).or_default().started.push((Instant::now(), part.size));
+        self.history.lock().unwrap().entry(sender.to_owned()).or_default().started.push((Instant::now(), part.size));
         Ok(Transfer {
             sender: sender.to_owned(),
             id: part.transfer,
@@ -699,7 +747,8 @@ impl FileInbox {
 
     /// Refuse a file beyond what `sender` may send in an hour.
     fn check_budget(&mut self, sender: &str, size: u64) -> Result<(), FileError> {
-        let history = self.history.entry(sender.to_owned()).or_default();
+        let mut histories = self.history.lock().unwrap();
+        let history = histories.entry(sender.to_owned()).or_default();
         let now = Instant::now();
         history.started.retain(|(when, _)| now.duration_since(*when) < HOUR);
         let bytes: u64 = history.started.iter().map(|(_, size)| size).sum();
@@ -773,12 +822,16 @@ impl FileInbox {
     /// friend, so a friend's program cannot flood the screen with refusals.
     fn refused(&mut self, sender: &str, name: &str, reason: &str) {
         let now = Instant::now();
-        let history = self.history.entry(sender.to_owned()).or_default();
-        let (since, count) = match history.refusals {
-            Some((since, count)) if now.duration_since(since) < MINUTE => (since, count + 1),
-            _ => (now, 1),
+        let count = {
+            let mut histories = self.history.lock().unwrap();
+            let refusals = &mut histories.entry(sender.to_owned()).or_default().refusals;
+            let (since, count) = match *refusals {
+                Some((since, count)) if now.duration_since(since) < MINUTE => (since, count + 1),
+                _ => (now, 1),
+            };
+            *refusals = Some((since, count));
+            count
         };
-        history.refusals = Some((since, count));
         if count <= REFUSALS_PER_MINUTE {
             self.listener.on_notice(&format!("did not save {name} from {sender}: {reason}"));
         }
@@ -795,7 +848,7 @@ const PART_SUFFIX: &str = ".part";
 /// Set aside `size` bytes for `file`, so a full disk shows now, not halfway.
 /// False where the file system cannot (the space is then counted as promised).
 fn preallocate(file: &File, size: u64) -> Result<bool, FileError> {
-    use fs4::fs_std::FileExt;
+    use fs4::FileExt;
     match FileExt::allocate(file, size) {
         // Some systems only make a sparse file: then nothing was set aside.
         Ok(()) => Ok(FileExt::allocated_size(file).is_ok_and(|allocated| allocated >= size)),
@@ -1039,6 +1092,13 @@ pub(crate) mod tests {
         let cases = [
             ("setup.exe", "setup.exe_"),
             ("SETUP.EXE", "SETUP.EXE_"),
+            ("page.HTML", "page.HTML_"),
+            ("picture.svg", "picture.svg_"),
+            ("notes.one", "notes.one_"),
+            ("office.rdp", "office.rdp_"),
+            ("game.pyw", "game.pyw_"),
+            ("app.deb", "app.deb_"),
+            ("wifi.mobileconfig", "wifi.mobileconfig_"),
             ("x.library-ms", "x.library-ms_"),
             ("x.searchconnector-ms", "x.searchconnector-ms_"),
             ("x.settingcontent-ms", "x.settingcontent-ms_"),
@@ -1259,6 +1319,22 @@ pub(crate) mod tests {
             assert!(notices[0].contains("did not save c.bin from dave: only"), "{notices:?}");
             assert_eq!(folder_names(&dir).len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_starts_no_new_hour() {
+        let limits = InboxLimits { files_per_hour: 2, keep_free: 0, ..InboxLimits::default() };
+        let (dir, recorder, history) = (tempfile::tempdir().unwrap(), Arc::new(Recorder::default()), SentLately::default());
+        for i in 0..10 {
+            // Each file over a link of its own, with an inbox of its own, as in relay-free mode.
+            let mut inbox = FileInbox::new(dir.path().join("in"), recorder.clone(), limits).counting_in(history.clone());
+            for part in parts_of(b"hello", &format!("{i}.txt")) {
+                inbox.receive("bob", &part, None);
+            }
+        }
+        assert_eq!(recorder.files.lock().unwrap().len(), 2);
+        assert_eq!(recorder.notices.lock().unwrap().len(), REFUSALS_PER_MINUTE as usize + 1);
+        // the last: no more are shown
     }
 
     #[tokio::test]

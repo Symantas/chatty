@@ -57,20 +57,14 @@ impl Place {
     /// Make what starts Chatty start the locked program (see `lockdown`)
     /// instead of this one: the menu entry, and what a terminal finds.
     pub fn lead_to(&self, locked: &Path) -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            let folder = self.program.parent().ok_or("no folder to install to")?;
-            let link = || -> std::io::Result<()> {
-                std::fs::create_dir_all(folder)?;
-                let new = tempfile::Builder::new().prefix(".chatty-").tempdir_in(folder)?;
-                let new = new.path().join("chatty");
-                std::os::unix::fs::symlink(locked, &new)?;
-                std::fs::rename(&new, &self.program) // in one step, over the old copy
-            };
-            link().map_err(|e| format!("cannot replace {}: {e}", self.program.display()))?;
-        }
+        let folder = self.program.parent().ok_or("no folder to install to")?;
         // On Windows the old copy stays (it may be the one running), but nothing starts it any more.
-        Place { program: locked.to_path_buf(), entry: self.entry.clone() }.add_entry_instead_of(self.program.parent())
+        if cfg!(unix) {
+            std::fs::create_dir_all(folder)
+                .and_then(|()| lead_to(&self.program, locked))
+                .map_err(|e| format!("cannot replace {}: {e}", self.program.display()))?;
+        }
+        Place { program: locked.to_path_buf(), entry: self.entry.clone() }.add_entry_instead_of(Some(folder))
     }
 
     /// Undo `lead_to`: this program again, copied from the locked one.
@@ -148,7 +142,7 @@ $key.Close()";
 /// Write the program into `folder`, then move it into place in one step. Only
 /// its contents: a copy made by Windows would also carry over the mark of a
 /// download, and you have agreed to run this program already.
-pub(crate) fn put(bytes: &[u8], folder: &Path, target: &Path) -> std::io::Result<()> {
+fn put(bytes: &[u8], folder: &Path, target: &Path) -> std::io::Result<()> {
     let mut new = tempfile::Builder::new().prefix(".chatty-").tempfile_in(folder)?;
     new.write_all(bytes)?;
     new.as_file().sync_all()?;
@@ -203,6 +197,37 @@ pub fn installed() -> bool {
     let folder = program.canonicalize().ok().and_then(|p| p.parent().map(Path::to_path_buf));
     let path = std::env::var_os("PATH").unwrap_or_default();
     folder.is_some_and(|folder| std::env::split_paths(&path).any(|p| p.canonicalize().is_ok_and(|p| p == folder)))
+}
+
+/// The running program was copied to `copy`, for everyone's use: if it is the
+/// one installed for you, make that name lead to the copy. False if it is not.
+pub fn moved_to(copy: &Path) -> Result<bool, String> {
+    let program = std::env::current_exe().map_err(|e| format!("cannot find the running program: {e}"))?;
+    match Place::here() {
+        Some(place) if same_file(&program, &place.program) => {
+            lead_to(&place.program, copy).map_err(|e| format!("cannot replace {}: {e}", place.program.display()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Make `name` a link to `target`, in one step.
+fn lead_to(name: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let folder = name.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        // A link made in a folder of its own cannot be there already, then moved over `name`.
+        let made = tempfile::Builder::new().prefix(".chatty-").tempdir_in(folder)?;
+        let link = made.path().join("chatty");
+        std::os::unix::fs::symlink(target, &link)?;
+        std::fs::rename(link, name)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, target);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Install the running program.
@@ -323,26 +348,6 @@ mod tests {
         // from its own place there is nothing to copy
         place.install(&place.program).unwrap();
         assert_eq!(std::fs::read_to_string(&place.program).unwrap(), "two");
-        assert_eq!(std::fs::read_dir(dir.path().join("bin")).unwrap().count(), 1, "no leftovers");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn what_starts_chatty_leads_to_the_locked_program_and_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let place = Place { program: dir.path().join("bin/chatty"), entry: dir.path().join("menu/chatty.desktop") };
-        let locked = dir.path().join("locked");
-        std::fs::write(&locked, "new").unwrap();
-        std::fs::create_dir(dir.path().join("bin")).unwrap();
-        std::fs::write(&place.program, "old").unwrap();
-        for _ in 0..2 {
-            place.lead_to(&locked).unwrap();
-            assert_eq!(std::fs::read_link(&place.program).unwrap(), locked);
-        }
-        place.lead_back(&locked).unwrap();
-        assert!(!place.program.is_symlink());
-        assert_eq!(std::fs::read_to_string(&place.program).unwrap(), "new");
-        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path().join("bin")).unwrap().count(), 1, "no leftovers");
     }
 

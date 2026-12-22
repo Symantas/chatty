@@ -10,7 +10,7 @@
 //! ```
 //!
 //! (Windows has no such modes: there the files are as private as the folder
-//! they are in, your user profile by default. See the README.)
+//! they are in, your user profile by default. See docs/installing.md.)
 //!
 //! Contacts are *pinned*: once a friend's key is stored, a different key for the
 //! same name is refused until the old one is removed on purpose.
@@ -37,6 +37,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use zeroize::Zeroizing;
@@ -164,6 +165,9 @@ impl Relay {
             Some(Value::Int(p)) if (1..=65535).contains(p) => *p as u16,
             _ => return Err("invalid port".into()),
         };
+        // Older versions saved an onion name with a dot at its end; Relay::new
+        // refuses it, and the rest of the store must stay readable.
+        let host = if crate::tor::is_onion(host) { host.trim_end_matches('.') } else { host };
         Relay::new(host, port, fingerprint)
     }
 
@@ -383,10 +387,10 @@ pub trait RollbackAnchor: Send + Sync {
     fn available(&self) -> bool {
         true
     }
-    /// The anchored `(version, hex digest)`, or None if nothing is anchored yet.
-    fn load(&self) -> Result<Option<(u64, String)>, KeyStoreError>;
+    /// The anchored `(version, hex digest)` of `own`'s store, or None if nothing is anchored yet.
+    fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError>;
     /// Replace the anchored value.
-    fn store(&self, version: u64, digest: &str) -> Result<(), KeyStoreError>;
+    fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError>;
 }
 
 /// No anchor available: every validly signed store.json is accepted.
@@ -396,10 +400,10 @@ impl RollbackAnchor for NullAnchor {
     fn available(&self) -> bool {
         false
     }
-    fn load(&self) -> Result<Option<(u64, String)>, KeyStoreError> {
+    fn load(&self, _: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
         Ok(None)
     }
-    fn store(&self, _: u64, _: &str) -> Result<(), KeyStoreError> {
+    fn store(&self, _: &PublicIdentity, _: u64, _: &str) -> Result<(), KeyStoreError> {
         Ok(())
     }
 }
@@ -409,21 +413,49 @@ impl RollbackAnchor for NullAnchor {
 pub struct MemoryAnchor(pub Arc<Mutex<Option<(u64, String)>>>);
 
 impl RollbackAnchor for MemoryAnchor {
-    fn load(&self) -> Result<Option<(u64, String)>, KeyStoreError> {
+    fn load(&self, _: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
         Ok(self.0.lock().unwrap().clone())
     }
-    fn store(&self, version: u64, digest: &str) -> Result<(), KeyStoreError> {
+    fn store(&self, _: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError> {
         *self.0.lock().unwrap() = Some((version, digest.to_owned()));
         Ok(())
     }
 }
 
-/// The anchor kept in the OS keyring (Keychain, Credential Locker, Secret Service), one per home.
+/// The anchor kept in the OS keyring (Keychain, Credential Locker, Secret Service).
+///
+/// It is written down twice: under your identity key, which a copy of the store
+/// takes along wherever its folder goes, and under the folder's path, the only
+/// place earlier versions of Chatty look. With the path alone, an old store.json
+/// was accepted once its folder had another name, or was reached by another path.
 ///
 /// Protects against restored backups, sync conflicts or a disk image written
 /// back. Malware running as you can usually read and write the keyring too.
 pub struct KeyringAnchor {
-    entry: keyring::Entry,
+    /// The home's name in the keyring.
+    path: String,
+    keyring: Box<dyn Keyring>,
+}
+
+/// The entries of `KEYRING_SERVICE`.
+trait Keyring: Send + Sync {
+    fn get(&self, name: &str) -> keyring::Result<Option<String>>;
+    fn set(&self, name: &str, value: &str) -> keyring::Result<()>;
+}
+
+struct OsKeyring;
+
+impl Keyring for OsKeyring {
+    fn get(&self, name: &str) -> keyring::Result<Option<String>> {
+        match keyring::Entry::new(KEYRING_SERVICE, name)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn set(&self, name: &str, value: &str) -> keyring::Result<()> {
+        keyring::Entry::new(KEYRING_SERVICE, name)?.set_password(value)
+    }
 }
 
 const KEYRING_SERVICE: &str = "chatty-store-anchor";
@@ -439,13 +471,10 @@ impl KeyringAnchor {
         }
         Ok((version.parse().map_err(|_| corrupt())?, digest.to_owned()))
     }
-}
 
-impl RollbackAnchor for KeyringAnchor {
-    fn load(&self) -> Result<Option<(u64, String)>, KeyStoreError> {
-        match self.entry.get_password() {
-            Ok(value) => Self::parse_value(&value).map(Some),
-            Err(keyring::Error::NoEntry) => Ok(None),
+    fn get(&self, name: &str) -> Result<Option<(u64, String)>, KeyStoreError> {
+        match self.keyring.get(name) {
+            Ok(value) => value.map(|value| Self::parse_value(&value)).transpose(),
             // Fail closed, with a readable message.
             Err(e) => Err(KeyStoreError::unavailable(format!(
                 "cannot read the rollback anchor from your OS keyring: {e}. Unlock your keyring and try again \
@@ -454,10 +483,35 @@ impl RollbackAnchor for KeyringAnchor {
         }
     }
 
-    fn store(&self, version: u64, digest: &str) -> Result<(), KeyStoreError> {
-        self.entry
-            .set_password(&format!("{version}:{digest}"))
+    fn set(&self, name: &str, version: u64, digest: &str) -> Result<(), KeyStoreError> {
+        self.keyring
+            .set(name, &format!("{version}:{digest}"))
             .map_err(|e| KeyStoreError::unavailable(format!("cannot save the rollback anchor in your OS keyring: {e}")))
+    }
+}
+
+/// The name an identity has in the keyring. No path looks like it.
+fn identity_name(own: &PublicIdentity) -> String {
+    format!("identity:{}", own.hex())
+}
+
+impl RollbackAnchor for KeyringAnchor {
+    fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
+        let name = identity_name(own);
+        let (by_identity, by_path) = (self.get(&name)?, self.get(&self.path)?);
+        match (by_identity, by_path) {
+            // Only an earlier version was here so far, or was again since.
+            (known, Some((version, digest))) if known.as_ref().is_none_or(|(newest, _)| version > *newest) => {
+                self.set(&name, version, &digest)?;
+                Ok(Some((version, digest)))
+            }
+            (known, _) => Ok(known),
+        }
+    }
+
+    fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError> {
+        self.set(&identity_name(own), version, digest)?;
+        self.set(&self.path, version, digest)
     }
 }
 
@@ -491,14 +545,15 @@ pub fn default_anchor(home: &Path) -> Box<dyn RollbackAnchor> {
     if !matches!(keyring::default::default_credential_builder().persistence(), CredentialPersistence::UntilDelete) {
         return Box::new(NullAnchor);
     }
-    let entry = match keyring::Entry::new(KEYRING_SERVICE, &anchor_name(home)) {
+    let path = anchor_name(home);
+    let entry = match keyring::Entry::new(KEYRING_SERVICE, &path) {
         Ok(entry) => entry,
         // The home's path is too long or not valid as a keyring name: nothing to fail closed on.
         Err(_) => return Box::new(NullAnchor),
     };
     match entry.get_password() {
         Err(e) if keyring_missing(&e) => Box::new(NullAnchor), // and the user is told
-        _ => Box::new(KeyringAnchor { entry }),
+        _ => Box::new(KeyringAnchor { path, keyring: Box::new(OsKeyring) }),
     }
 }
 
@@ -596,6 +651,9 @@ struct Cached {
 
 /// How long a verified store is trusted without asking the rollback anchor again.
 const RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long it stays in use without asking, while the store cannot be read:
+/// each time may put your keyring's prompt on the screen.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 type AnchorFactory = Box<dyn Fn(&Path) -> Box<dyn RollbackAnchor> + Send + Sync>;
 
@@ -609,6 +667,8 @@ pub struct KeyStore {
     /// The newest `(version, digest)` this process has seen: anything older is
     /// refused even without a rollback anchor (unless the anchor vouches for it).
     newest_seen: Mutex<Option<(u64, String)>>,
+    /// The store cannot be read just now: `cache` is used instead, and you were told.
+    behind: AtomicBool,
     /// Problems found and fixed while opening the store, for the user (see [`KeyStore::take_warnings`]).
     warnings: Mutex<Vec<String>>,
 }
@@ -645,6 +705,7 @@ impl KeyStore {
             kdf_log_n: PRODUCTION_SCRYPT_LOG_N,
             cache: Mutex::new(None),
             newest_seen: Mutex::new(None),
+            behind: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
         }
     }
@@ -734,6 +795,21 @@ impl KeyStore {
         self.open(passphrase, |store| store.load().map(|_| ())) // checks signature and anchor
     }
 
+    /// Seal your identity under `passphrase`, the whole of it, instead of `before`: how an
+    /// older Chatty saved it, with characters missing.
+    pub fn reseal(&self, before: &[u8], passphrase: &[u8]) -> Result<(), KeyStoreError> {
+        crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
+        self.check_home()?;
+        let _lock = self.lock(true)?;
+        let blob = Identity::import_encrypted(&self.read(IDENTITY)?, before)
+            .and_then(|identity| identity.export_encrypted(passphrase, self.kdf_log_n))
+            .map_err(|e| KeyStoreError::refused(e.0));
+        crate::hardening::scrub_stack(); // as when it is opened
+        self.write(IDENTITY, &blob?)?;
+        self.warn("your passphrase was saved without the characters you type with AltGr, such as @. It is saved in full now".into());
+        Ok(())
+    }
+
     /// Trust the store.json on disk as the newest, e.g. a backup restored on purpose.
     ///
     /// It must still be signed by your identity; only the rollback check is reset.
@@ -741,7 +817,7 @@ impl KeyStore {
         self.open(passphrase, |store| {
             let _lock = store.lock(true)?;
             let (state, digest, _) = store.verified()?;
-            store.anchor().store(state.version, &digest)?;
+            store.anchor().store(&state.public_key, state.version, &digest)?;
             *store.newest_seen.lock().unwrap() = Some((state.version, digest));
             *store.cache.lock().unwrap() = None;
             Ok(())
@@ -863,6 +939,10 @@ impl KeyStore {
         let mut state = self.load_locked()?;
         if state.groups.contains_key(name) {
             return err(format!("group {name:?} already exists"));
+        }
+        if name == state.username || state.contacts.contains_key(name) {
+            // One name for both: a message meant for one could go to the other.
+            return err(format!("{name:?} is a person's name already; give the group another one"));
         }
         let members = verified_members(&state, members)?;
         state.groups.insert(name.to_owned(), members);
@@ -994,17 +1074,37 @@ impl KeyStore {
     /// asked at most once a second unless the contents changed. A copy older
     /// than one this process has seen is refused, anchor or not.
     ///
-    /// Errors: [`Failure::Unavailable`] when the store could not be read just
-    /// now (pause and retry), [`Failure::Refused`] when it cannot be trusted.
+    /// While the store cannot be read ([`Failure::Unavailable`], such as a locked
+    /// keyring), that is the last copy this process verified, if it has one, and
+    /// a warning says so once: nobody was removed, so a chat goes on. Nothing can
+    /// be changed until it can be read again.
+    ///
+    /// Errors: [`Failure::Refused`] when the store cannot be trusted.
     /// A contact that was removed is simply missing from the snapshot.
     pub fn snapshot(&self) -> Result<Arc<Snapshot>, KeyStoreError> {
-        let path = self.home.join(STORE);
-        let before = self.cached();
-        if let Some(cached) = &before {
-            if file_stamp(&path).is_ok_and(|stamp| stamp == cached.stamp) && cached.checked.elapsed() < RECHECK {
-                return Ok(cached.snapshot.clone());
+        let stamp = file_stamp(&self.home.join(STORE)).ok();
+        let known = self.cached();
+        if let Some(known) = known.as_ref().filter(|known| stamp.as_ref() == Some(&known.stamp) && known.checked.elapsed() < RECHECK) {
+            return Ok(known.snapshot.clone());
+        }
+        match (self.read_snapshot(known.clone()), known) {
+            (Err(e), Some(known)) if e.is_unavailable() => {
+                if !self.behind.swap(true, Ordering::SeqCst) {
+                    self.warn(format!("your contact list cannot be read just now, so the last one read stays in use: {e}"));
+                }
+                // As it was before reading: a change made since then is read at once.
+                let stamp = stamp.unwrap_or(known.stamp);
+                Ok(self.remember(Cached { stamp, checked: std::time::Instant::now() + RETRY, ..known }))
+            }
+            (read, _) => {
+                self.behind.store(false, Ordering::SeqCst);
+                read
             }
         }
+    }
+
+    fn read_snapshot(&self, before: Option<Cached>) -> Result<Arc<Snapshot>, KeyStoreError> {
+        let path = self.home.join(STORE);
         let _lock = self.lock(false)?;
         let stamp = file_stamp(&path).map_err(|e| self.read_error(STORE, e))?;
         let raw = self.read(STORE)?;
@@ -1013,13 +1113,13 @@ impl KeyStore {
             // The same contents: no need to check the signature again.
             let fresh = cached.checked.elapsed() < RECHECK;
             if !fresh {
-                self.check_newest(cached.snapshot.version, &hex::encode(digest))?;
+                self.check_newest(&cached.snapshot.public_key, cached.snapshot.version, &hex::encode(digest))?;
             }
             let checked = if fresh { cached.checked } else { std::time::Instant::now() };
             return Ok(self.remember(Cached { stamp, checked, ..cached }));
         }
         let (state, digest_hex, _) = self.verify_raw(&raw)?;
-        self.check_newest(state.version, &digest_hex)?;
+        self.check_newest(&state.public_key, state.version, &digest_hex)?;
         Ok(self.remember(Cached { stamp, digest, snapshot: Arc::new(Snapshot::of(&state)), checked: std::time::Instant::now() }))
     }
 
@@ -1071,13 +1171,13 @@ impl KeyStore {
     /// The store, verified and checked against the rollback anchor (always asked).
     fn load_locked(&self) -> Result<State, KeyStoreError> {
         let (state, digest, _) = self.verified()?;
-        self.check_newest(state.version, &digest)?;
+        self.check_newest(&state.public_key, state.version, &digest)?;
         Ok(state)
     }
 
     /// Refuse a store older than the newest seen, by the anchor or this process.
-    fn check_newest(&self, version: u64, digest: &str) -> Result<(), KeyStoreError> {
-        let anchored = self.anchor().load()?;
+    fn check_newest(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError> {
+        let anchored = self.anchor().load(own)?;
         if let Some((newest, known)) = &anchored {
             check_not_older(version, digest, *newest, known)?;
         }
@@ -1088,7 +1188,7 @@ impl KeyStore {
             check_not_older(version, digest, *newest, known)?;
         }
         if anchored.as_ref().is_none_or(|(newest, _)| version > *newest) {
-            self.anchor().store(version, digest)?; // e.g. saved just before a crash
+            self.anchor().store(own, version, digest)?; // e.g. saved just before a crash
         }
         *seen = Some((version, digest.to_owned()));
         Ok(())
@@ -1137,7 +1237,7 @@ impl KeyStore {
         let _lock = self.lock(true)?;
         let (state, digest, plain) = self.verified()?;
         if plain {
-            self.check_newest(state.version, &digest)?;
+            self.check_newest(&state.public_key, state.version, &digest)?;
             self.save(state)?;
         }
         Ok(())
@@ -1163,7 +1263,7 @@ impl KeyStore {
         let digest = hex::encode(crypto::sha256(blob.as_bytes()));
         *self.newest_seen.lock().unwrap() = Some((state.version, digest.clone()));
         // After the file: a crash in between leaves a newer file, which is accepted.
-        self.anchor().store(state.version, &digest)
+        self.anchor().store(&state.public_key, state.version, &digest)
     }
 
     // --- file helpers ------------------------------------------------------------
@@ -1316,10 +1416,10 @@ fn unseal(data: &Value, key: &[u8; 32]) -> Result<Vec<u8>, KeyStoreError> {
     };
     let text = data.get("sealed").and_then(Value::as_str).ok_or_else(corrupt)?;
     let blob = base64::engine::general_purpose::STANDARD.decode(text).map_err(|_| corrupt())?;
-    if blob.len() < 24 + 16 {
+    let (nonce, sealed) = blob.split_first_chunk::<24>().ok_or_else(corrupt)?;
+    if sealed.len() < crypto::TAG_SIZE {
         return Err(corrupt());
     }
-    let (nonce, sealed) = blob.split_at(24);
     let cipher = chacha20poly1305::XChaCha20Poly1305::new(key.into());
     cipher.decrypt(nonce.into(), Payload { msg: sealed, aad: &seal_aad(version) }).map_err(|_| {
         KeyStoreError::refused(
@@ -1461,14 +1561,15 @@ mod acl {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        EqualSid, GetAce, GetTokenInformation, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid,
-        WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, PSECURITY_DESCRIPTOR, PSID,
-        TOKEN_QUERY, TOKEN_USER,
+        EqualSid, GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, PSECURITY_DESCRIPTOR, PSID,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    use crate::winapi::User;
 
     /// `ACCESS_ALLOWED_ACE_TYPE` (in SystemServices, a feature not otherwise needed).
     const ACCESS_ALLOWED: u8 = 0;
@@ -1478,7 +1579,8 @@ mod acl {
     /// True if an entry of `path`'s access list allows someone else in.
     /// None if the list cannot be read (then nothing is said).
     pub fn open_to_others(path: &Path) -> Option<bool> {
-        let user = current_user()?;
+        // SAFETY: a pseudo-handle for this process, which needs no closing.
+        let user = User::of(unsafe { GetCurrentProcess() })?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -1535,33 +1637,6 @@ mod acl {
             }
         }
         false
-    }
-
-    /// This process's user SID, in a buffer that keeps it alive.
-    struct User(Vec<u64>);
-
-    impl User {
-        fn sid(&self) -> PSID {
-            // SAFETY: the buffer holds a TOKEN_USER (aligned: u64s), written by GetTokenInformation.
-            unsafe { (*(self.0.as_ptr() as *const TOKEN_USER)).User.Sid }
-        }
-    }
-
-    fn current_user() -> Option<User> {
-        let mut token: HANDLE = std::ptr::null_mut();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` receives a handle closed below.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return None;
-        }
-        let mut needed = 0u32;
-        // SAFETY: asking for the size only (null buffer of length 0).
-        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
-        let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
-        // SAFETY: `buffer` has room for `needed` bytes.
-        let ok = unsafe { GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut needed) };
-        // SAFETY: `token` was opened above and is closed once.
-        unsafe { CloseHandle(token) };
-        (ok != 0).then_some(User(buffer))
     }
 }
 
@@ -1704,6 +1779,19 @@ pub(crate) mod tests {
         fresh
     }
 
+    #[test]
+    fn a_passphrase_saved_with_characters_missing_is_saved_in_full() {
+        let (_d, anchor, store) = setup();
+        let whole = b"secret@passphrase";
+        assert!(store.reseal(b"another", whole).is_err());
+        reopen(&store, &anchor); // nothing changed
+        store.reseal(b"secret passphrase", whole).unwrap();
+        assert!(store.take_warnings()[0].contains("AltGr"));
+        let fresh = store_at(&store.home, &anchor);
+        assert!(fresh.unlock(b"secret passphrase").is_err());
+        assert_eq!(fresh.unlock(whole).unwrap().public().raw(), store.snapshot().unwrap().public_key.raw());
+    }
+
     fn sealing_key(store: &KeyStore) -> Zeroizing<[u8; 32]> {
         store.unlocked.lock().unwrap().store_key.as_ref().unwrap().with(|key| Zeroizing::new(*key))
     }
@@ -1824,6 +1912,9 @@ pub(crate) mod tests {
         assert!(store.create_group("friends", &["bob".into()]).is_err());
         assert!(store.create_group("x", &[]).is_err());
         assert!(store.create_group("x", &["dave".into()]).unwrap_err().0.contains("dave"));
+        for person in ["bob", "alice"] {
+            assert!(store.create_group(person, &["carol".into()]).unwrap_err().0.contains("a person's name"));
+        }
         assert!(store.add_group_member("nope", "bob").is_err());
         store.remove_contact("bob").unwrap();
         assert_eq!(store.group("friends").unwrap().unwrap(), ["carol"]);
@@ -1897,9 +1988,9 @@ pub(crate) mod tests {
         store.add_contact("bob", key()).unwrap();
         let fresh = reopen(&store, &anchor);
         assert_eq!(fresh.contacts().unwrap().len(), 1);
-        assert_eq!(anchor.load().unwrap().unwrap().0, 2);
+        assert_eq!(anchor.load(&key()).unwrap().unwrap().0, 2);
         fresh.add_contact("carol", key()).unwrap();
-        assert_eq!(anchor.load().unwrap().unwrap().0, 3);
+        assert_eq!(anchor.load(&key()).unwrap().unwrap().0, 3);
         assert_eq!(store.contacts().unwrap().len(), 2); // changes made elsewhere are seen
     }
 
@@ -1920,6 +2011,81 @@ pub(crate) mod tests {
         assert!(fresh.contacts().unwrap().is_empty());
     }
 
+    /// A keyring in memory, shared by clones.
+    #[derive(Clone, Default)]
+    struct FakeKeyring(Arc<Mutex<BTreeMap<String, String>>>);
+
+    impl Keyring for FakeKeyring {
+        fn get(&self, name: &str) -> keyring::Result<Option<String>> {
+            Ok(self.0.lock().unwrap().get(name).cloned())
+        }
+        fn set(&self, name: &str, value: &str) -> keyring::Result<()> {
+            self.0.lock().unwrap().insert(name.to_owned(), value.to_owned());
+            Ok(())
+        }
+    }
+
+    impl FakeKeyring {
+        /// The store in `home`, as Chatty opens it with this keyring.
+        fn store_at(&self, home: &Path) -> KeyStore {
+            let anchor = KeyringAnchor { path: anchor_name(home), keyring: Box::new(self.clone()) };
+            KeyStore::with_anchor(home, Box::new(anchor)).with_kdf_cost(SCRYPT_LOG_N_MIN)
+        }
+    }
+
+    #[test]
+    fn an_old_store_is_refused_under_another_path_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, moved) = (dir.path().join("home"), dir.path().join("moved"));
+        let keyring = FakeKeyring::default();
+        let store = keyring.store_at(&home);
+        store.create("alice", b"pw").unwrap();
+        store.add_contact("bob", key()).unwrap();
+        let old = fs::read(home.join(STORE)).unwrap();
+        store.remove_contact("bob").unwrap();
+        store.add_contact("carol", key()).unwrap();
+        // The folder goes somewhere else: fine, and still protected there.
+        fs::rename(&home, &moved).unwrap();
+        keyring.store_at(&moved).unlock(b"pw").unwrap();
+        fs::write(moved.join(STORE), &old).unwrap();
+        assert!(keyring.store_at(&moved).unlock(b"pw").unwrap_err().0.contains("rolled back"));
+        let elsewhere = dir.path().join("elsewhere"); // a name the keyring has never seen
+        fs::rename(&moved, &elsewhere).unwrap();
+        let store = keyring.store_at(&elsewhere);
+        assert!(store.unlock(b"pw").unwrap_err().0.contains("rolled back"));
+        store.reanchor(b"pw").unwrap(); // on purpose
+        keyring.store_at(&elsewhere).unlock(b"pw").unwrap();
+        // Another identity's store is not measured against this one's.
+        keyring.store_at(&dir.path().join("other")).create("dave", b"pw").unwrap();
+    }
+
+    #[test]
+    fn what_earlier_versions_anchored_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap(); // so that its name is the resolved one from the start (Windows' temp folder has two)
+        let keyring = FakeKeyring::default();
+        let store = keyring.store_at(&home);
+        let own = *store.create("alice", b"pw").unwrap().public();
+        let old = fs::read(home.join(STORE)).unwrap();
+        store.add_contact("bob", key()).unwrap();
+        // As they left it: an entry for the path, none for the identity, or one that is behind.
+        let entries = || keyring.0.lock().unwrap();
+        let newest = entries()[&anchor_name(&home)].clone();
+        for left in [None, Some(format!("1:{}", hex::encode(crypto::sha256(&old))))] {
+            entries().remove(&identity_name(&own));
+            if let Some(left) = left {
+                entries().insert(identity_name(&own), left);
+            }
+            let new = fs::read(home.join(STORE)).unwrap();
+            fs::write(home.join(STORE), &old).unwrap();
+            assert!(keyring.store_at(&home).unlock(b"pw").is_err());
+            fs::write(home.join(STORE), &new).unwrap();
+            keyring.store_at(&home).unlock(b"pw").unwrap();
+            assert_eq!(entries()[&identity_name(&own)], newest);
+        }
+    }
+
     #[test]
     fn keyring_values_are_strict() {
         let digest = "a".repeat(64);
@@ -1929,6 +2095,16 @@ pub(crate) mod tests {
         {
             assert!(KeyringAnchor::parse_value(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// An earlier version saved an onion name with a dot at its end as it was typed.
+    #[test]
+    fn a_saved_onion_name_with_a_final_dot_is_still_read() {
+        let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+        let mut value = Relay { host: onion.to_owned(), port: 1, fingerprint: None }.to_value();
+        let Value::Object(members) = &mut value else { panic!() };
+        members.iter_mut().find(|(k, _)| k == "host").unwrap().1 = Value::str(format!("{onion}."));
+        assert_eq!(Relay::from_value(&value).unwrap().host, onion);
     }
 
     #[test]
@@ -2116,10 +2292,10 @@ pub(crate) mod tests {
         let fresh = reopen(&store, &anchor);
         assert_eq!(fresh.relay().unwrap(), None);
         // Unlocking sealed it, as a change (version 1).
-        assert_eq!(anchor.load().unwrap().unwrap().0, 1);
+        assert_eq!(anchor.load(&key()).unwrap().unwrap().0, 1);
         assert!(json::parse(&fs::read(store.home.join(STORE)).unwrap()).unwrap().get("sealed").is_some());
         fresh.add_contact("bob", key()).unwrap();
-        assert_eq!(anchor.load().unwrap().unwrap().0, 2);
+        assert_eq!(anchor.load(&key()).unwrap().unwrap().0, 2);
     }
 
     #[test]
@@ -2161,13 +2337,13 @@ pub(crate) mod tests {
         let (members, _) = inner(&store);
         let plain = json::dumps_pretty(&Value::Object(members)).unwrap();
         fs::write(store.home.join(STORE), &plain).unwrap();
-        anchor.store(2, &hex::encode(crypto::sha256(plain.as_bytes()))).unwrap();
+        anchor.store(&key(), 2, &hex::encode(crypto::sha256(plain.as_bytes()))).unwrap();
         let fresh = reopen(&store, &anchor);
         assert_eq!(fresh.contact("bob").unwrap(), Some(bob));
         let raw = fs::read_to_string(store.home.join(STORE)).unwrap();
         // Quoted: base64 has no quotes, but may spell "bob" by chance.
         assert!(raw.contains("\"sealed\"") && !raw.contains("\"bob\""), "{raw}");
-        assert_eq!(anchor.load().unwrap().unwrap().0, 3);
+        assert_eq!(anchor.load(&key()).unwrap().unwrap().0, 3);
         // The plain copy put back is an old copy now.
         fs::write(store.home.join(STORE), &plain).unwrap();
         assert!(store_at(&store.home, &anchor).unlock(b"secret passphrase").unwrap_err().0.contains("one change behind"));
@@ -2189,6 +2365,22 @@ pub(crate) mod tests {
         assert!(warnings.iter().any(|w| w.contains("identity.key") && w.contains("mode 644") && w.contains("guess your passphrase")));
         assert!(warnings.iter().any(|w| w.contains("mode 777") && w.contains("replaced files")));
         assert!(fresh.take_warnings().is_empty()); // told once
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_home_that_other_accounts_can_open_is_told() {
+        let (_d, anchor, store) = setup();
+        let access = |change: &[&str]| {
+            let done = std::process::Command::new("icacls").arg(&store.home).args(change).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+        };
+        let me = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap(), std::env::var("USERNAME").unwrap());
+        access(&["/inheritance:r", "/grant:r", &format!("{me}:(OI)(CI)F")]);
+        assert_eq!(reopen(&store, &anchor).take_warnings(), Vec::<String>::new());
+        access(&["/grant", "*S-1-1-0:(OI)(CI)R"]); // everyone
+        let warnings = reopen(&store, &anchor).take_warnings();
+        assert!(warnings.len() == 1 && warnings[0].contains("other accounts"), "{warnings:?}");
     }
 
     #[cfg(unix)]
@@ -2265,15 +2457,15 @@ pub(crate) mod tests {
     }
 
     impl RollbackAnchor for CountingAnchor {
-        fn load(&self) -> Result<Option<(u64, String)>, KeyStoreError> {
+        fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
             self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(KeyStoreError::unavailable("the keyring is locked"));
             }
-            self.inner.load()
+            self.inner.load(own)
         }
-        fn store(&self, version: u64, digest: &str) -> Result<(), KeyStoreError> {
-            self.inner.store(version, digest)
+        fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError> {
+            self.inner.store(own, version, digest)
         }
     }
 
@@ -2325,6 +2517,50 @@ pub(crate) mod tests {
         edit_store(&fresh, |m| m.retain(|(k, _)| k != "signature"));
         let e = fresh.contacts().unwrap_err();
         assert!(!e.is_unavailable(), "{e:?}");
+    }
+
+    #[test]
+    fn a_chat_keeps_its_contacts_while_the_keyring_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = CountingAnchor::default();
+        let store = KeyStore::with_anchor(dir.path().join("home"), Box::new(anchor.clone())).with_kdf_cost(SCRYPT_LOG_N_MIN);
+        store.create("alice", b"pw").unwrap();
+        let bob = key();
+        store.add_contact("bob", bob).unwrap();
+        assert_eq!(store.contact("bob").unwrap(), Some(bob));
+        let old = fs::read(store.home.join(STORE)).unwrap();
+        let elsewhere = KeyStore::with_anchor(&store.home, Box::new(anchor.clone()));
+        elsewhere.unlock(b"pw").unwrap();
+        let lock = |locked| anchor.failing.store(locked, Ordering::SeqCst);
+        let a_while_later = || store.cache.lock().unwrap().as_mut().unwrap().checked -= RECHECK + RETRY;
+
+        lock(true);
+        a_while_later();
+        let before = anchor.loads.load(Ordering::SeqCst);
+        for _ in 0..100 {
+            assert_eq!(store.contact("bob").unwrap(), Some(bob));
+        }
+        assert_eq!(anchor.loads.load(Ordering::SeqCst), before + 1, "each time could show a prompt");
+        a_while_later();
+        store.contacts().unwrap();
+        let warnings = store.take_warnings();
+        assert!(warnings.len() == 1 && warnings[0].contains("the keyring is locked"), "said once: {warnings:?}");
+
+        // Open again, a change made elsewhere counts at once.
+        lock(false);
+        elsewhere.remove_contact("bob").unwrap();
+        assert_eq!(store.contact("bob").unwrap(), None);
+        // A copy that cannot be compared now is not used, whatever it is...
+        lock(true);
+        fs::write(store.home.join(STORE), &old).unwrap();
+        assert_eq!(store.contact("bob").unwrap(), None);
+        lock(false);
+        a_while_later();
+        assert!(store.contacts().unwrap_err().0.contains("one change behind"));
+        // ...and one that cannot be trusted is refused, as ever.
+        lock(true);
+        fs::write(store.home.join(STORE), b"{}").unwrap();
+        assert!(!store.contacts().unwrap_err().is_unavailable());
     }
 
     #[test]

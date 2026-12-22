@@ -1,6 +1,6 @@
 [package]
 name = "chatty"
-version = "0.3.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.89"
 description = "End-to-end encrypted command-line messenger for a small circle of friends"
@@ -16,18 +16,21 @@ path = "src/main.rs"
 # Cryptography: audited RustCrypto / dalek implementations; nothing hand-rolled.
 ed25519-dalek = { version = "3", features = ["zeroize"] }
 x25519-dalek = { version = "3", features = ["zeroize", "reusable_secrets", "getrandom"] }
-chacha20poly1305 = "0.10"
-hkdf = "0.12"
-hmac = "0.12"
-sha2 = "0.10"
-scrypt = { version = "0.11", default-features = false }
-rand_core = { version = "0.6", features = ["getrandom"] }
+# With "zeroize" they wipe their keys and states from memory, and only then (hkdf and scrypt
+# are built on hmac and sha2).
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.13"
+hmac = { version = "0.13", features = ["zeroize"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+scrypt = "0.12"
+# Random bytes from the operating system.
+getrandom = "0.4"
 zeroize = { version = "1.7", features = ["derive"] }
 subtle = "2.5"
-# Encoding
+# Encoding (base64 without its faster engines, which need unsafe code)
 serde = "1"
 serde_json = "1"
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 hex = "0.4"
 unicode-general-category = "1"
 unicode-normalization = "0.1"
@@ -40,19 +43,20 @@ rustls-native-certs = "0.8"
 # Only for a build option: on 64-bit Windows without NASM (rustup does not install it),
 # use the assembly objects aws-lc-sys ships, made from the same source, instead of failing.
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
-url = "2"
-roxmltree = "0.20"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+roxmltree = "0.21"
 # Files, OS keyring, terminal
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
-fs4 = { version = "0.13", features = ["sync"] }
+fs4 = { version = "1.1", features = ["sync"] }
 tempfile = "3"
 clap = { version = "4.5", features = ["derive"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
 crossterm = "0.29"
-rustyline = { version = "14", default-features = false }
+# Newer ones count lines and columns in 16 bits: a very long paste could end the chat.
+rustyline = { version = "15", default-features = false }
 unicode-width = "0.2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# The time of day where you are. Windows lacks the database of time zones: bring it there.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 time = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -63,8 +67,29 @@ libc = "0.2"
 aya = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-# MoveFileExW (write-through renames of the key store) and the home's access list.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Memory"] }
+# Windows' own functions, for the key store's files, the memory protection and
+# the watchdog. The features only choose which of them can be called.
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ErrorReporting",
+    "Win32_System_LibraryLoader", # only the tests
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 

@@ -82,7 +82,10 @@ mod linux {
             let _ = std::io::stdin().lines().count(); // until the test lets go
             return;
         }
+        // Where the test is meant to run (the "guard" job of tests.yml), a skip is a failure.
+        let required = std::env::var_os("CHATTY_GUARD_REQUIRED").is_some();
         if let Some(reason) = skip_reason() {
+            assert!(!required, "the kernel guard test cannot run: it {reason}");
             eprintln!("skipped: the kernel guard test {reason}");
             return;
         }
@@ -95,7 +98,7 @@ mod linux {
 
         let mut loaded = match Loaded::load() {
             Ok(loaded) => loaded,
-            Err(e) if e.0.starts_with(guard::imp::REFUSED) => {
+            Err(e) if e.0.starts_with(guard::imp::REFUSED) && !required => {
                 eprintln!("skipped: {e}; bpf/check.sh tests the guard's code on such kernels");
                 let _ = bystander.kill();
                 let _ = bystander.wait();

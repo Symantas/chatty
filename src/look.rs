@@ -179,13 +179,24 @@ impl Canvas<'_> {
     /// Text, without wrapping; returns the column after it.
     pub fn text(&mut self, x: i32, y: i32, text: &str, style: Style) -> i32 {
         let mut x = x;
+        let (mut last, mut marks) = (None, 0);
         for c in text.chars() {
             let width = c.width().unwrap_or(0) as i32;
             if width == 0 {
+                // An accent of its own goes with the letter before it. A letter needs three
+                // at most: more would only be drawn over the rows around it.
+                if let (Some(at), true, true) = (last, marks < 3, joins_the_cell(c)) {
+                    marks += 1;
+                    let cell: &mut ratatui::buffer::Cell = &mut self.buf[at];
+                    let with = format!("{}{c}", cell.symbol());
+                    cell.set_symbol(&with);
+                }
                 continue;
             }
+            (last, marks) = (None, 0);
             if self.has(x, y) && self.has(x + width - 1, y) {
                 self.buf[(x as u16, y as u16)].set_char(c).set_style(style);
+                last = Some((x as u16, y as u16));
                 if width == 2 {
                     self.buf[(x as u16 + 1, y as u16)].set_symbol("").set_style(style);
                 }
@@ -231,11 +242,6 @@ impl Canvas<'_> {
         self.text(x + 7, y, if on { "on" } else { "off" }, ink(if on { LIME } else { ASH }));
     }
 
-    /// The bar that marks where you are, `height` cells high.
-    pub fn marker(&mut self, x: i32, y: i32, height: i32) {
-        self.block(x, y * 2, 1, height * 2, LIME);
-    }
-
     /// Hexadecimal digits, each 4 by 7 pixels: large enough to read out loud from.
     pub fn digits(&mut self, x: i32, y: i32, text: &str, c: Rgb) {
         for (n, digit) in text.chars().filter_map(|d| d.to_digit(16)).enumerate() {
@@ -272,6 +278,15 @@ const DIGITS: [[u8; 7]; 16] = [
 /// How many columns `text` takes.
 pub fn columns(text: &str) -> usize {
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// Whether `c`, which has no width, is drawn with the character before it: an accent, or
+/// Persian's non-joiner. Not what makes one emoji of several: terminals disagree on how wide
+/// that one is, so they are shown side by side, each in cells of its own.
+fn joins_the_cell(c: char) -> bool {
+    use unicode_general_category::{get_general_category, GeneralCategory::*};
+    let selector = matches!(c as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF);
+    c == '\u{200c}' || (matches!(get_general_category(c), NonspacingMark | EnclosingMark) && !selector)
 }
 
 /// `text` in rows of at most `width` columns, broken at spaces; a longer word is cut.
@@ -380,6 +395,21 @@ mod tests {
         assert_eq!(wrap_words("a\n\nb", 9), ["a", "", "b"]);
         assert_eq!(wrap_words("日本語", 4), ["日本", "語"]);
         assert_eq!(wrap_words("", 9), [""]);
+    }
+
+    #[test]
+    fn an_accent_of_its_own_stays_on_its_letter() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+        let mut canvas = Canvas { buf: &mut buf };
+        // Lithuanian ė̃ has no character of its own; and a pile of accents is cut.
+        let end = canvas.text(0, 0, &format!("e\u{307}\u{303}x{}y", "\u{301}".repeat(50)), ink(BONE));
+        assert_eq!(end, 3);
+        assert_eq!((buf[(0, 0)].symbol(), buf[(1, 0)].symbol()), ("e\u{307}\u{303}", "x\u{301}\u{301}\u{301}"));
+        assert_eq!(buf[(2, 0)].symbol(), "y");
+        // One with no letter before it is left out, also where the letter was outside the window.
+        let mut canvas = Canvas { buf: &mut buf };
+        canvas.text(-1, 0, "a\u{301}b", ink(BONE));
+        assert_eq!(buf[(0, 0)].symbol(), "b");
     }
 
     #[test]

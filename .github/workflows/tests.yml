@@ -1,11 +1,13 @@
 # The whole test suite on Linux and Windows, with the newest stable Rust and the
 # oldest Chatty supports; lints and formatting; and a real install with each
-# installer: install.bat on Windows, install.sh on Linux, from source and from a
-# release archive. (release.yml builds the ready-made programs.)
+# installer: install.bat on Windows, install.sh on Linux, from source, from a
+# release archive and by download; and the kernel guard in a virtual machine.
+# (release.yml builds the ready-made programs.)
 name: tests
 
 on:
   push:
+    branches: [main]  # a pull request's changes are tested as part of it: once is enough
   pull_request:
 
 permissions:
@@ -41,6 +43,27 @@ jobs:
         run: cargo test --locked
       - name: Run the tests of the release build (overflow checks on, panics abort)
         run: cargo test --locked --release
+
+  guard:
+    # The kernel guard, for real: the runner's own kernel has no BPF LSM, so its test skips itself above.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install a virtual machine and a kernel for it
+        # (linux-image-virtual: the same kernel as linux-image-generic, without 900 MB of firmware)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 linux-image-virtual zstd
+      - name: Build Chatty and its tests
+        run: cargo build --locked && cargo test --locked --lib --no-run
+      - name: Test the kernel guard in the virtual machine
+        run: |
+          program=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          sudo .github/guard-in-vm.sh "$program" target/debug/chatty
 
   lints:
     runs-on: ubuntu-latest
@@ -79,11 +102,24 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false  # nothing here pushes: keep the token out of .git/config
-      - name: install.bat from source, twice (the second time upgrades)
+      - name: install.bat from source, twice (the second time upgrades), started from two folders
         shell: cmd
         run: |
           call install.bat /quiet /source || exit /b 1
-          call install.bat /quiet /source || exit /b 1
+          cd /d "%RUNNER_TEMP%"
+          call "%GITHUB_WORKSPACE%\install.bat" /quiet /source || exit /b 1
+      - name: The chatty.exe built from another folder does not need Microsoft's C++ runtime either
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe'
+          if (-not (Select-String -Quiet -SimpleMatch 'KERNEL32.dll' $exe)) { throw 'cannot read which DLLs it needs' }
+          if (Select-String -Quiet -SimpleMatch 'VCRUNTIME140' $exe) { throw 'it needs VCRUNTIME140.dll' }
+      - name: The notices of the packages in Chatty, for the release archives
+        shell: pwsh
+        run: |
+          python .github/notices.py x86_64-pc-windows-msvc "$env:RUNNER_TEMP/notices.txt"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Select-String -Quiet '^rustls v' "$env:RUNNER_TEMP/notices.txt")) { throw 'rustls is missing' }
       - name: install.bat in a release archive installs the chatty.exe next to it
         shell: pwsh
         run: |
@@ -109,10 +145,29 @@ jobs:
         run: |
           function Check($what, $ok) { if (-not $ok) { throw "failed: $what" } else { "ok: $what" } }
           $bin = Join-Path $env:LOCALAPPDATA 'chatty\bin'
+          $chatty = Join-Path $bin 'chatty.exe'
           $locked = Join-Path $env:ProgramFiles 'Chatty\chatty.exe'
+          $agreed = (Get-FileHash $chatty).Hash
           function UserPath { @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | ForEach-Object { $_.TrimEnd('\') }) }
-          & (Join-Path $bin 'chatty.exe') guard lock --yes
-          Check 'locks' ($LASTEXITCODE -eq 0 -and (Test-Path $locked))
+          # While Chatty waits for the answer, another program replaces its file. That one must not be locked, or run.
+          $start = [Diagnostics.ProcessStartInfo]::new($chatty, 'guard lock')
+          $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
+          $asking = [Diagnostics.Process]::Start($start)
+          $said = ''
+          while (-not $said.Contains('[y/N]')) {
+            $next = $asking.StandardOutput.Read()
+            if ($next -lt 0) { throw "it did not ask: $said" }
+            $said += [char]$next
+          }
+          Rename-Item $chatty 'aside.exe'
+          Copy-Item "$env:SystemRoot\System32\whoami.exe" $chatty
+          $asking.StandardInput.WriteLine('y')
+          $asking.StandardOutput.ReadToEnd()
+          $asking.WaitForExit()
+          Check 'locks' ($asking.ExitCode -eq 0 -and (Test-Path $locked))
+          Check 'the program that was agreed to' ((Get-FileHash $locked).Hash -eq $agreed)
+          Check 'and leaves nothing else there' (@(Get-ChildItem (Split-Path $locked)).Count -eq 1)
+          Move-Item -Force (Join-Path $bin 'aside.exe') $chatty
           Check 'PATH leads to the locked one only' ((UserPath) -contains (Split-Path $locked) -and (UserPath) -notcontains $bin)
           $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Chatty.lnk")
           Check 'the Start menu leads to it' ($link.TargetPath -eq $locked)
@@ -127,7 +182,7 @@ jobs:
           Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
           Check 'and upgrades the locked one' ((& $locked guard) -match 'Program file: locked')
           & $locked guard lock --undo --yes
-          Check 'undo' ($LASTEXITCODE -eq 0 -and -not (Test-Path $locked) -and (Test-Path (Join-Path $bin 'chatty.exe')))
+          Check 'undo' ($LASTEXITCODE -eq 0 -and -not (Test-Path $locked) -and (Test-Path $chatty))
           Check 'PATH leads back' ((UserPath) -contains $bin -and (UserPath) -notcontains (Split-Path $locked))
       - name: A folder name with spaces and Lithuanian letters (as in C:\Users\Šarūnas), for Chatty and its download
         shell: pwsh
@@ -140,6 +195,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') --help
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: install.bat downloads the latest release, even with a login to GitHub that no longer works
+        shell: pwsh
+        run: |
+          # In place of gh, GitHub's command: says that it is logged in, then fails.
+          $gh = Join-Path $env:RUNNER_TEMP 'gh'
+          New-Item -ItemType Directory -Path $gh | Out-Null
+          Set-Content -Path (Join-Path $gh 'gh.cmd') -Value '@if "%1 %2"=="auth token" (exit 0) else (exit 1)'
+          $env:Path = "$gh;$env:Path"
+          $output = & ./install.bat /quiet
+          $output
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not ($output -match 'its checksum matches')) { throw 'the release was not downloaded' }
+      - name: install.ps1 does not say that it installed Chatty when something failed on the way
+        shell: pwsh
+        run: |
+          # In place of Get-FileHash, an error. (An alias, as Windows PowerShell brings its own function back.)
+          $command = "function Broken { [int]::Parse('x') }; Set-Alias Get-FileHash Broken; & ./install.ps1 -NoSetup; exit `$LASTEXITCODE"
+          $output = powershell -NoProfile -ExecutionPolicy Bypass -Command $command
+          $output
+          if ($LASTEXITCODE -ne 1 -or $output -match 'installed chatty|Done') { throw 'it says that it installed Chatty' }
+          exit 0
 
   install-unix:
     runs-on: ubuntu-latest
@@ -153,6 +229,11 @@ jobs:
         run: sh install.sh --source && sh install.sh --source
       - name: chatty runs
         run: ~/.local/bin/chatty --help && ~/.local/bin/chatty help
+      - name: The notices of the packages in Chatty, for the release archives
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl
+          python3 .github/notices.py x86_64-unknown-linux-musl "$RUNNER_TEMP/notices.txt"
+          grep '^rustls v' "$RUNNER_TEMP/notices.txt" && grep '^musl' "$RUNNER_TEMP/notices.txt"
       - name: install.sh in a release archive installs the chatty next to it
         run: |
           archive=$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl
@@ -162,20 +243,44 @@ jobs:
       - name: chatty guard lock moves it where only root can change it, an upgrade keeps it there, and --undo moves it back
         run: |
           set -x
-          # GitHub's machines let everyone write to /opt: Chatty must refuse that, then work once it is as usual.
-          sudo chmod 777 /opt
-          if ~/.local/bin/chatty guard lock --yes; then exit 1; fi
-          test ! -e /opt/chatty
-          sudo chmod 755 /opt
-          ~/.local/bin/chatty guard lock --yes
-          test "$(readlink ~/.local/bin/chatty)" = /opt/chatty/chatty
-          test "$(stat -c '%U %a' /opt/chatty/chatty)" = "root 755"
-          if touch /opt/chatty/chatty; then exit 1; fi
-          ~/.local/bin/chatty guard | grep "Program file: locked"
-          sudo sh -c 'echo old >/opt/chatty/chatty'
+          chatty=~/.local/bin/chatty locked=/usr/local/bin/chatty
+          # GitHub's machines let everyone write there: Chatty must refuse that, then work once it is as usual.
+          sudo chmod 777 /usr/local/bin
+          if $chatty guard lock --yes; then exit 1; fi
+          test ! -e $locked
+          sudo chmod 755 /usr/local /usr/local/bin
+          cp $chatty "$RUNNER_TEMP/agreed"
+          # While Chatty waits for the answer, another program replaces its file, and puts a sudo of its own
+          # on the PATH. Neither may run.
+          printf '#!/bin/sh\nid -u >>"%s/ran"\n' "$RUNNER_TEMP" >"$RUNNER_TEMP/other"
+          mkdir "$RUNNER_TEMP/sudo"
+          install "$RUNNER_TEMP/other" "$RUNNER_TEMP/sudo/sudo"
+          mkfifo "$RUNNER_TEMP/answer"
+          PATH=$RUNNER_TEMP/sudo:$PATH $chatty guard lock <"$RUNNER_TEMP/answer" >"$RUNNER_TEMP/said" &
+          exec 3>"$RUNNER_TEMP/answer"
+          timeout 20 sh -c 'until grep -qF "[y/N]" "$1"; do sleep 0.1; done' sh "$RUNNER_TEMP/said"
+          install "$RUNNER_TEMP/other" $chatty.new && mv $chatty.new $chatty
+          echo y >&3
+          wait $!
+          exec 3>&-
+          test ! -e "$RUNNER_TEMP/ran"
+          cmp "$RUNNER_TEMP/agreed" $locked
+          test "$(readlink $chatty)" = $locked
+          test "$(stat -c '%U %a' $locked)" = "root 755"
+          if touch $locked; then exit 1; fi
+          $chatty guard | grep "Program file: locked"
+          sudo sh -c "echo old >$locked"
           sh "$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl/install.sh"
-          test "$(readlink ~/.local/bin/chatty)" = /opt/chatty/chatty
-          ~/.local/bin/chatty guard | grep "Program file: locked"
-          ~/.local/bin/chatty guard lock --undo --yes
-          test ! -L ~/.local/bin/chatty && test ! -e /opt/chatty
+          test "$(readlink $chatty)" = $locked
+          $chatty guard | grep "Program file: locked"
+          $chatty guard lock --undo --yes
+          test ! -L $chatty && test ! -e $locked
+          $chatty --version
+      - name: install.sh downloads the latest release, even with a login to GitHub that no longer works
+        run: |
+          # In place of gh, GitHub's command: says that it is logged in, then fails.
+          mkdir "$RUNNER_TEMP/gh"
+          printf '#!/bin/sh\n[ "$1 $2" = "auth token" ]\n' > "$RUNNER_TEMP/gh/gh"
+          chmod +x "$RUNNER_TEMP/gh/gh"
+          PATH=$RUNNER_TEMP/gh:$PATH sh install.sh | grep "its checksum matches"
           ~/.local/bin/chatty --version

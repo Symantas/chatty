@@ -13,11 +13,13 @@
 //! * Strangers cannot crowd friends out. Connections that have not logged in
 //!   have a small pool of their own, apart from logged-in clients: per network
 //!   (an IPv4 /24, an IPv6 /64) new connections are rate-limited before the
-//!   TLS handshake, and few may wait at once. When the pool is full, its oldest
-//!   connection is closed to make room, so holding connections open gains
-//!   nothing. The TLS handshake and the login share one short deadline.
-//!   Behind Tor (an onion service), where every connection comes from this
-//!   computer, each Tor circuit counts as a network of its own.
+//!   TLS handshake, and few may wait at once. When the pool is full, one of
+//!   its connections, picked at random, is closed to make room: neither holding
+//!   connections open nor opening new ones all the time keeps out a friend
+//!   whose login takes a while. The TLS handshake and the login share one
+//!   short deadline. Behind Tor (an onion service), where every connection comes
+//!   from this computer, each Tor circuit counts as a network of its own, with a
+//!   lower rate: a friend needs one connection on it, and a circuit costs little.
 //! * The member list is consulted off the async workers (it may be slow: a
 //!   keyring, a file), one lookup at a time, and again every few seconds for
 //!   everyone the relay remembers: a removed contact is disconnected within
@@ -33,7 +35,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -127,17 +129,22 @@ impl TokenBucket {
 pub struct Limits {
     /// Logged-in clients, at most.
     pub max_connections: usize,
-    /// Connections not logged in yet, at most. A newcomer past that closes the oldest.
+    /// Connections not logged in yet, at most. A newcomer past that closes one of them, picked at random.
     pub max_pending: usize,
     /// Of those, from one network (an IPv4 /24 or IPv6 /64). A newcomer past that closes its network's oldest.
     pub max_pending_per_network: usize,
     /// New connections from one network: per second on average, and in a burst.
     pub connect_rate: f64,
     pub connect_burst: u32,
+    /// The same on one Tor circuit.
+    pub circuit_rate: f64,
+    pub circuit_burst: u32,
     /// Usernames remembered without an allowlist.
     pub max_users: usize,
     /// The TLS handshake and the login together, from the moment the connection is accepted.
     pub login_timeout: Duration,
+    /// The same behind Tor, where each round trip of the three can take seconds.
+    pub onion_login_timeout: Duration,
     pub idle_timeout: Duration,
     /// Messages from one user (all their connections, across reconnects): per second, and in a burst.
     pub rate: f64,
@@ -165,12 +172,16 @@ pub struct Limits {
 impl Limits {
     pub const DEFAULT: Limits = Limits {
         max_connections: 100,
-        max_pending: 32,
+        max_pending: 128,
         max_pending_per_network: 4,
         connect_rate: 5.0,
         connect_burst: 10,
+        // A friend dials once, and again after 5 seconds at the soonest.
+        circuit_rate: 0.5,
+        circuit_burst: 3,
         max_users: 1000,
         login_timeout: Duration::from_secs(5),
+        onion_login_timeout: Duration::from_secs(15),
         idle_timeout: Duration::from_secs(600),
         // Clients pace their files to stay under this (client::Options::file_rate).
         rate: 200.0,
@@ -491,7 +502,7 @@ enum Network {
     V4([u8; 3]),
     V6([u16; 4]),
     /// A Tor circuit to the relay's onion service: Tor names it in a PROXY
-    /// header. New circuits cost a stranger real work, as new addresses do.
+    /// header. New circuits cost a stranger some work, as new addresses do.
     Circuit(u32),
 }
 
@@ -563,13 +574,26 @@ impl State {
                 return false; // that many networks at once: an attack; turn newcomers away
             }
         }
-        let bucket = self.connect_rates.entry(network).or_insert_with(|| TokenBucket::new(limits.connect_rate, limits.connect_burst));
+        let bucket = self.connect_rates.entry(network).or_insert_with(|| match network {
+            Network::Circuit(_) => TokenBucket::new(limits.circuit_rate, limits.circuit_burst),
+            _ => TokenBucket::new(limits.connect_rate, limits.connect_burst),
+        });
         bucket.allow_at(now)
     }
 
-    /// Close the oldest pending connection `which` picks; false if there is none.
-    fn evict_oldest(&mut self, which: impl Fn(&Pending) -> bool) -> bool {
-        let Some(at) = self.pending.iter().position(which) else { return false };
+    /// Close pending connections to make room for one from `network`, if needed; whether it was.
+    ///
+    /// A network's oldest makes room for its newest. When the whole pool is
+    /// full, it is anyone's, by chance: if it were the oldest, someone who
+    /// opens new ones fast enough would close every friend's before they
+    /// could log in, which takes a second or two over Tor.
+    fn make_room(&mut self, network: Network, limits: &Limits) -> bool {
+        let mut from_network = self.pending.iter().enumerate().filter(|(_, p)| p.network == network).map(|(at, _)| at);
+        let at = match from_network.next() {
+            Some(oldest) if 1 + from_network.count() >= limits.max_pending_per_network => oldest,
+            _ if self.pending.len() >= limits.max_pending => (u64::from_le_bytes(random_bytes()) % self.pending.len() as u64) as usize,
+            _ => return false,
+        };
         let _ = self.pending.remove(at).evict.send(true);
         true
     }
@@ -638,7 +662,6 @@ impl Shared {
 
 /// A running relay. It stops when `stop` is called.
 pub struct RelayServer {
-    pub name: String,
     port: u16,
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
@@ -740,7 +763,7 @@ impl RelayServer {
         let (shutdown, stopping) = watch::channel(false);
         tokio::spawn(housekeeping(shared.clone(), stopping.clone()));
         let accepting = tokio::spawn(accept_loop(listener, shared.clone(), stopping));
-        Ok(RelayServer { name: config.name, port, shared, shutdown, accepting: vec![accepting] })
+        Ok(RelayServer { port, shared, shutdown, accepting: vec![accepting] })
     }
 
     /// Also take connections from a Tor of this computer that runs the relay
@@ -777,12 +800,6 @@ impl RelayServer {
         }
     }
 
-    /// Wait until the relay stops (it does not on its own: only `stop` ends it).
-    pub async fn serve_forever(&self) {
-        let mut stopping = self.shutdown.subscribe();
-        until_set(&mut stopping).await;
-    }
-
     /// Stop accepting, close every connection, and wait (briefly) for them to end.
     pub async fn stop(&mut self) {
         let _ = self.shutdown.send(true);
@@ -808,17 +825,15 @@ impl Drop for RelayServer {
     }
 }
 
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+/// The next connection, or None once the relay stops.
+async fn next_connection(listener: &TcpListener, shared: &Shared, stopping: &mut watch::Receiver<bool>) -> Option<(TcpStream, SocketAddr)> {
     loop {
         let accepted = tokio::select! {
-            _ = until_set(&mut stopping) => return,
+            _ = until_set(stopping) => return None,
             accepted = listener.accept() => accepted,
         };
         match accepted {
-            Ok((tcp, peer)) => {
-                let (shared, stopping) = (shared.clone(), stopping.clone());
-                tokio::spawn(async move { handle_connection(shared, tcp, Network::of(peer.ip()), stopping).await });
-            }
+            Ok(connection) => return Some(connection),
             Err(e) => {
                 (shared.log)(Level::Debug, &format!("accept failed: {e}"));
                 tokio::time::sleep(Duration::from_millis(50)).await; // e.g. out of file descriptors
@@ -827,29 +842,24 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: w
     }
 }
 
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    while let Some((tcp, peer)) = next_connection(&listener, &shared, &mut stopping).await {
+        let (shared, stopping) = (shared.clone(), stopping.clone());
+        tokio::spawn(async move { handle_connection(shared, tcp, Network::of(peer.ip()), stopping).await });
+    }
+}
+
 async fn tor_accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
-    loop {
-        let accepted = tokio::select! {
-            _ = until_set(&mut stopping) => return,
-            accepted = listener.accept() => accepted,
-        };
-        match accepted {
-            Ok((mut tcp, _)) => {
-                let (shared, stopping) = (shared.clone(), stopping.clone());
-                tokio::spawn(async move {
-                    // Tor writes the header at once, before anything the other end sends.
-                    let header = tokio::time::timeout(shared.limits.login_timeout, read_proxy_header(&mut tcp)).await;
-                    match header {
-                        Ok(Some(circuit)) => handle_connection(shared, tcp, Network::Circuit(circuit), stopping).await,
-                        _ => (shared.log)(Level::Warning, "a connection on the Tor port did not start with Tor's PROXY header: closed"),
-                    }
-                });
+    while let Some((mut tcp, _)) = next_connection(&listener, &shared, &mut stopping).await {
+        let (shared, stopping) = (shared.clone(), stopping.clone());
+        tokio::spawn(async move {
+            // Tor writes the header at once, before anything the other end sends.
+            let header = tokio::time::timeout(shared.limits.login_timeout, read_proxy_header(&mut tcp)).await;
+            match header {
+                Ok(Some(circuit)) => handle_connection(shared, tcp, Network::Circuit(circuit), stopping).await,
+                _ => (shared.log)(Level::Warning, "a connection on the Tor port did not start with Tor's PROXY header: closed"),
             }
-            Err(e) => {
-                (shared.log)(Level::Debug, &format!("accept failed: {e}"));
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
+        });
     }
 }
 
@@ -1021,20 +1031,14 @@ fn admit(shared: &Arc<Shared>, network: Network) -> Option<(PendingSlot, watch::
         shared.refused(Level::Warning, &format!("refusing a connection from {network}: it connects too often"));
         return None;
     }
-    // A network's oldest connection makes room for its newest; then the pool's oldest.
-    let from_network = state.pending.iter().filter(|p| p.network == network).count();
-    let evicted = if from_network >= limits.max_pending_per_network {
-        state.evict_oldest(|p| p.network == network)
-    } else {
-        state.pending.len() >= limits.max_pending && state.evict_oldest(|_| true)
-    };
+    let evicted = state.make_room(network, limits);
     let (evict, on_evicted) = watch::channel(false);
     let id = state.next_pending;
     state.next_pending += 1;
     state.pending.push(Pending { id, network, evict });
     drop(state);
     if evicted {
-        shared.refused(Level::Info, "closing the oldest connection not logged in yet, to make room for a new one");
+        shared.refused(Level::Info, "closing a connection not logged in yet, to make room for a new one");
     }
     Some((PendingSlot { shared: shared.clone(), id }, on_evicted))
 }
@@ -1057,7 +1061,11 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, network: Network
     let _slot = Slot::new(&shared);
     let Some((pending, mut evicted)) = admit(&shared, network) else { return };
     // One deadline for the TLS handshake and the whole login: answering each step just in time is not enough.
-    let deadline = Instant::now() + shared.limits.login_timeout;
+    let time = match network {
+        Network::Circuit(_) => shared.limits.onion_login_timeout,
+        _ => shared.limits.login_timeout,
+    };
+    let deadline = Instant::now() + time;
     let entered = tokio::select! {
         _ = until_set(&mut stopping) => None,
         _ = until_set(&mut evicted) => None,
