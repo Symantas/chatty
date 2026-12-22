@@ -57,7 +57,7 @@ use crate::look::{
 use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::rings::{cast, seal, seed, Gallery, Moving, Place, Scene, SEAL};
 use crate::screen::{chat_key, notice, BoxFuture, Line, Screen, Style, YES_OR_NO};
-use crate::window::{self, gather, Window};
+use crate::window::{self, gather, Question, Window};
 
 pub const HOME: &str = "Home";
 /// Per chat: the oldest go first (memory only, never on disk).
@@ -281,7 +281,10 @@ struct State {
     menu: Option<Menu>,
     /// The question the next yes-or-no prompt asks (see `Screen::asking`).
     asking: Option<String>,
+    asked: Question,
     input: Input,
+    /// What was half typed when a question came up: back in the box after it.
+    aside: String,
     /// Tab's choices, while there is more than one.
     hint: String,
     page: usize,
@@ -369,6 +372,26 @@ impl State {
                 }
             }
         }
+    }
+
+    /// The chat waits for a line, or for the answer to a question.
+    fn wait_for(&mut self, prompt: String) {
+        self.refresh();
+        // The usual prompt follows the chat you open; a question stays as asked.
+        self.question = self.chats.as_ref().is_none_or(|chats| prompt != chats.prompt());
+        if prompt == YES_OR_NO {
+            let menu = self.yes_or_no();
+            self.set_menu(Some(menu));
+            self.asked = Question::asked();
+            self.aside = self.input.value();
+            self.input.set("");
+        } else {
+            let aside = std::mem::take(&mut self.aside);
+            if self.input.text.is_empty() {
+                self.input.set(&aside);
+            }
+        }
+        self.prompt = prompt;
     }
 
     /// The answers to the question being asked, "No" first: Enter alone never agrees to anything.
@@ -619,7 +642,9 @@ impl ChatApp {
             question: false,
             menu: None,
             asking: None,
+            asked: Question::default(),
             input: Input::default(),
+            aside: String::new(),
             hint: String::new(),
             page: 10,
             ability: Ability::here(),
@@ -693,19 +718,13 @@ impl Screen for ChatApp {
                 return None;
             }
             self.start();
-            {
-                let mut state = self.state.lock().unwrap();
-                state.refresh();
-                // The usual prompt follows the chat you open; a question stays as asked.
-                state.question = state.chats.as_ref().is_none_or(|chats| prompt != chats.prompt());
-                if prompt == YES_OR_NO {
-                    let menu = state.yes_or_no();
-                    state.set_menu(Some(menu));
-                }
-                state.prompt = prompt;
-            }
+            let question = prompt == YES_OR_NO;
+            self.state.lock().unwrap().wait_for(prompt);
             self.redraw.notify_one();
-            let line = self.lines.lock().await.recv().await.flatten();
+            let mut lines = self.lines.lock().await;
+            // What was on its way before a question came up does not answer it (but you may leave).
+            let left = question && std::iter::from_fn(|| lines.try_recv().ok()).any(|line| line.is_none());
+            let line = if left { None } else { lines.recv().await.flatten() };
             if line.is_none() {
                 self.leaving.store(true, Ordering::SeqCst);
             }
@@ -830,16 +849,24 @@ async fn run(
 
 fn handle(state: &mut State, event: Event, typed: &mpsc::UnboundedSender<Option<String>>) {
     match event {
-        Event::Key(key) if key.kind != KeyEventKind::Release => handle_key(state, key, typed),
+        Event::Key(key) if key.kind == KeyEventKind::Release => {}
+        Event::Key(key) if !leaves(&key) && state.asked.too_soon() => {}
+        Event::Key(key) => handle_key(state, key, typed),
         Event::Mouse(mouse) => handle_mouse(state, mouse, typed),
+        Event::Paste(_) if state.asked.too_soon() => {}
         Event::Paste(text) => {
             if state.menu.is_some() {
                 state.set_menu(None); // typing instead of picking
             }
-            state.input.insert(&text.replace(['\r', '\n'], " "));
+            state.input.insert(&text.replace(['\r', '\n', '\t'], " "));
         }
         _ => {}
     }
+}
+
+/// Ctrl-C, Ctrl-D and Ctrl-Q: out of the chat, whatever it asks.
+fn leaves(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'd' | 'q'))
 }
 
 fn handle_mouse(state: &mut State, mouse: MouseEvent, typed: &mpsc::UnboundedSender<Option<String>>) {
@@ -856,6 +883,7 @@ fn handle_mouse(state: &mut State, mouse: MouseEvent, typed: &mpsc::UnboundedSen
                 std::thread::spawn(move || events.send(Event::Paste(crate::install::paste().to_string())));
             }
         }
+        MouseEventKind::Down(MouseButton::Left) if state.asked.click_too_soon() => {}
         MouseEventKind::Down(MouseButton::Left) => match state.over {
             Some(Spot::Choice(i)) => {
                 if let Some(action) = state.menu.as_ref().and_then(|menu| menu.choices.get(i)).map(|(_, action)| action.clone()) {
@@ -1592,7 +1620,6 @@ mod tests {
     #[test]
     fn a_yes_or_no_question_offers_no_first() {
         let (app, _) = app();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         app.asking("Remove bob?");
         app.show(notice("Remove bob?"));
         // A notice from the network arrives before the answer is asked for:
@@ -1600,14 +1627,56 @@ mod tests {
         app.show(notice("ignored a connection attempt from unknown user 'yes_means_keep'"));
         // As read_line sets it up (without starting the window).
         let mut state = app.state.lock().unwrap();
-        state.question = true;
-        let menu = state.yes_or_no();
-        assert_eq!(menu.title, "Remove bob?");
-        state.menu = Some(menu);
+        state.wait_for(YES_OR_NO.into());
+        assert!(state.question && state.menu.as_ref().unwrap().title == "Remove bob?");
+        state.asked.later();
         let (typed, mut received) = mpsc::unbounded_channel();
         handle(&mut state, key(KeyCode::Enter), &typed);
         assert_eq!(received.try_recv().unwrap(), Some("no".into()));
-        drop(runtime);
+    }
+
+    #[test]
+    fn what_came_before_a_question_does_not_answer_it() {
+        let (app, chats) = app();
+        let (typed, mut received) = mpsc::unbounded_channel();
+        let mut state = app.state.lock().unwrap();
+        state.input.set("see you at 8");
+        state.wait_for(YES_OR_NO.into());
+        assert_eq!(state.input.value(), "", "a half-typed line is no answer");
+        // The rest of a paste, a double click on the name before, and "yes" pasted.
+        for event in [key(KeyCode::Down), key(KeyCode::Enter), key(KeyCode::Char('y')), Event::Paste("yes".into()), key(KeyCode::Enter)] {
+            handle(&mut state, event, &typed);
+        }
+        mouse(&mut state, MouseEventKind::Down(MouseButton::Left), "Yes", &typed);
+        assert!(received.try_recv().is_err() && state.menu.as_ref().unwrap().chosen == 0 && state.input.text.is_empty());
+        handle(&mut state, ctrl('q'), &typed);
+        assert_eq!(received.try_recv().unwrap(), None, "you may always leave");
+        state.asked.later();
+        handle(&mut state, key(KeyCode::Down), &typed);
+        handle(&mut state, key(KeyCode::Enter), &typed);
+        assert_eq!(received.try_recv().unwrap(), Some("yes".into()));
+        state.wait_for(chats.prompt());
+        assert_eq!(state.input.value(), "see you at 8", "and it waits for you");
+    }
+
+    #[test]
+    fn lines_typed_ahead_of_a_question_are_forgotten() {
+        let (app, _) = app();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // (a window that is open already, for read_line not to open one)
+        *app.running.lock().unwrap() = Some(runtime.spawn(async {}));
+        runtime.block_on(async {
+            app.typed.send(Some("yes".into())).unwrap();
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                app.typed.send(Some("no".into())).unwrap();
+            };
+            let (line, ()) = tokio::join!(app.read_line(YES_OR_NO.into()), answer);
+            assert_eq!(line, Some("no".into()));
+            app.typed.send(Some("yes".into())).unwrap();
+            app.typed.send(None).unwrap();
+            assert_eq!(app.read_line(YES_OR_NO.into()).await, None, "you left");
+        });
     }
 
     #[test]

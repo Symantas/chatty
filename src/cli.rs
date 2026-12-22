@@ -110,6 +110,9 @@ fn ask(prompt: &str) -> Result<String> {
 }
 
 fn confirm(question: &str) -> Result<bool> {
+    if std::io::stdin().is_terminal() && !crate::window::quiet() {
+        return Err(CliError::Interrupted);
+    }
     Ok(["y", "yes"].contains(&ask(&format!("{question} [y/N] "))?.to_lowercase().as_str()))
 }
 
