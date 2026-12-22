@@ -1,12 +1,12 @@
 //! Best-effort protection of this process's memory (keys, passphrase).
 //!
 //! It narrows cheap attacks; on its own it cannot stop malware running as you
-//! (see README). Two more layers sit on top: `integrity` watches for tampering
-//! while Chatty runs, and the optional kernel guard (`guard`) shuts other
-//! processes, administrator included, out of Chatty's memory altogether.
-//! Rust also wipes every secret from memory when it is dropped (see `crypto`),
-//! the allocator wipes every block freed (see `alloc`), and the identity key
-//! lives in guarded memory (`locked`).
+//! (see docs/memory-protection.md). Two more layers sit on top: `integrity`
+//! watches for tampering while Chatty runs, and the optional kernel guard
+//! (`guard`) shuts other processes, administrator included, out of Chatty's
+//! memory altogether. Rust also wipes every secret from memory when it is
+//! dropped (see `crypto`), the allocator wipes every block freed (see `alloc`),
+//! and the identity key lives in guarded memory (`locked`).
 
 use std::sync::Once;
 

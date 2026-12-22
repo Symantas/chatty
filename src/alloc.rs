@@ -12,7 +12,7 @@
 //! block when a buffer grows and moves. It costs one `memset` per freed byte.
 //!
 //! It narrows what a later memory image holds; it does not stop someone who
-//! can read the memory of the running process (see the README's threat model).
+//! can read the memory of the running process (see docs/memory-protection.md).
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

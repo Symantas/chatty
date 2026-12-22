@@ -257,7 +257,8 @@ rules out whole classes of bugs at compile time (buffer overflows,
 use-after-free, data races between threads), and the crate forbids
 `unsafe` code everywhere but in a few small, commented blocks: the system
 calls that harden the process and mark received files, and the allocator
-that wipes freed memory (see [Threat model](#threat-model)).
+that wipes freed memory (see [How Chatty protects its
+memory](memory-protection.md)).
 Integer overflow is checked in release builds too, and a panic aborts
 rather than leave a half-updated state behind. Secret keys, passphrases
 and session keys are overwritten in memory as soon as they are dropped
@@ -413,113 +414,29 @@ before use.
   and old disk images, but malware running as you can usually rewrite the
   keyring as well, and moving `~/.chatty` to another path starts over. Keep
   `~/.chatty` out of shared or synced folders.
-- **Secrets in memory.** Chatty wipes keys from memory once it no longer
-  needs them, but while a chat runs they are in memory by necessity. Three
-  layers protect them there (`chatty guard` shows which are on):
-  1. **Out of reach of your other programs.** Before asking for your
-     passphrase (and a relay, before making or loading its TLS key), Chatty
-     turns off core dumps and, on Linux, marks itself non-dumpable (like
-     `ssh-agent`), so other programs running as you cannot attach a debugger
-     or read its memory. On Windows it narrows its own access list instead
-     (other programs of yours may only see, wait for and end it, as KeePassXC
-     does), forbids code generated at run time (Arbitrary Code Guard) and
-     refuses hook and AppInit DLLs and DLLs from network shares, and, once
-     started, every DLL Microsoft did not sign (a rule Windows checks by
-     itself, without contacting anyone). Its threads are closed to your other
-     programs too, new ones within two seconds; on macOS it
-     denies debuggers (`PT_DENY_ATTACH`). On Linux it also refuses to unlock
-     while a debugger or tracer is already attached. Your identity
-     key sits on a page of its own between two guard pages, locked in RAM (never
-     swapped), left out of dumps and child processes, and unreadable except for
-     the moment Chatty signs with it. The chain keys of your sessions and the key
-     that seals `store.json` are kept the same way. On Linux 5.14 and later
-     (where `memfd_secret` is enabled) those pages are also taken out of the
-     kernel's own map of memory, and the computer does not hibernate while
-     Chatty holds them; on Windows they are encrypted between uses
-     (`CryptProtectMemory`, a key only the Windows kernel has). Copies of secrets that libraries make
-     (scrypt's buffers, the input line that held your passphrase) are wiped
-     too: every block of memory Chatty frees is overwritten with zeros first
-     (about 5% more CPU time when sending files).
-  2. **Tampering noticed.** A watchdog checks every two seconds, without any
-     driver, for what follows. The two checks that look at *other* programs
-     (known memory tools, and processes holding Chatty's memory open) run only
-     with your permission: the first run asks, and `chatty guard watch on` or
-     `off` changes it. The choice is in your signed `store.json`, so another
-     program cannot switch it off there; people who set Chatty up before it
-     asked keep the checks. While it is off, a file `not-watching` next to the
-     store keeps them off until the passphrase is typed. Such a file made by
-     someone else only puts the checks off until then.
-     - a debugger attached to Chatty;
-     - **known memory tools running anywhere on the computer** (Cheat Engine,
-       x64dbg, WinDbg, IDA, ReClass, System Informer, Frida, GDB, strace,
-       scanmem and others), even ones not touching Chatty yet; add your own
-       with `CHATTY_EXTRA_KNOWN_TOOLS=name1,name2` (it can only add to the
-       list);
-     - **another process holding Chatty's memory open**: on Linux an open
-       `/proc/<chatty>/mem`, on Windows a handle to Chatty with memory read,
-       write or thread-creation access (from processes running as you);
-     - **injected code**: executable memory no file backs, libraries loaded
-       from outside the system folders and Chatty's own folder, and on Windows
-       threads started outside any loaded module;
-     - **changed code**: the code of Chatty and of every library it loaded
-       (system libraries and DLLs too) is hashed and compared on each check,
-       and on Linux also
-       compared at start with the files on disk, so a hook put in before
-       Chatty started watching is caught too;
-     - changes to the identity key (it carries a keyed hash).
+- **Secrets in memory, against malware or an administrator.** Chatty wipes
+  keys from memory once it no longer needs them, but while a chat runs they
+  are there by necessity. It keeps your other programs out of its memory,
+  gives your keys pages of their own, stops when it notices tampering, and on
+  Linux can have the kernel keep root out too. That raises the cost of an
+  attack and doesn't rule one out: [How Chatty protects its
+  memory](memory-protection.md) says what each layer does and
+  [what it can't stop](memory-protection.md#what-this-cant-stop).
 
-     On any of these, Chatty wipes its keys and stops with status 70: a memory
-     tool running at the same time as Chatty is treated as an attack, even if
-     you started it for something else. Before unlocking your keys it also
-     names code preloaded into it (`LD_PRELOAD`, `/etc/ld.so.preload`) and asks
-     whether to go on. To debug Chatty on purpose, set
-     `CHATTY_ALLOW_DEBUGGING=1` (it allows unlocking under a debugger, lets
-     debuggers attach on macOS, and turns off the debugger, tool, open-memory
-     and code-change checks; the injected-code and key checks stay).
+## Known gaps
 
-     Limits: a renamed tool gets past the name list (the other checks look for
-     what such tools do instead); an administrator (root) can hide from or
-     switch off any check that runs as you; and security software, screen
-     overlays or recorders that inject into every program, Task Manager or
-     Process Explorer run as administrator, or Windows hotpatching a system
-     DLL, can look like tampering and stop Chatty. On
-     Windows there is no kernel-level protection: that needs a driver signed
-     by Microsoft (see layer 3).
-     **Devices** are watched too, with a permission of its own (`chatty guard
-     devices on`, kept in the signed store, off until you allow it): PCI
-     devices and keyboards are listed every two seconds and compared with
-     those there when the watch began. A new keyboard gets a notice. A new PCI
-     device gets one where an IOMMU confines it, and stops Chatty where none
-     does, since it could already read all memory; so does a board with the
-     identity PCILeech boards ship with (10ee:0666), even one there from the
-     start. A board that poses as another device and was there first is not
-     noticed: the IOMMU is what stops that one, and `chatty guard` shows
-     whether it is on.
-  3. **The kernel guard (ring 0, Linux, optional).** Layers 1 and 2 run as
-     you, so an administrator (root), or malware that became one, can still
-     read Chatty's memory. `chatty guard install` loads a small eBPF program
-     into the kernel itself, as anti-cheat drivers like Riot Vanguard do, but
-     checked by the kernel before it runs, so it cannot crash the system.
-     While it is on, the kernel refuses every other process, root included,
-     that tries to debug Chatty or read or write its memory (ptrace,
-     `/proc/<pid>/mem`, `process_vm_readv`/`writev`, and the rest). Chatty
-     says what the guard does and asks before loading it; it then asks for
-     administrator rights through `sudo`, so you type your password into sudo,
-     not Chatty. It changes no files and is gone at the next restart
-     (a Chatty that is open holds on to it, so it stays on until that Chatty
-     closes even if an administrator removes it, and its list of protected
-     programs is frozen;
-     `--boot` keeps it, with a systemd service, and only for a Chatty that only
-     root can change), or with `chatty guard remove`. It needs a kernel with
-     BPF LSM on (`bpf` in `/sys/kernel/security/lsm`; many distributions
-     need `lsm=...,bpf` added to the kernel command line). Windows would need
-     a kernel driver signed by Microsoft, which Chatty does not have; macOS
-     allows no third-party kernel code.
+These gaps are known, and a change to Chatty could close or narrow them:
 
-  What none of this stops: malware that logs your keystrokes, reads your
-  screen, or replaces the Chatty program before you start it; an administrator
-  who unloads the guard first (`chatty guard status`, as root, lists the
-  attempts it refused), or who loads their own kernel code (a kernel module,
-  or eBPF tracing that reads process memory). On Windows and macOS, an
-  administrator can read Chatty's memory. And a crash on Windows writes a memory
-  dump only where crash dumps were turned on (Windows Error Reporting's LocalDumps).
+- **A group member can tell different members different things.** Each member
+  gets a copy of their own, and nothing ties the copies together, so nobody
+  notices. An ID over each group message, the same in every copy, would show
+  it.
+- **An old contact list put back** is noticed only by this computer's keyring
+  (see "Your contact list" above). Friends could notice too, if your Chatty
+  told theirs, encrypted, which version of its list is the newest.
+- **A relay knows who writes to whom.** Random numbers in place of usernames
+  would hide the names from it, but in a small group the timing still shows
+  who talks. Chatting without a relay avoids the question.
+- **Malware that gets to your unlocked identity key can copy it.** If the key
+  were kept in a hardware token, such as a security key, malware could use it
+  while it's plugged in, but not take it away.
