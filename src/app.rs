@@ -727,7 +727,11 @@ impl Screen for ChatApp {
                 state.question = true;
             }
             self.redraw.notify_one();
-            let _ = self.lines.lock().await.recv().await;
+            let mut lines = self.lines.lock().await;
+            // A message you were still typing does not mean "leave", and does not go unnoticed.
+            while lines.recv().await.flatten().is_some_and(|line| !line.trim().is_empty()) {
+                self.show(notice("not sent: Chatty is disconnected. Press Enter once more to leave"));
+            }
         })
     }
 
@@ -1608,6 +1612,21 @@ mod tests {
         handle(&mut state, key(KeyCode::Enter), &typed);
         assert_eq!(received.try_recv().unwrap(), Some("no".into()));
         drop(runtime);
+    }
+
+    #[test]
+    fn a_message_typed_as_the_connection_ends_does_not_close_the_window() {
+        let (app, _) = app();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        *app.running.lock().unwrap() = Some(runtime.spawn(async {}));
+        runtime.block_on(async {
+            app.typed.send(Some("see you there".into())).unwrap();
+            let mut waiting = std::pin::pin!(app.connection_lost());
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut waiting).await.is_err(), "it still shows what was lost");
+            assert!(app.state.lock().unwrap().visible().last().unwrap().text().contains("not sent"));
+            app.typed.send(Some(String::new())).unwrap();
+            waiting.await;
+        });
     }
 
     #[test]
