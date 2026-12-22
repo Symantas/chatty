@@ -46,13 +46,18 @@ jobs:
 
   guard:
     # The kernel guard, for real: the runner's own kernel has no BPF LSM, so its test skips itself above.
-    runs-on: ubuntu-latest
+    # And its compiled file is what its source builds: Ubuntu 24.04 has the compiler that made it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false  # nothing here pushes: keep the token out of .git/config
+      - name: Rebuild the compiled guard and compare
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18 llvm-18
+          bpf/check-built.sh
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Install a virtual machine and a kernel for it

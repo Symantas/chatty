@@ -17,18 +17,28 @@
 //!   As administrator it runs only a Chatty that nobody else can change.
 //!   It is off again at the next restart, unless you ask for `--boot`, or
 //!   with `chatty guard remove`.
-//! * It does one thing: it stops other processes from debugging Chatty or
-//!   opening its memory (see `bpf/chatty_guard.bpf.c`). Newer
+//! * It does one thing: it stops other processes from debugging or profiling
+//!   Chatty or opening its memory (see `bpf/chatty_guard.bpf.c`), also those
+//!   that got ready before Chatty started: a process that is being debugged or
+//!   profiled can't become Chatty. While it is loaded, nobody can profile the
+//!   whole computer in a way that copies every program's stack or registers
+//!   (`perf record -a --call-graph dwarf`); other profiling works. Newer
 //!   kernels still show an administrator which addresses are in use, not what
 //!   is in them. It does not
 //!   scan your files or other programs, and sends nothing anywhere.
 //!
-//! Once installed, it is hard to switch off while it matters. Its lists are
-//! frozen, so not even an administrator can strike Chatty off them, and every
+//! Once installed, it is hard to switch off while it matters. Its list of
+//! programs is frozen, and closed to other BPF programs too, so not even an
+//! administrator can strike Chatty off it, and every
 //! Chatty that starts while the guard is loaded [holds](hold) it: removing the
 //! guard then takes effect only when that Chatty closes and its keys are gone.
-//! An administrator who loads kernel code of their own, or uses the kernel's
-//! tracing tools (perf), is still not stopped.
+//! An administrator who loads kernel code of their own (modules, BPF programs,
+//! kernel probes), or was profiling the whole computer before the guard was
+//! loaded, is still not stopped.
+//!
+//! Whoever starts Chatty can put it in a sandbox that answers its system calls
+//! (seccomp), also its question whether the guard is on. In one, a "yes" proves
+//! nothing, and [`status`] says so.
 //!
 //! Linux only, on kernels with BPF LSM enabled (`bpf` in
 //! /sys/kernel/security/lsm). On Windows the same needs a kernel driver signed
@@ -53,6 +63,12 @@ const CHATTY_ENROLL: u64 = 2;
 pub enum Status {
     /// Loaded, and this process's executable is protected.
     Protected,
+    /// Loaded, but this process was already being debugged or profiled when the
+    /// guard came, or in the instant Chatty started.
+    Watched,
+    /// The answer was that this process is protected, but it runs under a
+    /// seccomp filter, which can give that answer in the kernel's place.
+    Unconfirmed,
     /// Loaded, but not for this executable (e.g. Chatty was upgraded since):
     /// run `chatty guard install` again.
     NotThisBinary,
@@ -66,10 +82,22 @@ impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Status::Protected => "on: no other program, administrator included, can debug Chatty or open its memory",
+            Status::Watched => "loaded, but another program was already debugging or profiling this Chatty: close it and open it again",
+            Status::Unconfirmed => "cannot tell: Chatty runs in a sandbox (seccomp) that could answer 'on' in the kernel's place",
             Status::NotThisBinary => "loaded, but not for this copy of Chatty (installed since?): run 'chatty guard install' again",
             Status::Off => "off ('chatty guard install' turns it on)",
             Status::Unsupported => "not available on this system",
         })
+    }
+}
+
+impl Status {
+    /// Whether a guard seems to be loaded, for this program or another.
+    pub fn loaded(self) -> bool {
+        match self {
+            Status::Protected | Status::Watched | Status::Unconfirmed | Status::NotThisBinary => true,
+            Status::Off | Status::Unsupported => false,
+        }
     }
 }
 
@@ -96,6 +124,7 @@ pub struct Refusal {
     pub attacker_pid: u32,
     /// The attacker's program name, as the kernel knew it.
     pub attacker: String,
+    /// 0: the whole computer, Chatty included.
     pub target_pid: u32,
     /// What was refused.
     pub what: &'static str,
@@ -165,6 +194,7 @@ mod imp {
     use aya::programs::Lsm;
     use aya::{Btf, Ebpf, EbpfLoader};
     use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     /// What loading says when the kernel refuses LSM programs outright (no verifier log).
     pub const REFUSED: &str = "this kernel, or a sandbox it runs in, refuses LSM programs even to an administrator";
@@ -173,12 +203,17 @@ mod imp {
     static OBJECT: &[u8] = aya::include_bytes_aligned!("guard/chatty_guard.bpf.o");
 
     /// (program name in the object, LSM hook)
-    const PROGRAMS: [(&str, &str); 3] = [
+    const PROGRAMS: [(&str, &str); 8] = [
         ("chatty_ptrace_access_check", "ptrace_access_check"),
         ("chatty_ptrace_traceme", "ptrace_traceme"),
+        ("chatty_bprm_check_security", "bprm_check_security"),
+        ("chatty_bprm_committed_creds", "bprm_committed_creds"),
+        ("chatty_perf_event_alloc", "perf_event_alloc"),
+        ("chatty_perf_event_read", "perf_event_read"),
+        ("chatty_perf_event_write", "perf_event_write"),
         ("chatty_task_prctl", "task_prctl"),
     ];
-    const MAPS: [&str; 3] = ["protected", "config", "events"];
+    const MAPS: [&str; 4] = ["protected", "enrolled", "config", "events"];
 
     /// struct exe_id, struct config and struct event of the BPF program, as words.
     type ExeId = [u64; 2];
@@ -199,11 +234,22 @@ mod imp {
 
     pub fn status() -> Status {
         match prctl(CHATTY_QUERY) {
+            libc::EALREADY if seccomp_filtered(fs::read_to_string("/proc/self/status").ok().as_deref()) => Status::Unconfirmed,
             libc::EALREADY => Status::Protected,
+            libc::EBUSY => Status::Watched,
             libc::ESTALE => Status::NotThisBinary,
             _ if unsupported_reason().is_some() => Status::Unsupported,
             _ => Status::Off,
         }
+    }
+
+    /// Whether a seccomp filter may answer this process's system calls, from its
+    /// /proc/self/status. One that cannot be read counts as a filter; a kernel
+    /// without seccomp has no such line. (A sandbox built to deceive can forge
+    /// that file too: this exposes the simple ones.)
+    pub(super) fn seccomp_filtered(status: Option<&str>) -> bool {
+        let Some(status) = status else { return true };
+        status.lines().find_map(|l| l.strip_prefix("Seccomp:")).is_some_and(|mode| mode.trim() != "0")
     }
 
     pub fn unsupported_reason() -> Option<String> {
@@ -235,6 +281,11 @@ mod imp {
     impl Loaded {
         /// Load and attach the guard. It protects nothing until something is enrolled.
         pub fn load() -> Result<Loaded, GuardError> {
+            Loaded::load_without(None)
+        }
+
+        /// As `load`, but leave one hook out: tests see what the others do without it.
+        pub(super) fn load_without(left_out: Option<&str>) -> Result<Loaded, GuardError> {
             if let Some(reason) = unsupported_reason() {
                 return err(reason);
             }
@@ -248,6 +299,9 @@ mod imp {
                 .map_err(|e| GuardError(format!("the kernel refused the guard's maps: {e}")))?;
             let mut links = Vec::new();
             for (name, hook) in PROGRAMS {
+                if left_out == Some(hook) {
+                    continue;
+                }
                 let program: &mut Lsm = bpf
                     .program_mut(name)
                     .ok_or_else(|| GuardError(format!("the guard has no program {name}")))?
@@ -273,10 +327,13 @@ mod imp {
 
         /// Protect the executable this process runs.
         pub fn enroll_self(&mut self) -> Result<(), GuardError> {
-            enroll_self_with(Array::try_from(self.map("config")).map_err(map_error)?)
+            ask_to_enroll(Array::try_from(self.map("config")).map_err(map_error)?)?;
+            let enrolled: Array<_, ExeId> = Array::try_from(self.map("enrolled")).map_err(map_error)?;
+            let id = enrolled.get(&0, 0).map_err(map_error)?;
+            self.protect(&[id])
         }
 
-        /// Protect the executables `ids`, copied from an earlier guard.
+        /// Protect the executables `ids`.
         fn protect(&mut self, ids: &[ExeId]) -> Result<(), GuardError> {
             let mut protected: HashMap<_, ExeId, u32> = HashMap::try_from(self.map("protected")).map_err(map_error)?;
             for id in ids {
@@ -285,8 +342,9 @@ mod imp {
             Ok(())
         }
 
-        /// From now on, only the guard itself changes its maps: system calls
-        /// cannot, root's included.
+        /// From now on, no system call changes the guard's maps, root's included.
+        /// (No BPF program could ever change the list of protected programs:
+        /// BPF_F_RDONLY_PROG.)
         fn freeze(&mut self) -> Result<(), GuardError> {
             use std::os::fd::{AsFd, AsRawFd};
             const BPF_MAP_FREEZE: libc::c_int = 22;
@@ -302,7 +360,7 @@ mod imp {
 
         /// Keep the guard loaded after this process exits.
         pub fn pin(mut self, dir: &Path) -> Result<(), GuardError> {
-            fs::create_dir_all(dir).map_err(|e| GuardError(format!("cannot create {}: {e}", dir.display())))?;
+            fs::DirBuilder::new().mode(0o700).create(dir).map_err(|e| GuardError(format!("cannot create {}: {e}", dir.display())))?;
             for name in MAPS {
                 self.map(name).pin(dir.join(name)).map_err(|e| GuardError(format!("cannot pin the guard's {name} map: {e}")))?;
             }
@@ -384,8 +442,9 @@ mod imp {
         GuardError(format!("the guard's map: {e}"))
     }
 
-    /// Open the enrolment window for this process only, enrol, close it.
-    fn enroll_self_with<T: std::borrow::BorrowMut<MapData>>(mut config: Array<T, Config>) -> Result<(), GuardError> {
+    /// Open the enrolment window for this process only, have the guard note its
+    /// executable in the `enrolled` map, close the window.
+    fn ask_to_enroll<T: std::borrow::BorrowMut<MapData>>(mut config: Array<T, Config>) -> Result<(), GuardError> {
         let mut value = config.get(&0, 0).map_err(map_error)?;
         value[0] = std::process::id() as u64;
         config.set(0, value, 0).map_err(map_error)?;
@@ -417,11 +476,27 @@ mod imp {
         }
         fs::create_dir_all(root).map_err(|e| GuardError(format!("cannot create {}: {e}", root.display())))?;
         let source = c"bpf";
-        // SAFETY: mount with NUL-terminated strings and no data.
-        if unsafe { libc::mount(source.as_ptr(), path.as_ptr(), source.as_ptr(), 0, std::ptr::null()) } != 0 {
+        // As systemd mounts it: without this, anyone may write there.
+        let options = c"mode=0700";
+        // SAFETY: mount with NUL-terminated strings, also for the options.
+        if unsafe { libc::mount(source.as_ptr(), path.as_ptr(), source.as_ptr(), 0, options.as_ptr().cast()) } != 0 {
             return err(format!("cannot mount the BPF filesystem on {}: {}", root.display(), std::io::Error::last_os_error()));
         }
         Ok(())
+    }
+
+    /// Whether the guard's folder is there. Refuses one that is not root's own:
+    /// where others may write to bpffs, they can make it first.
+    fn pinned(dir: &Path) -> Result<bool, GuardError> {
+        let about = match fs::symlink_metadata(dir) {
+            Ok(about) => about,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return err(format!("cannot look at {}: {e}", dir.display())),
+        };
+        if !about.is_dir() || about.uid() != 0 || about.mode() & 0o022 != 0 {
+            return err(format!("{} was not made by an administrator: delete it (as administrator) and try again", dir.display()));
+        }
+        Ok(true)
     }
 
     pub fn install(dir: &Path) -> Result<(), GuardError> {
@@ -430,7 +505,7 @@ mod imp {
         // Keep protecting what an earlier guard protected, e.g. a Chatty
         // started before an upgrade, which runs the old file.
         let mut earlier = Vec::new();
-        if dir.join("protected").exists() {
+        if pinned(dir)? && dir.join("protected").exists() {
             if let Ok(map) = pinned_map(dir, "protected") {
                 if let Ok(old) = HashMap::<_, ExeId, u32>::try_from(map) {
                     earlier.extend(old.keys().filter_map(Result::ok));
@@ -457,6 +532,7 @@ mod imp {
         if !is_root() {
             return err("removing the kernel guard needs administrator rights");
         }
+        pinned(dir)?;
         let to = hold_dir(dir);
         // SAFETY: unmounts what offer_to_hold mounted, by its NUL-terminated path; nothing there is fine.
         unsafe { libc::umount2(c_path(&to).as_ptr(), libc::MNT_DETACH) };
@@ -485,6 +561,7 @@ mod imp {
         if !is_root() {
             return err("the guard's record of refusals needs administrator rights");
         }
+        pinned(dir)?;
         let config: Array<_, Config> = Array::try_from(pinned_map(dir, "config")?).map_err(map_error)?;
         let events: Array<_, Event> = Array::try_from(pinned_map(dir, "events")?).map_err(map_error)?;
         let config = config.get(&0, 0).map_err(map_error)?;
@@ -502,7 +579,10 @@ mod imp {
         let comm: Vec<u8> = event[4].to_ne_bytes().into_iter().chain(event[5].to_ne_bytes()).take_while(|&b| b != 0).collect();
         let (kind, mode) = (event[3] as u32, (event[3] >> 32) as u32);
         let what = match kind {
-            2 => "asked to be traced (PTRACE_TRACEME)",
+            2 => "ask to be traced (PTRACE_TRACEME)",
+            3 => "start under a debugger or profiler",
+            4 => "profile (perf)",
+            5 => "copy every program's stack or registers (perf)",
             _ if mode & 0x02 != 0 => "debug or read/write memory (ptrace attach, /proc/<pid>/mem, process_vm_readv/writev)",
             _ => "inspect (/proc/<pid>/maps, environ, ...)",
         };
