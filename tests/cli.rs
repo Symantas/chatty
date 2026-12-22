@@ -297,6 +297,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
     terminal.expect("Repeat passphrase: ");
     terminal.type_keys(TYPED);
     terminal.expect("invite code");
+    assert!(!terminal.text().contains("horse"), "{}", terminal.text());
     drop(terminal);
     assert!(opens(&new, WHOLE));
     // Saved without them, by an older Chatty: it opens, and is saved in full.

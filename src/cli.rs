@@ -225,9 +225,10 @@ fn read_secret(prompt: &str) -> Result<Typed> {
         return secret.map(|text| Typed { text, ..Typed::default() });
     }
     use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    // The terminal stops showing what you type before you are asked, not just after.
+    crossterm::terminal::enable_raw_mode()?;
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
-    crossterm::terminal::enable_raw_mode()?;
     let mut secret = empty_secret();
     let mut alt_gr = empty_secret();
     let too_long = || fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
