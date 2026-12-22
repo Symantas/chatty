@@ -1208,6 +1208,46 @@ fn a_forged_undeliverable_and_a_replayed_init_install_nothing() {
     });
 }
 
+#[test]
+fn an_old_init_played_back_does_not_hold_up_a_rekey() {
+    // A relay that wants bob to keep his keys plays back an Init that alice
+    // signed long ago, again and again: he answers it, but renews all the same.
+    for bob_is_lower in [false, true] {
+        run(async {
+            let bob = Arc::new(Identity::generate());
+            let alice = loop {
+                let alice = Identity::generate();
+                if (bob.public().raw() < alice.public().raw()) == bob_is_lower {
+                    break alice;
+                }
+            };
+            let options = Options { rekey_after_messages: 2, ..fast() };
+            let mut relay = FakeRelay::start("bob", bob, &[("alice", *alice.public())], options).await;
+            let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
+            let (_, old) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
+            raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+            relay.send(&init_message("alice", &old)).await;
+            next_offer(&mut relay.reader, Stage::Reply).await;
+            for text in ["one", "two"] {
+                relay.client.send(&direct("alice"), text).await.unwrap();
+            }
+            next_offer(&mut relay.reader, Stage::Init).await;
+            // Withheld, it is reported, whatever else the relay sends.
+            for _ in 0..4 {
+                relay.send(&init_message("alice", &old)).await;
+                sleep(fast().confirm_timeout / 3).await;
+            }
+            relay.recorder.wait_for_notice(&["could not renew the session keys with alice"]).await;
+            // The next one goes through, if the relay lets it.
+            relay.client.send(&direct("alice"), "three").await.unwrap();
+            relay.send(&init_message("alice", &old)).await;
+            let mut session = raw_answer(&mut relay.reader, &mut relay.writer, &alice, &who).await;
+            relay.send(&cipher_from_alice(&mut session, &ChatBody::text("new keys", None).unwrap())).await;
+            assert_eq!(relay.recorder.next_text().await, "new keys");
+        });
+    }
+}
+
 /// What bob is told when alice re-keys after the relay withheld her third
 /// message, with or without a forged "alice went offline" in between.
 fn notices_after_a_withheld_tail(forge: bool) -> Vec<String> {
