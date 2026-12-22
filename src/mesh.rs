@@ -49,13 +49,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::chats::Conversation;
-use crate::client::{Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
+use crate::client::{not_sent_to, Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
 use crate::crypto::{Identity, PublicIdentity};
 use crate::files::{FileInbox, FilePart, OutgoingFile};
 use crate::keystore::Relay;
@@ -85,7 +85,12 @@ pub struct Timing {
     /// After a link you dialed drops, wait each of these in turn and dial
     /// again, until one succeeds or they run out (the friend will dial you
     /// when they are back).
+    ///
+    /// A link that drops before it `lasted` does not start this list afresh:
+    /// each such drop in a row skips one more wait, and then nobody is dialed.
+    /// Else someone who answers and hangs up would be dialed without end.
     pub redial: Vec<Duration>,
+    pub lasted: Duration,
     /// A link closed for the one-link-per-pair rule stays open this long, for
     /// acknowledgements still on their way over it.
     pub retire_after: Duration,
@@ -101,6 +106,7 @@ impl Default for Timing {
         Timing {
             first: [10, 20, 30, 60, 60, 120, 120, 180].map(Duration::from_secs).to_vec(),
             redial: vec![Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)],
+            lasted: Duration::from_secs(60),
             retire_after: Duration::from_secs(30),
             check_every: Duration::from_secs(5),
             dial_timeout: tor::CONNECT_TIMEOUT,
@@ -181,6 +187,7 @@ struct Inner {
     local: Client,
     routes: Arc<Mutex<Routes>>,
     events: mpsc::UnboundedSender<Event>,
+    listener: Arc<dyn Listener>,
     linked: watch::Receiver<BTreeSet<String>>,
     stopped: watch::Receiver<bool>,
 }
@@ -204,6 +211,7 @@ struct Dialed {
     id: u64,
     client: Client,
     inbox: Relay,
+    since: Instant,
 }
 
 enum Event {
@@ -257,6 +265,7 @@ impl Mesh {
         let (linked_tx, linked) = watch::channel(BTreeSet::new());
         let (stopped_tx, stopped) = watch::channel(false);
         let routes = Arc::new(Mutex::new(Routes::default()));
+        let listener = config.listener.clone();
         let coordinator = Coordinator {
             config,
             server: inbox.server,
@@ -266,6 +275,7 @@ impl Mesh {
             dialing: HashSet::new(),
             tried: HashMap::new(),
             told: HashSet::new(),
+            short_links: HashMap::new(),
             retiring: Vec::new(),
             retire_timers: JoinSet::new(),
             next_id: 0,
@@ -275,7 +285,7 @@ impl Mesh {
             coordinator.run(inbox.presence, receiver).await;
             let _ = stopped_tx.send(true);
         });
-        Ok(Mesh { inner: Arc::new(Inner { local, routes, events, linked, stopped }) })
+        Ok(Mesh { inner: Arc::new(Inner { local, routes, events, listener, linked, stopped }) })
     }
 
     /// The friends you are linked with now: you can write to them.
@@ -319,15 +329,23 @@ impl Mesh {
         }
     }
 
-    /// Send a text: one encrypted copy per recipient, each over its link.
+    /// Send a text: one encrypted copy per recipient, each over its link. An
+    /// error means nobody was sent it; who alone was not is said in a notice.
     pub async fn send(&self, conversation: &Conversation, text: &str) -> Result<(), ClientError> {
-        let mut failed = Vec::new();
+        let (mut failed, mut sent) = (Vec::new(), false);
         for (client, part) in self.split(conversation) {
-            if let Err(e) = client.send(&part, text).await {
-                failed.push(e.0);
+            match client.send(&part, text).await {
+                Ok(()) => sent = true,
+                Err(e) => failed.push((part.recipients(), e)),
             }
         }
-        joined(failed)
+        if !sent {
+            return joined(failed.into_iter().map(|(_, e)| e.0).collect());
+        }
+        for (names, error) in failed {
+            self.inner.listener.on_notice(&not_sent_to(&names, &error));
+        }
+        Ok(())
     }
 
     /// Send a file to everyone in the conversation, over each one's link at
@@ -419,6 +437,8 @@ struct Coordinator {
     tried: HashMap<String, Relay>,
     /// Friends whose inbox turned you away, told once.
     told: HashSet<String>,
+    /// How many links in a row dropped soon (see [`Timing::redial`]), by friend.
+    short_links: HashMap<String, usize>,
     /// Links closing after their grace period, and the timers that close them.
     retiring: Vec<Client>,
     retire_timers: JoinSet<()>,
@@ -478,6 +498,7 @@ impl Coordinator {
         // The relay's word is a hint (a reconnect can report out of order): ask it.
         if self.server.is_online(name) {
             self.routes.lock().unwrap().present.insert(name.to_owned());
+            self.short_links.remove(name); // they came by themselves
             self.settle(name);
         } else {
             self.routes.lock().unwrap().present.remove(name);
@@ -510,6 +531,7 @@ impl Coordinator {
         let inboxes = self.config.inboxes.all();
         // Someone who is not in your list now is dialed again once they are back in it.
         self.tried.retain(|name, inbox| inboxes.get(name) == Some(inbox) && self.config.contacts.get(name).is_some());
+        self.short_links.retain(|name, _| self.tried.contains_key(name));
         let stale: Vec<String> = {
             let routes = self.routes.lock().unwrap();
             routes
@@ -575,7 +597,7 @@ impl Coordinator {
         self.told.remove(&name);
         self.next_id += 1;
         let id = self.next_id;
-        self.routes.lock().unwrap().dialed.insert(name.clone(), Dialed { id, client: client.clone(), inbox });
+        self.routes.lock().unwrap().dialed.insert(name.clone(), Dialed { id, client: client.clone(), inbox, since: Instant::now() });
         let events = self.events.clone();
         let watched = name.clone();
         tokio::spawn(async move {
@@ -603,17 +625,20 @@ impl Coordinator {
     }
 
     fn on_dropped(&mut self, name: &str, id: u64) {
-        let ours = {
+        let dropped = {
             let mut routes = self.routes.lock().unwrap();
             let ours = routes.dialed.get(name).is_some_and(|dialed| dialed.id == id);
-            if ours {
-                routes.dialed.remove(name);
-            }
-            ours
+            ours.then(|| routes.dialed.remove(name)).flatten()
         };
-        // a link closed on purpose was taken out first: only a drop is redialled
-        if ours && !self.is_linked(name) {
-            self.schedule_redial(name.to_owned(), self.config.timing.redial.clone());
+        let Some(dropped) = dropped else { return }; // closed on purpose: it was taken out first
+        let short = self.short_links.entry(name.to_owned()).or_default();
+        if dropped.since.elapsed() >= self.config.timing.lasted {
+            *short = 0;
+        }
+        let waits = self.config.timing.redial.iter().skip(*short).copied().collect();
+        *short += 1;
+        if !self.is_linked(name) {
+            self.schedule_redial(name.to_owned(), waits);
         }
     }
 

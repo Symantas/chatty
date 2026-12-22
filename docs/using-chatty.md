@@ -62,7 +62,7 @@ Files from friends are saved to `Downloads/chatty/<friend>/` in your home
 folder (or `~/.chatty/received` if you have no Downloads folder). Chatty
 never opens or runs them, and never overwrites anything: a second
 `photo.jpg` becomes `photo (1).jpg`. The usual kinds of files that run
-something when opened, such as programs and installers, get a `_` added
+something when opened, such as programs, installers and web pages, get a `_` added
 (`setup.exe_`), and on Windows every file is marked as downloaded from the
 internet, so Windows warns before opening it. Treat them like email
 attachments.
@@ -88,7 +88,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty guard` | see how Chatty's memory is protected |
 | `chatty guard watch on`, `chatty guard watch off` | whether Chatty may look at other programs for spy tools |
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
-| `chatty guard install`, `chatty guard remove` | turn the kernel guard on or off (Linux) |
+| `chatty guard install`, `chatty guard remove` | turn the kernel guard on or off (Linux; it needs [a copy of Chatty that only root can change](memory-protection.md#4-the-kernel-guard-linux)) |
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 
 `chatty help COMMAND` shows a command's options. The connecting commands are

@@ -49,6 +49,10 @@ const MAX_CANDIDATES: usize = 4;
 /// How long to wait for a fetch from one router candidate, at most.
 const PER_ROUTER: Duration = Duration::from_secs(2);
 
+/// How deep a router's XML may be nested. A real one needs about ten levels;
+/// the parser calls itself for each, so enough of them would exhaust the stack.
+const MAX_NESTING: usize = 32;
+
 /// The router did not do what was asked; the message says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpnpError(pub String);
@@ -62,7 +66,7 @@ impl fmt::Display for UpnpError {
 impl std::error::Error for UpnpError {}
 
 /// Where friends reach a relay on this computer, and what to tell its operator.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Address {
     /// The address friends dial.
     pub public: Option<String>,
@@ -171,7 +175,7 @@ impl Gateway {
 
     fn from_description(location: &str, timeout: Duration) -> Result<Option<Gateway>, String> {
         let text = fetch(location, None, timeout, Reach::Lan).map_err(|e| e.to_string())?;
-        let document = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
+        let document = parse_xml(&text).ok_or("not valid XML")?;
         let base = document
             .descendants()
             .find(|n| n.tag_name().name() == "URLBase")
@@ -260,7 +264,7 @@ impl Gateway {
             Err(e) => return Err(UpnpError(format!("the router did not answer: {}", printable(&e.to_string(), 200)))),
         };
         let invalid = || UpnpError("the router's answer is not valid".into());
-        let document = roxmltree::Document::parse(&answer).map_err(|_| invalid())?;
+        let document = parse_xml(&answer).ok_or_else(invalid)?;
         let response_tag = format!("{action}Response");
         let Some(response) = document.descendants().find(|n| n.tag_name().name() == response_tag) else {
             return Err(UpnpError(fault(&answer).unwrap_or_else(|| invalid().0)));
@@ -383,8 +387,56 @@ fn points_at(url: &str, host: &IpAddr) -> bool {
         .is_ok_and(|url| url.scheme() == "http" && url.host_str().map(|h| h.trim_matches(['[', ']'])) == Some(host.to_string().as_str()))
 }
 
+/// Parse what a device on the network sent, unless it is nested too deeply.
+fn parse_xml(text: &str) -> Option<roxmltree::Document<'_>> {
+    nested_at_most(text, MAX_NESTING).then(|| roxmltree::Document::parse(text).ok()).flatten()
+}
+
+/// Whether no element of `xml` is more than `most` levels deep, found without
+/// going deeper itself. Text that is not well-formed may pass, as the parser
+/// stops where this does, but never with more levels than counted here.
+fn nested_at_most(xml: &str, most: usize) -> bool {
+    let (mut rest, mut depth) = (xml, 0usize);
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        // What these hold is not markup, whatever it looks like.
+        let skipped = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")].into_iter().find(|(start, _)| rest.starts_with(start));
+        if let Some((start, end)) = skipped {
+            let Some(length) = rest[start.len()..].find(end) else { return true };
+            rest = &rest[start.len() + length + end.len()..];
+            continue;
+        }
+        if rest.starts_with("<!") {
+            return false; // a document type: no router needs one
+        }
+        // The tag ends at the first '>' outside quotes.
+        let mut quote = None;
+        let end = rest.bytes().position(|b| {
+            match quote {
+                Some(open) if b == open => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None => return b == b'>',
+            }
+            false
+        });
+        let Some(end) = end else { return true };
+        let tag = &rest[..end];
+        if tag.starts_with("</") {
+            depth = depth.saturating_sub(1);
+        } else if !tag.ends_with('/') {
+            depth += 1;
+            if depth > most {
+                return false;
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    true
+}
+
 fn fault(answer: &str) -> Option<String> {
-    let document = roxmltree::Document::parse(answer).ok()?;
+    let document = parse_xml(answer)?;
     let field = |name: &str| document.descendants().find(|n| n.tag_name().name() == name).map(|n| n.text().unwrap_or("").trim().to_owned());
     // Whatever answers on the local network wrote this: never show it raw.
     let code = printable(&field("errorCode")?, 16);
@@ -922,6 +974,15 @@ fn forward_port(address: &mut Address, gateway: Gateway, port: u16) {
     }
 }
 
+/// Close the port a router opened for good, now that the relay has stopped. (One
+/// it opened for an hour closes by itself.) Err: it stays open, and why.
+pub fn close_port(address: &Address, port: u16) -> Result<(), UpnpError> {
+    match &address.gateway {
+        Some(gateway) if address.forwarded && address.lease == 0 => gateway.unforward(port),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,6 +1171,45 @@ mod tests {
         assert_eq!(router.state.lock().unwrap().mappings[0]["NewLeaseDuration"], "0");
         gateway.unforward(7777).unwrap();
         assert!(router.state.lock().unwrap().mappings.is_empty());
+    }
+
+    #[test]
+    fn a_port_opened_for_good_is_closed_when_the_relay_stops() {
+        for refuse in [vec![Some(LEASE)], vec![]] {
+            let router = Router::start("84.15.1.2");
+            let for_good = !refuse.is_empty();
+            router.state.lock().unwrap().refuse = refuse;
+            let address = find_address_with(7777, || router.discover(), || None, || Some("127.0.0.1".into()));
+            assert!(address.forwarded && (address.lease == 0) == for_good);
+            close_port(&address, 7777).unwrap();
+            // One for an hour closes by itself, and may still be wanted by a relay started since.
+            assert_eq!(router.state.lock().unwrap().mappings.is_empty(), for_good);
+        }
+    }
+
+    #[test]
+    fn xml_nested_without_end_does_not_exhaust_the_stack() {
+        let nested = |levels: usize| format!("{}{}", "<a>".repeat(levels), "</a>".repeat(levels));
+        // On a small stack, as on another system: the parser itself would crash there.
+        let deep = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+            [
+                nested(200_000),
+                "<a>".repeat(200_000),
+                format!("<r><!-- > -->{}</r>", nested(100_000)),
+                format!("<r x='>' y=\"'>\">{}</r>", nested(100_000)),
+                format!("<r><![CDATA[</a>]]>{}</r>", nested(100_000)),
+                format!("<r>{}</r>", "<a x='/>'>".repeat(100_000)),
+                format!("<!DOCTYPE r [<!ENTITY e '{}'>]><r>&e;</r>", nested(100)),
+            ]
+            .iter()
+            .all(|xml| parse_xml(xml).is_none())
+        });
+        assert!(deep.unwrap().join().unwrap());
+        assert!(parse_xml(&nested(MAX_NESTING)).is_some() && parse_xml(&nested(MAX_NESTING + 1)).is_none());
+        // Many elements side by side, or closed at once, are not deep; nor is what only looks like one.
+        for flat in ["<a/>", "<a></a>", "<!-- <a> -->", "<![CDATA[<a>]]>", "<?a <a> ?>", "<a b=\"/>\"/>"] {
+            assert!(parse_xml(&format!("<r>{}</r>", flat.repeat(100))).is_some(), "{flat}");
+        }
     }
 
     #[test]

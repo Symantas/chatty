@@ -71,6 +71,8 @@ struct Person {
     mesh: Option<Mesh>,
     /// `Timing::first`: none, so that it is known who dials whom
     first: Vec<Duration>,
+    /// `Timing::lasted`: none, so that any link counts as one that lasted
+    lasted: Duration,
     _dir: tempfile::TempDir,
 }
 
@@ -88,6 +90,7 @@ impl Person {
             recorder: Arc::default(),
             mesh: None,
             first: vec![],
+            lasted: Duration::ZERO,
             _dir: dir,
         }
     }
@@ -121,7 +124,7 @@ impl Person {
     async fn start(&mut self, tor: &FakeTor) {
         let mut relay = RelayConfig::new(&self.own.host, Some(self.tls.clone()), logging::silent());
         relay.members = Some(Arc::new(Members { me: (self.name.clone(), self.key()), book: self.book.clone() }));
-        relay.limits = Limits { member_recheck: Duration::from_millis(100), ..Limits::default() };
+        relay.limits = Limits { member_recheck: Duration::from_millis(100), login_burst: 20, ..Limits::default() };
         let inbox = Inbox::start(relay, &self.name, 0).await.unwrap();
         tor.publish(&self.own.host, inbox.tor_port());
         let config = MeshConfig {
@@ -135,6 +138,7 @@ impl Person {
             timing: Timing {
                 first: self.first.clone(),
                 redial: vec![Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(1000)],
+                lasted: self.lasted,
                 retire_after: Duration::from_millis(300),
                 check_every: Duration::from_millis(100),
                 dial_timeout: Duration::from_secs(3),
@@ -302,6 +306,31 @@ fn a_dropped_link_is_dialed_again_by_the_one_who_dialed_it() {
         alice.linked_with(&["bob"]).await;
         bob.say("alice", "still here").await;
         assert_eq!(alice.recorder.next_text().await, "still here");
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn a_friend_who_answers_and_hangs_up_is_not_dialed_without_end() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.lasted = Duration::from_secs(600); // no link of this test lasts
+        bob.start(&tor).await;
+        let dials = || tor.asked.lock().unwrap().iter().filter(|n| **n == alice.own.host).count();
+        // three waits after a drop: three more dials, each after a longer wait, and no fourth
+        for drops in 1..=4 {
+            bob.linked_with(&["alice"]).await;
+            assert_eq!(dials(), drops);
+            tor.cut(&alice.own.host);
+            bob.linked_with(&[]).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(dials(), 4);
         alice.stop(&tor).await;
         bob.stop(&tor).await;
     });
