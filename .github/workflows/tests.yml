@@ -152,7 +152,8 @@ jobs:
       - name: install.ps1 does not say that it installed Chatty when something failed on the way
         shell: pwsh
         run: |
-          $command = "function Get-FileHash { [int]::Parse('x') }; & ./install.ps1 -NoSetup; exit `$LASTEXITCODE"
+          # In place of Get-FileHash, an error. (An alias, as Windows PowerShell brings its own function back.)
+          $command = "function Broken { [int]::Parse('x') }; Set-Alias Get-FileHash Broken; & ./install.ps1 -NoSetup; exit `$LASTEXITCODE"
           $output = powershell -NoProfile -ExecutionPolicy Bypass -Command $command
           $output
           if ($LASTEXITCODE -ne 1 -or $output -match 'installed chatty|Done') { throw 'it says that it installed Chatty' }
