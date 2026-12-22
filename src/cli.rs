@@ -1510,19 +1510,42 @@ pub struct ChatState {
     pub linked: Option<watch::Receiver<BTreeSet<String>>>,
 }
 
+/// Who a typed name means.
+enum Named {
+    Chat(Conversation),
+    Nobody,
+    /// A contact and a group: a message for one must not go to the other.
+    Both,
+}
+
+/// How to say which of the two you mean.
+fn which(name: &str) -> String {
+    format!("you have a contact and a group called {name}: write @{name} for the contact, or [{name}] for the group")
+}
+
 impl ChatState {
-    /// The group or contact called `name` (a group first, as /to always did);
-    /// `group` Some(true) or Some(false) asks for only that kind.
-    fn resolve(&self, name: &str, group: Option<bool>) -> std::result::Result<Option<Conversation>, KeyStoreError> {
-        if group != Some(false) {
-            if let Some(members) = self.store.group(name)?.filter(|m| !m.is_empty()) {
-                return Ok(Conversation::group_chat(name, members).ok());
-            }
+    /// The group, or the contact, called `name`.
+    fn find(&self, name: &str, group: bool) -> std::result::Result<Option<Conversation>, KeyStoreError> {
+        if group {
+            let members = self.store.group(name)?.filter(|members| !members.is_empty());
+            return Ok(members.and_then(|members| Conversation::group_chat(name, members).ok()));
         }
-        if group != Some(true) && self.store.contact(name)?.is_some() {
-            return Ok(Some(Conversation::Direct(name.to_owned())));
-        }
-        Ok(None)
+        Ok(self.store.contact(name)?.map(|_| Conversation::Direct(name.to_owned())))
+    }
+
+    /// Who `typed` means: a name, or @name for only a contact and [name] for only a group.
+    fn named(&self, typed: &str) -> std::result::Result<Named, KeyStoreError> {
+        let group = typed.strip_prefix('[').and_then(|name| name.strip_suffix(']'));
+        let (contact, group) = match (typed.strip_prefix('@'), group) {
+            (Some(name), _) => (self.find(name, false)?, None),
+            (_, Some(name)) => (None, self.find(name, true)?),
+            _ => (self.find(typed, false)?, self.find(typed, true)?),
+        };
+        Ok(match (contact, group) {
+            (Some(_), Some(_)) => Named::Both,
+            (Some(chat), None) | (None, Some(chat)) => Named::Chat(chat),
+            (None, None) => Named::Nobody,
+        })
     }
 
     fn set_current(&self, conversation: Option<Conversation>) {
@@ -1558,7 +1581,7 @@ impl ChatList for ChatState {
 
     /// Talk to `conversation` from now on (None: nobody), as it is now in your store.
     fn open(&self, conversation: Option<Conversation>) {
-        let conversation = conversation.and_then(|c| self.resolve(c.name(), Some(c.group().is_some())).ok().flatten());
+        let conversation = conversation.and_then(|c| self.find(c.name(), c.group().is_some()).ok().flatten());
         self.set_current(conversation);
     }
 
@@ -1806,9 +1829,10 @@ impl ChatShell {
             self.say("usage: /to <contact|group>");
             return Ok(());
         }
-        match self.state.resolve(rest, None)? {
-            None => self.say(&format!("unknown contact or group '{rest}'")),
-            Some(conversation) => {
+        match self.state.named(rest)? {
+            Named::Nobody => self.say(&format!("unknown contact or group '{rest}'")),
+            Named::Both => self.say(&which(rest)),
+            Named::Chat(conversation) => {
                 self.say(&format!("now talking to {conversation}"));
                 self.state.set_current(Some(conversation));
             }
@@ -1822,9 +1846,10 @@ impl ChatShell {
             self.say("usage: /msg <contact|group> <text>");
             return Ok(());
         }
-        match self.state.resolve(name, None)? {
-            None => self.say(&format!("unknown contact or group '{name}'")),
-            Some(conversation) => self.send(&conversation, text.trim()).await,
+        match self.state.named(name)? {
+            Named::Nobody => self.say(&format!("unknown contact or group '{name}'")),
+            Named::Both => self.say(&format!("not sent: {}", which(name))),
+            Named::Chat(conversation) => self.send(&conversation, text.trim()).await,
         }
         Ok(())
     }
@@ -1835,10 +1860,14 @@ impl ChatShell {
             return Ok(());
         }
         let (name, path) = rest.split_once(' ').unwrap_or((rest, ""));
-        let named = if path.trim().is_empty() { None } else { self.state.resolve(name, None)? };
+        let named = if path.trim().is_empty() { Named::Nobody } else { self.state.named(name)? };
         let (conversation, path) = match named {
-            Some(conversation) => (Some(conversation), path),
-            None => (self.current(), rest), // the whole line is the file
+            Named::Chat(conversation) => (Some(conversation), path),
+            Named::Nobody => (self.current(), rest), // the whole line is the file
+            Named::Both => {
+                self.say(&format!("not sent: {}", which(name)));
+                return Ok(());
+            }
         };
         let Some(conversation) = conversation else {
             self.say("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>");

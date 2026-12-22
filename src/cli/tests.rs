@@ -164,6 +164,30 @@ fn shell_msg_goes_to_a_contact_or_a_group() {
 }
 
 #[test]
+fn a_name_that_two_have_is_nobody_s_until_you_say_which() {
+    let mut sh = Shell::new();
+    sh.store.create_group("dave", &["bob".into(), "carol".into()]).unwrap();
+    sh.store.add_contact("dave", *Identity::generate().public()).unwrap(); // his name, so it cannot be refused
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("photo.png");
+    std::fs::write(&file, b"png").unwrap();
+    let file = file.display();
+    sh.feed(&["/msg dave between us", "/to dave", "just text", &format!("/send dave {file}")]);
+    assert!(sh.sent().is_empty() && sh.client.files.lock().unwrap().is_empty(), "a guess could send it to everyone");
+    let told = sh.screen.texts().into_iter().filter(|line| line.contains("@dave for the contact, or [dave] for the group"));
+    assert_eq!(told.count(), 3);
+    sh.feed(&["/msg @dave between us", "/msg [dave] hi all", "/to [dave]", "both of you", "/to @dave", "you"]);
+    let sent: Vec<_> = sh.sent().into_iter().map(|(to, _, text)| (to, text)).collect();
+    let both = names(&["bob", "carol"]);
+    let expected = [(names(&["dave"]), "between us"), (both.clone(), "hi all"), (both, "both of you"), (names(&["dave"]), "you")];
+    assert_eq!(sent, expected.map(|(to, text)| (to, text.to_owned())));
+    // Only one of them: any way to say it that fits.
+    sh.feed(&["/msg [bob] x", "/msg @friends x", "/msg @bob y"]);
+    assert_eq!(sh.sent().last().unwrap(), &(names(&["bob"]), None, "y".into()));
+    assert_eq!(sh.sent().len(), 5);
+}
+
+#[test]
 fn shell_to_sets_the_current_conversation() {
     let mut sh = Shell::new();
     sh.feed(&["just text"]);
