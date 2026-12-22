@@ -106,7 +106,14 @@ version.
    are shown at most a few times a minute: strangers cannot flood your chat.
    A request never replaces a contact's key (`/accept bob` for a different
    key than bob's is refused).
-8. **Files** travel inside ordinary messages, in parts of 252 KiB, so they
+8. **Files** are cleaned before they are sent. A photo (JPEG, PNG or WebP, told
+   by its content) is written anew with only the parts that make up the
+   picture, taken from a list of what may stay; of its metadata, only the
+   orientation is kept. Anything else is refused unless you insist
+   (`/send!`). The name sent is `photo` or `file` with the extension. The file
+   is opened once, so what was checked is what is sent.
+
+   Files travel inside ordinary messages, in parts of 252 KiB, so they
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
    verified contacts are accepted, at most 3 at once from each, none larger

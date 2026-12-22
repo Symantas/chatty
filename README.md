@@ -81,8 +81,9 @@ press F1 and pick "Copy my invite code", or "Add a friend" for theirs.
 Pick a chat on the left with the arrow keys or the mouse, type, and press
 Enter. **Enter on an empty line** opens a menu with everything Chatty can do.
 
-To send a file, type `/send ` and drop the file onto the terminal. Files from
-friends are saved to `Downloads/chatty/<friend>/`, and Chatty never opens
+To send a photo, type `/send ` and drop it onto the terminal. Chatty removes
+its hidden details, such as where it was taken. It sends other kinds of files
+only with `/send!`, because it can't clean them. Files from friends are saved to `Downloads/chatty/<friend>/`, and Chatty never opens
 them. Chatty keeps no history: messages exist only on the screen, and are
 gone when you quit.
 

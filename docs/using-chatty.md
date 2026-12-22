@@ -40,7 +40,8 @@ If you'd rather type than use the menu:
 |---|---|
 | `/to bob`, `/to friends` | switch to a contact or group |
 | `/msg bob hi` | send one message without switching |
-| `/send photo.jpg`, `/send bob photo.jpg` | send a file |
+| `/send photo.jpg`, `/send bob photo.jpg` | send a photo, without its hidden details |
+| `/send! report.pdf`, `/send! bob report.pdf` | send any other file, as it is |
 | `/invite` | your invite code and safety number |
 | `/add chatty2....` | add a friend from their invite code |
 | `/accept bob` | let someone into your relay |
@@ -54,9 +55,23 @@ the group, as in `/msg @bob hi`.
 
 ## Files
 
-Send a file with `/send photo.jpg`, or type `/send ` and drop the file onto
+Send a photo with `/send photo.jpg`, or type `/send ` and drop the photo onto
 the terminal. Files up to 1 GB go in the background while you keep
 chatting, as fast as both connections allow (up to about 24 MB/s).
+
+A JPEG, PNG or WebP photo (up to 100 MB) goes out without what its file says
+about you: where and when it was taken, the camera, the author, small copies
+and videos inside it. Your own file stays as it is. Colour profiles go too, so
+some photos look a little duller. What can't be removed is what the picture
+shows, and traces of the camera in the picture itself.
+
+Chatty can't clean other kinds of files (documents, videos, iPhone's HEIC
+photos), and they can hold your name, your place or your device. `/send`
+refuses them. If you want to send one anyway, use `/send!`: it goes out as it
+is. For a HEIC photo, save it as a JPEG first.
+
+Your friend never sees the file's name on your computer: it arrives as
+`photo.jpg`, or as `file.pdf` for a PDF.
 
 Files from friends are saved to `Downloads/chatty/<friend>/` in your home
 folder (or `~/.chatty/received` if you have no Downloads folder). Chatty

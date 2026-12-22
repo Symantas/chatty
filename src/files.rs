@@ -2,8 +2,9 @@
 //!
 //! A file travels as a series of [`FilePart`]s, each inside an ordinary
 //! encrypted chat message, so padding, acknowledgements, delivery warnings and
-//! re-keying all apply. [`OutgoingFile`] reads a file into parts; a
-//! [`FileInbox`] checks the parts that arrive and saves the file.
+//! re-keying all apply. [`OutgoingFile`] reads a file into parts, a photo
+//! without what it says about you ([`crate::clean`]); a [`FileInbox`] checks
+//! the parts that arrive and saves the file.
 //!
 //! Whatever a friend sends is checked before it touches the disk: the name is
 //! reduced to a plain file name in one folder, sizes and the number of parts
@@ -14,7 +15,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +23,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::clean::{self, Kind};
 use crate::client::Listener;
 use crate::crypto::{constant_time_eq, random_bytes};
 use crate::json::Value;
@@ -32,6 +34,8 @@ use crate::protocol::{blob, check_text, is_printable_char, Fields, ProtocolError
 /// character escaped, is 1.2 KB), fits the largest padding.
 pub const CHUNK_SIZE: u64 = (crate::protocol::MAX_CIPHERTEXT - 4 * 1024) as u64;
 pub const MAX_NAME: usize = 200;
+/// Photos are cleaned in memory: larger ones are not.
+pub const MAX_PHOTO: u64 = 100 << 20;
 /// What a part may claim; receivers have limits of their own ([`MAX_FILE_SIZE`]).
 pub const MAX_WIRE_SIZE: u64 = 1 << 32;
 /// The default limit for files sent and received.
@@ -182,6 +186,22 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "psc1",
     "vbs",
     "vbe",
+    "vb",
+    "msh",
+    "msh1",
+    "msh2",
+    "mshxml",
+    "msh1xml",
+    "msh2xml",
+    "ps2",
+    "ps2xml",
+    "psc2",
+    "sct",
+    "wsc",
+    "msu",
+    "dll",
+    "ocx",
+    "sys",
     "js",
     "jse",
     "wsf",
@@ -267,6 +287,22 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "ppam",
     "ppsm",
     "sldm",
+    // older Office documents, whose name does not say if they have macros, and databases
+    "doc",
+    "dot",
+    "xls",
+    "xlt",
+    "xla",
+    "xlsb",
+    "ppt",
+    "pot",
+    "pps",
+    "ppa",
+    "mdb",
+    "mde",
+    "accdb",
+    "accde",
+    "accdr",
     // documents that can hold programs, or fetch data and commands
     "one",
     "onepkg",
@@ -340,7 +376,7 @@ pub fn safe_name_checked(name: &str) -> SafeName {
     SafeName { name, neutralised }
 }
 
-/// A file name reduced to something plain, also used for the files you send.
+/// A file name reduced to something plain.
 ///
 /// Only the last component of a path is kept, so it stays in the folder it is
 /// saved to. The name is normalised (NFC, so the same name always has the same
@@ -404,34 +440,111 @@ pub fn file_saved(name: &str, size: u64, path: &Path) -> String {
 // --- sending ------------------------------------------------------------------------------
 
 /// A file you are about to send: checked first, then read part by part.
-#[derive(Clone, Debug)]
+///
+/// [`OutgoingFile::for_sending`] is how the chat makes one.
+#[derive(Clone)]
 pub struct OutgoingFile {
     pub path: PathBuf,
+    /// The name your friend gets.
     pub name: String,
     pub size: u64,
+    /// It was a photo, and what it said about you is gone. Otherwise the file goes out as it is.
+    pub cleaned: bool,
+    content: Content,
+}
+
+/// What is sent is what was checked, even if another file takes its place meanwhile.
+#[derive(Clone)]
+enum Content {
+    /// The file, opened once, for all who get it.
+    File(Arc<File>),
+    /// A photo, cleaned.
+    Memory(Arc<Vec<u8>>),
+}
+
+impl fmt::Debug for OutgoingFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let OutgoingFile { path, name, size, cleaned, content: _ } = self;
+        f.debug_struct("OutgoingFile")
+            .field("path", path)
+            .field("name", name)
+            .field("size", size)
+            .field("cleaned", cleaned)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OutgoingFile {
-    pub fn open(path: &Path, max_size: u64) -> Result<OutgoingFile, FileError> {
-        let info = fs::metadata(path).map_err(|e| FileError(format!("cannot read {}: {}", path.display(), io_reason(&e))))?;
-        if !info.is_file() {
-            return Err(FileError(format!("{} is not a file", path.display())));
+    /// The file as you want a friend to get it: a photo cleaned (see
+    /// [`crate::clean`]), under a name that says nothing (`photo.jpg`).
+    ///
+    /// Any other file is refused, since nobody knows what it says about you,
+    /// unless you `insist`. Then it goes out as it is, but still under a name
+    /// that says nothing (`file.pdf`). A photo is cleaned even then, if it can be.
+    pub fn for_sending(path: &Path, max_size: u64, insist: bool) -> Result<OutgoingFile, FileError> {
+        let mut outgoing = Self::open(path, max_size)?;
+        let refused = match outgoing.clean() {
+            Ok(()) => return Ok(outgoing),
+            Err(reason) => reason,
+        };
+        if !insist {
+            return Err(FileError(format!("{refused}. To send it as it is, with all it says about you, use /send! instead of /send")));
         }
-        if info.len() == 0 {
+        outgoing.name = neutral_name(&outgoing.name);
+        Ok(outgoing)
+    }
+
+    /// The file as it is, under its own name.
+    pub fn open(path: &Path, max_size: u64) -> Result<OutgoingFile, FileError> {
+        let cannot_read = |e: std::io::Error| FileError(format!("cannot read {}: {}", path.display(), io_reason(&e)));
+        let check = |info: fs::Metadata| {
+            if info.is_file() {
+                Ok(info.len())
+            } else {
+                Err(FileError(format!("{} is not a file", path.display())))
+            }
+        };
+        check(fs::metadata(path).map_err(cannot_read)?)?; // opening something else could wait forever
+        let file = File::open(path).map_err(cannot_read)?;
+        let size = check(file.metadata().map_err(cannot_read)?)?;
+        if size == 0 {
             return Err(FileError(format!("{} is empty", path.display())));
         }
         let name = clean_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        if info.len() > max_size {
-            return Err(FileError(format!("{name} is {}; you can send files up to {}", human_size(info.len()), human_size(max_size))));
+        if size > max_size {
+            return Err(FileError(format!("{name} is {}; you can send files up to {}", human_size(size), human_size(max_size))));
         }
-        Ok(OutgoingFile { path: path.to_owned(), name, size: info.len() })
+        Ok(OutgoingFile { path: path.to_owned(), name, size, cleaned: false, content: Content::File(Arc::new(file)) })
     }
 
-    /// The file's parts, read as they are sent: the file is never all in memory.
+    /// Clean a photo and name it; the reason if it cannot be done.
+    fn clean(&mut self) -> Result<(), FileError> {
+        let read = |length: usize| {
+            let mut data = vec![0; length];
+            let got = self.content.read_at(&mut data, 0)?;
+            data.truncate(got);
+            Ok::<_, FileError>(data)
+        };
+        let Some(kind) = Kind::of(&read(clean::KIND_BYTES)?) else {
+            return Err(FileError(
+                "only JPEG, PNG and WebP photos can be cleaned; other files can hold your name, your place or your device".into(),
+            ));
+        };
+        if self.size > MAX_PHOTO {
+            return Err(FileError(format!("only photos up to {} can be cleaned", human_size(MAX_PHOTO))));
+        }
+        let photo = clean::clean(kind, &read(self.size as usize)?).map_err(|e| FileError(format!("it cannot be cleaned: {e}")))?;
+        self.name = format!("photo.{}", kind.extension());
+        self.size = photo.len() as u64;
+        self.cleaned = true;
+        self.content = Content::Memory(Arc::new(photo));
+        Ok(())
+    }
+
+    /// The file's parts, read as they are sent: only a cleaned photo is all in memory.
     pub fn parts(&self) -> Result<PartReader, FileError> {
-        let file = File::open(&self.path).map_err(|e| FileError(format!("cannot read {}: {}", self.path.display(), io_reason(&e))))?;
         Ok(PartReader {
-            file,
+            content: self.content.clone(),
             name: self.name.clone(),
             size: self.size,
             transfer: random_bytes(),
@@ -439,6 +552,47 @@ impl OutgoingFile {
             count: self.size.div_ceil(CHUNK_SIZE),
             digest: Sha256::new(),
         })
+    }
+}
+
+/// `file` with the extension of `name`, so that it still opens: the name you
+/// gave a file can say who you are. An unusual extension is a name, too.
+fn neutral_name(name: &str) -> String {
+    let extension = split_suffix(name).1.trim_start_matches('.').to_lowercase();
+    if (1..=5).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        format!("file.{extension}")
+    } else {
+        "file".into()
+    }
+}
+
+impl Content {
+    /// Fill `data` from `offset` on; returns how much there was. Each call
+    /// says where it reads, so several transfers can share one open file.
+    fn read_at(&self, data: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let mut got = 0;
+        while got < data.len() {
+            let (rest, at) = (&mut data[got..], offset + got as u64);
+            let read = match self {
+                #[cfg(unix)]
+                Content::File(file) => std::os::unix::fs::FileExt::read_at(&**file, rest, at),
+                #[cfg(windows)]
+                Content::File(file) => std::os::windows::fs::FileExt::seek_read(&**file, rest, at),
+                Content::Memory(photo) => {
+                    let from = photo.get(at as usize..).unwrap_or_default();
+                    let count = from.len().min(rest.len());
+                    rest[..count].copy_from_slice(&from[..count]);
+                    Ok(count)
+                }
+            };
+            match read {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(got)
     }
 }
 
@@ -453,7 +607,7 @@ pub fn io_reason(e: &std::io::Error) -> String {
 
 /// Reads a file's parts one at a time (unbuffered: a file that changes while it is sent is noticed).
 pub struct PartReader {
-    file: File,
+    content: Content,
     name: String,
     size: u64,
     transfer: [u8; 16],
@@ -471,18 +625,13 @@ impl Iterator for PartReader {
         }
         let want = CHUNK_SIZE.min(self.size - self.index * CHUNK_SIZE) as usize;
         let mut data = vec![0u8; want];
-        let mut got = 0;
-        while got < want {
-            match self.file.read(&mut data[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.index = self.count;
-                    return Some(Err(e.into()));
-                }
+        let got = match self.content.read_at(&mut data, self.index * CHUNK_SIZE) {
+            Ok(got) => got,
+            Err(e) => {
+                self.index = self.count;
+                return Some(Err(e.into()));
             }
-        }
+        };
         if got != want {
             self.index = self.count;
             return Some(Err(FileError(format!("{} changed while it was being sent", self.name))));
@@ -1108,6 +1257,11 @@ pub(crate) mod tests {
             ("x.terminal", "x.terminal_"),
             ("run.sh", "run.sh_"),
             ("report.xlsm", "report.xlsm_"),
+            ("report.xls", "report.xls_"),
+            ("letter.DOC", "letter.DOC_"),
+            ("update.msu", "update.msu_"),
+            ("version.dll", "version.dll_"),
+            ("letter.docx", "letter.docx"),
             ("disk.iso", "disk.iso_"),
             ("app.desktop", "app.desktop_"),
             ("desktop.ini", "_desktop.ini"),
@@ -1137,7 +1291,7 @@ pub(crate) mod tests {
         // Shortening a long name cannot make up a dangerous extension.
         let long = format!("{}.exe{}", "a".repeat(MAX_SAVED_NAME - 4), "b".repeat(50));
         assert!(!safe_name(&long).ends_with(".exe"), "{}", safe_name(&long));
-        // What you send keeps its name: only the receiver defuses it.
+        // Not defused for the sender: only the receiver does that.
         assert_eq!(clean_name("setup.exe"), "setup.exe");
     }
 
@@ -1445,5 +1599,74 @@ pub(crate) mod tests {
         assert!(parts.next().is_none());
         fs::write(&path, b"").unwrap();
         assert!(OutgoingFile::open(&path, 99).unwrap_err().0.contains("empty"));
+    }
+
+    #[test]
+    fn photos_are_sent_clean_and_other_files_only_if_you_insist() {
+        use crate::clean::tests::{jpeg_photo, png_photo, webp_photo};
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str, data: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, data).unwrap();
+            path
+        };
+        let sent = |file: &OutgoingFile| file.parts().unwrap().flat_map(|p| p.unwrap().data).collect::<Vec<u8>>();
+
+        // By content, whatever the file is called; insisting changes nothing.
+        for (photo, name) in [(jpeg_photo(6), "photo.jpg"), (png_photo(6), "photo.png"), (webp_photo(6), "photo.webp")] {
+            let path = save("Anna in Vilnius.pdf", &photo);
+            for insist in [false, true] {
+                let file = OutgoingFile::for_sending(&path, MAX_FILE_SIZE, insist).unwrap();
+                assert_eq!((file.name.as_str(), file.cleaned), (name, true));
+                let clean = clean::clean(Kind::of(&photo).unwrap(), &photo).unwrap();
+                assert_eq!((sent(&file), file.size), (clean.clone(), clean.len() as u64));
+                assert!(file.parts().unwrap().all(|p| p.unwrap().name == name));
+            }
+        }
+
+        let other = save("Anna CV.PDF", b"%PDF-1.7 by Anna");
+        let damaged = save("IMG_2041.JPG", &jpeg_photo(1)[..200]);
+        for (path, reason, name) in [(&other, "only JPEG, PNG and WebP", "file.pdf"), (&damaged, "damaged", "file.jpg")] {
+            let refused = OutgoingFile::for_sending(path, MAX_FILE_SIZE, false).unwrap_err().0;
+            assert!(refused.contains(reason) && refused.contains("/send!"), "{refused}");
+            let file = OutgoingFile::for_sending(path, MAX_FILE_SIZE, true).unwrap();
+            assert_eq!((file.name.as_str(), file.cleaned), (name, false));
+            assert_eq!(sent(&file), fs::read(path).unwrap());
+        }
+        assert!(OutgoingFile::for_sending(&other, 5, true).unwrap_err().0.contains("you can send files up to"));
+    }
+
+    #[test]
+    fn names_that_say_nothing() {
+        for (name, neutral) in [
+            ("Anna CV.pdf", "file.pdf"),
+            ("anna.tar.gz", "file.gz"),
+            ("anna", "file"),
+            ("cv.anna-petraite", "file"),
+            ("cv.petraite", "file"),
+            ("cv.\u{e4}", "file"),
+        ] {
+            assert_eq!(neutral_name(name), neutral);
+        }
+    }
+
+    #[test]
+    fn what_was_checked_is_what_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let data: Vec<u8> = (0..THREE_PARTS).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        let file = OutgoingFile::open(&path, MAX_FILE_SIZE).unwrap();
+        // Another file takes its name.
+        fs::rename(&path, dir.path().join("old.bin")).unwrap();
+        fs::write(&path, b"another").unwrap();
+        // Two friends get it at once, from the one open file.
+        let (mut bob, mut carol) = (file.parts().unwrap(), file.parts().unwrap());
+        let (mut to_bob, mut to_carol) = (Vec::new(), Vec::new());
+        while let (Some(b), Some(c)) = (bob.next(), carol.next()) {
+            to_bob.extend(b.unwrap().data);
+            to_carol.extend(c.unwrap().data);
+        }
+        assert!(to_bob == data && to_carol == data);
     }
 }

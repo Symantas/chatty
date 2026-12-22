@@ -1621,6 +1621,7 @@ impl ChatState {
     }
 }
 
+/// What Tab completes. Not /send!, which is only for those who mean it.
 const COMMANDS: [&str; 13] =
     ["/to", "/msg", "/send", "/invite", "/add", "/accept", "/verify", "/remove", "/newgroup", "/groupadd", "/contacts", "/help", "/quit"];
 
@@ -1680,7 +1681,9 @@ impl ChatList for ChatState {
 pub const HELP: &str = "  Talking
   /to <contact|group>          talk to someone; then just type your messages
   /msg <contact|group> <text>  send one message elsewhere, staying where you are
-  /send [<name>] <file>        send a file, to the current chat or to <name>
+  /send [<name>] <file>        send a photo, to the current chat or to <name>,
+                               without its place, camera and name
+  /send! [<name>] <file>       send any file, with all it says about you
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
@@ -1838,7 +1841,8 @@ impl ChatShell {
             let result = match name.to_lowercase().as_str() {
                 "/to" => self.to(rest).map(|()| true),
                 "/msg" => self.msg(rest).await.map(|()| true),
-                "/send" => self.send_file(rest).map(|()| true),
+                "/send" => self.send_file(rest, false).map(|()| true),
+                "/send!" => self.send_file(rest, true).map(|()| true),
                 "/invite" => {
                     self.show_invite();
                     Ok(true)
@@ -1922,7 +1926,8 @@ impl ChatShell {
         Ok(())
     }
 
-    fn send_file(&mut self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+    /// A photo is cleaned first; any other file is sent only if you `insist`.
+    fn send_file(&mut self, rest: &str, insist: bool) -> std::result::Result<(), KeyStoreError> {
         if rest.is_empty() {
             self.say("usage: /send <file>, or /send <contact|group> <file>");
             return Ok(());
@@ -1941,14 +1946,15 @@ impl ChatShell {
             self.say("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>");
             return Ok(());
         };
-        let outgoing = match OutgoingFile::open(&typed_path(path), self.max_file_size) {
+        let outgoing = match OutgoingFile::for_sending(&typed_path(path), self.max_file_size, insist) {
             Ok(outgoing) => outgoing,
             Err(e) => {
                 self.say(&format!("not sent: {e}"));
                 return Ok(());
             }
         };
-        self.say(&format!("sending {} ({}) to {conversation}; you can go on chatting", outgoing.name, human_size(outgoing.size)));
+        let how = if outgoing.cleaned { "" } else { " as it is" };
+        self.say(&format!("sending {} ({}) to {conversation}{how}; you can go on chatting", outgoing.name, human_size(outgoing.size)));
         let (client, screen, mut closing) = (self.client.clone(), self.screen.clone(), self.closing.subscribe());
         self.transfers.retain(|t| !t.is_finished());
         self.transfers.push(tokio::spawn(async move {

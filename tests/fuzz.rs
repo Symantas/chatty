@@ -329,6 +329,42 @@ fn received_file_names() {
     });
 }
 
+/// Photos about to be sent, mutated (you may have them from anyone): cleaned
+/// or refused, never a panic, and what is clean stays as it is.
+#[test]
+fn photos_to_clean() {
+    use chatty::clean::{clean, Kind};
+    let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let mut jpeg = b"\xFF\xD8\xFF\xE1\0\x22".to_vec();
+    jpeg.extend_from_slice(exif);
+    jpeg.extend_from_slice(b"\xFF\xFE\0\x04hi\xFF\xDB\0\x43\0");
+    jpeg.extend_from_slice(&[1; 64]);
+    jpeg.extend_from_slice(b"\xFF\xC0\0\x0B\x08\0\x08\0\x08\x01\x01\x11\0\xFF\xDA\0\x08\x01\x01\0\0\x3F\0\x12\xFF\0\x34\xFF\xD9rest");
+    // A black pixel, with a comment.
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0\x3a\x7e\x9b\x55\
+                \0\0\0\x02tEXthi\0\0\0\0\0\0\0\0IDAT\x35\xaf\x06\x1e\0\0\0\0IEND\xae\x42\x60\x82"
+        .to_vec();
+    let mut webp = b"RIFF\x60\0\0\0WEBPVP8X\x0a\0\0\0\x0a\0\0\0\0\0\0\0\0\0ANMF\x1a\0\0\0".to_vec();
+    webp.extend_from_slice(&[0; 16]);
+    webp.extend_from_slice(b"VP8 \x02\0\0\0hiEXIF\x20\0\0\0");
+    webp.extend_from_slice(exif);
+    webp.extend_from_slice(b"XMP \x02\0\0\0hi");
+    let length = webp.len() as u32 - 8;
+    webp[4..8].copy_from_slice(&length.to_le_bytes());
+    let seeds = vec![jpeg, png, webp];
+    for seed in &seeds {
+        assert!(clean(Kind::of(seed).unwrap(), seed).is_ok(), "{seed:?}");
+    }
+    fuzz("clean::clean", 0x5eed_000d, seeds, |input| {
+        for kind in [Kind::Jpeg, Kind::Png, Kind::WebP] {
+            if let Ok(cleaned) = clean(kind, input) {
+                assert_eq!(Kind::of(&cleaned), Some(kind));
+                assert_eq!(clean(kind, &cleaned).as_ref(), Ok(&cleaned));
+            }
+        }
+    });
+}
+
 #[test]
 fn sessions_refuse_forged_ciphertexts() {
     let (alice, bob) = (Identity::generate(), Identity::generate());

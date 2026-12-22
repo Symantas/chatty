@@ -329,13 +329,28 @@ fn send_a_file_to_the_current_chat_or_to_someone_named() {
     let file = sh._dir.path().join("my notes.txt");
     std::fs::write(&file, b"hello").unwrap();
     let escaped = file.display().to_string().replace(' ', "\\ ");
-    sh.feed(&[&format!("/send bob '{}'", file.display()), "/to friends", &format!("/send {escaped}")]);
+    sh.feed(&[&format!("/send bob '{}'", file.display())]);
+    let refused = sh.screen.last();
+    assert!(refused.starts_with("* not sent:") && refused.contains("/send!"), "{refused}");
+    assert!(sh.client.files.lock().unwrap().is_empty());
+    sh.feed(&[&format!("/send! bob '{}'", file.display()), "/to friends", &format!("/send! {escaped}")]);
     assert_eq!(
         *sh.client.files.lock().unwrap(),
-        vec![("bob".to_owned(), "my notes.txt".to_owned()), ("friends".to_owned(), "my notes.txt".to_owned())]
+        vec![("bob".to_owned(), "file.txt".to_owned()), ("friends".to_owned(), "file.txt".to_owned())]
     );
     let text = sh.screen.texts().join("\n");
-    assert!(text.contains("sending my notes.txt (5 bytes) to bob") && text.contains("sent my notes.txt to friends"));
+    assert!(text.contains("sending file.txt (5 bytes) to bob as it is") && text.contains("sent file.txt to friends"));
+}
+
+#[test]
+fn a_photo_is_sent_clean() {
+    let mut sh = Shell::new();
+    let file = sh._dir.path().join("Anna in Vilnius.png");
+    std::fs::write(&file, crate::clean::tests::png_photo(6)).unwrap();
+    sh.feed(&[&format!("/send bob {}", file.display())]);
+    assert_eq!(*sh.client.files.lock().unwrap(), vec![("bob".to_owned(), "photo.png".to_owned())]);
+    let text = sh.screen.texts().join("\n");
+    assert!(text.contains("to bob; you can go on chatting") && !text.contains("Vilnius"), "{text}");
 }
 
 #[test]
