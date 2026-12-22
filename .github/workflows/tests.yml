@@ -7,6 +7,7 @@ name: tests
 
 on:
   push:
+    branches: [main]  # a pull request's changes are tested as part of it: once is enough
   pull_request:
 
 permissions:
@@ -106,6 +107,12 @@ jobs:
         run: |
           call install.bat /quiet /source || exit /b 1
           call install.bat /quiet /source || exit /b 1
+      - name: The notices of the packages in Chatty, for the release archives
+        shell: pwsh
+        run: |
+          python .github/notices.py x86_64-pc-windows-msvc "$env:RUNNER_TEMP/notices.txt"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Select-String -Quiet '^rustls v' "$env:RUNNER_TEMP/notices.txt")) { throw 'rustls is missing' }
       - name: install.bat in a release archive installs the chatty.exe next to it
         shell: pwsh
         run: |
@@ -171,6 +178,11 @@ jobs:
         run: sh install.sh --source && sh install.sh --source
       - name: chatty runs
         run: ~/.local/bin/chatty --help && ~/.local/bin/chatty help
+      - name: The notices of the packages in Chatty, for the release archives
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl
+          python3 .github/notices.py x86_64-unknown-linux-musl "$RUNNER_TEMP/notices.txt"
+          grep '^rustls v' "$RUNNER_TEMP/notices.txt" && grep '^musl' "$RUNNER_TEMP/notices.txt"
       - name: install.sh in a release archive installs the chatty next to it
         run: |
           archive=$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl

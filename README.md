@@ -167,4 +167,5 @@ Found a vulnerability? Please report it privately, as described in
 
 ## License
 
-[All rights reserved](LICENSE)
+[All rights reserved](LICENSE). From version 0.4.1 on, every download has the
+notices of the packages Chatty is built from, in `THIRD-PARTY-NOTICES.txt`.

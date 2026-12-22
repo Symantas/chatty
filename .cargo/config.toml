@@ -1,0 +1,4 @@
+# Build Microsoft's C++ runtime into chatty.exe. Otherwise the program needs it
+# on the computer, where it's a separate installation that not everyone has.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

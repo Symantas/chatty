@@ -404,7 +404,6 @@ enum Command {
 /// A logged-in client. Cloning gives another handle to the same connection.
 #[derive(Clone)]
 pub struct Client {
-    pub username: String,
     commands: mpsc::UnboundedSender<Command>,
     finished: watch::Receiver<bool>,
     /// The actor and the reader, stopped by force if closing takes too long.
@@ -462,7 +461,6 @@ impl Client {
             let _ = finished_tx.send(true);
         });
         Ok(Client {
-            username: username.to_owned(),
             commands,
             finished,
             tasks: Arc::new([running.abort_handle(), stop_reading]),

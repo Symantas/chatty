@@ -58,7 +58,6 @@ pub struct Allowed {
 /// Your identity, as the pages show it.
 #[derive(Clone, Debug)]
 pub struct Me {
-    pub name: String,
     pub key: PublicIdentity,
     /// Your invite code (not secret).
     pub code: String,
