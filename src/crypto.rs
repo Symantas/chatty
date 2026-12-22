@@ -750,6 +750,56 @@ mod tests {
         assert_eq!(hex::encode(x25519_dalek::x25519(b, a_public)), shared);
     }
 
+    /// The same for the other algorithms: whatever the library version, not one byte of what is
+    /// written to files or sent may change. From RFC 6234 (8.5), RFC 4231 (4.3), RFC 5869 (A.1 and
+    /// A.3), RFC 7914 (12), RFC 8439 (2.8.2) and draft-irtf-cfrg-xchacha-03 (A.1).
+    #[test]
+    fn hashes_derived_keys_and_ciphertexts_match_the_published_values() {
+        let text = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(hex::encode(sha256(text)), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(b"Jefe").unwrap();
+        mac.update(b"what do ya want for nothing?");
+        let tag: [u8; 32] = mac.finalize().into_bytes().into();
+        assert_eq!(hex::encode(tag), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+        let salt: Vec<u8> = (0..=0x0c).collect();
+        let info: Vec<u8> = (0xf0..=0xf9).collect();
+        for (salt, info, expected) in [
+            (Some(&salt[..]), &info[..], "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"),
+            (None, &[], "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"),
+        ] {
+            let mut okm = [0u8; 42];
+            Hkdf::<Sha256>::new(salt, &[0x0b; 22]).expand(info, &mut okm).unwrap();
+            assert_eq!(hex::encode(okm), expected);
+        }
+
+        // Chatty's own parameters; the RFC asks for 64 bytes, of which Chatty takes the first 32.
+        let key = passphrase_key(b"pleaseletmein", b"SodiumChloride", 14).unwrap();
+        assert_eq!(hex::encode(*key), "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2");
+
+        let key: [u8; 32] = std::array::from_fn(|i| 0x80 + i as u8);
+        let aad = hex::decode("50515253c0c1c2c3c4c5c6c7").unwrap();
+        let msg = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let nonce = [7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47];
+        let sealed = ChaCha20Poly1305::new((&key).into()).encrypt((&nonce).into(), Payload { msg, aad: &aad }).unwrap();
+        assert_eq!(
+            hex::encode(&sealed),
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b\
+             1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc\
+             3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+        );
+        // store.json is sealed with the variant that has a longer nonce.
+        let nonce: [u8; 24] = std::array::from_fn(|i| 0x40 + i as u8);
+        let sealed = chacha20poly1305::XChaCha20Poly1305::new((&key).into()).encrypt((&nonce).into(), Payload { msg, aad: &aad }).unwrap();
+        assert_eq!(
+            hex::encode(&sealed),
+            "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39\
+             ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9\
+             21f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49"
+        );
+    }
+
     const FAST: u8 = SCRYPT_LOG_N_MIN;
 
     fn pair() -> (Identity, Identity) {
