@@ -54,7 +54,8 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Install a virtual machine and a kernel for it
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 linux-image-generic zstd
+        # (linux-image-virtual: the same kernel as linux-image-generic, without 900 MB of firmware)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends virtme-ng qemu-system-x86 linux-image-virtual zstd
       - name: Build Chatty and its tests
         run: cargo build --locked && cargo test --locked --lib --no-run
       - name: Test the kernel guard in the virtual machine

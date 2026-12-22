@@ -570,7 +570,6 @@ mod tests {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env("CHATTY_LOCKED_CHILD", "1")
-            .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
     }
@@ -585,7 +584,7 @@ mod tests {
             std::process::exit(0);
         }
         let status = in_child("locked::tests::a_changed_secret_stops_the_process");
-        assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT));
+        assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT), "{status:?}");
     }
 
     /// Chatty stops while other threads use their keys: it wipes between two
@@ -634,7 +633,7 @@ mod tests {
             std::process::exit(42);
         }
         let status = in_child("locked::tests::a_key_in_use_does_not_keep_the_others_from_being_wiped");
-        assert_eq!(status.code(), Some(42));
+        assert_eq!(status.code(), Some(42), "{status:?}");
     }
 
     /// With little memory to lock, only the first few secrets are hidden, and `chatty guard` can say how many.
@@ -660,7 +659,7 @@ mod tests {
             std::process::exit(42);
         }
         let status = in_child("locked::tests::a_low_limit_on_locked_memory_shows_in_the_count");
-        assert_eq!(status.code(), Some(42));
+        assert_eq!(status.code(), Some(42), "{status:?}");
     }
 
     #[test]

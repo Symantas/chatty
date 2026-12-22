@@ -4,7 +4,7 @@
 # files, but cannot change them.
 #
 # Needs root, to read the kernel's file, and on Debian or Ubuntu:
-#   apt-get install --no-install-recommends virtme-ng qemu-system-x86 linux-image-generic zstd udev
+#   apt-get install --no-install-recommends virtme-ng qemu-system-x86 linux-image-virtual zstd udev
 #
 # Usage: sudo .github/guard-in-vm.sh TESTS CHATTY
 #   (TESTS: the unit tests, as built by cargo test --lib; CHATTY: the program itself)
