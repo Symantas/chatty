@@ -1231,15 +1231,16 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Err(Failure::Refused(LoginRefused::new("expected hello")));
     };
     if version != PROTOCOL_VERSION {
-        let reason = if version < PROTOCOL_VERSION {
-            "your Chatty is older than this relay's: upgrade it (run its installer again, see github.com/symantas/chatty)"
+        // The number is not logged: a stranger chooses it, and could write anything with it.
+        let (reason, log_as) = if version < PROTOCOL_VERSION {
+            (
+                "your Chatty is older than this relay's: upgrade it (run its installer again, see github.com/symantas/chatty)",
+                "a client's Chatty is older than this relay's",
+            )
         } else {
-            "this relay runs an older Chatty than yours: ask its host to upgrade"
+            ("this relay runs an older Chatty than yours: ask its host to upgrade", "a client's Chatty is newer than this relay's")
         };
-        return Err(Failure::Refused(LoginRefused {
-            reason: reason.into(),
-            log_as: Some(format!("a client speaks protocol {version}, this relay {PROTOCOL_VERSION}")),
-        }));
+        return Err(Failure::Refused(LoginRefused { reason: reason.into(), log_as: Some(log_as.into()) }));
     }
     let Ok(identity) = PublicIdentity::from_raw(&identity) else {
         return Err(Failure::Refused(LoginRefused::new("invalid identity key")));

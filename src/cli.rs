@@ -1139,7 +1139,18 @@ fn serve_here(args: &mut ServeArgs, operator: Option<&KeyStore>) -> Result<Optio
         return fail("give the address friends connect to with --name (only your own relay, with its own certificate, is found by itself)");
     };
     let directory = args.dir.clone().unwrap_or_else(|| operator.home.join("relay"));
-    let relay = own_relay(operator, &directory)?;
+    let relay = match own_relay(operator, &directory) {
+        Err(_) if args.onion => None, // whatever is wrong with its certificate: it gets a new one
+        relay => relay?,
+    };
+    // Never go from an onion address to an IP address by accident.
+    let was_onion = operator.relay()?.is_some_and(|saved| tor::is_onion(&saved.host)) && directory.join("onion").exists();
+    if relay.is_none() && was_onion && !args.onion {
+        return fail(
+            "your saved relay is an onion service, but its certificate is not in the relay's directory. To set it up again there, add \
+             --onion (friends then need your new invite code). To run a relay at your IP address instead: chatty host",
+        );
+    }
     let set_up = match &relay {
         None => true,
         Some(relay) => args.onion && !tor::is_onion(&relay.host),
@@ -2817,7 +2828,7 @@ fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
             store.set_tor(Some(setting))?;
             println!("Tor is on: from now on Chatty reaches relays only through Tor at {socks}, never directly.");
             println!("Relays see a Tor exit (or nothing, for a .onion relay), not your IP address.");
-            if own_relay(store, &store.home.join("relay"))?.is_some() {
+            if own_relay(store, &store.home.join("relay")).is_ok_and(|own| own.is_some()) {
                 println!(
                     "Your own relay runs on this computer, though: friends still reach it at your address. \
                      To hide that too, run the relay as an onion service."

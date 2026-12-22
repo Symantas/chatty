@@ -92,8 +92,8 @@ relay is nor when it was made, and an onion address gets one of its own.
 Chatty 0.4.2 and older named the relay's address in it. Such a certificate
 stays in use at that address, so your friends notice nothing. But if you
 moved that relay to an onion address, Chatty no longer starts it with the old
-certificate: run `chatty host --onion` once more, and send your friends the
-new invite code.
+certificate: run `chatty host --onion` once more (or `chatty serve --onion`
+with the relay's `--dir`), and send your friends the new invite code.
 
 If the relay's certificate ever changes (say you lost `~/.chatty/relay/`),
 friends' Chatty will refuse it until they run the `chatty relay ...` line

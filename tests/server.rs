@@ -48,6 +48,19 @@ struct Relay {
     refused: Arc<Mutex<Vec<(String, PublicIdentity)>>>,
 }
 
+impl Drop for Relay {
+    /// In every test, whatever happens in it: the log names no user and no network.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        for (_, text) in self.log.lock().unwrap().iter() {
+            let named = ["alice", "bob", "carol", "dave", "mallory", "oldie", "127.0.0"].iter().find(|name| text.contains(*name));
+            assert_eq!(named, None, "{text}");
+        }
+    }
+}
+
 async fn running(limits: Limits, members: Option<Vec<(&str, PublicIdentity)>>) -> Relay {
     let members = members.map(|members| {
         let members: HashMap<String, PublicIdentity> = members.into_iter().map(|(n, k)| (n.to_owned(), k)).collect();
@@ -118,12 +131,10 @@ fn the_log_names_no_user_and_no_network() {
             connect(&relay).await.assert_closed().await; // its network connects too often, in the end
         }
         let log = relay.log.lock().unwrap().clone();
-        for happened in ["online", "too often", "not a member", "protocol 1", "refusing a connection"] {
+        for happened in ["online", "too often", "not a member", "older than this relay", "refusing a connection"] {
             assert!(log.iter().any(|(_, text)| text.contains(happened)), "{happened}: {log:?}");
         }
-        for (_, text) in &log {
-            assert!(!["alice", "mallory", "oldie", HOST, "127.0.0"].iter().any(|name| text.contains(name)), "{text}");
-        }
+        // That none of it names anyone is checked as the relay is dropped, here as in every test.
     });
 }
 

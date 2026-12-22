@@ -685,6 +685,61 @@ fn two_friends_chat_without_a_relay() {
     assert!(on.finish().success());
 }
 
+/// An onion relay whose certificate is another address's, or gone: it is never
+/// started with that one, and never becomes a relay at this computer's IP address.
+#[cfg(unix)]
+#[test]
+fn an_onion_relay_without_its_own_certificate_waits_for_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network);
+    let (home, pass) = (dir.path().join("alice"), format!("{ALICE_PW}\n"));
+    set_up(&home, "alice", ALICE_PW);
+    let host = || {
+        let mut host = Running::start(chatty_on_tor(&home, "alice", &tor, &["host", "--onion"]));
+        host.type_line(ALICE_PW);
+        let code = host.expect("chatty1.");
+        assert!(host.finish().success());
+        code
+    };
+    let first = host();
+    assert_eq!(host(), first, "the same address and certificate");
+
+    // As an older version left a relay that had an IP address before: one certificate for both.
+    let relay = home.join("relay");
+    for entry in std::fs::read_dir(&relay).unwrap() {
+        let path = entry.unwrap().path();
+        if let Some(kind) = path.extension() {
+            std::fs::rename(&path, relay.join("relay").with_extension(kind)).unwrap();
+        }
+    }
+    for command in ["serve", "chat"] {
+        let refused = run(&home, &[command], &pass);
+        assert!(!refused.status.success());
+        assert!(text(&refused).contains("chatty host --onion"), "{command}: {}", text(&refused));
+        assert!(!text(&refused).contains("Looking for your address"), "{command}: {}", text(&refused));
+    }
+    let second = host();
+    assert_ne!(second, first, "a new certificate");
+
+    // Gone altogether: told, and set up again only as an onion service.
+    for entry in std::fs::read_dir(&relay).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some() {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let refused = run(&home, &["serve"], &pass);
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains("--onion") && !text(&refused).contains("Looking for your address"), "{}", text(&refused));
+    let mut serve = Running::start(chatty_on_tor(&home, "alice", &tor, &["serve", "--onion", "--port", "17878"]));
+    serve.type_line(ALICE_PW);
+    assert!(serve.expect("Your relay:").contains(&fake_tor::onion("alice")));
+}
+
 #[cfg(unix)]
 #[test]
 fn relay_free_mode_without_tor_installed_says_so_and_stays_off() {

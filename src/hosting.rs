@@ -60,9 +60,9 @@ pub struct UpnpError(pub String, Answer);
 /// What came back from a router that did not do what was asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
-    /// Nothing: it may have done it all the same.
+    /// Nothing, or no clear yes or no: it may have done it all the same.
     None,
-    /// No, or something that makes no sense.
+    /// No.
     Refused,
     /// There is no such port forwarding.
     NotForwarded,
@@ -90,7 +90,7 @@ pub struct Address {
     pub forwarded: bool,
     /// Seconds the forwarding lasts, if not for good: renew it before then.
     pub lease: u32,
-    /// The router that forwards it.
+    /// The router that forwards it, or that may do so without having said it.
     pub gateway: Option<Gateway>,
     /// Whether `public` can be relied on: a web service told it over HTTPS
     /// (alone, or agreeing with the router). False when only the router (or
@@ -277,12 +277,14 @@ impl Gateway {
     }
 
     /// End the forwarding of TCP `port` to `to`, and every later renewal of it.
-    /// One that is gone, or that now leads to another computer, is left alone.
-    fn close(&self, port: u16, to: &str) -> Result<(), UpnpError> {
+    /// One that is gone, or that now leads to another computer, is left alone;
+    /// so is one the router never `confirmed`, unless it says that it leads here.
+    fn close(&self, port: u16, to: &str, confirmed: bool) -> Result<(), UpnpError> {
         self.forwarding.lock().unwrap().closed = true; // waits for a renewal under way
         match self.forwarded_to(port) {
             Ok(Some(other)) if other.to_string() != to => return Ok(()),
             Err(UpnpError(_, Answer::NotForwarded)) => return Ok(()),
+            Ok(None) | Err(_) if !confirmed => return Ok(()),
             _ => {} // ours, or the router does not say
         }
         match self.unforward(port) {
@@ -324,7 +326,7 @@ impl Gateway {
             }
             Err(e) => return Err(UpnpError(format!("the router did not answer: {}", printable(&e.to_string(), 200)), Answer::None)),
         };
-        let invalid = || UpnpError("the router's answer is not valid".into(), Answer::Refused);
+        let invalid = || UpnpError("the router's answer is not valid".into(), Answer::None);
         let document = parse_xml(&answer).ok_or_else(invalid)?;
         let response_tag = format!("{action}Response");
         let Some(response) = document.descendants().find(|n| n.tag_name().name() == response_tag) else {
@@ -499,8 +501,11 @@ fn fault(answer: &str) -> Option<UpnpError> {
     let document = parse_xml(answer)?;
     let field = |name: &str| document.descendants().find(|n| n.tag_name().name() == name).map(|n| n.text().unwrap_or("").trim().to_owned());
     // Whatever answers on the local network wrote this: never show it raw.
-    let code = printable(&field("errorCode")?, 16);
-    let reason = field("errorDescription").filter(|d| !d.is_empty()).map_or_else(|| "no reason given".into(), |d| printable(&d, 120));
+    // It may end up in the relay's log, too, so only a number and plain words are
+    // taken (as "ConflictInMappingEntry"): nothing that could be an address.
+    let code = field("errorCode").map(|c| if c.len() <= 5 && c.bytes().all(|b| b.is_ascii_digit()) { c } else { "?".into() })?;
+    let words = |d: &String| !d.is_empty() && d.chars().all(|c| c.is_ascii_alphabetic() || c == ' ');
+    let reason = field("errorDescription").filter(words).map_or_else(|| "no reason given".into(), |d| printable(&d, 120));
     let answer = if code == NO_SUCH_ENTRY { Answer::NotForwarded } else { Answer::Refused };
     Some(UpnpError(format!("the router refused (UPnP error {code}: {reason})"), answer))
 }
@@ -1106,15 +1111,28 @@ fn forward_port(address: &mut Address, gateway: Gateway, port: u16) {
             address.forwarded = true;
             address.gateway = Some(gateway);
         }
-        Err(e) => address.notes.push(format!("Could not open port {port} on your router: {e}.")),
+        Err(e) => {
+            address.notes.push(format!("Could not open port {port} on your router: {e}."));
+            if e.1 == Answer::None {
+                address.gateway = Some(gateway); // it may be open all the same: for `close_port`
+            }
+        }
     }
 }
 
 /// Close the port the router opened, now that the relay has stopped. Err: it
 /// stays open (until the forwarding ends, if it has an end), and why.
+///
+/// If a relay on this computer still listens there (`chatty host` was run
+/// while `chatty serve` runs), the port is that one's to close.
 pub fn close_port(address: &Address, port: u16) -> Result<(), UpnpError> {
+    let taken = || std::net::TcpListener::bind(("0.0.0.0", port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+    close_port_unless(taken, address, port)
+}
+
+fn close_port_unless(taken: impl FnOnce() -> bool, address: &Address, port: u16) -> Result<(), UpnpError> {
     match (&address.gateway, &address.local) {
-        (Some(gateway), Some(local)) if address.forwarded => gateway.close(port, local),
+        (Some(gateway), Some(local)) if !taken() => gateway.close(port, local, address.forwarded),
         _ => Ok(()),
     }
 }
@@ -1323,6 +1341,11 @@ mod tests {
         find_address_with(7777, || router.discover(), || None, || Some("127.0.0.1".into()))
     }
 
+    /// `close_port`, with no other relay on this computer.
+    fn close(address: &Address) -> Result<(), UpnpError> {
+        close_port_unless(|| false, address, 7777)
+    }
+
     #[test]
     fn the_port_is_closed_when_the_relay_stops() {
         for refuse in [vec![Some(LEASE)], vec![]] {
@@ -1332,14 +1355,42 @@ mod tests {
             let address = opened(&router);
             assert!(address.forwarded && (address.lease == 0) == for_good);
             assert_eq!(router.state.lock().unwrap().mappings.len(), 1);
-            close_port(&address, 7777).unwrap();
+            close(&address).unwrap();
             assert!(router.state.lock().unwrap().mappings.is_empty());
             // A renewal that was still on its way does not open it again.
             assert!(address.gateway.as_ref().unwrap().forward(7777, "127.0.0.1").is_err());
             assert!(router.state.lock().unwrap().mappings.is_empty());
             // Closed already (it ended, or the router restarted): nothing to complain about.
-            close_port(&address, 7777).unwrap();
+            close(&address).unwrap();
         }
+    }
+
+    #[test]
+    fn the_port_of_a_relay_that_still_runs_stays_open() {
+        let router = Router::start("84.15.1.2");
+        let running = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = running.local_addr().unwrap().port();
+        let address = find_address_with(port, || router.discover(), || None, || Some("127.0.0.1".into()));
+        close_port(&address, port).unwrap();
+        assert_eq!(router.state.lock().unwrap().mappings.len(), 1);
+        drop(running);
+        close_port(&address, port).unwrap();
+        assert!(router.state.lock().unwrap().mappings.is_empty());
+    }
+
+    #[test]
+    fn a_port_the_router_opened_without_saying_so_is_closed_too() {
+        let router = Router::start("84.15.1.2");
+        let mut address = opened(&router);
+        (address.forwarded, address.lease) = (false, 0); // as after an answer that got lost
+        close(&address).unwrap();
+        assert!(router.state.lock().unwrap().mappings.is_empty());
+        // An answer that says neither yes nor no: asked once, and the router is remembered.
+        let (url, asked) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(), Duration::ZERO);
+        let mut address = Address { local: Some("127.0.0.1".into()), ..Address::default() };
+        forward_port(&mut address, Gateway::new(&url, SERVICE, PER_ROUTER), 7777);
+        assert!(!address.forwarded && address.gateway.is_some());
+        assert_eq!(*asked.lock().unwrap(), 1);
     }
 
     #[test]
@@ -1347,7 +1398,7 @@ mod tests {
         let router = Router::start("84.15.1.2");
         let address = opened(&router);
         router.state.lock().unwrap().mappings[0].insert("NewInternalClient".into(), "192.168.1.77".into());
-        close_port(&address, 7777).unwrap();
+        close(&address).unwrap();
         assert_eq!(router.state.lock().unwrap().mappings.len(), 1);
     }
 

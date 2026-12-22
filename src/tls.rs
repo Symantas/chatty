@@ -123,11 +123,17 @@ pub fn holds_certificate(directory: &Path, host: &str, pin: &[u8; 32]) -> io::Re
         return Ok(true);
     }
     let shared = directory.join(CERT_FILE);
-    if shared != ours && certificate_fingerprint(&shared).is_ok_and(|found| found == *pin) {
-        let again = if is_onion(host) { "chatty host --onion" } else { "chatty host" };
+    if shared != ours && shared.exists() && certificate_fingerprint(&shared)? == *pin {
+        let again = if is_onion(host) {
+            "chatty host --onion (or for a relay with a --dir of its own: chatty serve --onion --dir DIR)".to_owned()
+        } else if host.parse::<std::net::IpAddr>().is_ok() {
+            "chatty host".to_owned()
+        } else {
+            format!("chatty serve --name {host}")
+        };
         return Err(io::Error::other(format!(
             "your relay's certificate was made for the address it had before, and would show it to anyone who connects. \
-             Make a new one with: {again} (then send your friends the new invite code)"
+             Make a new one with: {again}. Then send your friends the new invite code"
         )));
     }
     Ok(false)
@@ -407,6 +413,9 @@ mod tests {
         assert!(!holds_certificate(dir.path(), ONION, &other).unwrap());
         assert!(!holds_certificate(dir.path(), "84.15.1.2", &[7; 32]).unwrap()); // a friend's relay
         assert!(!holds_certificate(&dir.path().join("none"), ONION, &onion).unwrap());
+        // One that cannot be read may be anyone's: that is an error, not another relay.
+        fs::write(dir.path().join(CERT_FILE), "").unwrap();
+        assert!(holds_certificate(dir.path(), ONION, &[7; 32]).is_err());
     }
 
     #[test]

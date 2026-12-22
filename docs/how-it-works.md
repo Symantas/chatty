@@ -364,7 +364,8 @@ before use.
   252 KiB), though not the file's name, type or content.
   An honest relay does not *keep* this: its log never records who wrote to
   whom, and names nobody: no usernames, addresses or networks, not even with
-  `--verbose`, which only adds that *someone* came online or went offline. A malicious relay can of course record
+  `--verbose`, which adds that *someone* came online or went offline, why
+  connections ended, and the warnings of an onion relay's Tor as Tor wrote them. A malicious relay can of course record
   whatever it sees.
 - **What a friend sends you.** Chatty checks that a file comes from your
   friend and arrived exactly as sent, not that it is harmless: a friend
