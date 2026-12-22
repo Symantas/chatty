@@ -1,0 +1,92 @@
+# Installing Chatty
+
+The short way is in the [README](../README.md#install). This page has the
+options, where Chatty keeps things, and how to remove it.
+
+## What the installers do
+
+The installers never touch anything outside your home folder and don't
+need administrator rights. They get Chatty from, in order:
+
+1. the program next to them, if they came in a release archive;
+2. the latest release, downloaded and checked against its `SHA256SUMS`
+   (set `CHATTY_VERSION=v0.3.0` to pick a version);
+3. a build from source, if there's no release for your computer, or always
+   with `--source` (`install.bat /source`). On Linux, Rust is installed
+   for you if it's missing. On Windows, install it yourself.
+
+Pass options with `sh -s --` when piping:
+`curl -fsSL .../install.sh | sh -s -- --source`. Other options are
+`--no-modify-path` and `--no-setup` (`install.bat /quiet` on Windows).
+
+## Without an installer
+
+Download the archive for your computer from the
+[latest release](https://github.com/Symantas/chatty/releases/latest), unpack
+it and open `chatty.exe` (on Linux, run `./chatty`). It offers to install
+itself, on the first page.
+
+Chatty isn't signed with a paid certificate, so Windows may stop a
+downloaded copy: click "More info", then "Run anyway".
+
+## Building from source
+
+Source builds use `cargo build --release --locked`, so every dependency is
+the exact version and checksum in `Cargo.lock`. You also need a C compiler
+for the TLS library: `build-essential` or `gcc` on Linux, the Visual Studio
+C++ build tools on Windows (`rustup-init.exe` offers them).
+
+macOS is deprecated: there are no builds for it, it isn't tested, and
+Mac-only bugs won't be fixed. `install.sh` will still build it from source
+on a Mac.
+
+## Upgrading
+
+Run the installer again. Your identity, contacts and relay stay.
+
+Chatty 0.2 and 0.3 can't talk to each other, so when you come from 0.2,
+everyone has to upgrade at the same time.
+
+## Where things are
+
+| | Windows | Linux |
+|---|---|---|
+| program | `%LOCALAPPDATA%\chatty\bin\chatty.exe` | `~/.local/bin/chatty` |
+| menu entry | `Chatty` in your Start menu | `~/.local/share/applications/chatty.desktop` |
+| Tor, if Chatty got it | `%LOCALAPPDATA%\chatty\tor` | `~/.local/share/chatty/tor` |
+| source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
+| identity, contacts, relay | `%USERPROFILE%\.chatty` | `~/.chatty` |
+| files from friends | `Downloads\chatty` | `~/Downloads/chatty` |
+
+## Uninstalling
+
+- **Windows:** delete `%LOCALAPPDATA%\chatty`, remove it from your PATH, and
+  delete Chatty from your Start menu.
+- **Linux:** if you turned on the kernel guard, run `chatty guard remove` first.
+  Then delete `~/.local/share/chatty`, `~/.local/bin/chatty`,
+  `~/.local/share/applications/chatty.desktop` and the "Chatty" line in your
+  shell's startup file.
+
+This leaves your identity and contacts in `~/.chatty`
+(`%USERPROFILE%\.chatty` on Windows). Delete that folder too if you are done
+with them: nobody can bring them back.
+
+## Your files
+
+On Linux, `~/.chatty` and your received-files folder are readable only by
+you, and Chatty checks this every time you unlock. Windows has no
+equivalent, so there a file is only as private as the folder it's in. Your
+user folder is private by default, so keep Chatty's files inside it.
+
+Your contact list (`store.json`) is signed and encrypted, so someone who
+can read your files can't see who your friends are, and can't change the
+list without Chatty noticing.
+
+## The keyring
+
+Chatty stores a fingerprint of your contact list in your OS keyring (the
+Windows Credential Manager, or GNOME Keyring or KWallet on Linux), so an old
+copy of the list can't be swapped back in. A Linux machine without a keyring
+still works, without that protection, and Chatty reminds you each time. If
+the keyring is there but locked, Chatty refuses to open your contacts
+rather than skip the check. `CHATTY_NO_KEYRING=1` turns the keyring off.

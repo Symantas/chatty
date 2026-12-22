@@ -28,14 +28,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use zeroize::Zeroizing;
 
-use crate::cli::{push_secret, MAX_SECRET_BYTES, MIN_PASSPHRASE};
+use crate::cli::{empty_secret, push_secret, Typed, MAX_SECRET_BYTES, MIN_PASSPHRASE};
 use crate::crypto::PublicIdentity;
 use crate::invite::Invite;
 use crate::look::{bold, color, columns, finish, ink, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME};
 use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::protocol::MAX_USERNAME;
 use crate::rings::{self, cast, Gallery, Moving, Scene, Seed};
-use crate::window::{self, gather, Window};
+use crate::window::{self, gather, Question, Window};
 
 /// The smallest window the pages fit in.
 pub const SMALLEST: (u16, u16) = (64, 22);
@@ -43,8 +43,6 @@ pub const SMALLEST: (u16, u16) = (64, 22);
 const WITH_RING: u16 = 100;
 /// While nothing moves, how often the host is listened to.
 const REST: Duration = Duration::from_millis(50);
-/// What is pasted may end in an Enter of its own: right after, it is not an answer.
-const AFTER_PASTE: Duration = Duration::from_millis(400);
 
 /// What you let Chatty do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +83,7 @@ pub trait Host: Send + Sync + 'static {
     /// Put your code on the clipboard; false if that is not possible here.
     fn copy(&self, code: &str) -> bool;
     /// Open your keys.
-    fn unlock(&self, passphrase: Zeroizing<String>) -> Result<(), Trouble>;
+    fn unlock(&self, passphrase: Typed) -> Result<(), Trouble>;
 }
 
 /// How it ended.
@@ -159,10 +157,6 @@ impl Motion {
     }
 }
 
-fn empty_secret() -> Zeroizing<String> {
-    Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES))
-}
-
 struct Pages {
     host: Arc<dyn Host>,
     page: Page,
@@ -177,6 +171,8 @@ struct Pages {
     field: usize,
     secret: Zeroizing<String>,
     again: Zeroizing<String>,
+    /// What AltGr typed on these pages (see [`Typed`]).
+    alt_gr: Zeroizing<String>,
     /// What is wrong, or happened, in one sentence.
     said: String,
     me: Option<Me>,
@@ -190,7 +186,8 @@ struct Pages {
     /// What can be clicked, as last drawn, and what the mouse is over.
     spots: Vec<(Rect, Spot)>,
     over: Option<Spot>,
-    pasted: Option<Instant>,
+    /// Whether the numbers match: a yes means that you compared them.
+    asked: Question,
     /// The page as last drawn.
     shown: Option<Buffer>,
     end: Option<End>,
@@ -209,6 +206,7 @@ impl Pages {
             field: 0,
             secret: empty_secret(),
             again: empty_secret(),
+            alt_gr: empty_secret(),
             said: String::new(),
             me: None,
             troubles: Vec::new(),
@@ -220,7 +218,7 @@ impl Pages {
             motion: Motion::default(),
             spots: Vec::new(),
             over: None,
-            pasted: None,
+            asked: Question::default(),
             shown: None,
             end: None,
         }
@@ -235,6 +233,7 @@ impl Pages {
     fn go(&mut self, page: Page) {
         (self.page, self.said) = (page, String::new());
         self.chosen = if page == Page::Allow { self.switches().len() } else { 0 };
+        self.asked = if page == Page::Compare { Question::asked() } else { Question::default() };
         // The lights of another page are not these.
         (self.motion.marker, self.motion.buttons, self.over) = (None, Vec::new(), None);
     }
@@ -329,12 +328,28 @@ impl Pages {
 
     // --- keys --------------------------------------------------------------------
 
+    /// What came from the terminal at once.
+    fn take(&mut self, events: Vec<Event>) {
+        events.iter().filter_map(Event::as_key_event).for_each(|key| Typed::heard(&mut self.alt_gr, &key));
+        for event in gather(events) {
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+                Event::Mouse(mouse) => self.mouse(mouse),
+                Event::Paste(text) => self.paste(Zeroizing::new(text)),
+                _ => {}
+            }
+        }
+    }
+
     fn paste(&mut self, text: Zeroizing<String>) {
-        self.pasted = Some(Instant::now());
+        if self.asked.too_soon() {
+            return;
+        }
         match self.page {
             Page::Unlock | Page::You if self.busy.is_none() => {
                 if self.page == Page::You && self.field == 0 {
-                    text.chars().for_each(|c| self.type_name(c));
+                    let name = text.split(['\t', '\r', '\n']).find(|line| !line.trim().is_empty());
+                    name.unwrap_or_default().chars().for_each(|c| self.type_name(c));
                 } else if !push_secret(self.typed_secret(), text.trim_end_matches(['\r', '\n'])) {
                     self.said = format!("That is too long: at most {MAX_SECRET_BYTES} bytes.");
                 }
@@ -371,11 +386,7 @@ impl Pages {
             self.end = Some(End::Left);
             return;
         }
-        if key.code == KeyCode::Enter
-            && self.page == Page::Compare
-            && self.chosen == 0
-            && self.pasted.is_some_and(|at| at.elapsed() < AFTER_PASTE)
-        {
+        if self.asked.too_soon() {
             return;
         }
         match self.page {
@@ -405,9 +416,9 @@ impl Pages {
         let here = |area: &Rect| area.contains((mouse.column, mouse.row).into());
         self.over = self.spots.iter().find(|(area, _)| here(area)).map(|(_, spot)| *spot);
         match (mouse.kind, self.over) {
+            (MouseEventKind::Down(MouseButton::Left), _) if self.asked.click_too_soon() => {}
             (MouseEventKind::Down(MouseButton::Left), Some(Spot::Choice(i))) => {
                 self.chosen = i;
-                self.pasted = None;
                 self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
             (MouseEventKind::Down(MouseButton::Left), Some(Spot::Field(field))) => {
@@ -641,8 +652,8 @@ impl Pages {
             KeyCode::Enter if self.secret.is_empty() => {}
             KeyCode::Enter => {
                 self.said.clear();
-                let passphrase = std::mem::replace(&mut self.secret, empty_secret());
-                self.ask("Unlocking", move |host, _| Told::Unlocked(host.unlock(passphrase)));
+                let typed = Typed { text: std::mem::replace(&mut self.secret, empty_secret()), alt_gr: self.alt_gr.clone() };
+                self.ask("Unlocking", move |host, _| Told::Unlocked(host.unlock(typed)));
             }
             _ => self.secret_key(key, control),
         }
@@ -1078,14 +1089,7 @@ fn run(pages: &mut Pages, window: &mut Window, gallery: &Gallery, ability: Abili
         if !moving {
             last = Instant::now();
         }
-        for event in gather(events) {
-            match event {
-                Event::Key(key) if key.kind != KeyEventKind::Release => pages.key(key),
-                Event::Mouse(mouse) => pages.mouse(mouse),
-                Event::Paste(text) => pages.paste(Zeroizing::new(text)),
-                _ => {}
-            }
-        }
+        pages.take(events);
     }
     Ok(())
 }
