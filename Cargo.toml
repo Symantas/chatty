@@ -47,7 +47,7 @@ rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "
 roxmltree = "0.21"
 # Files, OS keyring, terminal
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
-fs4 = { version = "0.13", features = ["sync"] }
+fs4 = { version = "1.1", features = ["sync"] }
 tempfile = "3"
 clap = { version = "4.5", features = ["derive"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
