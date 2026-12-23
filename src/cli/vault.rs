@@ -20,8 +20,8 @@ const OLDER_COPIES: &str = "Copies of identity.key made before now, such as in a
 pub(super) fn cmd_passphrase(store: &KeyStore) -> Result<()> {
     let (before, _) = unlock_typed(store)?;
     println!("Now your new passphrase. Nobody can recover it for you.");
-    let new = ask_passphrase(true)?;
-    store.change_passphrase(before.text.as_bytes(), new.text.as_bytes())?;
+    let new = ask_new_passphrase(&store.username()?)?;
+    store.change_passphrase(before.text.as_bytes(), new.as_bytes())?;
     println!("Your passphrase is changed. {OLDER_COPIES}");
     if store.is_tied()? {
         println!("Your recovery code stays the same.");
@@ -77,7 +77,7 @@ pub(super) fn cmd_recover(store: &KeyStore) -> Result<()> {
     let code = page.ask("Your recovery code: ").and_then(|typed| RecoveryCode::parse(&typed).map_err(CliError::Message));
     page.erase();
     let code = code?;
-    let passphrase = ask_passphrase(false)?;
+    let passphrase = ask_passphrase()?;
     let recovered = store.recover(&code, passphrase.text.as_bytes(), untie);
     say_warnings(store);
     recovered?;
@@ -94,7 +94,7 @@ fn unlock_typed(store: &KeyStore) -> Result<(Typed, Arc<Identity>)> {
         return Err(not_set_up(store));
     }
     await_permission(store);
-    let passphrase = ask_passphrase(false)?;
+    let passphrase = ask_passphrase()?;
     let identity = passphrase.open(store, |passphrase| store.unlock(passphrase));
     say_warnings(store);
     let identity = identity?;
@@ -149,6 +149,31 @@ pub(super) fn offer_tie(store: &KeyStore) -> Result<Option<Arc<Identity>>> {
     println!();
     // Without an address yet, the chat first shows the pages for it, which unlock themselves.
     Ok(store.direct()?.map(|_| identity))
+}
+
+// --- in setup ------------------------------------------------------------------------------
+
+/// What to tie a new key to, in the setup that asks plain questions. None: the passphrase alone opens it.
+pub(super) fn device_for_setup(store: &KeyStore) -> Result<Option<DeviceKey>> {
+    if !store.can_tie() {
+        return Ok(None); // the warning about the missing keyring says so
+    }
+    if !interactive() {
+        println!("Your passphrase alone opens your key. To tie it to this computer too: chatty recovery-code");
+        return Ok(None);
+    }
+    println!("\nYour key is tied to this computer, so a stolen copy of it can't be opened elsewhere.\n");
+    match new_device(store) {
+        Err(CliError::Message(e)) => {
+            println!("Your key can't be tied to this computer: {e}. To try again later: chatty recovery-code");
+            Ok(None)
+        }
+        Ok(None) => {
+            println!("Then your passphrase alone opens your key. To tie it later: chatty recovery-code");
+            Ok(None)
+        }
+        made => made,
+    }
 }
 
 // --- showing the code ---------------------------------------------------------------------

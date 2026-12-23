@@ -24,6 +24,17 @@ pub fn describe_relay(relay: &Relay) -> String {
     }
 }
 
+/// How an address on Tor starts and ends: enough to compare it out loud, as
+/// nobody can make another address that has both.
+pub fn address_ends(address: &Relay) -> String {
+    let name = address.host.trim_end_matches(".onion");
+    let end = name.len().saturating_sub(8);
+    match (name.get(..8), name.get(end..)) {
+        (Some(first), Some(last)) if name.len() > 16 => format!("{first} … {last}"),
+        _ => address.to_string(),
+    }
+}
+
 /// Make a Tor onion service in `directory` (or find the one you had: its keys
 /// are kept), and a certificate for its address. Tor runs only for a moment.
 pub(super) fn make_onion(directory: &Path, port: u16) -> Result<Relay> {

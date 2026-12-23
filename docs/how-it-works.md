@@ -15,7 +15,11 @@ protocol trusts it with nothing, as when Chatty still had shared relays
 1. **Identity.** Everyone has an Ed25519 signing key pair. The private key is
    sealed with ChaCha20-Poly1305 under a key derived from your passphrase with
    **scrypt**. scrypt is memory-hard, so each passphrase guess costs an
-   attacker about 128 MiB of RAM. If your key is
+   attacker about 128 MiB of RAM. A new passphrase must be hard to guess:
+   zxcvbn estimates that on your computer, and Chatty refuses one that would
+   take fewer than 10¹² guesses. The passphrases Chatty makes are five random
+   words from a list of 2048 (55 bits).
+   If your key is
    [tied to your computer](installing.md#your-key-and-your-computer), a random
    256-bit secret from the computer's keyring is mixed in as well (HKDF), so a
    copy of `identity.key` gives nothing to guess against. The file also holds
@@ -154,8 +158,9 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    a checksum so a mistyped or truncated code is refused. They are public,
    like a public key, and grant nothing: what makes the key trustworthy is
    the safety number you compare. The inbox is not covered by the safety
-   number, so Chatty shows it, saves it with that contact, and asks before
-   replacing a different one (`--yes` never does); removing the contact
+   number, so Chatty shows how it starts and ends, for you to compare too,
+   saves it with that contact, and asks before replacing a different one
+   (`--yes` never does, and `/add` in the chat keeps the old one); removing the contact
    forgets it. Codes from before 0.5 that start with `chatty1.` have a relay
    in them, or nothing, and are refused with a note on what to do. So is a code
    from a later version (`chatty3.` and on).

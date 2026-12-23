@@ -136,10 +136,10 @@ rather than skip the check. `CHATTY_NO_KEYRING=1` turns the keyring off.
 
 ## Your key and your computer
 
-With a keyring, Chatty can tie your key to your computer: opening it then takes
-your passphrase and a secret that only the keyring has, so a copy of your Chatty
-folder can't be opened elsewhere. If you set up with 0.5.0 or older, Chatty asks
-you once; `chatty recovery-code` does it at any time.
+Where there is a keyring, setup ties your key to your computer: opening it then
+takes your passphrase and a secret that only the keyring has, so a copy of your
+Chatty folder can't be opened elsewhere. If you set up with 0.5.0 or older, Chatty
+asks you once; `chatty recovery-code` does it at any time.
 
 You get a **recovery code**, and type it back once. Write it on paper. Without
 the keyring's secret, only that code together with your passphrase opens your

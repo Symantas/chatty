@@ -576,14 +576,17 @@ impl ChatShell {
     fn show_invite(&self) {
         let shown = (|| -> std::result::Result<_, KeyStoreError> {
             let key = self.store().public_key()?;
-            Ok((own_invite(self.store(), key)?.encode(), key.fingerprint()))
+            let invite = own_invite(self.store(), key)?;
+            let address = invite.inbox().map(address_ends).unwrap_or_default();
+            Ok((invite.encode(), key.fingerprint(), address))
         })();
         match shown {
             Err(e) => self.say(&format!("cannot use your contact list: {e}")),
-            Ok((code, fingerprint)) => {
+            Ok((code, fingerprint, address)) => {
                 self.say("your invite code (not secret; send it to friends, they add it with /add):");
                 self.out(code);
                 self.say(&format!("your safety number, to compare with theirs on a call or in person: {fingerprint}"));
+                self.say(&format!("compare too how your address on Tor starts and ends: {address}"));
             }
         }
     }
@@ -648,11 +651,13 @@ impl ChatShell {
             None => {
                 self.store().set_inbox(name, Some(inbox.clone()))?;
                 self.say(&format!("{name} can be reached over Tor: saved their address, {}", describe_relay(inbox)));
+                self.say(&format!("compare with {name} how it starts and ends: {}", address_ends(inbox)));
             }
             Some(current) if current != *inbox => self.say(&format!(
-                "{name} has a new address, {}; you keep the one you had. To take the new one, add their code again in a \
-                 terminal: chatty add <code>",
-                describe_relay(inbox)
+                "{name} has a new address, {}; you keep the one you had, {}. If {name} says on a call that the new one is right, \
+                 add their code again in a terminal: chatty add <code>",
+                describe_relay(inbox),
+                address_ends(&current)
             )),
             Some(_) => {}
         }

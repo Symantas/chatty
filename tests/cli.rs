@@ -13,8 +13,8 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-const ALICE_PW: &str = "hunter2hunter2";
-const BOB_PW: &str = "correcthorse";
+const ALICE_PW: &str = "a tall green lamp sings";
+const BOB_PW: &str = "four boats under moss";
 const WAIT: Duration = Duration::from_secs(30);
 
 fn chatty(home: &Path) -> Command {
@@ -229,7 +229,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
     let (new, old) = (dir.path().join("new"), dir.path().join("old"));
     let opens = |home: &Path, passphrase: &str| run(home, &["contacts"], &format!("{passphrase}\n")).status.success();
     let mut terminal = Terminal::start(&new, "setup");
-    terminal.expect("name");
+    terminal.expect("for another): ");
     terminal.type_keys("alice\r");
     terminal.expect("Passphrase: ");
     terminal.type_keys(TYPED);
@@ -320,7 +320,7 @@ fn an_invite_saves_the_inbox_and_one_with_a_relay_is_refused() {
     let added = run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n"));
     let said = text(&added);
     assert!(added.status.success(), "{said}");
-    assert!(said.contains("bob's address on Tor: 2gzyxa5") && said.contains("Saved bob's inbox"), "{said}");
+    assert!(said.contains("bob's address on Tor: 2gzyxa5") && said.contains("Saved bob's address"), "{said}");
     assert!(said.contains("chatty direct on"), "{said}");
     // one from before 0.5, with a relay
     let old = Invite::new("bob", bob_key, Some(Relay::new("relay.example.org", 7878, None).unwrap())).encode();
@@ -330,11 +330,17 @@ fn an_invite_saves_the_inbox_and_one_with_a_relay_is_refused() {
     // a different inbox for bob is not taken without asking
     let other = Invite::with_inbox("bob", bob_key, inbox(2)).encode();
     let kept = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
-    assert!(kept.status.success() && text(&kept).contains("Kept bob's inbox"), "{}", text(&kept));
+    assert!(kept.status.success() && text(&kept).contains("Kept the address you had for bob"), "{}", text(&kept));
+    // asked, only a yes takes it: anything else, or no answer, keeps the one you had
+    for (answer, taken) in [("n\n", false), ("\n", false), ("y\n", true)] {
+        let said = text(&run(&alice, &["add", &other], &format!("y\n{ALICE_PW}\n{answer}")));
+        assert!(said.contains("bob has a new address"), "{said}");
+        assert_eq!((said.contains("Kept the address"), said.contains("bob's address is now")), (!taken, taken), "{said}");
+    }
     // removing bob forgets it: added again, it is saved anew
     assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
     let again = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
-    assert!(text(&again).contains("Saved bob's inbox"), "{}", text(&again));
+    assert!(text(&again).contains("Saved bob's address"), "{}", text(&again));
 }
 
 #[test]
@@ -782,6 +788,56 @@ fn reanchor_shows_what_an_old_list_changes_before_it_asks() {
     }
     let said = text(&run(&alice, &["reanchor"], &format!("{ALICE_PW}\ny\n")));
     assert!(said.contains("store.json is trusted again. Contacts: bob"), "{said}");
+}
+
+#[test]
+fn setup_gives_no_real_name_and_takes_no_weak_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("alice");
+    let setup = |input: &str| {
+        let mut command = chatty(&home);
+        command
+            .arg("setup")
+            .env("USER", "jonas")
+            .env("USERNAME", "jonas")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let refused = setup("\npassword\npassword\n");
+    assert!(!refused.status.success() && text(&refused).contains("too easy to guess"), "{}", text(&refused));
+    assert!(!home.join("identity.key").exists());
+    let made = setup(&format!("?\n\n{ALICE_PW}\n{ALICE_PW}\n"));
+    assert!(made.status.success() && !text(&made).contains("jonas"), "{}", text(&made));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_asks_again_and_can_make_a_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::start(&dir.path().join("alice"), "setup");
+    terminal.expect("for another): ");
+    terminal.type_keys("\r");
+    terminal.expect("Passphrase: ");
+    terminal.seen.clear(); // the next question is the one to wait for
+    terminal.type_keys("hunter2hunter2\r");
+    terminal.expect("too easy to guess");
+    terminal.expect("Passphrase: ");
+    terminal.type_keys("\r"); // make one
+    terminal.expect("Write it down on paper.");
+    let shown = terminal.text();
+    let made = shown.split("Your random passphrase:").nth(1).unwrap().split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+    terminal.seen.clear();
+    terminal.type_keys("\r");
+    terminal.expect("\x1b[?1049l"); // back from the screen it was shown on
+    terminal.expect("Passphrase: ");
+    terminal.type_keys(&format!("{made}\r"));
+    terminal.expect("Repeat passphrase: ");
+    terminal.type_keys(&format!("{made}\r"));
+    terminal.expect("Created your identity");
 }
 
 #[test]

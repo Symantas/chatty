@@ -31,12 +31,16 @@ pub(super) fn inbox_in(invite: &Invite) -> std::result::Result<&Relay, String> {
 
 pub(super) fn cmd_invite(store: &Arc<KeyStore>) -> Result<()> {
     let identity = unlock(store, false)?; // the key you really hold, not what a file claims
-    println!("{}", own_invite(store, *identity.public())?.encode());
+    let invite = own_invite(store, *identity.public())?;
+    println!("{}", invite.encode());
     println!(
         "Send this line to your friends: they add you with 'chatty add <code>'. It is not secret. Then compare your \
          safety number, {}, on a call or in person.",
         identity.public().fingerprint()
     );
+    if let Some(inbox) = invite.inbox() {
+        println!("Compare your address on Tor too. It starts and ends with: {}", address_ends(inbox));
+    }
     Ok(())
 }
 
@@ -50,7 +54,9 @@ pub(super) fn cmd_add(code: &str, yes: bool, store: &Arc<KeyStore>) -> Result<()
 
 pub(super) fn verify_invite(invite: &Invite, yes: bool) -> Result<()> {
     if let Some(inbox) = invite.inbox() {
-        println!("{}'s address on Tor: {}", invite.username, describe_relay(inbox));
+        let name = &invite.username;
+        println!("{name}'s address on Tor: {}", describe_relay(inbox));
+        println!("Compare how it starts and ends with {name} too: {} ('chatty direct' shows it to them)", address_ends(inbox));
     }
     confirm_safety_number(&invite.username, &invite.key, yes)
 }
@@ -68,17 +74,18 @@ pub(super) fn save_inbox(store: &KeyStore, name: &str, inbox: &Relay, ask_first:
     match store.inbox(name)? {
         Some(current) if current == *inbox => {}
         Some(current) => {
-            println!("{name}'s inbox was {}.", describe_relay(&current));
+            println!("{name} has a new address. The one you had: {}.", describe_relay(&current));
+            println!("If {name} has not set up Chatty again, someone may have changed the code on its way to you: say no.");
             if !(ask_first && confirm(&format!("Replace it with {}?", describe_relay(inbox)))?) {
-                println!("Kept {name}'s inbox. To take the new one, add their invite code again: chatty add <code>");
+                println!("Kept the address you had for {name}. To take the new one, add their invite code again: chatty add <code>");
                 return Ok(());
             }
             store.set_inbox(name, Some(inbox.clone()))?;
-            println!("{name}'s inbox is now {}.", describe_relay(inbox));
+            println!("{name}'s address is now {}.", describe_relay(inbox));
         }
         None => {
             store.set_inbox(name, Some(inbox.clone()))?;
-            println!("Saved {name}'s inbox.");
+            println!("Saved {name}'s address.");
         }
     }
     if store.direct()?.is_none() {
