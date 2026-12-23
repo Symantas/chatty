@@ -129,6 +129,7 @@ pub(super) fn company(store: &KeyStore) -> Result<Option<String>> {
 
 /// Tell your other profiles that this one is online, and ask first if one of them is.
 pub(super) fn go_online_beside(store: &Arc<KeyStore>) -> Result<Open> {
+    let open = Open::tell(&store.home)?; // before looking: of two that start at once, one sees the other
     if let Some(why) = company(store)? {
         if !interactive() {
             return fail(format!("{why}. Close it first, or add --offline"));
@@ -138,5 +139,5 @@ pub(super) fn go_online_beside(store: &Arc<KeyStore>) -> Result<Open> {
             return fail("not started. Close the other one first, or appear offline: --offline");
         }
     }
-    Ok(Open::tell(&store.home)?)
+    Ok(open)
 }

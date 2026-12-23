@@ -366,6 +366,7 @@ fn an_impostor_inbox_never_sees_the_visitor_s_name_or_key() {
             ("a changed signature", signature(|signature, _| signature[63] ^= 1)),
             ("a changed nonce", signature(|_, nonce| nonce[0] ^= 1)),
             ("no signature", signature(|signature, _| *signature = [0; 64])),
+            ("words that only the owner's own inbox can say", Box::new(|_| Message::Error { reason: "not a member of this relay".into() })),
         ];
         for (what, answer) in answers {
             let (failure, seen) = dial_a_relay_that_answers(answer, alice.clone()).await;

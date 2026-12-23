@@ -154,10 +154,15 @@ impl Open {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(home.join(OPEN))?;
-        match file.try_lock_shared() {
-            Ok(()) | Err(TryLockError::WouldBlock) => Ok(Open(file)),
-            Err(TryLockError::Error(e)) => Err(e),
+        // Another profile that looks here just now holds it for a moment.
+        for _ in 0..100 {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(Open(file)),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
         }
+        Err(io::Error::new(ErrorKind::WouldBlock, format!("{} stays locked by another program", home.join(OPEN).display())))
     }
 }
 
@@ -260,6 +265,18 @@ mod tests {
         drop(twice);
         assert_eq!(open_beside(&work).unwrap(), ["default"]);
         assert!(open_beside(&home).unwrap().is_empty(), "not beside itself");
+        drop(open);
+        // One that starts while another looks is seen all the same.
+        let looking = File::open(home.join(OPEN)).unwrap();
+        looking.lock().unwrap();
+        let starting = std::thread::spawn({
+            let home = home.clone();
+            move || Open::tell(&home).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        looking.unlock().unwrap();
+        let open = starting.join().unwrap();
+        assert_eq!(open_beside(&work).unwrap(), ["default"]);
         drop(open);
         assert!(open_beside(&work).unwrap().is_empty());
     }

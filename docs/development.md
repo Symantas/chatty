@@ -101,7 +101,7 @@ from, change the model with it: nothing checks that the two agree.
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
 (`server.rs`), friends linked over Tor (`mesh.rs`), appearing offline (`offline.rs`), separate profiles (`profiles.rs`), Tor (`tor.rs`), damaged input
-(`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
+(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew) and file speed (`throughput.rs`). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
 own from torproject.org.
 

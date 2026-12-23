@@ -319,10 +319,10 @@ impl Presence {
         if !self.mesh.is_hidden() {
             return Ok("you are online already. To appear offline: /offline".into());
         }
+        let open = Open::tell(&self.store.home)?; // before looking, as at the start
         if let Some(why) = company(&self.store)?.filter(|_| !self.agreed) {
             return fail(format!("you still appear offline: {why}. Close it first"));
         }
-        let open = Open::tell(&self.store.home)?;
         end(running.service.take()).await;
         let directory = self.store.home.join(INBOX_DIR);
         let access = live_access(self.store.clone());

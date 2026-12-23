@@ -962,3 +962,67 @@ fn only_the_passphrase_of_who_chats_opens_the_window() {
     let opens = opens_for(move || store_at(&other), me);
     assert!(opens(typed(b"mallory's own")).unwrap_err().contains("not the ones"));
 }
+
+/// A Mesh that appears offline: whoever you write to is dialed first, which here never ends.
+#[derive(Default)]
+struct Hidden {
+    dialed: Mutex<Vec<String>>,
+    /// What was dialed when you went offline.
+    before: Mutex<Option<usize>>,
+}
+
+impl Messenger for Hidden {
+    fn send<'a>(&'a self, _: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
+        Box::pin(async move {
+            self.dialed.lock().unwrap().push(text.to_owned());
+            std::future::pending().await
+        })
+    }
+
+    fn send_file(
+        &self,
+        _: Conversation,
+        _: OutgoingFile,
+        _: Box<dyn FnMut(&FilePart) + Send>,
+    ) -> BoxFuture<'static, std::result::Result<(), ClientError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn to_dial(&self, conversation: &Conversation) -> Vec<String> {
+        conversation.recipients()
+    }
+}
+
+impl Appear for Hidden {
+    fn appear(&self, _: bool) -> BoxFuture<'_, String> {
+        *self.before.lock().unwrap() = Some(self.dialed.lock().unwrap().len());
+        Box::pin(async { "done".into() })
+    }
+}
+
+#[test]
+fn going_offline_calls_off_all_that_waits_to_be_sent() {
+    let sh = Shell::new();
+    let mesh = Arc::new(Hidden::default());
+    let state = Arc::new(ChatState { store: sh.store.clone(), current: Mutex::new(None), linked: None });
+    let mut shell = ChatShell::new(mesh.clone(), state, sh.screen.clone(), MAX_FILE_SIZE).with_presence(mesh.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let said = |text: &str| sh.screen.lines.lock().unwrap().iter().filter(|line| line.text().contains(text)).count();
+    runtime.block_on(async {
+        for line in ["/to bob", "one", "two", "three"] {
+            shell.handle_line(line).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*mesh.dialed.lock().unwrap(), ["one"], "the others wait for it");
+        shell.handle_line("/offline").await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(said("not sent to bob: you went offline"), 3);
+        assert_eq!((mesh.dialed.lock().unwrap().len(), *mesh.before.lock().unwrap()), (1, Some(1)), "nobody is dialed for them");
+        // What you write after that is meant.
+        shell.handle_line("four").await;
+        tokio::task::yield_now().await;
+        assert_eq!(*mesh.dialed.lock().unwrap(), ["one", "four"]);
+        shell.close().await;
+    });
+    assert_eq!(said("not sent to bob: the chat ended"), 1);
+}

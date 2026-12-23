@@ -322,7 +322,8 @@ pub struct ChatShell {
     /// The last message to each chat that waits for a connection: the next one goes after it.
     waiting: HashMap<String, tokio::task::JoinHandle<()>>,
     presence: Option<Arc<dyn Appear>>,
-    closing: watch::Sender<bool>,
+    /// Why whatever is being sent, or waits for that, is to stop.
+    stopping: watch::Sender<Option<&'static str>>,
 }
 
 impl ChatShell {
@@ -339,7 +340,7 @@ impl ChatShell {
             transfers: Vec::new(),
             waiting: HashMap::new(),
             presence: None,
-            closing: watch::channel(false).0,
+            stopping: watch::channel(None).0,
         }
     }
 
@@ -485,8 +486,12 @@ impl ChatShell {
         true
     }
 
-    async fn appear(&self, online: bool) {
-        let Some(presence) = &self.presence else { return self.say("not possible here") };
+    async fn appear(&mut self, online: bool) {
+        let Some(presence) = self.presence.clone() else { return self.say("not possible here") };
+        if !online {
+            // First: what still waits for a connection would make one afterwards, and show you to them.
+            self.stop("you went offline").await;
+        }
         self.say(if online { "going online..." } else { "going offline..." });
         self.say(&presence.appear(online).await);
     }
@@ -507,18 +512,22 @@ impl ChatShell {
                 to_dial.join(", ")
             ));
         }
-        let mut closing = self.closing.subscribe();
+        let mut stopping = self.stopping.subscribe();
+        let called_off = self.stopping.subscribe();
         let sending = tokio::spawn(async move {
             let sending = async {
                 if let Some(before) = before {
                     let _ = before.await;
+                }
+                if called_off.borrow().is_some() {
+                    return std::future::pending().await; // the one before ended for that: this one must not begin
                 }
                 deliver(&*client, &*screen, clock, &conversation, &text).await;
             };
             tokio::select! {
                 biased;
                 () = sending => {}
-                _ = closing.wait_for(|c| *c) => screen.show(notice(&format!("not sent to {conversation}: the chat ended"))),
+                why = reason(&mut stopping) => screen.show(notice(&format!("not sent to {conversation}: {why}"))),
             }
         });
         self.waiting.insert(chat, sending);
@@ -601,7 +610,7 @@ impl ChatShell {
             human_size(outgoing.size),
             outgoing.name
         ));
-        let (client, screen, mut closing) = (self.client.clone(), self.screen.clone(), self.closing.subscribe());
+        let (client, screen, mut stopping) = (self.client.clone(), self.screen.clone(), self.stopping.subscribe());
         self.transfers.retain(|t| !t.is_finished());
         self.transfers.push(tokio::spawn(async move {
             let (name, to) = (own_name, conversation.to_string());
@@ -621,7 +630,7 @@ impl ChatShell {
                     Ok(()) => format!("sent {name} to {to}"),
                     Err(e) => format!("stopped sending {name}: {e}"),
                 },
-                _ = closing.wait_for(|c| *c) => format!("stopped sending {name}: the chat ended"),
+                why = reason(&mut stopping) => format!("stopped sending {name}: {why}"),
             };
             screen.show(notice(&said));
         }));
@@ -630,13 +639,18 @@ impl ChatShell {
 
     /// Stop sending files, and what waits for a connection.
     pub async fn close(&mut self) {
-        let _ = self.closing.send(true);
+        self.stop("the chat ended").await;
+    }
+
+    async fn stop(&mut self, why: &'static str) {
+        let _ = self.stopping.send(Some(why));
         for (_, waiting) in self.waiting.drain() {
             let _ = waiting.await;
         }
         for transfer in self.transfers.drain(..) {
             let _ = transfer.await;
         }
+        self.stopping = watch::channel(None).0; // what comes next is not meant
     }
 
     fn verify(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
@@ -882,4 +896,10 @@ impl ChatShell {
         self.say(&format!("added {member} to {name}"));
         Ok(())
     }
+}
+
+/// Wait until sending is to stop: why.
+async fn reason(stopping: &mut watch::Receiver<Option<&'static str>>) -> &'static str {
+    let why = stopping.wait_for(Option::is_some).await;
+    why.ok().and_then(|why| *why).unwrap_or("the chat ended")
 }

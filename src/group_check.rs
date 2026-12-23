@@ -36,6 +36,9 @@ const SENDER_DOMAIN: &[u8] = b"chatty/group-check/v1/sender";
 
 /// Items in one check message, at most.
 pub const MAX_ITEMS: usize = 100;
+/// A sender's files hold up the notice of a missing message for this many times the grace, at most:
+/// else someone who leaves you out could keep it from you with a few stray file parts.
+const MOST_WAITS: u32 = 30;
 /// Messages remembered per sender, to compare with what others say: the newest.
 const REMEMBERED: usize = 500;
 /// Items waiting to be told to one friend, at most, per sender: the newest.
@@ -152,6 +155,8 @@ struct Awaited {
     sender: String,
     group: String,
     until: Instant,
+    /// It is told then, whatever else its sender sends.
+    latest: Instant,
     /// Who has it, and what they got.
     witnesses: Vec<(String, [u8; 32])>,
 }
@@ -294,7 +299,13 @@ impl GroupCheck {
                 state.awaited.values().filter(|awaited| awaited.witnesses.first().is_some_and(|(name, _)| name == peer)).count();
             if reachable && from_them < AWAITED {
                 let witnesses = vec![(peer.to_owned(), item.digest)];
-                let awaited = Awaited { sender: sender.clone(), group: group.to_owned(), until: now + self.grace, witnesses };
+                let awaited = Awaited {
+                    sender: sender.clone(),
+                    group: group.to_owned(),
+                    until: now + self.grace,
+                    latest: now + MOST_WAITS * self.grace,
+                    witnesses,
+                };
                 state.awaited.insert(item.reference, awaited);
             }
         }
@@ -313,8 +324,8 @@ impl GroupCheck {
             if now < awaited.until {
                 return true;
             }
-            if sending.contains_key(&awaited.sender) {
-                awaited.until = now + self.grace; // a file is still coming in, perhaps this one
+            if sending.contains_key(&awaited.sender) && now < awaited.latest {
+                awaited.until = (now + self.grace).min(awaited.latest); // a file is still coming in, perhaps this one
                 return true;
             }
             if since.contains_key(&awaited.sender) {
@@ -520,6 +531,20 @@ mod tests {
         s.check.overdue(s.start + GRACE);
         assert!(s.notices().is_empty());
         s.check.overdue(s.start + 2 * GRACE);
+        assert_eq!(s.notices().len(), 1);
+    }
+
+    #[test]
+    fn stray_file_parts_do_not_hide_that_you_were_left_out() {
+        let s = carol();
+        s.check.told("bob", "friends", &[s.item("alice", &text("without you"))], s.start);
+        let part = ChatBody { id: None, ..text("part") };
+        for step in 1..=2 * MOST_WAITS {
+            let now = s.start + step * GRACE / 2;
+            s.check.received("alice", &s.keys["alice"], &part, now);
+            s.check.overdue(now);
+            assert!(step == 2 * MOST_WAITS || s.notices.0.lock().unwrap().is_empty(), "not before: it may be a big file");
+        }
         assert_eq!(s.notices().len(), 1);
     }
 

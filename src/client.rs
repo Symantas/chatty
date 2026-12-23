@@ -418,7 +418,9 @@ async fn handshake_login(
         ),
         e => failed(e),
     })?;
-    let (nonce, server, signature) = match expect(challenge)? {
+    // It has not proved whose it is: only the owner's own inbox can say who is a member.
+    let unproven = |e: LoginError| if e.kind == LoginFailure::NotMember { LoginError { kind: LoginFailure::NotTheirs, ..e } } else { e };
+    let (nonce, server, signature) = match expect(challenge).map_err(unproven)? {
         Message::Challenge { nonce, server, signature } => (nonce, server, signature),
         _ => return Err(LoginError::new(LoginFailure::Other, "server did not follow the protocol")),
     };
