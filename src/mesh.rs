@@ -709,7 +709,6 @@ impl Coordinator {
 
     /// Say why, once, when it is something you can do something about.
     fn dial_failed(&mut self, name: &str, error: &LoginError) {
-        eprintln!("TRIAL dialing {name} failed: {error}");
         let text = match error.kind {
             LoginFailure::NotMember => {
                 format!("{name}'s inbox did not let you in: they have not added you yet (send them your invite code)")
@@ -746,7 +745,6 @@ impl Coordinator {
     /// Dial again after the first of `waits`; the rest are for if that fails too.
     fn schedule_redial(&mut self, name: String, mut waits: Vec<Duration>) {
         if waits.is_empty() {
-            eprintln!("TRIAL nobody dials {name} any more");
             return;
         }
         let wait = waits.remove(0);
