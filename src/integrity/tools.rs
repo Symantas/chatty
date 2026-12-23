@@ -8,7 +8,7 @@ use super::Finding;
 
 /// Tools made to read, change or inject into other programs' memory: (name,
 /// program file names without .exe, lower case). Any of them running, anywhere
-/// on this computer, stops Chatty. Renaming one gets past this list, which is
+/// on this computer, locks the chat window or stops Chatty. Renaming one gets past this list, which is
 /// why the watchdog also looks for what such tools do (debuggers, handles,
 /// injected code); the list catches them before they act, and names them. No name that an
 /// everyday program also has: "scylla" is a database, "r2" a storage tool. Nor
@@ -102,7 +102,11 @@ pub(super) fn running() -> Vec<Finding> {
     let programs = linux::processes().into_iter().filter(|process| process.pid != own).filter_map(|process| judge(&process, &extra));
     let modules = linux::modules();
     let modules = KNOWN_MODULES.iter().filter(|(_, module)| modules.iter().any(|loaded| loaded == module));
-    programs.chain(modules.map(|(tool, module)| Finding::Interference(format!("{tool} (kernel module {module})")))).collect()
+    programs
+        .chain(modules.map(|(tool, module)| {
+            Finding::ForeignAccess(format!("a kernel module that can copy all of this computer's memory is loaded: {tool} ({module})"))
+        }))
+        .collect()
 }
 
 /// What to say of `process`, if it is a known tool or is called like one. Any

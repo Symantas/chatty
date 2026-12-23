@@ -15,9 +15,9 @@ What Chatty does when layer 2 or 3 finds something depends on how much it proves
 
 | Chatty | when it finds | why |
 |---|---|---|
-| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted | something reached Chatty, or can |
+| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted | something reached Chatty, or can |
 | **locks its chat window** | a known memory tool that is running, but leaves Chatty alone | it may be there for something else, and Chatty is closed to it. If it does reach for Chatty, Chatty stops |
-| **tells you** | a new keyboard, or a new device that isn't known to reach Chatty's memory | it is probably yours |
+| **tells you** | a new keyboard, or a new device that isn't known to reach Chatty's memory; on Linux, a program that only has the name of a memory tool | it is probably yours, or proves nothing |
 
 Where there is no window that can lock, as before you unlock your keys and in
 the simple screen, Chatty stops instead.
@@ -118,10 +118,11 @@ until then, and a file put there by someone else does no more than that.
 
 On Linux, Chatty tells a real tool from a program that only has its name. It
 counts as real if it runs from the system's folders and only an administrator
-can change it there, or if you added it yourself. If it only has the name,
-Chatty tells you once and goes on. For open memory, Chatty
-compares the open file itself, not its path. Kernel modules that copy all
-memory (LiME, fmem) count too.
+can change it there, or if you added it yourself. Of one that only has the name
+Chatty tells you, once, and goes on: any program can take any name, and could
+otherwise close your chat. For open memory, Chatty compares the open file itself,
+not its path. Chatty also stops for kernel modules that copy all memory (LiME,
+fmem), as those can reach it.
 
 Chatty can't look into programs of other users or of the system. `chatty guard`
 says how many there are. A program can also read memory without opening a file

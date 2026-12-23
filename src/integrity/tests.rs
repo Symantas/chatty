@@ -228,6 +228,7 @@ fn each_finding_has_its_strength() {
     }
     let (lock, notify) = (Finding::Interference(text()), Finding::NewDevice(text()));
     assert_eq!((lock.strength(), notify.strength()), (Strength::Lock, Strength::Notify));
+    assert_eq!(Finding::ToolName(text()).strength(), Strength::Notify);
     // The strongest counts, and what is weaker is left out of the reasons for it.
     let both = Findings::new(vec![notify.clone(), lock.clone()]).unwrap();
     assert_eq!(both.strength(), Strength::Lock);
@@ -245,6 +246,11 @@ fn a_weak_finding_is_told_and_chatty_goes_on() {
         assert!(take_notices().is_empty());
         respond::respond(&keyboard); // another one of the same kind
         assert_eq!(take_notices().len(), 1);
+        // A program is found again at each look, but told once.
+        for expected in [1, 0] {
+            respond::respond(&Finding::ToolName("GDB (gdb, process 1)".into()).into());
+            assert_eq!(take_notices().len(), expected);
+        }
         return;
     }
     assert!(in_child("a_weak_finding_is_told_and_chatty_goes_on").success());
