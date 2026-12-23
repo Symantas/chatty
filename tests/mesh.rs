@@ -9,11 +9,11 @@ mod common;
 mod fake_tor;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chatty::client::Contacts;
+use chatty::client::{Contacts, Options};
 use chatty::crypto::{Identity, PublicIdentity};
 use chatty::files::{FileInbox, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
 use chatty::keystore::Relay;
@@ -29,6 +29,8 @@ use fake_tor::{onion, FakeTor};
 struct Book {
     keys: Mutex<HashMap<String, PublicIdentity>>,
     inboxes: Mutex<BTreeMap<String, Relay>>,
+    /// This person's own inbox turns them away.
+    locked_out: AtomicBool,
 }
 
 impl Contacts for Book {
@@ -46,7 +48,7 @@ struct Members {
 impl Contacts for Members {
     fn get(&self, name: &str) -> Option<PublicIdentity> {
         if name == self.me.0 {
-            Some(self.me.1)
+            (!self.book.locked_out.load(Ordering::Relaxed)).then_some(self.me.1)
         } else {
             self.book.get(name)
         }
@@ -73,6 +75,7 @@ struct Person {
     first: Vec<Duration>,
     /// `Timing::lasted`: none, so that any link counts as one that lasted
     lasted: Duration,
+    options: Options,
     _dir: tempfile::TempDir,
 }
 
@@ -91,6 +94,7 @@ impl Person {
             mesh: None,
             first: vec![],
             lasted: Duration::ZERO,
+            options: fast(),
             _dir: dir,
         }
     }
@@ -134,7 +138,7 @@ impl Person {
             inboxes: Arc::new(Inboxes(self.book.clone())),
             listener: self.recorder.clone(),
             files: self.files(),
-            options: fast(),
+            options: self.options,
             timing: Timing {
                 first: self.first.clone(),
                 redial: vec![Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(1000)],
@@ -539,6 +543,63 @@ fn an_inbox_that_is_your_own_or_two_friends_is_never_dialed() {
         assert!(alice.mesh().dialed().iter().all(|name| name == "bob"));
         alice.say("bob", "still here").await;
         assert_eq!(bob.recorder.next_text().await, "still here");
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn after_your_own_login_drops_friends_are_still_heard() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.start(&tor).await; // so bob is at alice's inbox
+        bob.linked_with(&["alice"]).await;
+        bob.say("alice", "one").await;
+        assert_eq!(alice.recorder.next_text().await, "one");
+        assert!(until(|| bob.recorder.accounting().is_empty()).await);
+
+        // her inbox puts her out for a moment, not bob
+        alice.book.locked_out.store(true, Ordering::Relaxed);
+        alice.recorder.wait_for_notice(&["disconnected"]).await;
+        alice.book.locked_out.store(false, Ordering::Relaxed);
+        alice.recorder.wait_for_notice(&["connected to your inbox again"]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await; // the handshake
+        bob.say("alice", "two").await;
+        assert_eq!(alice.recorder.next_text().await, "two");
+        alice.say("bob", "three").await;
+        assert_eq!(bob.recorder.next_text().await, "three");
+        for person in [&alice, &bob] {
+            assert!(person.recorder.accounting().is_empty(), "nothing lost: {:?}", person.recorder.accounting());
+            assert!(!person.recorder.has_notice(&["could not decrypt"]), "{:?}", person.recorder.notices());
+        }
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn what_a_link_closed_by_chatty_leaves_unconfirmed_is_told() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        // alice confirms late, and bob would wait long for it
+        alice.options.ack_delay = Duration::from_secs(60);
+        bob.options.confirm_timeout = Duration::from_secs(600);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.start(&tor).await;
+        assert!(until(|| bob.mesh().dialed().contains("alice")).await);
+        bob.say("alice", "are you there?").await;
+        assert_eq!(alice.recorder.next_text().await, "are you there?");
+        assert!(bob.recorder.accounting().is_empty());
+        // bob gets another address for her: Chatty closes the link to the old one
+        bob.add_as("alice", alice.key(), Person::new("carol").own);
+        assert!(until(|| bob.recorder.has_notice(&["alice", "not confirmed"])).await, "{:?}", bob.recorder.notices());
         alice.stop(&tor).await;
         bob.stop(&tor).await;
     });
