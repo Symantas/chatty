@@ -3,17 +3,21 @@
 //! A bridge is a Tor relay that is on no public list, and most disguise the
 //! connection to them as something else (obfs4, WebTunnel, Snowflake, meek).
 //! You get them from <https://bridges.torproject.org> or from Tor Browser, and
-//! put them, one on each line, in `bridges.txt` in your Chatty folder, or in the
-//! file that `CHATTY_BRIDGES` names. A line that is only `obfs4`, `snowflake` or
+//! put them, one on each line, in `bridges.txt` in your Chatty folder. When you next
+//! unlock Chatty it takes them over into your signed store ([`follow`]): from then on
+//! no other program can change or remove them, and `chatty bridges` does. The file
+//! that `CHATTY_BRIDGES` names comes before those. A line that is only `obfs4`, `snowflake` or
 //! `meek` stands for the public ones that come with Chatty's own Tor.
 //!
 //! They apply to every Tor that Chatty starts itself. Chatty never goes on
-//! without them: if the file is there but cannot be used, Tor does not start.
+//! without them: if they are there but cannot be used, Tor does not start.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
+use crate::keystore::KeyStore;
 use crate::tor_bundle::Program;
 
 /// The file's name, in your Chatty folder.
@@ -39,10 +43,86 @@ pub struct Bridges {
     public: Vec<&'static str>,
 }
 
+/// What your store says, once it was unlocked ([`follow`]).
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+#[derive(Clone, Debug)]
+struct Kept {
+    bridges: Result<Option<Bridges>, String>,
+    /// What you should know about them, until it was told.
+    note: Option<String>,
+}
+
+fn kept() -> std::sync::MutexGuard<'static, Option<Kept>> {
+    KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Use the bridges in `store`, just unlocked, from now on. The first time, those in
+/// `bridges.txt` are taken over into it. What is wrong is said when Tor is to start.
+pub fn follow(store: &KeyStore) {
+    let found = keep(store, &crate::cli::default_home());
+    *kept() = Some(found);
+}
+
+/// What you should know about your bridges, once.
+pub fn take_note() -> Option<String> {
+    kept().as_mut()?.note.take()
+}
+
+fn keep(store: &KeyStore, usual: &Path) -> Kept {
+    let inbox = store.home.join("inbox");
+    let in_files = Bridges::find_in(None, &[Some(&inbox), Some(&store.home), Some(usual)]);
+    let signed = match store.bridges() {
+        Ok(signed) => signed,
+        Err(e) => return Kept { bridges: Err(format!("cannot read your bridges: {e}")), note: None },
+    };
+    if let Some(text) = signed {
+        let bridges = Bridges::parse(&text).map_err(|why| format!("cannot use the bridges in your store: {why}"));
+        let same = matches!((&bridges, &in_files), (_, Ok(None))) || matches!((&bridges, &in_files), (Ok(a), Ok(Some(b))) if a == b);
+        let note = (!same).then(|| {
+            format!("{FILE} is not what Chatty uses: your bridges are in your signed store. If you changed it: chatty bridges set FILE. If not, remove it")
+        });
+        return Kept { bridges: bridges.map(Some), note };
+    }
+    let note = match &in_files {
+        Ok(Some(bridges)) => Some(match store.set_bridges(Some(&bridges.text())) {
+            Ok(()) => format!("your bridges from {FILE} ({}) are in your signed store now. To change them: chatty bridges", bridges.len()),
+            Err(e) => format!("your bridges could not be put into your signed store: {e}. Chatty uses {FILE}"),
+        }),
+        _ => None,
+    };
+    Kept { bridges: in_files, note }
+}
+
+/// Forget the bridges in `store`. A `bridges.txt` would be taken over again: it gets another name, returned.
+pub fn forget(store: &KeyStore) -> Result<Vec<PathBuf>, String> {
+    forget_with(store, &crate::cli::default_home())
+}
+
+fn forget_with(store: &KeyStore, usual: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut moved = Vec::new();
+    for folder in [store.home.join("inbox"), store.home.clone()] {
+        let (file, aside) = (folder.join(FILE), folder.join("old-bridges.txt"));
+        if std::fs::symlink_metadata(&file).is_ok() {
+            std::fs::rename(&file, &aside).map_err(|e| format!("cannot rename {}: {e}", file.display()))?;
+            moved.push(aside);
+        }
+    }
+    // (that one may be another store's)
+    if std::fs::symlink_metadata(usual.join(FILE)).is_ok() {
+        return Err(format!("{} would be used again: move it away first", usual.join(FILE).display()));
+    }
+    store.set_bridges(None).map_err(|e| e.to_string())?;
+    Ok(moved)
+}
+
 impl Bridges {
-    /// The bridges you set, for the relay or inbox in `relay_dir`: in that folder, in the Chatty
-    /// folder it is in, or in your usual Chatty folder. None: you set none.
+    /// The bridges you set. Until your store was unlocked: for the inbox in `relay_dir`, in that
+    /// folder, in the Chatty folder it is in, or in your usual Chatty folder. None: you set none.
     pub fn find(relay_dir: &Path) -> Result<Option<Bridges>, String> {
+        if let (None, Some(kept)) = (named(), kept().as_ref()) {
+            return kept.bridges.clone();
+        }
         // (Any other folder around it may be one where others can put files.)
         let home = relay_dir.parent().filter(|folder| folder.join("identity.key").is_file());
         let usual = crate::cli::default_home();
@@ -74,7 +154,8 @@ impl Bridges {
         Ok(None)
     }
 
-    fn read(path: &Path) -> Result<Bridges, String> {
+    /// The bridges in the file at `path`.
+    pub fn read(path: &Path) -> Result<Bridges, String> {
         let failed = |why: String| format!("cannot use your bridges in {}: {why}. Tor is not started without them", path.display());
         let mut text = Vec::new();
         let file = std::fs::File::open(path).map_err(|e| failed(e.to_string()))?;
@@ -117,6 +198,11 @@ impl Bridges {
         Ok(bridges)
     }
 
+    /// The list, a line each, as [`parse`](Self::parse) takes it.
+    pub fn text(&self) -> String {
+        self.public.iter().copied().chain(self.lines.iter().map(String::as_str)).collect::<Vec<_>>().join("\n")
+    }
+
     /// How many you set: each kind of public ones counts as one.
     #[allow(clippy::len_without_is_empty)] // never empty
     pub fn len(&self) -> usize {
@@ -154,18 +240,18 @@ impl Bridges {
 }
 
 /// The file `CHATTY_BRIDGES` names.
-fn named() -> Option<PathBuf> {
+pub fn named() -> Option<PathBuf> {
     std::env::var_os("CHATTY_BRIDGES").map(PathBuf::from)
 }
 
-/// Whether there are bridges for your usual Chatty folder, or what looks like them.
+/// Whether you set bridges, or there is what looks like them.
 pub fn any() -> bool {
-    !matches!(Bridges::find_in(named(), &[Some(&crate::cli::default_home())]), Ok(None))
+    !matches!(Bridges::find(&crate::cli::default_home()), Ok(None))
 }
 
 /// Whether those need lyrebird, the program for disguises.
 pub fn need_disguise() -> bool {
-    let bridges = Bridges::find_in(named(), &[Some(&crate::cli::default_home())]);
+    let bridges = Bridges::find(&crate::cli::default_home());
     bridges.is_ok_and(|b| b.is_some_and(|b| !b.public.is_empty() || b.lines.iter().any(|line| transport(line).is_some())))
 }
 
@@ -325,6 +411,46 @@ mod tests {
             std::os::unix::fs::symlink("/no/such/file", relay.join(FILE)).unwrap();
             assert!(find().is_err());
         }
+    }
+
+    #[test]
+    fn a_file_is_taken_over_once_and_then_only_the_store_counts() {
+        use crate::keystore::NullAnchor;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, usual) = (dir.path().join("home"), dir.path().join("usual"));
+        std::fs::create_dir_all(&usual).unwrap();
+        let store = KeyStore::with_anchor(&home, Box::new(NullAnchor));
+        store.create("alice", b"a passphrase").unwrap();
+        let used = || keep(&store, &usual).bridges.map(|b| b.map(|b| b.text()));
+        let file = home.join(FILE);
+        assert_eq!(used(), Ok(None));
+        std::fs::write(&file, "nonsense").unwrap();
+        assert!(used().unwrap_err().contains("not started without them"));
+        assert_eq!(store.bridges().unwrap(), None);
+
+        let plain = format!("192.0.2.1:443 {FINGERPRINT}");
+        std::fs::write(&file, format!("\u{feff}# caf\u{e9}\r\nBridge {plain}\r\nSnowflake\r\n")).unwrap();
+        let first = keep(&store, &usual);
+        assert!(first.note.unwrap().contains("signed store now"));
+        let text = format!("snowflake\n{plain}");
+        assert_eq!(store.bridges().unwrap(), Some(text.clone()));
+        assert!(keep(&store, &usual).note.is_none(), "the same file says nothing new");
+        // Whatever another program does to the file, your bridges stay.
+        for other in ["obfs4", "nonsense"] {
+            std::fs::write(&file, other).unwrap();
+            assert_eq!(used(), Ok(Some(text.clone())));
+            assert!(keep(&store, &usual).note.unwrap().contains("is not what Chatty uses"));
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(used(), Ok(Some(text.clone())));
+
+        std::fs::write(usual.join(FILE), "obfs4").unwrap();
+        assert!(forget_with(&store, &usual).unwrap_err().contains("move it away"));
+        assert_eq!(used(), Ok(Some(text)));
+        std::fs::remove_file(usual.join(FILE)).unwrap();
+        std::fs::write(&file, "obfs4").unwrap();
+        assert_eq!(forget_with(&store, &usual), Ok(vec![home.join("old-bridges.txt")]));
+        assert_eq!(used(), Ok(None), "and the file is not taken over again");
     }
 
     #[test]

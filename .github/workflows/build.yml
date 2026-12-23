@@ -43,6 +43,9 @@ jobs:
       - name: Build (with exactly the dependencies in Cargo.lock)
         shell: bash
         run: cargo build --release --locked --target ${{ inputs.target }}
+      - name: Let the test that nothing goes past Tor make a network of its own (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test the build
         shell: bash
         run: cargo test --release --locked --target ${{ inputs.target }}

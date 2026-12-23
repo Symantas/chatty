@@ -1,8 +1,9 @@
 //! Downloading a file over HTTPS: Tor, for `tor_bundle`.
 //!
 //! The server is checked by the system's certificate authorities, and is not
-//! told that it is Chatty that asks. Redirects are never followed. This blocks:
-//! call it from a blocking task.
+//! told that it is Chatty that asks. Redirects are never followed. Through Tor
+//! ([`Route::Tor`]) nothing else leaves this computer, not even the look-up of the
+//! server's name. This blocks: call it from a blocking task.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -13,15 +14,26 @@ use std::time::{Duration, Instant};
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 
-/// Download `url`, a file of at most `max` bytes, over HTTPS and within
+/// How a download reaches its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Through the Tor with this SOCKS port.
+    Tor(SocketAddr),
+    /// Straight there. The server, and whoever watches your network, see that you do: only for
+    /// what you were asked about.
+    Open,
+}
+
+/// Download `url`, a file of at most `max` bytes, over HTTPS by `route` and within
 /// `timeout`. `progress` hears how much of it is here, in percent.
-pub fn download(url: &str, max: usize, timeout: Duration, progress: &dyn Fn(usize)) -> Result<Vec<u8>, String> {
-    download_trusting(url, max, timeout, progress, crate::tls::system_config)
+pub fn download(url: &str, route: Route, max: usize, timeout: Duration, progress: &dyn Fn(usize)) -> Result<Vec<u8>, String> {
+    download_trusting(url, route, max, timeout, progress, crate::tls::system_config)
 }
 
 /// As `download`, with the certificate checked by `trust` (the system's authorities, but for tests).
 fn download_trusting(
     url: &str,
+    route: Route,
     max: usize,
     timeout: Duration,
     progress: &dyn Fn(usize),
@@ -29,7 +41,10 @@ fn download_trusting(
 ) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + timeout;
     let (host, port, request) = request(url)?;
-    let tcp = connect(&host, port, deadline)?;
+    let tcp = match route {
+        Route::Tor(socks) => connect_through(socks, &host, port, deadline)?,
+        Route::Open => connect(&host, port, deadline)?,
+    };
     let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| "invalid host name".to_owned())?;
     let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| e.to_string())?;
     let mut stream = rustls::StreamOwned::new(connection, Timed { tcp, deadline });
@@ -75,6 +90,19 @@ fn request(url: &str) -> Result<(String, u16, Vec<u8>), String> {
     }
     let head = format!("GET /{path} HTTP/1.1\r\nHost: {place}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n");
     Ok((host.to_owned(), port, head.into_bytes()))
+}
+
+/// A connection to `host:port` through the Tor at `socks`, before `deadline`. Tor looks the name up.
+fn connect_through(socks: SocketAddr, host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let connecting = tokio::time::timeout(left, crate::tor::connect(socks, host, port)).await;
+        let tcp = connecting.map_err(|_| "timed out".to_owned())?.map_err(|e| e.to_string())?;
+        let tcp = tcp.into_std().map_err(|e| e.to_string())?;
+        tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
+        Ok(tcp)
+    })
 }
 
 /// A TCP connection to `host:port` before `deadline`, trying each of its addresses.
@@ -208,7 +236,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Not a relay's: those do not say where they are, and a website's must.
         let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let made = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap().self_signed(&pair).unwrap();
+        let made = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned(), "files.chatty-test.invalid".to_owned()])
+            .unwrap()
+            .self_signed(&pair)
+            .unwrap();
         let (cert, key) = (dir.path().join("web.crt"), dir.path().join("web.key"));
         std::fs::write(&cert, made.pem()).unwrap();
         std::fs::write(&key, pair.serialize_pem()).unwrap();
@@ -249,7 +280,7 @@ mod tests {
         let get = |answer: &'static [u8], max| {
             let (url, cert, _dir) = https_server(answer);
             let shown = std::cell::Cell::new(0);
-            let file = download_trusting(&url, max, time, &|percent| shown.set(percent), || trusting(&cert));
+            let file = download_trusting(&url, Route::Open, max, time, &|percent| shown.set(percent), || trusting(&cert));
             file.map(|file| (file, shown.get())).map_err(|e| e.to_string())
         };
         let (file, _) = get(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\x1f\x8b\x00\xff", 4).unwrap();
@@ -267,8 +298,59 @@ mod tests {
         assert_eq!(get(long, 300_000).unwrap(), (vec![7; 300_000], 100));
 
         let (url, _cert, _dir) = https_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
-        assert!(download(&url, 4, time, &|_| ()).unwrap_err().contains("certificate"));
-        assert!(download(&url.replace("https", "http"), 4, time, &|_| ()).unwrap_err().contains("HTTPS"));
+        assert!(download(&url, Route::Open, 4, time, &|_| ()).unwrap_err().contains("certificate"));
+        assert!(download(&url.replace("https", "http"), Route::Open, 4, time, &|_| ()).unwrap_err().contains("HTTPS"));
+    }
+
+    /// A stand-in for Tor's SOCKS port, which takes one connection and leads it to `port` here.
+    /// Gives the name it was asked for.
+    fn socks_to(port: u16) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let take = |client: &mut TcpStream, count: usize| {
+                let mut part = vec![0; count];
+                client.read_exact(&mut part).unwrap();
+                part
+            };
+            assert_eq!(take(&mut client, 3), [5, 1, 2]);
+            client.write_all(&[5, 2]).unwrap();
+            assert_eq!(take(&mut client, 1), [1]);
+            for _ in ["username", "password"] {
+                let length = take(&mut client, 1)[0];
+                take(&mut client, length.into());
+            }
+            client.write_all(&[1, 0]).unwrap();
+            let head = take(&mut client, 5);
+            assert_eq!(head[..4], [5, 1, 0, 3], "a name, never an address looked up outside Tor");
+            let name = take(&mut client, head[4].into());
+            take(&mut client, 2);
+            client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let mut server = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+            let _ = std::io::copy(&mut server, &mut client);
+            String::from_utf8(name).unwrap()
+        });
+        (address, asked)
+    }
+
+    #[test]
+    fn through_tor_the_name_is_looked_up_by_tor() {
+        let (url, cert, _dir) = https_server(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfile");
+        let port = url.trim_end_matches('/').rsplit(':').next().unwrap().parse().unwrap();
+        let time = Duration::from_secs(5);
+        let (socks, asked) = socks_to(port);
+        let got = download_trusting("https://files.chatty-test.invalid/x", Route::Tor(socks), 4, time, &|_| (), || trusting(&cert));
+        assert_eq!(got.unwrap(), b"file");
+        assert_eq!(asked.join().unwrap(), "files.chatty-test.invalid");
+        // Where no Tor answers, or it is not on this computer, there is no other way.
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        for socks in [gone, "192.0.2.1:9050".parse().unwrap()] {
+            let error = download(&url, Route::Tor(socks), 4, time, &|_| ()).unwrap_err();
+            assert!(error.contains("cannot use Tor"), "{error}");
+        }
     }
 
     #[test]

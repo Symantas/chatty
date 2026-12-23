@@ -65,6 +65,7 @@ pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
         crate::keystore::write_private(&note, b"Chatty may not look at other programs (chatty guard watch on changes it).\n")?;
     }
     crate::integrity::watch_others(watch);
+    crate::bridges::follow(store);
     let devices = store.devices()?;
     crate::hardware::watch(devices);
     if (watch || devices) && crate::integrity::watching() {

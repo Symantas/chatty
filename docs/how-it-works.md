@@ -217,7 +217,9 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    Bundle, over HTTPS from torproject.org, in the exact version whose
    SHA-256 is built into Chatty. Any other file is refused, whoever sent it.
    It is unpacked into Chatty's own data folder and changes nothing else on
-   the system. A newer Tor comes with a newer Chatty, which replaces it.
+   the system. A newer Tor comes with a newer Chatty, which gets it through the
+   Tor that is there (its own earlier one, with all files unchanged, or the one
+   on your PATH) and otherwise asks first.
    Every time before its own Tor starts, Chatty checks each of its files
    against the SHA-256 built in, and that no other file is there; if
    anything differs, it runs neither that Tor nor another in its place. A
@@ -226,15 +228,20 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    a program that already runs as you and changes files at the right moment.)
    **If Tor dies**, Chatty says so and starts it again, checked again, with
    the same address and SOCKS port.
-   **Bridges.** With a [`bridges.txt`](connecting.md#where-tor-is-blocked-bridges),
-   every Tor that Chatty starts reaches the network only through the bridges
-   in it, disguised by lyrebird, which comes with Chatty's own Tor. If the
-   file is there but has a mistake, or goes away while Chatty runs, Tor is not
-   started without it. The bridges go to Tor through a pipe, not as arguments,
-   which others on the computer could see. The file isn't signed: a program
-   that can change your files can remove it. Chatty looks for it in the
-   inbox's own folder, in the Chatty folder around that, and in
-   your usual Chatty folder (`CHATTY_HOME` or `~/.chatty`).
+   **Nothing outside Tor.** Chatty itself connects only to this computer: to its
+   own inbox, and to Tor's SOCKS port. Any other address is refused in the code
+   that connects, and names are never looked up. The one exception is the first
+   download of Tor. A test runs a whole chat where there is no network, and fails
+   if anything tried to leave.
+   **Bridges.** With [bridges](connecting.md#where-tor-is-blocked-bridges) set,
+   every Tor that Chatty starts reaches the network only through them,
+   disguised by lyrebird, which comes with Chatty's own Tor. If there is a
+   mistake in them, Tor is not started without them. The bridges go to Tor through a pipe, not as arguments,
+   which others on the computer could see. They are kept in the signed store.
+   The first time you unlock it, Chatty takes them from `bridges.txt` in the
+   inbox's own folder, in the Chatty folder around that, or in
+   your usual Chatty folder (`CHATTY_HOME` or `~/.chatty`), and says so. A Chatty
+   up to 0.5.0 can't open a store with bridges in it.
 12. **Finding each other.** When you come online, Chatty dials each contact's
    inbox; whoever is offline dials you when they start. A dial that fails is
    tried again for about ten minutes, because Tor needs time to connect and to

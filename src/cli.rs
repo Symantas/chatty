@@ -4,6 +4,7 @@ mod account;
 mod administrator;
 mod args;
 mod ask;
+mod bridges;
 mod contacts;
 mod inbox;
 mod onion;
@@ -26,6 +27,7 @@ use account::*;
 use administrator::*;
 pub use args::*;
 pub use ask::*;
+use bridges::*;
 use contacts::*;
 pub use inbox::*;
 use onion::*;
@@ -105,6 +107,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Group { action } => cmd_group(action, &store),
         Command::Chat(args) => cmd_chat(args, &store, None),
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
+        Command::Bridges { action } => cmd_bridges(action.as_ref().unwrap_or(&BridgesAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
     };
     window::release();

@@ -98,6 +98,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty contacts`, `chatty remove-contact bob` | list or remove contacts |
 | `chatty group create friends bob carol`, `chatty group add friends dave` | groups |
 | `chatty direct` | your address on Tor; `direct on` makes it, and shows your invite code |
+| `chatty bridges` | the [bridges](connecting.md#where-tor-is-blocked-bridges) Chatty reaches Tor through; `set FILE` and `off` change them |
 | `chatty guard` | see how Chatty's memory is protected |
 | `chatty guard watch on`, `chatty guard watch off` | whether Chatty may look at other programs for spy tools |
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
@@ -123,7 +124,7 @@ explained in [Connecting to your friends](connecting.md), the guard in
 
 ## Settings
 
-There is no settings file to edit. What you choose with `chatty guard`
+There is no settings file to edit. What you choose with `chatty guard` and `chatty bridges`
 is kept in your signed contact list. These
 environment variables change how Chatty runs:
 
@@ -134,6 +135,6 @@ environment variables change how Chatty runs:
 | `NO_COLOR=1` | no colours |
 | `CHATTY_NO_KEYRING=1` | don't use the [keyring](installing.md#the-keyring) |
 | `CHATTY_TOR` | the `tor` program Chatty starts, instead of its own or the one on your PATH |
-| `CHATTY_BRIDGES` | the file with your [bridges](connecting.md#where-tor-is-blocked-bridges), instead of `bridges.txt` in your Chatty folder |
+| `CHATTY_BRIDGES` | the file with your [bridges](connecting.md#where-tor-is-blocked-bridges), instead of those in your store |
 | `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2` | more programs that make Chatty close when it [watches for spy tools](memory-protection.md#3-watching-for-spy-tools-and-devices) |
 | `CHATTY_ALLOW_DEBUGGING=1` | for [debugging Chatty itself](memory-protection.md#debugging-chatty-on-purpose): turns off its checks for debuggers and memory tools |

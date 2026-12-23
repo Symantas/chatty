@@ -42,6 +42,9 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
 /// Start a Tor of Chatty's own for the onion service `name`, whose keys are in
 /// `directory`, sending connections to `tor_port` and a way to reach others.
 pub(super) async fn run_onion_service(directory: &Path, name: &str, port: u16, tor_port: u16, log: Log) -> Result<tor::OnionService> {
+    if let Some(note) = crate::bridges::take_note() {
+        log(Level::Warning, &note);
+    }
     let owned = directory.to_owned();
     let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&owned, port, tor_port, true, log))
         .await

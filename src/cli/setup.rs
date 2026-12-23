@@ -95,7 +95,7 @@ impl Pages {
         }
         if store.direct()?.is_none() && tor_bundle::find().is_none() {
             doing("Getting Tor");
-            let got = tor_bundle::get(&|percent| doing(&format!("Getting Tor from torproject.org: {percent}%")));
+            let got = tor_bundle::get_asked(&|percent| doing(&format!("Getting Tor from torproject.org: {percent}%")));
             troubles.extend(got.err().map(|e| format!("Chatty {e}.")));
         }
         let have_tor = tor_bundle::find().is_some();

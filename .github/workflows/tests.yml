@@ -38,6 +38,9 @@ jobs:
       - name: Install Tor (Linux), for the tests of onion services (skipped where there is no tor)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tor
+      - name: Let the test that nothing goes past Tor make a network of its own (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build (with exactly the dependencies in Cargo.lock)
         run: cargo build --locked --all-targets
       - name: Run the tests

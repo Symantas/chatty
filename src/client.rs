@@ -51,13 +51,13 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep_until, Instant};
 use tokio_rustls::TlsConnector;
@@ -204,9 +204,9 @@ pub struct Target {
     /// for that name, so only with a pin (proving it is your relay) is another name allowed.
     pub name: Option<String>,
     pub timeout: Duration,
-    /// Tor's SOCKS5 port: when set, the relay is reached only through Tor
-    /// (unless it is on this computer), so it never learns your IP address.
-    pub proxy: Option<std::net::SocketAddr>,
+    /// Tor's SOCKS5 port, on this computer: the relay is reached only through it, and so never
+    /// learns your IP address. Without one, only a relay at a loopback address can be reached.
+    pub proxy: Option<SocketAddr>,
 }
 
 impl Target {
@@ -297,11 +297,9 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
         Some(proxy) if !tor::is_loopback(host) => Some(proxy),
         _ => None,
     };
-    if via_tor.is_none() && tor::is_onion(host) {
-        // Never looked up outside Tor: the DNS query alone would tell your
-        // network, and its resolver, which onion service you use.
-        return Err(LoginError::new(LoginFailure::Other, format!("{host} is a Tor onion service: only Tor can reach it")));
-    }
+    // Without Tor, only an address on this computer: a name is never looked up (the DNS
+    // query alone would tell your network who you talk to), and nobody else is dialed.
+    let here = host.parse::<IpAddr>().ok().filter(IpAddr::is_loopback);
     let tcp = match via_tor {
         Some(proxy) => match tokio::time::timeout(target.timeout, tor::connect(proxy, host, port)).await {
             Err(_) => return Err(no_answer()),
@@ -314,11 +312,16 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
             Ok(Err(e)) => return Err(LoginError::new(LoginFailure::Other, format!("cannot reach {host}:{port}: {e}"))),
             Ok(Ok(tcp)) => tcp,
         },
-        None => match tokio::time::timeout(target.timeout, TcpStream::connect((host.as_str(), port))).await {
-            Err(_) => return Err(no_answer()),
-            Ok(Err(e)) => return Err(unreachable(&e)),
-            Ok(Ok(tcp)) => tcp,
-        },
+        None => {
+            let Some(here) = here else {
+                return Err(LoginError::new(LoginFailure::Other, format!("{host} is not on this computer: only Tor can reach it")));
+            };
+            match tokio::time::timeout(target.timeout, tor::dial_here(SocketAddr::new(here, port))).await {
+                Err(_) => return Err(no_answer()),
+                Ok(Err(e)) => return Err(unreachable(&e)),
+                Ok(Ok(tcp)) => tcp,
+            }
+        }
     };
     let _ = tcp.set_nodelay(true);
     let mismatch = Arc::new(AtomicBool::new(false));
