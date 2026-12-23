@@ -11,7 +11,7 @@ bpf/check-built.sh               # check that the compiled guard is what its sou
 sudo bpf/check.sh                # test the guard's logic where LSM programs are refused
 ```
 
-To measure file speed through a real relay:
+To measure file speed through a real inbox:
 
 ```sh
 CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput -- --ignored --nocapture
@@ -54,17 +54,18 @@ which workflow made each file. Keep the two apart when you change
 |---|---|
 | `src/crypto.rs` | identities, handshake, ratcheting sessions, the key file |
 | `src/protocol.rs`, `src/json.rs` | message types and strict JSON |
-| `src/keystore.rs` | contacts, groups and relay on disk, signed; rollback protection |
-| `src/server.rs`, `src/logging.rs` | the relay, and its log |
+| `src/keystore.rs` | contacts, groups and inboxes on disk, signed; rollback protection |
+| `src/server.rs`, `src/logging.rs` | the server in an inbox (called a relay in the code), and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
-| `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, chatting without a relay |
+| `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, linking up with friends |
 | `src/bridges.rs` | bridges, for where Tor is blocked |
 | `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
-| `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
+| `src/invite.rs`, `src/tls.rs`, `src/download.rs` | invite codes, certificates, downloads |
 | `src/cli.rs`, `src/cli/args.rs`, `src/cli/ask.rs` | the `chatty` command: where it starts, its options, questions and passphrases |
 | `src/cli/setup.rs`, `src/cli/account.rs`, `src/cli/contacts.rs` | setting up, unlocking, contacts and invites |
 | `src/cli/run.rs`, `src/cli/shell.rs` | a chat from connecting to leaving; what you type in it |
-| `src/cli/relay.rs`, `src/cli/onion.rs` | hosting a relay; the `tor` and `direct` commands |
+| `src/cli/inbox.rs`, `src/cli/onion.rs` | your inbox while you chat; the `direct` command |
+| `src/cli/protect.rs` | the offer to lock Chatty and load the kernel guard, at the first start |
 | `src/cli/administrator.rs` | `chatty guard`, and all that asks for administrator rights |
 | `src/app.rs`, `src/screen.rs` | the chat window, the simple screens |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
@@ -76,8 +77,8 @@ which workflow made each file. Keep the two apart when you change
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
-clients against real and malicious relays (`client.rs`), the relay's limits
-(`server.rs`), relay-free mode (`mesh.rs`), Tor (`tor.rs`), damaged input
+clients against real and malicious relays (`client.rs`), an inbox's limits
+(`server.rs`), friends linked over Tor (`mesh.rs`), Tor (`tor.rs`), damaged input
 (`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
 own from torproject.org.

@@ -56,14 +56,12 @@ source on a Mac.
 
 ## Upgrading
 
-Run the installer again. Your identity, contacts and relay stay.
+Run the installer again. Your identity, contacts and address stay.
 
-Chatty 0.3 and 0.4 understand each other when you chat through a relay. To
-chat without one, both of you need 0.4: older versions can't read the invite
-codes for it, which start with `chatty2.`
-
-Chatty 0.2 can't talk to later versions, so when you come from 0.2, everyone
-has to upgrade at the same time.
+**From 0.4 to 0.5:** Chatty has no relays any more. If you chatted through one,
+everyone has to upgrade and
+[swap new invite codes once](connecting.md#if-you-used-a-relay-before). If you
+already chatted without a relay, nothing changes, and 0.5 can chat with 0.4.
 
 ## Locking the program
 
@@ -95,7 +93,7 @@ with administrator rights can change anything.
 | menu entry | `Chatty` in your Start menu | `~/.local/share/applications/chatty.desktop` |
 | Tor, if Chatty got it | `%LOCALAPPDATA%\chatty\tor` | `~/.local/share/chatty/tor` |
 | source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
-| identity, contacts, relay | `%USERPROFILE%\.chatty` | `~/.chatty` |
+| identity, contacts, your address | `%USERPROFILE%\.chatty` | `~/.chatty` |
 | files from friends | `Downloads\chatty` | `~/Downloads/chatty` |
 
 ## Uninstalling

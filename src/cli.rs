@@ -5,9 +5,9 @@ mod administrator;
 mod args;
 mod ask;
 mod contacts;
+mod inbox;
 mod onion;
 mod protect;
-mod relay;
 mod run;
 mod setup;
 mod shell;
@@ -27,14 +27,12 @@ use administrator::*;
 pub use args::*;
 pub use ask::*;
 use contacts::*;
+pub use inbox::*;
 use onion::*;
 use protect::*;
-pub use relay::*;
-pub use run::*;
+use run::*;
 pub use setup::*;
 pub use shell::*;
-
-pub const DEFAULT_PORT: u16 = 7878;
 
 /// Why a command stopped: a user-facing error (printed without a trace), or Ctrl-C at a prompt.
 #[derive(Debug)]
@@ -78,6 +76,10 @@ pub fn main(argv: Vec<String>) -> i32 {
         argv.remove(0);
         argv.push("--help".into());
     }
+    if let Some(text) = args::gone(&argv) {
+        eprintln!("error: {text}");
+        return 2;
+    }
     let cli = match Cli::try_parse_from(std::iter::once("chatty".to_owned()).chain(argv)) {
         Ok(cli) => cli,
         Err(e) => {
@@ -97,15 +99,11 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Setup => cmd_setup(&store),
         Command::Invite => cmd_invite(&store),
         Command::Add { yes, code } => cmd_add(code, *yes, &store),
-        Command::Relay(args) => cmd_relay(args, &store),
         Command::RemoveContact { name } => cmd_remove_contact(name, &store),
         Command::Contacts => cmd_contacts(&store),
         Command::Reanchor => cmd_reanchor(&store),
         Command::Group { action } => cmd_group(action, &store),
-        Command::Host { port, onion } => cmd_host(*port, *onion, &store),
-        Command::Serve(args) => cmd_serve(args, &store),
         Command::Chat(args) => cmd_chat(args, &store, None),
-        Command::Tor { action } => cmd_tor(action.as_ref().unwrap_or(&TorAction::Status), &store),
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
     };

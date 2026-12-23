@@ -4,6 +4,12 @@ The full technical detail behind the [README](../README.md): the protocol
 step by step, and the complete threat model. The README has the short
 version.
 
+There is no shared server. Everyone's Chatty runs an **inbox**, which passes
+messages on between its owner and one friend at a time. In the text below,
+*the relay* is that inbox: usually your friend's, on their computer. The
+protocol trusts it with nothing, as when Chatty still had shared relays
+(before 0.5).
+
 ## The protocol
 
 1. **Identity.** Everyone has an Ed25519 signing key pair. The private key is
@@ -77,40 +83,30 @@ version.
 6. **Groups** send a separately encrypted copy to each member over the
    pairwise sessions. The group name travels *inside* the encryption, and
    there is no shared group key that could leak.
-7. **Relay.** You log in by signing a random challenge together with the
-   relay's name, and only if that name is the address you dialed, so one
-   relay cannot pass your login on to another. The relay stamps the
-   authenticated sender on every message, so it cannot be spoofed by other
-   users. The connection uses TLS 1.3 (only: older versions are refused,
-   both ways). A relay's own self-signed certificate (a server certificate,
-   not a certificate authority, naming no address) is
-   **pinned** like an SSH host key: your Chatty knows its SHA-256
-   fingerprint (from an invite code or `chatty relay`) and compares it right
-   after the TLS handshake, before sending a single byte, so a machine that
-   takes over the relay's address never even sees your login. By default
-   the relay admits only its operator and the operator's verified contacts,
-   read from the operator's signed contact list at every login: a friend
-   added with `chatty add` can log in at once, and a removed one is refused
-   at their next login; one already connected is disconnected within about
-   20 seconds (the relay asks the list again every 10 seconds about
-   everyone it remembers, and acts on two misses in a row).
-   While that list cannot be trusted (edited, rolled back), the relay
-   admits nobody and logs why; it keeps running, so fixing the list brings
-   it back. Once started, `chatty serve` forgets the operator's private
-   key: it only needs the public key to check the list. (A relay running
-   in the host's chat shares its process with the chat, which keeps the key
-   to chat; your own chat reaches it on this computer, and checks its pinned
-   certificate before logging in, as friends do.)
-   **Joining.** The relay turns a stranger away only after checking their
-   login signature, so it knows they hold the key they logged in with.
-   A relay in the host's chat keeps that name and key as a request to join,
-   and `/accept` adds exactly that key, once the host has answered that the
-   safety numbers match. This is the same trust as an invite code sent by
-   e-mail: the key is believed only because the numbers matched on a call.
-   Anyone can knock, so only the latest 20 requests are kept, and notices
-   are shown at most a few times a minute: strangers cannot flood your chat.
-   A request never replaces a contact's key (`/accept bob` for a different
-   key than bob's is refused).
+7. **Inbox.** Your inbox is on your own computer, on 127.0.0.1, behind an
+   onion service of its own (keys in `~/.chatty/inbox/`), and carries messages
+   only to and from you. A visitor who asks it for anyone else gets the same
+   answer as for a name nobody has. A friend logs in by signing a random
+   challenge together with the inbox's name, and only if that name is the
+   address they dialed, so one inbox cannot pass a login on to another. The
+   connection uses TLS 1.3 (only: older versions are refused, both ways)
+   inside Tor. The inbox's own self-signed certificate is **pinned** like an
+   SSH host key: Chatty knows its SHA-256 fingerprint from the invite code and
+   compares it right after the TLS handshake, before sending a single byte.
+   The inbox admits only you and your verified contacts, read from your signed
+   contact list at every login: a friend you add can log in at once, and a
+   removed one is refused at their next login; one already connected is
+   disconnected within about 20 seconds. While that list cannot be trusted
+   (edited, rolled back), the inbox admits nobody and says why.
+   **Asking to chat.** The inbox turns a stranger away only after checking
+   their login signature, so it knows they hold the key they logged in with.
+   It keeps that name and key as a request, and `/accept` adds exactly that
+   key, once you have answered that the safety numbers match. This is the same
+   trust as an invite code sent by e-mail: the key is believed only because
+   the numbers matched on a call. Anyone with your code can knock, so only the
+   latest 20 requests are shown, and notices appear at most a few times a
+   minute: strangers cannot flood your chat. A request never replaces a
+   contact's key (`/accept bob` for a different key than bob's is refused).
 8. **Files.** `/send` sends only photos, and cleans them first. A photo (JPEG, PNG or WebP, told
    by its content) is written anew with only the parts that make up the
    picture, taken from a list of what may stay; of its metadata, only the
@@ -148,22 +144,16 @@ version.
    the relay (where a part that does not fit bounces back to its sender). At
    most 100 parts a second are sent, so a big file never runs into the
    relay's rate limit, and your messages keep flowing meanwhile.
-9. **Invite codes** are `chatty1.` plus, in base64, your username, public
-   key and relay (name, port, certificate fingerprint), with a 4-byte
-   checksum so a mistyped or truncated code is refused. They are public,
+9. **Invite codes** are `chatty2.` plus, in base64, your username, public
+   key and inbox (a `.onion` address and its certificate's fingerprint), with
+   a checksum so a mistyped or truncated code is refused. They are public,
    like a public key, and grant nothing: what makes the key trustworthy is
-   the safety number you compare. The relay part is not covered by the
-   safety number, so Chatty shows it, saves it only if you have no relay
-   yet, and asks before replacing the one you have (`--yes` never does).
-   Someone in relay-free mode sends a `chatty2.` code instead: the same,
-   but with their **inbox** (always a `.onion` address and its certificate's
-   fingerprint) where the relay was, and a checksum of its own, so no code
-   reads as both versions. It is a new version on purpose: a Chatty from
-   before relay-free mode refuses it, instead of taking the inbox for a
-   relay to share. Chatty saves the inbox with that contact (never as your
-   relay), and asks before replacing a different one; removing the contact
-   forgets it. A code from a later version (`chatty3.` and on) is refused
-   with a note to update Chatty.
+   the safety number you compare. The inbox is not covered by the safety
+   number, so Chatty shows it, saves it with that contact, and asks before
+   replacing a different one (`--yes` never does); removing the contact
+   forgets it. Codes from before 0.5 that start with `chatty1.` have a relay
+   in them, or nothing, and are refused with a note on what to do. So is a code
+   from a later version (`chatty3.` and on).
 10. **Your contact list** (`store.json`) is signed with your identity key,
    then encrypted (XChaCha20-Poly1305) with a key derived from it, so the
    file shows nobody's name. Anyone who edits it without your passphrase,
@@ -175,11 +165,8 @@ version.
    accepted from that key, and a list tampered with mid-chat counts as empty.
    (The checked list is kept, and the file read again only when it
    changed or once a second, so this stays cheap.)
-   Your relay (address and pinned certificate) is kept in the same signed
-   file, so it gets the same protection: nobody can point your Chatty at
-   another relay by editing a file. So are your contacts' inboxes and your
-   own (relay-free mode): the mode cannot be switched off, nor an inbox
-   swapped, by editing the file. A Chatty that does not know these fields
+   Your contacts' inboxes and your own are kept in the same signed file, so no
+   inbox can be swapped by editing it. A Chatty that does not know these fields
    refuses the file rather than ignore them.
    Every save also increments a **version** inside the signed file, and the
    newest version and file hash are remembered in your **OS keyring**
@@ -205,42 +192,27 @@ version.
    30 seconds or when the file changes. Only one Chatty changes the store at a time
    (`store.lock`); a change is refused if that lock cannot be taken.
 
-11. **Tor** (optional, `chatty tor on`). For this it uses
-   the Tor running on your computer, through its SOCKS5 port. Every
-   connection to a relay then goes through Tor, except to a relay on this
-   computer (which learns nothing from it), and never directly: if Tor
-   does not answer, Chatty does not connect. The relay's name goes to Tor
-   as a name (SOCKS5 "domain"), so it is never looked up on your network
-   (no DNS query to leak which relay you use). Each connection logs in to
-   Tor with a fresh random username and password, which Tor keeps on a
-   circuit of its own (`IsolateSOCKSAuth`, its default). TLS and the pinned
-   certificate work as before, inside Tor. The setting lives in the signed
-   `store.json`, like the relay: removing it breaks the signature, and a
-   Chatty that predates it refuses the file rather than connect without
-   Tor. A relay named `….onion` (a Tor onion service, version 3) is only
-   ever reached through Tor: without Tor on, Chatty refuses to connect
-   rather than look the name up.
-   **Onion relays** (`chatty host --onion`, `chatty serve --onion`). The
-   relay then has no IP address at all: Chatty starts a Tor of its own
-   (its own settings and data, never the system's `torrc`; no
-   administrator rights), whose onion service sends each connection to the
-   relay on this computer. The relay listens on 127.0.0.1 only, and nothing
-   is opened on the router. The service's keys stay in
-   `~/.chatty/relay/onion/`, so the address does too; the relay refuses to
-   start if they no longer give the address in your invite. That Tor stops
+11. **Tor.** Chatty starts a Tor of its own (its own settings and data, never
+   the system's `torrc`; no administrator rights). It makes your inbox's onion
+   service and dials your friends' inboxes, so no connection between you
+   leaves Tor, and nothing is opened on the router. If Tor does not work,
+   Chatty does not connect. An inbox's name goes to Tor as a name (SOCKS5
+   "domain"), so it is never looked up on your network. Each connection logs
+   in to Tor with a fresh random username and password, which Tor keeps on a
+   circuit of its own (`IsolateSOCKSAuth`). The onion service's keys stay in
+   `~/.chatty/inbox/`, so the address does too; Chatty refuses to start the
+   inbox if they no longer give the address in your invite. That Tor stops
    with Chatty, and by itself if Chatty is killed (it watches Chatty's
-   process). Flood limits: every connection from Tor comes from 127.0.0.1,
-   so counting them per network would let one stranger use up everyone's
-   share. Tor instead starts each connection with a PROXY header naming its
-   circuit (`HiddenServiceExportCircuitID haproxy`), and the relay counts
-   its limits per circuit, on a port of its own that refuses any connection
-   without that header. Tor itself closes a circuit that opens more than 16
-   connections at once, and defends the service's introductions
-   (`HiddenServiceEnableIntroDoSDefense`, and proof of work where the Tor
-   supports it), so each new circuit costs a stranger real work, as a new
-   address would.
-   **Where Tor comes from.** For an onion service (this one, or relay-free
-   mode's) Chatty runs `CHATTY_TOR` if set, else its own, else the `tor` on
+   process). Flood limits: every connection from Tor comes from 127.0.0.1, so
+   counting them per network would let one stranger use up everyone's share.
+   Tor instead starts each connection with a PROXY header naming its circuit
+   (`HiddenServiceExportCircuitID haproxy`), and the inbox counts its limits
+   per circuit, on a port that refuses any connection without that header. Tor
+   itself closes a circuit that opens more than 16 connections at once, and
+   defends the service's introductions (`HiddenServiceEnableIntroDoSDefense`,
+   and proof of work where the Tor supports it), so each new circuit costs a
+   stranger real work.
+   **Where Tor comes from.** Chatty runs `CHATTY_TOR` if set, else its own, else the `tor` on
    your PATH. It gets its own only after you agree: the Tor Project's Expert
    Bundle, over HTTPS from torproject.org, in the exact version whose
    SHA-256 is built into Chatty. Any other file is refused, whoever sent it.
@@ -261,27 +233,18 @@ version.
    started without it. The bridges go to Tor through a pipe, not as arguments,
    which others on the computer could see. The file isn't signed: a program
    that can change your files can remove it. Chatty looks for it in the
-   relay's or inbox's own folder, in the Chatty folder around that, and in
+   inbox's own folder, in the Chatty folder around that, and in
    your usual Chatty folder (`CHATTY_HOME` or `~/.chatty`).
-12. **Relay-free mode** ("Connect privately" in the first run, or
-   `chatty direct on`). There is no shared relay. Everyone's Chatty runs an **inbox**: a relay of their own, on
-   127.0.0.1, behind an onion service of its own (keys in
-   `~/.chatty/inbox/`), which carries messages only to and from its owner.
-   A visitor who asks it for anyone else gets the same answer as for a name
-   nobody has. When you come online, Chatty dials each contact's inbox
-   through the same Tor; whoever is offline dials you when they start. A
-   dial that fails is tried again for about ten minutes, because Tor needs
-   time to connect and to publish a new inbox, and then no more. If two
-   friends dial each other at once, the link at the inbox of the lower
-   identity key is kept. On a link everything works as with a relay: login,
-   handshake, ratchet, acknowledgements and files. An inbox's address is
-   not covered by the safety number, but every login and handshake signs
-   its name, so a forged address gets no session and no message. A contact
-   whose inbox you do not know cannot be dialed, and Chatty never falls
-   back to a shared relay for them: otherwise someone who strips the inbox
-   from an invite could move your chat back to a relay that sees it.
-   An inbox belongs to one person, so Chatty neither saves nor dials one
-   that is your own or that another contact has already.
+12. **Finding each other.** When you come online, Chatty dials each contact's
+   inbox; whoever is offline dials you when they start. A dial that fails is
+   tried again for about ten minutes, because Tor needs time to connect and to
+   publish a new inbox, and then no more. If two friends dial each other at
+   once, the link at the inbox of the lower identity key is kept. An inbox's
+   address is not covered by the safety number, but every login and handshake
+   signs its name, so a forged address gets no session and no message. A
+   contact whose inbox you do not know cannot be dialed, only dial you. An
+   inbox belongs to one person, so Chatty neither saves nor dials one that is
+   your own or that another contact has already.
 
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
@@ -315,17 +278,17 @@ before use.
 
 **Chatty protects against:**
 
-- anyone reading messages in transit, **including the relay operator**;
+- anyone reading messages in transit;
 - modified, forged, redirected or replayed messages, and replayed, delayed
   or moved handshakes: an old handshake message (even one from before a
   restart, or with a leaked ephemeral key) never starts a session, and one
   made on another relay or for other usernames is refused;
 - man-in-the-middle key substitution, *if you verified safety numbers*;
-- strangers using your relay (only you and your contacts, or `--members`,
-  may log in), or logging in as you, even a malicious relay that forwards
-  your login to another relay;
-- someone who takes over your relay's address (DNS, network): with a pinned
-  certificate your Chatty refuses to talk to it at all;
+- strangers using your inbox (only you and your contacts may log in), or
+  logging in as you, even a malicious inbox that forwards your login to
+  another;
+- someone who takes over a friend's address: the certificate is pinned, and
+  every handshake is signed;
 - oversized or malformed data. Frames are capped at 512 KiB before any memory
   is allocated (4 KiB until a connection has logged in), every field is
   strictly validated, and control characters (terminal escape injection)
@@ -379,34 +342,16 @@ before use.
 
 **Chatty does not protect against:**
 
-- **Your home address, unless the relay is an onion service.** A relay on
-  your computer is reached at your public IP address, so everyone with your
-  invite code learns it (roughly where you are, and your internet
-  provider). The port it opens on your router lets anyone on the internet
-  knock; only your contacts can log in. `chatty host --onion` avoids both.
-  An onion relay still learns everything listed under "Metadata" except
-  the addresses of friends who use Tor (which they must, to reach it).
-- **Your IP address, without Tor.** The relay sees the address each friend
-  connects from. With `chatty tor on` it sees a Tor exit instead (see
-  "Tor" above), but still your username and everything else listed under
-  "Metadata".
+- **Being seen to use Tor.** Your network sees that you do, unless you use
+  bridges, and anyone with your invite code can tell when you are online.
 - **What your files say about you**, beyond the hidden details of a photo.
   What it shows stays, and so do traces and marks in the picture itself. Files
   sent with `/send!` go out as they are, if they can't be cleaned.
-- **Metadata, unless you chat without a relay.** The relay knows who talks
-  to whom, when, and how many messages. In relay-free mode only the friend
-  you write to sees that; still visible are, to anyone with your invite
-  code, whether you are online, to your network, that you use Tor, and to
-  someone who watches both ends, the timing. Padding hides a message's exact length, but not its size bucket.
-  TLS (on by default) hides this from the network, but not from the relay
-  itself. A file shows as a run of full-size messages, so the relay sees
-  that a large transfer happens and roughly how large it is (to within
-  252 KiB), though not the file's name, type or content.
-  An honest relay does not *keep* this: its log never records who wrote to
-  whom, and names nobody: no usernames, addresses or networks, not even with
-  `--verbose`, which adds that *someone* came online or went offline, why
-  connections ended, and warnings from an onion relay's Tor. A malicious
-  relay can of course record whatever it sees.
+- **Metadata, against someone who watches both ends.** Only the friend you
+  write to sees that you write, when and how much. Someone who can watch both
+  your network and your friend's could match the timing and size of what goes
+  through Tor. Padding hides a message's exact length, but not its size
+  bucket, and a file shows as a run of full-size messages.
 - **What a friend sends you.** Chatty checks that a file comes from your
   friend and arrived exactly as sent, not that it is harmless: a friend
   whose computer is infected can send you malware. Chatty never opens it;
@@ -434,22 +379,12 @@ before use.
   handshakes as you.
 - **Skipped verification.** If you add a contact without comparing the safety
   number (or with `--yes`), you are trusting whoever handed you the key.
-- **A forged relay in an invite.** The safety number covers the key in an
-  invite code, not the relay in it. Someone who changes the code on its way
-  to you but leaves the key alone passes the check, and can point you at a
-  relay of their choosing (saved if you have none yet; otherwise you are
-  asked). That relay sees who you talk to and when, and can drop messages,
-  but cannot read or forge them. If in doubt, compare `chatty relay` with
-  the host.
-- **The relay machine.** Its TLS private key sits unencrypted (readable only
-  by you; see [Your files](installing.md#your-files)) in `~/.chatty/relay/`; whoever copies it can pose as the relay,
-  which again means metadata and dropped messages, not content. A relay
-  admitting your contacts reads your contact list while it runs; run it
-  where you would run Chatty anyway, or use `--members` on a separate
-  machine or account.
-- **Message history.** There is none on purpose. Messages exist only in your
-  terminal while Chatty runs. Files you receive are saved, of course: they
-  stay in your Downloads folder until you delete them.
+- **A forged inbox in an invite.** The safety number covers the key in an
+  invite code, not the inbox in it. Someone who changes the code on its way
+  to you can keep you and your friend from reaching each other, or see that
+  you try to, but cannot read or forge messages. If in doubt, compare the
+  address that `chatty direct` shows your friend with the one Chatty showed
+  you when you added them.
 - **Denial of service by the relay.** A malicious relay can always drop
   messages. A gap in the middle is proven, but when it holds back
   everything from some point on, you only get "not confirmed delivered"
@@ -488,9 +423,6 @@ These gaps are known, and a change to Chatty could close or narrow them:
 - **An old contact list put back** is noticed only by this computer's keyring
   (see "Your contact list" above). Friends could notice too, if your Chatty
   told theirs, encrypted, which version of its list is the newest.
-- **A relay knows who writes to whom.** Random numbers in place of usernames
-  would hide the names from it, but in a small group the timing still shows
-  who talks. Chatting without a relay avoids the question.
 - **Malware that gets to your unlocked identity key can copy it.** If the key
   were kept in a hardware token, such as a security key, malware could use it
   while it's plugged in, but not take it away.

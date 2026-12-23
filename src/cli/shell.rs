@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use crate::app::ChatList;
 use crate::chats::Conversation;
-use crate::client::{Client, ClientError, Contacts, Listener};
+use crate::client::{ClientError, Contacts, Listener};
 use crate::crypto::PublicIdentity;
 use crate::files::{clean_name, file_saved, human_size, FilePart, OutgoingFile};
 use crate::invite::Invite;
@@ -90,25 +90,6 @@ pub trait Messenger: Send + Sync {
     ) -> BoxFuture<'static, std::result::Result<(), ClientError>>;
 }
 
-impl Messenger for Client {
-    fn send<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
-        Box::pin(Client::send(self, conversation, text))
-    }
-
-    fn send_file(
-        &self,
-        conversation: Conversation,
-        file: OutgoingFile,
-        progress: Box<dyn FnMut(&FilePart) + Send>,
-    ) -> BoxFuture<'static, std::result::Result<(), ClientError>> {
-        let client = self.clone();
-        Box::pin(async move {
-            let parts = file.parts().map_err(|e| ClientError(e.0))?;
-            client.send_file(&conversation, parts, progress).await
-        })
-    }
-}
-
 impl Messenger for Mesh {
     fn send<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
         Box::pin(Mesh::send(self, conversation, text))
@@ -125,43 +106,13 @@ impl Messenger for Mesh {
     }
 }
 
-/// How this chat reaches your friends: through a relay, or straight to each one.
-#[derive(Clone)]
-pub(super) enum Connection {
-    Relay(Client),
-    Direct(Mesh),
-}
-
-impl Connection {
-    pub(super) fn messenger(&self) -> Arc<dyn Messenger> {
-        match self {
-            Connection::Relay(client) => Arc::new(client.clone()),
-            Connection::Direct(mesh) => Arc::new(mesh.clone()),
-        }
-    }
-
-    pub(super) async fn closed(&self) {
-        match self {
-            Connection::Relay(client) => client.closed().await,
-            Connection::Direct(mesh) => mesh.closed().await,
-        }
-    }
-
-    pub(super) async fn close(&self) {
-        match self {
-            Connection::Relay(client) => client.close().await,
-            Connection::Direct(mesh) => mesh.close().await,
-        }
-    }
-}
-
 /// What the chat shell shares with the app: who you talk to, and who knocks.
 pub struct ChatState {
     pub store: Arc<KeyStore>,
     pub current: Mutex<Option<Conversation>>,
-    /// The friends your relay turned away (when it runs in this chat), for /accept.
+    /// Those your inbox turned away, for /accept.
     pub requests: Option<Arc<Mutex<Vec<(String, PublicIdentity)>>>>,
-    /// The friends you are linked with now, in relay-free mode (a relay does not say who is online).
+    /// The friends you are linked with now.
     pub linked: Option<watch::Receiver<BTreeSet<String>>>,
 }
 
@@ -275,7 +226,7 @@ pub const HELP: &str = "  Talking
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
-  /accept [<name>]             let in a friend who asks to join your relay
+  /accept [<name>]             let in a friend who wants to chat with you
   /verify <contact>            show safety numbers to compare in person
   /remove <contact>            forget a contact
   /newgroup <name> <contacts>  make a group of contacts
@@ -655,7 +606,7 @@ impl ChatShell {
     /// Returns Ok(false) when you left the chat instead of answering.
     async fn add(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
         if rest.is_empty() {
-            self.say("usage: /add <invite code>   (the chatty1.... or chatty2.... line a friend sent you)");
+            self.say("usage: /add <invite code>   (the chatty2.... line a friend sent you)");
             return Ok(true);
         }
         let invite = match Invite::decode(rest) {
@@ -667,6 +618,10 @@ impl ChatShell {
         };
         if invite.username == self.store().username()? || invite.key == self.store().public_key()? {
             self.say("not added: that is your own invite code. Send it to friends, and add theirs");
+            return Ok(true);
+        }
+        if let Err(why) = inbox_in(&invite) {
+            self.say(&format!("not added: {why}"));
             return Ok(true);
         }
         let known = self.store().contact(&invite.username)? == Some(invite.key);
@@ -681,24 +636,7 @@ impl ChatShell {
             None => return Ok(false),
         }
         self.say("they need your invite code too, if they do not have it yet (/invite)");
-        if invite.inbox().is_some() {
-            self.note_inbox(&invite)?;
-            return Ok(true);
-        }
-        let current = self.store().relay()?;
-        match (invite.relay(), &current) {
-            (Some(relay), None) => {
-                self.store().set_relay(Some(relay.clone()))?;
-                self.say(&format!("your relay is now {}", describe_relay(relay)));
-            }
-            (Some(relay), Some(current)) if relay != current => self.say(&format!(
-                "{} uses another relay, {}; you stay on yours. To switch: {}",
-                invite.username,
-                describe_relay(relay),
-                relay_command(relay)
-            )),
-            _ => {}
-        }
+        self.note_inbox(&invite)?;
         Ok(true)
     }
 
@@ -709,10 +647,10 @@ impl ChatShell {
         match self.store().inbox(name)? {
             None => {
                 self.store().set_inbox(name, Some(inbox.clone()))?;
-                self.say(&format!("{name} chats without a relay, over Tor: saved their inbox, {}", describe_relay(inbox)));
+                self.say(&format!("{name} can be reached over Tor: saved their address, {}", describe_relay(inbox)));
             }
             Some(current) if current != *inbox => self.say(&format!(
-                "{name} has a new inbox, {}; you keep the one you had. To take the new one, add their code again in a \
+                "{name} has a new address, {}; you keep the one you had. To take the new one, add their code again in a \
                  terminal: chatty add <code>",
                 describe_relay(inbox)
             )),
@@ -729,9 +667,9 @@ impl ChatShell {
         }
         if rest.is_empty() {
             if self.state.requests.is_none() {
-                self.say("your relay does not run in this chat: add friends with /add <their invite code>");
+                self.say("nobody can ask you here: add friends with /add <their invite code>");
             } else if waiting.is_empty() {
-                self.say("nobody is asking to join your relay right now");
+                self.say("nobody is asking to chat with you right now");
             } else {
                 // strangers can knock too: only the latest are worth a look
                 let names: Vec<&str> = waiting.iter().rev().take(20).rev().map(|(n, _)| n.as_str()).collect();
@@ -739,12 +677,12 @@ impl ChatShell {
                     0 => String::new(),
                     n => format!(" (and {n} before them)"),
                 };
-                self.say(&format!("asking to join: {}{more}. Let one in with /accept <name>", names.join(", ")));
+                self.say(&format!("asking to chat with you: {}{more}. Let one in with /accept <name>", names.join(", ")));
             }
             return Ok(true);
         }
         let Some((_, key)) = waiting.iter().find(|(name, _)| *name == rest) else {
-            self.say(&format!("'{rest}' is not asking to join your relay. They connect with your invite code, then you are asked here"));
+            self.say(&format!("'{rest}' is not asking to chat with you. They connect with your invite code, then you are asked here"));
             return Ok(true);
         };
         let added = self.verify_and_add(&rest, *key, "chatty add <code>").await?;
@@ -752,7 +690,7 @@ impl ChatShell {
             if let Some(requests) = &self.state.requests {
                 requests.lock().unwrap().retain(|(name, _)| *name != rest);
             }
-            if self.store().direct()?.is_some() && self.store().inbox(&rest)?.is_none() {
+            if self.store().inbox(&rest)?.is_none() {
                 self.say(&format!(
                     "{rest} gets in at their next try, in a few minutes at most. Ask for their invite code too, and add it with /add: \
                      without it, only {rest} can start the connection"
@@ -834,9 +772,8 @@ impl ChatShell {
         if self.needs_terminal(&format!("chatty remove-contact {rest}")) {
             return Ok(true);
         }
-        let question = format!(
-            "Remove {rest}? Nothing more is sent to or accepted from them, and they can no longer log in to a relay you run. (yes/no)"
-        );
+        let question =
+            format!("Remove {rest}? Nothing more is sent to or accepted from them, and they can no longer connect to you. (yes/no)");
         match self.yes(&question).await {
             None => return Ok(false),
             Some(false) => {

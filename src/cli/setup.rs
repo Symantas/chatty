@@ -25,43 +25,24 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
             None => Ok(()),
         };
     }
-    println!("Welcome to Chatty! Three questions and you are ready.\n");
-    println!("1/3  Your username: the name your friends see.");
+    println!("Welcome to Chatty! Two questions and you are ready.\n");
+    println!("1/2  Your username: the name your friends see.");
     let username = ask_username()?;
-    println!("\n2/3  Your passphrase: at least 8 characters. It locks your keys on this computer,");
+    println!("\n2/2  Your passphrase: at least 8 characters. It locks your keys on this computer,");
     println!("     and Chatty asks for it each time you start. Nobody can recover it for you.");
     let identity = store.create(&username, ask_passphrase(true)?.text.as_bytes())?;
     say_warnings(store);
     follow_permission(store)?;
     warn_if_unanchored(store);
     println!("Created your identity in {}.\n", store.home.display());
-    println!("3/3  Your relay: the small server you and your friends chat through. It passes");
-    println!("     along messages it cannot read. One of you runs it; the others get there");
-    println!("     with that friend's invite code.");
-    let hosting_here = choose_relay(store)?;
-    let code = Invite::new(&username, *identity.public(), store.relay()?).encode();
-    println!("\nAll set. This is your invite code (it is not secret):");
-    println!("{code}");
-    println!("Your safety number, to compare with friends on a call: {}", identity.public().fingerprint());
-    if store.relay()?.is_none() {
-        println!(
-            "To chat you need a relay: add the invite of a friend who runs one ('chatty add <code>'), or run one on this \
-             computer ('chatty host')."
-        );
-        return Ok(());
-    }
-    if hosting_here {
-        println!(
-            "Send your invite code to your friends. Chatty runs your relay while it is open, and when a friend connects, \
-             the chat asks you to let them in. (For a relay that runs on its own, use 'chatty serve'.)"
-        );
-    } else {
-        println!("When you connect, the friend who runs the relay is asked to let you in.");
-    }
     if !interactive() {
-        println!("Start chatting with: chatty");
+        println!("Next, make your address on Tor, where friends reach you, and your invite code: chatty direct on");
         return Ok(());
     }
+    go_direct(store)?;
+    show_invite(store, *identity.public())?;
+    println!("Your safety number, to compare with friends on a call: {}\n", identity.public().fingerprint());
+    add_first_friend(store)?;
     println!();
     cmd_chat(&ChatArgs::default(), store, Some(identity)) // unlocked already: no second passphrase
 }
@@ -81,10 +62,9 @@ pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>) 
     harden_process();
     check_startup_risks()?;
     let host = Arc::new(Pages { store: store.clone(), identity: Mutex::new(identity) });
-    let allowed =
-        Allowed { install: (!install::installed()).then_some(true), private: true, watch: !known || store.watch().unwrap_or(false) };
+    let allowed = Allowed { install: (!install::installed()).then_some(true), watch: !known || store.watch().unwrap_or(false) };
     let login = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok();
-    let end = welcome::first_run(host.clone(), allowed, suggested_username(login.as_deref()), known)?;
+    let end = welcome::first_run(host.clone(), allowed, suggested_username(login.as_deref()), known, known && store.relay()?.is_some())?;
     let identity = host.identity.lock().unwrap().take();
     Ok(identity.filter(|_| end == End::Done))
 }
@@ -96,7 +76,7 @@ pub(super) struct Pages {
 }
 
 impl Pages {
-    fn made(&self, you: Option<(String, Zeroizing<String>)>, allowed: Allowed, doing: &dyn Fn(&str)) -> Result<(Me, Vec<Trouble>)> {
+    fn made(&self, you: Option<(String, Zeroizing<String>)>, allowed: Allowed, doing: &dyn Fn(&str)) -> Result<(Option<Me>, Vec<Trouble>)> {
         let store = &self.store;
         if let Some((name, passphrase)) = you {
             *self.identity.lock().unwrap() = Some(store.create(&name, passphrase.as_bytes())?);
@@ -113,27 +93,31 @@ impl Pages {
             doing("Installing Chatty");
             troubles.extend(install::install().err().map(|e| format!("Chatty could not install itself: {e}.")));
         }
-        if allowed.private && store.direct()?.is_none() && tor_bundle::find().is_none() {
+        if store.direct()?.is_none() && tor_bundle::find().is_none() {
             doing("Getting Tor");
             let got = tor_bundle::get(&|percent| doing(&format!("Getting Tor from torproject.org: {percent}%")));
             troubles.extend(got.err().map(|e| format!("Chatty {e}.")));
         }
         let have_tor = tor_bundle::find().is_some();
-        if allowed.private && have_tor && store.direct()?.is_none() {
-            doing("Making your private address, through Tor");
-            troubles.extend(make_inbox(store).err().map(|e| format!("Your private address could not be made: {e}.")));
+        if have_tor && store.direct()?.is_none() {
+            doing("Making your address on Tor");
+            troubles.extend(make_inbox(store).err().map(|e| format!("Your address on Tor could not be made: {e}.")));
         }
         troubles.extend(store.take_warnings().into_iter().map(|warning| format!("Note: {warning}.")));
         let key = store.public_key()?;
-        Ok((Me { key, code: own_invite(store, key)?.encode() }, troubles))
+        let me = match store.direct()? {
+            Some(_) => Some(Me { key, code: own_invite(store, key)?.encode() }),
+            None => None,
+        };
+        Ok((me, troubles))
     }
 
     fn refusal(&self, invite: &Invite) -> std::result::Result<Option<String>, KeyStoreError> {
         let (name, own) = (&invite.username, self.store.snapshot()?);
         Ok(if *name == own.username || invite.key == own.public_key {
             Some("That is your own code. Send it to your friend, and paste theirs here.".into())
-        } else if invite.inbox().is_none() {
-            Some(format!("{name}'s Chatty goes through a relay. Ask them to run 'chatty direct on', and to send you the new code."))
+        } else if let Err(why) = inbox_in(invite) {
+            Some(why)
         } else {
             match own.contacts.get(name) {
                 Some(key) if *key != invite.key => {
@@ -155,7 +139,7 @@ impl welcome::Host for Pages {
         you: Option<(String, Zeroizing<String>)>,
         allowed: Allowed,
         doing: &dyn Fn(&str),
-    ) -> std::result::Result<(Me, Vec<Trouble>), Trouble> {
+    ) -> std::result::Result<(Option<Me>, Vec<Trouble>), Trouble> {
         self.made(you, allowed, doing).map_err(|e| format!("{e}."))
     }
 
@@ -194,52 +178,27 @@ pub(super) fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>
     Ok(identity)
 }
 
-/// Get a relay: from a friend's invite (adding that friend), or by running one here.
-/// Returns whether this computer is now the relay. `store` must be unlocked.
-pub(super) fn choose_relay(store: &Arc<KeyStore>) -> Result<bool> {
+/// Add the friend whose invite code you have, if you have one. `store` must be unlocked.
+pub(super) fn add_first_friend(store: &KeyStore) -> Result<()> {
     if let Some(invite) = ask_invite() {
-        let added = verify_invite(&invite, false).and_then(|()| add_invited(store, &invite, true));
-        if let Err(CliError::Message(e)) = added {
-            println!("{e}. You can add them later with: chatty add <code>");
+        match verify_invite(&invite, false).and_then(|()| add_invited(store, &invite, true)) {
+            Err(CliError::Message(e)) => println!("{e}. You can add them later with: chatty add <code>"),
+            other => return other,
         }
     }
-    if store.relay()?.is_some() || !ask_to_host() {
-        return Ok(false);
-    }
-    match host_relay(store, DEFAULT_PORT, None) {
-        Ok((_, address)) => {
-            close_port(address, DEFAULT_PORT); // the chat opens it again when its relay starts
-            Ok(true)
-        }
-        Err(CliError::Message(e)) => {
-            // your identity is made: finish, and say how to go on
-            println!("{e}. Or try again later: chatty host");
-            Ok(false)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-pub(super) fn ask_to_host() -> bool {
-    println!("\nNo invite code? Then you can be the one who runs the relay, on this computer.");
-    println!("Friends can chat while it runs (while Chatty is open here).");
-    match confirm("Will you run the relay on this computer? (Chatty finds your address and sets it up)") {
-        Ok(yes) => yes,
-        Err(_) => {
-            println!(); // input ended: finish without one
-            false
-        }
-    }
+    Ok(())
 }
 
 pub(super) fn ask_invite() -> Option<Invite> {
     loop {
         match ask("If a friend sent you an invite code, paste it here (or just press Enter): ") {
             Ok(code) if code.is_empty() => return None,
-            Ok(code) => match Invite::decode(&code) {
-                Ok(invite) => return Some(invite),
-                Err(e) => println!("{e}. Try again."),
-            },
+            Ok(code) => {
+                match Invite::decode(&code).map_err(|e| e.to_string()).and_then(|invite| inbox_in(&invite).map(|_| ()).map(|()| invite)) {
+                    Ok(invite) => return Some(invite),
+                    Err(e) => println!("{e}. Try again."),
+                }
+            }
             Err(_) => {
                 println!(); // input ended: your identity exists, so finish as if no code was given
                 return None;

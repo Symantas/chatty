@@ -26,7 +26,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::crypto::sha256;
-use crate::hosting::download;
+use crate::download::download;
 use crate::install;
 
 /// The Tor Browser release the bundle belongs to.

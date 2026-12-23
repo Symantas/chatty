@@ -300,10 +300,7 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     if via_tor.is_none() && tor::is_onion(host) {
         // Never looked up outside Tor: the DNS query alone would tell your
         // network, and its resolver, which onion service you use.
-        return Err(LoginError::new(
-            LoginFailure::Other,
-            format!("{host} is a Tor onion service: only Tor can reach it. Start Tor, then turn it on with 'chatty tor on'"),
-        ));
+        return Err(LoginError::new(LoginFailure::Other, format!("{host} is a Tor onion service: only Tor can reach it")));
     }
     let tcp = match via_tor {
         Some(proxy) => match tokio::time::timeout(target.timeout, tor::connect(proxy, host, port)).await {
