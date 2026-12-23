@@ -969,3 +969,142 @@ fn a_key_that_is_not_tied_needs_no_recovery() {
     let code = run(dir.path(), &["recovery-code"], &format!("{ALICE_PW}\n"));
     assert!(!code.status.success() && text(&code).contains("needs a terminal"), "{}", text(&code));
 }
+
+/// How often this computer was asked to send something and had no way to (Linux counts it):
+/// with no network but the loopback one, that is every connection and look-up that would leave it.
+#[cfg(target_os = "linux")]
+fn tried_to_leave() -> u64 {
+    let read = |file: &str| std::fs::read_to_string(file).unwrap_or_default(); // (there may be no IPv6)
+    let table = read("/proc/net/snmp");
+    let mut ip = table.lines().filter_map(|line| line.strip_prefix("Ip:")).map(str::split_whitespace);
+    let (names, counts) = (ip.next().unwrap(), ip.next().unwrap());
+    let v4 = names.zip(counts).find(|(name, _)| *name == "OutNoRoutes").unwrap().1.parse::<u64>().unwrap();
+    let v6 = read("/proc/net/snmp6").lines().find_map(|line| line.strip_prefix("Ip6OutNoRoutes")?.trim().parse().ok());
+    v4 + v6.unwrap_or(0)
+}
+
+/// Turn on the loopback network, which is off in a new network namespace.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn turn_on_loopback() {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // SAFETY: an ifreq is plain numbers, for which zeros are valid; the call reads it, and it outlives it.
+    let done = unsafe {
+        let mut request: libc::ifreq = std::mem::zeroed();
+        (request.ifr_name[0], request.ifr_name[1]) = (b'l' as libc::c_char, b'o' as libc::c_char);
+        request.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&socket), libc::SIOCSIFFLAGS as _, &request)
+    };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Set up, make an address, add a friend, chat, and leave: nothing of it may try to send
+/// anything past this computer, not even to look up a name. (Tor itself does, of course: a
+/// stand-in takes its place here.) Nor may a chat whose own Tor is an old one, which it
+/// would have to replace.
+///
+/// This test runs itself again where there is no network but the loopback one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_sends_nothing_past_this_computer_but_through_tor() {
+    const INSIDE: &str = "CHATTY_TEST_WITHOUT_NETWORK";
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os(INSIDE).is_none() {
+        let without_network = || {
+            let mut command = Command::new("unshare");
+            command.args(["--map-root-user", "--net", "--mount"]);
+            command
+        };
+        if !without_network().arg("true").output().is_ok_and(|output| output.status.success()) {
+            assert!(std::env::var_os("CI").is_none(), "CI has to run this test: allow unshare there");
+            eprintln!("skipped: this computer lets nobody make a network of their own (unshare)");
+            return;
+        }
+        // Names are looked up at a server that is not on this computer, whatever is set up here.
+        let (server, order) = (dir.path().join("resolv.conf"), dir.path().join("nsswitch.conf"));
+        std::fs::write(&server, "nameserver 192.0.2.53\n").unwrap();
+        std::fs::write(&order, "hosts: files dns\n").unwrap();
+        let script = r#"mount --bind "$1" /etc/resolv.conf && mount --bind "$2" /etc/nsswitch.conf && shift 2 && exec "$@""#;
+        let mut inside = without_network();
+        inside.args(["sh", "-c", script, "sh"]).args([&server, &order]).arg(std::env::current_exe().unwrap());
+        inside.args(["--exact", "--nocapture", "a_chat_sends_nothing_past_this_computer_but_through_tor"]).env(INSIDE, "1");
+        let output = inside.output().unwrap();
+        assert!(output.status.success() && text(&output).contains("nothing left this computer"), "{}", text(&output));
+        return;
+    }
+
+    turn_on_loopback();
+    // First, that it would be noticed.
+    let mut before = tried_to_leave();
+    let mut noticed = |what: &str| {
+        let now = tried_to_leave();
+        assert!(now > before, "{what} is not noticed");
+        before = now;
+    };
+    assert!(std::net::TcpStream::connect("192.0.2.1:443").is_err());
+    noticed("a connection");
+    assert!(std::net::ToSocketAddrs::to_socket_addrs("chatty-test.invalid:443").is_err());
+    noticed("a look-up");
+    let before = tried_to_leave();
+
+    two_friends_chat_over_tor();
+    assert_eq!(tried_to_leave(), before, "a chat went past Tor");
+
+    // With an old Tor of its own, and no other to get the new one through.
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network);
+    let (home, data, nowhere) = (dir.path().join("alice"), dir.path().join("data"), dir.path().join("nowhere"));
+    set_up(&home, "alice", ALICE_PW);
+    let mut on = Running::start(chatty_on_tor(&home, "alice", &tor, &["direct", "on"]));
+    on.type_line(ALICE_PW);
+    assert!(on.finish().success());
+    let old = data.join("chatty/tor/1.0/tor");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("tor"), "").unwrap();
+    let mut command = chatty(&home);
+    command.arg("chat").env_remove("CHATTY_TOR").env("XDG_DATA_HOME", &data).env("PATH", &nowhere);
+    let mut chat = Running::start(command);
+    chat.type_line(ALICE_PW);
+    chat.expect("Chatty's own Tor is an old version");
+    chat.expect("chatty direct on");
+    assert!(!chat.finish().success());
+    assert_eq!(tried_to_leave(), before, "Chatty went for a new Tor without asking");
+    println!("nothing left this computer");
+}
+
+/// Your bridges go from the file into the signed store, and a command changes them.
+#[cfg(unix)]
+#[test]
+fn bridges_are_kept_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    let bridges = |args: &[&str]| {
+        let mut command = chatty(&home);
+        let command = command.arg("bridges").args(args).env("CHATTY_HOME", &home).env_remove("CHATTY_BRIDGES");
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(format!("{ALICE_PW}\n").as_bytes()).unwrap();
+        text(&child.wait_with_output().unwrap())
+    };
+    let none = bridges(&[]);
+    assert!(none.contains("You have no bridges"), "{none}");
+    let line = "192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567";
+    std::fs::write(home.join("bridges.txt"), format!("# mine\r\nBridge {line}\r\n")).unwrap();
+    let taken = bridges(&[]);
+    assert!(taken.contains("signed store now") && taken.contains(line), "{taken}");
+    std::fs::remove_file(home.join("bridges.txt")).unwrap();
+    assert!(bridges(&[]).contains(line), "they stay without the file");
+    let other = dir.path().join("list");
+    std::fs::write(&other, "snowflake\n").unwrap();
+    let set = bridges(&["set", other.to_str().unwrap()]);
+    assert!(set.contains("only through these bridges (1)"), "{set}");
+    std::fs::write(&other, "nonsense").unwrap();
+    assert!(bridges(&["set", other.to_str().unwrap()]).contains("cannot use your bridges"));
+    let kept = bridges(&[]);
+    assert!(kept.contains("snowflake") && !kept.contains(line), "{kept}");
+    bridges(&["off"]);
+    assert!(bridges(&[]).contains("You have no bridges"));
+}

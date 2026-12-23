@@ -11,6 +11,8 @@ use chatty::client::{Client, Security, Target};
 use chatty::crypto::{Identity, PublicIdentity};
 use chatty::logging;
 use chatty::server::{Limits, RelayConfig, RelayServer};
+#[cfg(unix)]
+use chatty::tor::WayOut;
 use chatty::tor::{FindTor, OnionService};
 #[cfg(unix)]
 use chatty::tor_bundle::Program;
@@ -170,6 +172,22 @@ fn an_onion_relay_is_never_dialed_without_tor() {
                 Ok(_) => panic!("reached an onion service without Tor"),
             };
         assert!(error.message.contains("only Tor can reach it"), "{}", error.message);
+    });
+}
+
+#[test]
+fn nothing_but_this_computer_is_dialed_without_tor() {
+    run(async {
+        // Addresses that lead nowhere, and names that would be looked up: each is refused before that.
+        for host in ["192.0.2.1", "2001:db8::1", "0.0.0.0", "10.0.0.1", RELAY_NAME, "localhost", "127.0.0.1.chatty-test.invalid"] {
+            let asked = std::time::Instant::now();
+            let me = Arc::new(Identity::generate());
+            let result =
+                Client::connect("alice", me, live(), Arc::new(Recorder::default()), None, fast(), &through(None, host, 7878)).await;
+            let error = result.err().expect("nothing to reach there");
+            assert!(error.message.contains("only Tor can reach it"), "{host}: {}", error.message);
+            assert!(asked.elapsed() < Duration::from_secs(1), "{host}: it tried");
+        }
     });
 }
 
@@ -568,4 +586,38 @@ fn a_tor_behind_a_script_ends_with_the_service() {
 fn runs(pid: &str) -> bool {
     let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
     state.stdout.first().is_some_and(|state| *state != b'Z')
+}
+
+/// A Tor to go out through offers no onion service, ends with its value, and leaves nothing behind.
+#[cfg(unix)]
+#[test]
+fn a_way_out_offers_no_service_and_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("kept");
+    std::fs::create_dir(&folder).unwrap();
+    let tor = |last: &str| {
+        let path = dir.path().join("way-out-tor");
+        let (pid, args) = (dir.path().join("pid"), dir.path().join("args"));
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{}'\necho \"$*\" > '{}'\n\
+             echo '[notice] Opened Socks listener connection (ready) on 127.0.0.1:9'\n\
+             echo '[notice] Bootstrapped 5% (conn): Connecting'\n{last}\n",
+            pid.display(),
+            args.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        Program { path: path.into_os_string(), libraries: None, transports: None }
+    };
+    let way = WayOut::start(tor("sleep 1; echo '[notice] Bootstrapped 100% (done): Done'; exec sleep 300"), &folder).unwrap();
+    assert_eq!(way.socks, "127.0.0.1:9".parse().unwrap());
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    assert!(args.contains("--SocksPort 127.0.0.1:auto") && !args.contains("HiddenService"), "{args}");
+    assert!(signal(&pid(dir.path()), "-0"));
+    drop(way);
+    assert!(!signal(&pid(dir.path()), "-0"), "it goes on");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    let error = WayOut::start(tor("sleep 1; exit 3"), &folder).err().unwrap();
+    assert!(error.contains("Tor stopped"), "{error}");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
 }

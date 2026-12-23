@@ -70,7 +70,7 @@ installers refuse.
 | `src/cli/setup.rs`, `src/cli/account.rs`, `src/cli/contacts.rs` | setting up, unlocking, contacts and invites |
 | `src/cli/vault.rs` | changing the passphrase, and recovery codes |
 | `src/cli/run.rs`, `src/cli/shell.rs` | a chat from connecting to leaving; what you type in it |
-| `src/cli/inbox.rs`, `src/cli/onion.rs` | your inbox while you chat; the `direct` command |
+| `src/cli/inbox.rs`, `src/cli/onion.rs`, `src/cli/bridges.rs` | your inbox while you chat; the `direct` and `bridges` commands |
 | `src/cli/protect.rs` | the offer to lock Chatty and load the kernel guard, at the first start |
 | `src/cli/administrator.rs` | `chatty guard`, and all that asks for administrator rights |
 | `src/app.rs`, `src/screen.rs` | the chat window, the simple screens |
@@ -86,7 +86,7 @@ installers refuse.
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
-clients against real and malicious relays (`client.rs`), an inbox's limits
+every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
 (`server.rs`), friends linked over Tor (`mesh.rs`), Tor (`tor.rs`), damaged input
 (`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's

@@ -81,8 +81,18 @@ pub fn check_onion(host: &str) -> Result<(), String> {
 }
 
 /// Whether `host` is this computer: such a connection never needs Tor.
+/// Only an IP address counts: a name, `localhost` too, would have to be looked up first.
 pub fn is_loopback(host: &str) -> bool {
-    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Connect to an address on this computer. Any other is refused: whatever leaves
+/// this computer goes through Tor, and this is how Chatty reaches it.
+pub async fn dial_here(address: SocketAddr) -> io::Result<TcpStream> {
+    if !address.ip().is_loopback() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it is not on this computer, and only Tor may leave it"));
+    }
+    TcpStream::connect(address).await
 }
 
 /// Why Tor did not connect us.
@@ -110,7 +120,7 @@ impl std::error::Error for TorError {}
 
 /// Open a connection to `host:port` through the Tor SOCKS5 proxy at `proxy`.
 pub async fn connect(proxy: SocketAddr, host: &str, port: u16) -> Result<TcpStream, TorError> {
-    let mut stream = TcpStream::connect(proxy).await.map_err(|e| {
+    let mut stream = dial_here(proxy).await.map_err(|e| {
         TorError::Proxy(format!("nothing answers at {proxy} ({e}). Is Tor running? (Start the tor service, or Tor Browser.)"))
     })?;
     let _ = stream.set_nodelay(true);
@@ -122,7 +132,7 @@ pub async fn connect(proxy: SocketAddr, host: &str, port: u16) -> Result<TcpStre
 /// Check that a SOCKS5 proxy that takes a username and password (as Tor
 /// does) answers at `proxy`, without connecting anywhere through it.
 pub async fn probe(proxy: SocketAddr) -> Result<(), TorError> {
-    let mut stream = TcpStream::connect(proxy).await.map_err(|e| TorError::Proxy(format!("nothing answers at {proxy} ({e})")))?;
+    let mut stream = dial_here(proxy).await.map_err(|e| TorError::Proxy(format!("nothing answers at {proxy} ({e})")))?;
     greet(&mut stream).await
 }
 
@@ -252,6 +262,8 @@ const RESTART_AFTER: [Duration; 5] =
     [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
 /// How long a Tor may take to connect before you are told that it has not.
 const CONNECT_SOON: Duration = Duration::from_secs(180);
+/// How long a [`WayOut`] may take to connect: you are waiting for it.
+const WAY_OUT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often to see whether Tor still runs.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// A Tor that ran this long before it died was well: the next one starts soon.
@@ -344,6 +356,22 @@ fn patiently<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 
 impl Process {
+    /// A new one, that [`stop_all`] ends too.
+    fn registered() -> Arc<Process> {
+        let process = Arc::new(Process::default());
+        let mut running = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        running.retain(|process| process.strong_count() > 0);
+        running.push(Arc::downgrade(&process));
+        process
+    }
+
+    /// End it for good.
+    fn stop(&self) {
+        self.lock().stopping = true;
+        self.changed.notify_all();
+        self.kill();
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -382,13 +410,14 @@ impl Process {
 struct Setup {
     find: FindTor,
     relay_dir: PathBuf,
-    virtual_port: u16,
-    local_port: u16,
+    /// The onion service's port, and the one on this computer it leads to. None: no onion service.
+    ports: Option<(u16, u16)>,
     log: Log,
 }
 
 /// A Tor that was started.
 struct Started {
+    /// The onion service's: empty without one.
     address: String,
     socks: Option<SocketAddr>,
     /// It goes through bridges.
@@ -424,13 +453,8 @@ impl OnionService {
     ) -> Result<OnionService, String> {
         // Tor may run in another folder, so it is told full paths.
         let relay_dir = std::path::absolute(relay_dir).map_err(|e| format!("cannot find {}: {e}", relay_dir.display()))?;
-        let setup = Setup { find, relay_dir, virtual_port, local_port, log };
-        let process = Arc::new(Process::default());
-        {
-            let mut running = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            running.retain(|process| process.strong_count() > 0);
-            running.push(Arc::downgrade(&process));
-        }
+        let setup = Setup { find, relay_dir, ports: Some((virtual_port, local_port)), log };
+        let process = Process::registered();
         // Chatty may have been killed and started again: its last Tor still has the data folder for a moment.
         let deadline = Instant::now() + LEFTOVER_TIME;
         let started = loop {
@@ -450,12 +474,55 @@ impl OnionService {
 
 impl Drop for OnionService {
     fn drop(&mut self) {
-        self.process.lock().stopping = true;
-        self.process.changed.notify_all();
-        self.process.kill();
+        self.process.stop();
         if let Some(keeper) = self.keeper.take() {
             let _ = keeper.join(); // it was starting Tor again, perhaps: that one ends too
         }
+    }
+}
+
+/// A Tor that runs for a moment, only to go out through: it offers no onion service,
+/// and what it learns of the network is forgotten when it ends, with this value.
+///
+/// With [bridges](crate::bridges) set, it too reaches the network only through them.
+pub struct WayOut {
+    process: Arc<Process>,
+    /// Its SOCKS5 port, on this computer.
+    pub socks: SocketAddr,
+    _data: tempfile::TempDir,
+}
+
+impl WayOut {
+    /// Start `program`, with its data in a new folder in `folder`, and wait (blocking) until it
+    /// is connected to the Tor network.
+    pub fn start(program: Program, folder: &Path) -> Result<WayOut, String> {
+        let data = tempfile::Builder::new().prefix(".way-out-").tempdir_in(folder);
+        let data = data.map_err(|e| format!("cannot write to {}: {e}", folder.display()))?;
+        let relay_dir = std::path::absolute(data.path()).map_err(|e| format!("cannot find {}: {e}", data.path().display()))?;
+        let setup = Setup { find: Arc::new(move || Ok(program.clone())), relay_dir, ports: None, log: crate::logging::silent() };
+        let process = Process::registered();
+        let started = setup.start(&process, Socks::Any, false)?;
+        // (from here on, dropping it ends Tor)
+        let way = WayOut { process, socks: started.socks.ok_or("Tor opened no SOCKS port")?, _data: data };
+        let deadline = Instant::now() + WAY_OUT_TIMEOUT;
+        while !started.said.lock().unwrap().connected {
+            if let Some(how) = way.process.ended() {
+                return Err(format!("Tor stopped ({how})"));
+            }
+            if Instant::now() >= deadline {
+                return Err("Tor did not connect in time".into());
+            }
+            if way.process.stopped_within(Duration::from_millis(100)) {
+                return Err("Chatty is ending".into());
+            }
+        }
+        Ok(way)
+    }
+}
+
+impl Drop for WayOut {
+    fn drop(&mut self) {
+        self.process.stop();
     }
 }
 
@@ -532,7 +599,7 @@ impl Setup {
         if bridges_only && bridges.is_none() {
             return Err("your bridges are gone, and Tor is not started without them".into());
         }
-        for dir in [self.onion_dir(), self.data_dir()] {
+        for dir in self.ports.map(|_| self.onion_dir()).into_iter().chain([self.data_dir()]) {
             crate::keystore::make_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
         // Proof of work against floods of introductions needs a Tor built with
@@ -579,15 +646,17 @@ impl Setup {
         // none, and go on without your bridges.
         command.args(["--__ReloadTorrcOnSIGHUP", "0"]);
         command.arg("--DataDirectory").arg(self.data_dir());
-        command.arg("--HiddenServiceDir").arg(self.onion_dir());
-        command.arg("--HiddenServicePort").arg(format!("{} 127.0.0.1:{}", self.virtual_port, self.local_port));
-        command.args(["--HiddenServiceExportCircuitID", "haproxy"]);
-        // A few connections per circuit, else Tor closes the circuit: a stranger
-        // must build new circuits, which costs real work, to open more.
-        command.args(["--HiddenServiceMaxStreams", "16", "--HiddenServiceMaxStreamsCloseCircuit", "1"]);
-        command.args(["--HiddenServiceEnableIntroDoSDefense", "1"]);
-        if proof_of_work {
-            command.args(["--HiddenServicePoWDefensesEnabled", "1"]);
+        if let Some((virtual_port, local_port)) = self.ports {
+            command.arg("--HiddenServiceDir").arg(self.onion_dir());
+            command.arg("--HiddenServicePort").arg(format!("{virtual_port} 127.0.0.1:{local_port}"));
+            command.args(["--HiddenServiceExportCircuitID", "haproxy"]);
+            // A few connections per circuit, else Tor closes the circuit: a stranger
+            // must build new circuits, which costs real work, to open more.
+            command.args(["--HiddenServiceMaxStreams", "16", "--HiddenServiceMaxStreamsCloseCircuit", "1"]);
+            command.args(["--HiddenServiceEnableIntroDoSDefense", "1"]);
+            if proof_of_work {
+                command.args(["--HiddenServicePoWDefensesEnabled", "1"]);
+            }
         }
         command.arg("--__OwningControllerProcess").arg(std::process::id().to_string());
         // Bridges are for you alone: others on this computer can see a program's arguments.
@@ -664,6 +733,9 @@ impl Setup {
                 Socks::Any => address.is_some(),
                 Socks::This(wanted) => address == Some(wanted),
             };
+            if started && opened && self.ports.is_none() {
+                return Ok((String::new(), address));
+            }
             if started && opened {
                 if let Ok(text) = std::fs::read_to_string(&hostname) {
                     let onion = text.trim().to_owned();
@@ -676,10 +748,10 @@ impl Setup {
                 let said: Vec<String> =
                     said.lock().unwrap().lines.iter().filter(|l| l.contains("[warn]") || l.contains("[err]")).cloned().collect();
                 let said = if said.is_empty() { "it said nothing".to_owned() } else { said.join("\n") };
-                return Err(format!("tor stopped ({status}) before the onion service was set up:\n{said}"));
+                return Err(format!("tor stopped ({status}) before it was set up:\n{said}"));
             }
             if Instant::now() >= deadline {
-                return Err(format!("tor did not set up the onion service within {} seconds", ONION_START_TIMEOUT.as_secs()));
+                return Err(format!("tor was not set up within {} seconds", ONION_START_TIMEOUT.as_secs()));
             }
             if process.stopped_within(Duration::from_millis(100)) {
                 return Err("Chatty is ending".into());
@@ -787,8 +859,20 @@ mod tests {
 
     #[test]
     fn loopback() {
-        assert!(is_loopback("127.0.0.1") && is_loopback("::1") && is_loopback("localhost") && is_loopback("127.1.2.3"));
+        assert!(is_loopback("127.0.0.1") && is_loopback("::1") && is_loopback("127.1.2.3"));
+        assert!(!is_loopback("localhost"), "a name is looked up, perhaps on another computer");
         assert!(!is_loopback("10.0.0.1") && !is_loopback("relay.example.org"));
+    }
+
+    #[test]
+    fn only_this_computer_is_dialed() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for elsewhere in ["192.0.2.1:9050", "0.0.0.0:9050", "[2001:db8::1]:9050", "[::ffff:192.0.2.1]:9050"] {
+            let address: SocketAddr = elsewhere.parse().unwrap();
+            let refused = runtime.block_on(dial_here(address)).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{elsewhere}");
+            assert!(matches!(runtime.block_on(connect(address, ONION_EXAMPLE, 1)), Err(TorError::Proxy(_))));
+        }
     }
 
     #[test]

@@ -82,6 +82,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: Option<DirectAction>,
     },
+    /// The bridges Chatty reaches Tor through, for where Tor is blocked
+    Bridges {
+        #[command(subcommand)]
+        action: Option<BridgesAction>,
+    },
     /// How Chatty's memory is protected; turn on the kernel guard (ring 0)
     Guard {
         #[command(subcommand)]
@@ -95,6 +100,16 @@ pub(super) enum DirectAction {
     Status,
     /// Make your address, if you have none (it needs Tor, and offers to get it), and show your invite code
     On,
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum BridgesAction {
+    /// Show your bridges (the default)
+    Status,
+    /// Use the bridges in a file, one on each line, in place of those you have
+    Set { file: PathBuf },
+    /// Reach Tor without bridges
+    Off,
 }
 
 #[derive(Subcommand, Debug)]

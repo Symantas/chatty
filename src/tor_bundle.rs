@@ -7,6 +7,10 @@
 //! it. It is kept with Chatty's other data, for you only, and nothing on the
 //! system is changed.
 //!
+//! Only this first download goes straight to torproject.org, which whoever watches
+//! your network can see. A newer one, or one in place of a damaged one, comes
+//! through the Tor that is there, and never another way without asking.
+//!
 //! Each of its files is pinned too, and checked every time before Tor starts:
 //! a changed, missing or added file (a library planted next to `tor` would be
 //! loaded by it) means that it is not run. This Tor comes before one installed
@@ -17,6 +21,7 @@
 //! `BUNDLES` and the lists of files together, from the
 //! `sha256sums-signed-build.txt` next to the bundles, after checking its
 //! signature (the files' own sums: `sha256sum` in the bundle's `tor` folder).
+//! Keep the files of the version before in `EARLIER`, so that it can still fetch the new one.
 //! Raise `OLDEST` when a release of Tor fixes what could expose its users.
 
 use std::ffi::OsString;
@@ -26,8 +31,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::crypto::sha256;
-use crate::download::download;
+use crate::download::{download, Route};
 use crate::install;
+use crate::tor::WayOut;
 
 /// The Tor Browser release the bundle belongs to.
 pub const VERSION: &str = "16.0.4";
@@ -101,6 +107,18 @@ const LINUX_AARCH64: &[File] = &[
     ("pluggable_transports/pt_config.json", "2f7cf039710e96b70ea7d45473b905f9a6ce9a8b65e9f03e2507135ae8c75407"),
     ("tor", "1b7adac3be2d6427afe1b7fdbb52601495ebf6e13383c73921ed9d878c94c139"),
 ];
+
+/// The bundle of an earlier Chatty: its version, its system, and its files. It is run
+/// for one thing only: to fetch the new one through ([`get`]).
+struct Earlier {
+    version: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    files: &'static [File],
+}
+
+/// None yet: every Chatty so far came with the same Tor. Leave one out if running it at all is a danger.
+const EARLIER: &[Earlier] = &[];
 
 /// The oldest version of Tor that Chatty runs. Tor 0.4.8 and older get no more
 /// fixes, and the network has stopped serving them; 0.4.9.13 and 0.4.9.14 fixed
@@ -185,11 +203,6 @@ pub fn find() -> Option<Program> {
 /// that is an error, and no other Tor is run in its place. The others say which
 /// version they are, and an old one is refused.
 pub fn locate() -> Result<Program, String> {
-    // A folder on PATH that is not a full path would depend on where Chatty was started.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let folders: Vec<PathBuf> = std::env::split_paths(&path).filter(|folder| folder.is_absolute()).collect();
-    let on_path = |name: &Path| folders.iter().map(|folder| folder.join(name)).find(|p| p.is_file());
-    let lyrebird_on_path = || folders.iter().find_map(|folder| lyrebird(folder));
     if let Some(chosen) = std::env::var_os("CHATTY_TOR") {
         // Its full path: Tor may be started in another folder.
         let chosen = Path::new(&chosen);
@@ -212,10 +225,28 @@ pub fn locate() -> Result<Program, String> {
         }
         old = holds_one(&home).then(|| own(&home, bundle.files).err()).flatten();
     }
-    let name = format!("tor{}", std::env::consts::EXE_SUFFIX);
-    let Some(found) = on_path(Path::new(&name)) else { return Err(old.unwrap_or(MISSING.into())) };
-    recent(Program { path: found.into_os_string(), libraries: None, transports: lyrebird_on_path() })
-        .map_err(|why| format!("{why}. {}", get_another()))
+    let Some(found) = installed() else { return Err(old.unwrap_or(MISSING.into())) };
+    recent(found).map_err(|why| format!("{why}. {}", get_another()))
+}
+
+/// The folders of your PATH. (One that is not a full path would depend on where Chatty was started.)
+fn folders() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).filter(|folder| folder.is_absolute()).collect()
+}
+
+fn on_path(name: &Path) -> Option<PathBuf> {
+    folders().iter().map(|folder| folder.join(name)).find(|p| p.is_file())
+}
+
+fn lyrebird_on_path() -> Option<PathBuf> {
+    folders().iter().find_map(|folder| lyrebird(folder))
+}
+
+/// The Tor installed on this computer, not checked yet.
+fn installed() -> Option<Program> {
+    let path = on_path(Path::new(&format!("tor{}", std::env::consts::EXE_SUFFIX)))?;
+    Some(Program { path: path.into_os_string(), libraries: None, transports: lyrebird_on_path() })
 }
 
 /// The folder of the programs for bridges, next to `tor` in a bundle.
@@ -253,11 +284,27 @@ fn own(home: &Path, files: &[File]) -> Result<Program, String> {
     let libraries = folder.join("tor");
     check(&libraries, files)
         .map_err(|why| format!("Chatty's own Tor was changed or damaged, so it is not started: {why}. {}", get_another()))?;
-    Ok(Program {
-        path: libraries.join(format!("tor{}", std::env::consts::EXE_SUFFIX)).into_os_string(),
-        transports: lyrebird(&libraries.join(TRANSPORTS)),
-        libraries: Some(libraries),
-    })
+    Ok(bundled(libraries))
+}
+
+/// The Tor in a bundle's `tor` folder, whose files were checked.
+fn bundled(folder: PathBuf) -> Program {
+    Program {
+        path: folder.join(format!("tor{}", std::env::consts::EXE_SUFFIX)).into_os_string(),
+        transports: lyrebird(&folder.join(TRANSPORTS)),
+        libraries: Some(folder),
+    }
+}
+
+/// The Tor that can fetch a new one for `home`, whose own is old or damaged: one of the
+/// `earlier` ones there, if its files are all as they were, else the one installed on this
+/// computer. None: there is none, or it lacks what your bridges need.
+fn way_out(home: &Path, earlier: &[Earlier]) -> Option<Program> {
+    let here = earlier.iter().filter(|e| (e.os, e.arch) == (std::env::consts::OS, std::env::consts::ARCH));
+    let mut kept = here.map(|e| (home.join(e.version).join("tor"), e.files));
+    let kept = kept.find(|(folder, files)| check(folder, files).is_ok()).map(|(folder, _)| bundled(folder));
+    let found = kept.or_else(|| recent(installed()?).ok())?;
+    (found.transports.is_some() || !crate::bridges::need_disguise()).then_some(found)
 }
 
 /// Check that `folder` holds exactly `files`: plain files, with these hashes, and nothing else.
@@ -354,32 +401,72 @@ fn parse_version(line: &str) -> Option<[u32; 4]> {
 }
 
 /// Whether Chatty has a Tor of its own that it will not run (an older one, or a damaged one), which
-/// [`get`] can replace without asking. With bridges set it has to ask: torproject.org is reached
-/// without them, and whoever watches the network would see that.
+/// [`get`] can replace without asking: through a Tor, so that nobody sees it.
 pub fn outdated() -> bool {
-    if crate::bridges::any() {
-        return false;
-    }
     let (None, Some(home), Some(bundle)) = (std::env::var_os("CHATTY_TOR"), home(), bundle()) else { return false };
-    holds_one(&home) && own(&home, bundle.files).is_err()
+    holds_one(&home) && own(&home, bundle.files).is_err() && way_out(&home, EARLIER).is_some()
 }
 
 const NO_BUNDLE: &str = "there is no ready-made Tor for this computer: install the 'tor' package";
 
-/// Get Chatty's own Tor. `progress` hears how much of it is here, in percent.
-pub fn get(progress: &dyn Fn(usize)) -> Result<(), String> {
-    bundle().ok_or(NO_BUNDLE)?;
-    get_into(&home().ok_or("no folder to keep Tor in")?, progress)
+/// Whether a Tor may be fetched straight from torproject.org, which whoever watches your network
+/// can see, where there is no Tor to fetch it through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Open {
+    Never,
+    WithoutBridges,
+    Yes,
 }
 
-/// As [`get`], keeping it in `home`.
+/// Get Chatty's own Tor through the Tor that is there, and in no other way: this needs no question.
+/// `progress` hears how much of it is here, in percent.
+pub fn get(progress: &dyn Fn(usize)) -> Result<(), String> {
+    get_by(Open::Never, progress)
+}
+
+/// As [`get`], or else straight from torproject.org: only for one who knows that Chatty is getting
+/// Tor. With bridges set that is not enough, as others are not to see it: see [`get_in_the_open`].
+pub fn get_asked(progress: &dyn Fn(usize)) -> Result<(), String> {
+    get_by(Open::WithoutBridges, progress)
+}
+
+/// As [`get_asked`], for one who was told that others can see it, and said yes.
+pub fn get_in_the_open(progress: &dyn Fn(usize)) -> Result<(), String> {
+    get_by(Open::Yes, progress)
+}
+
+fn get_by(open: Open, progress: &dyn Fn(usize)) -> Result<(), String> {
+    let bundle = bundle().ok_or(NO_BUNDLE)?;
+    let home = home().ok_or("no folder to keep Tor in")?;
+    let mut why = "there is no Tor here to get it through".to_owned();
+    if let Some(program) = way_out(&home, EARLIER) {
+        crate::keystore::make_private_dir(&home).map_err(|e| format!("cannot write to {}: {e}", home.display()))?;
+        let got = WayOut::start(program, &home).and_then(|way| fetch(bundle, Route::Tor(way.socks), progress));
+        // (that Tor has ended: its folder can go)
+        match got {
+            Ok(bytes) => return unpack(&bytes, &home, bundle.files),
+            Err(e) => why = e,
+        }
+    }
+    if open == Open::Yes || (open == Open::WithoutBridges && !crate::bridges::any()) {
+        return get_into(&home, progress);
+    }
+    Err(format!("could not get the new Tor through Tor ({why}). 'chatty direct on' in a terminal asks whether to get it without"))
+}
+
+/// Get it straight from torproject.org into `home`. The program does this only by the functions above.
 pub fn get_into(home: &Path, progress: &dyn Fn(usize)) -> Result<(), String> {
     let bundle = bundle().ok_or(NO_BUNDLE)?;
+    unpack(&fetch(bundle, Route::Open, progress)?, home, bundle.files)
+}
+
+/// The bundle, exactly as it should be, by `route`.
+fn fetch(bundle: &Bundle, route: Route, progress: &dyn Fn(usize)) -> Result<Vec<u8>, String> {
     let file = format!("tor-expert-bundle-{}-{VERSION}.tar.gz", bundle.name);
     let mut why = String::new();
     for site in SITES {
-        match download(&format!("{site}/{VERSION}/{file}"), MAX_SIZE, TIME, progress) {
-            Ok(bytes) if hex::encode(sha256(&bytes)) == bundle.hash => return unpack(&bytes, home, bundle.files),
+        match download(&format!("{site}/{VERSION}/{file}"), route, MAX_SIZE, TIME, progress) {
+            Ok(bytes) if hex::encode(sha256(&bytes)) == bundle.hash => return Ok(bytes),
             Ok(_) => why = "what was downloaded is not the Tor that Chatty expects".into(),
             Err(e) => why = e,
         }
@@ -505,6 +592,19 @@ mod tests {
         assert!(own(&home, &files).is_err());
         unpack(&archive, &home, &files).unwrap();
         assert!(own(&home, &files).is_ok(), "a damaged one is replaced");
+    }
+
+    #[test]
+    fn only_an_earlier_tor_that_is_as_it_was_fetches_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("1.0").join("tor");
+        let files: &'static [File] = Vec::leak(write_bundle(&folder));
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let way = |version, os| way_out(dir.path(), &[Earlier { version, os, arch, files }]).filter(|tor| tor.libraries.is_some());
+        assert_eq!(way("1.0", os).unwrap().libraries, Some(folder.clone()));
+        assert!(way("1.1", os).is_none() && way("1.0", "another").is_none());
+        std::fs::write(folder.join("library"), "changed").unwrap();
+        assert!(way("1.0", os).is_none());
     }
 
     #[test]

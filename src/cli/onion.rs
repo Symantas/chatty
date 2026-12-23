@@ -14,6 +14,7 @@ pub(super) const INBOX_DIR: &str = "inbox";
 
 pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
     let identity = unlock(store, false)?;
+    crate::bridges::take_note().iter().for_each(|note| println!("Note: {note}."));
     match (action, store.direct()?) {
         (DirectAction::Status, None) => {
             println!("You have no address yet: 'chatty direct on' makes one (it needs Tor, and offers to get it).")
@@ -44,11 +45,12 @@ pub(super) fn offer_tor() -> Result<()> {
         && tor_bundle::find().is_none()
         && interactive()
         && confirm_default_yes(
-            "Chatty reaches your friends through Tor, and has none, or an old one. Get it from torproject.org, for Chatty only?",
+            "Chatty reaches your friends through Tor, and has none, or an old one. Get it from torproject.org, for Chatty only? \
+             (Unless there is a Tor here to get it through, whoever watches your network can see that you do.)",
         )
     {
         println!("Getting Tor...");
-        tor_bundle::get(&|_| {}).map_err(CliError::Message)?;
+        tor_bundle::get_in_the_open(&|_| {}).map_err(CliError::Message)?;
     }
     Ok(())
 }

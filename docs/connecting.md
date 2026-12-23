@@ -57,11 +57,22 @@ obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=... iat-mode=0
 ```
 
 A line that says only `snowflake`, `obfs4` or `meek` uses the public bridges
-that come with Chatty's own Tor. Then start Chatty again. From then on Tor
-connects only through them, and never without them while the file is there. If
-they don't work, Chatty says so after three minutes.
+that come with Chatty's own Tor. Then start Chatty again. It copies them into
+your signed store, where no other program can change them unnoticed, and from
+then on Tor connects only through them. If they don't work, Chatty says so after
+three minutes.
 
-Getting Chatty's own Tor doesn't go through bridges: whoever watches your
-network sees that you visit torproject.org. If that is a problem, bring the
-Tor Expert Bundle on a USB stick, unpack it, and set `CHATTY_TOR` to the `tor`
-program in it. With bridges set, Chatty never replaces its Tor without asking.
+After that, changes to `bridges.txt` count for nothing: use the command.
+
+```sh
+chatty bridges             # show them
+chatty bridges set FILE    # use the ones in this file instead
+chatty bridges off         # reach Tor without bridges
+```
+
+The first time Chatty gets its own Tor there is none to get it through: whoever
+watches your network sees that you visit torproject.org. If that is a problem,
+bring the Tor Expert Bundle on a USB stick, unpack it, and set `CHATTY_TOR` to the
+`tor` program in it. Later versions of Tor come through the Tor you have, and
+through your bridges. If that doesn't work, Chatty asks before it goes there
+any other way.
