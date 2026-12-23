@@ -20,15 +20,16 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
         return fail(format!("you are already set up in {}. Start chatting with: chatty", store.home.display()));
     }
     store.can_create()?; // before you are asked anything
+    let taken = meet_others(store)?;
     if pages_fit() {
-        return match first_run(store, None)? {
+        return match first_run(store, None, taken)? {
             Some(identity) => cmd_chat(&ChatArgs::default(), store, Some(identity)),
             None => Ok(()),
         };
     }
     println!("Welcome to Chatty! Two questions and you are ready.\n");
     println!("1/2  Your username: friends see it, so it need not be your real name.");
-    let username = ask_username()?;
+    let username = ask_username(&taken)?;
     println!("\n2/2  Your passphrase: it locks your keys on this computer, and Chatty asks for it");
     println!("     each time you start. Nobody can recover it for you.");
     let passphrase = ask_new_passphrase(&username)?;
@@ -60,15 +61,15 @@ pub(super) fn pages_fit() -> bool {
 }
 
 /// The first run's pages, or, with an `identity` already, those for what is
-/// still missing. None: closed before the end.
-pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Result<Option<Arc<Identity>>> {
+/// still missing. None: closed before the end. `taken`: the usernames of your other profiles.
+pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>, taken: Vec<String>) -> Result<Option<Arc<Identity>>> {
     let known = identity.is_some();
     if !known {
         crate::integrity::watch_others(false); // not before you have seen that it does
     }
     harden_process();
     check_startup_risks()?;
-    let host = Arc::new(Pages::new(store.clone(), identity));
+    let host = Arc::new(Pages { taken, ..Pages::new(store.clone(), identity) });
     let allowed = Allowed { install: (!install::installed()).then_some(true), watch: !known || store.watch().unwrap_or(false) };
     let end = welcome::first_run(host.clone(), allowed, known, known && store.relay()?.is_some());
     host.drop_device(); // one that was left before its code was written down
@@ -85,11 +86,13 @@ pub(super) struct Pages {
     device: Mutex<Option<(DeviceKey, RecoveryCode)>>,
     /// Why there is no such thing, though there is a keyring. Told once.
     not_tied: Mutex<Option<Trouble>>,
+    /// The usernames of your other profiles.
+    pub(super) taken: Vec<String>,
 }
 
 impl Pages {
     pub(super) fn new(store: Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Pages {
-        Pages { store, identity: Mutex::new(identity), device: Mutex::default(), not_tied: Mutex::default() }
+        Pages { store, identity: Mutex::new(identity), device: Mutex::default(), not_tied: Mutex::default(), taken: vec![] }
     }
 
     fn drop_device(&self) {
@@ -157,7 +160,9 @@ impl Pages {
 
 impl welcome::Host for Pages {
     fn name(&self, typed: &str) -> std::result::Result<String, String> {
-        plain_username(typed).ok_or_else(|| "Use letters a to z, digits and _.".into())
+        let name = plain_username(typed).ok_or("Use letters a to z, digits and _.")?;
+        refuse_taken(&name, &self.taken).map_err(|why| why + ".")?;
+        Ok(name)
     }
 
     fn recovery(&self) -> Option<Zeroizing<String>> {
@@ -268,7 +273,7 @@ pub(super) fn ask_invite() -> Option<Invite> {
     }
 }
 
-pub(super) fn ask_username() -> Result<String> {
+pub(super) fn ask_username(taken: &[String]) -> Result<String> {
     let mut suggested = words::username();
     loop {
         let typed = ask(&format!("Pick a username (1-32 of a-z, 0-9, _), or press Enter for {suggested} (? for another): "))?;
@@ -276,7 +281,8 @@ pub(super) fn ask_username() -> Result<String> {
             suggested = words::username();
             continue;
         }
-        match username_from(if typed.is_empty() { &suggested } else { &typed }) {
+        let name = username_from(if typed.is_empty() { &suggested } else { &typed });
+        match name.and_then(|name| refuse_taken(&name, taken).map(|()| name).map_err(CliError::Message)) {
             Ok(name) => return Ok(name),
             Err(e) => println!("{e}."),
         }
