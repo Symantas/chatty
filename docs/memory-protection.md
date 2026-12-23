@@ -47,9 +47,9 @@ to your contact list each have a page of memory to themselves:
 - on Windows, encrypted between uses with a key that only the Windows kernel
   has.
 
-A key for a single message lives in ordinary memory while it's in use. So do
-the keys that Chatty works out ahead when messages go missing; normally there
-are none.
+A key for a single message lives in ordinary memory while it's in use. The
+keys that Chatty works out ahead when messages go missing are guarded like the
+others, except while it works them out; normally there are none.
 
 **Everything else.** Every block of memory that Chatty frees is overwritten with
 zeros first, also the copies that libraries make.

@@ -15,7 +15,11 @@
 //!
 //! A session in use is replaced by a fresh handshake every so many messages or
 //! minutes, so keys stolen from memory stop working (post-compromise security).
-//! A handshake left unanswered is reported, and the next message retries it.
+//! Messages go on in the old session meanwhile, but only so far: once it is too
+//! old, as after a pause, or has carried twice as many as it should, what you
+//! write waits for the new keys, so blocking the handshake cannot keep the old
+//! ones in use. A handshake left unanswered is reported, and the next message
+//! retries it.
 //!
 //! `contacts` may change while the client runs (the CLI passes a live view of
 //! the key store). Everything kept for a peer is tied to the key it was made
@@ -38,15 +42,19 @@
 //! allows, without ever piling up in the relay (which drops a recipient whose
 //! queue overflows).
 //! A pace well under the relay's rate limit bounds it on fast links.
+//!
+//! What a friend can make us send without the user (answers to handshakes,
+//! confirmations of file parts) has a pace of its own, so that no friend can
+//! push us over the relay's limit, which would end the connection.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -55,9 +63,12 @@ use tokio::time::{sleep_until, Instant};
 use tokio_rustls::TlsConnector;
 
 use crate::chats::{open_body, seal_body, ChatBody, Conversation, Kind};
-use crate::crypto::{Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage};
+use crate::crypto::{
+    random_bytes, Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage,
+};
 use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
 use crate::protocol::{self, auth_payload, FrameReader, FrameWriter, Message, ProtocolError};
+use crate::server::TokenBucket;
 use crate::tls;
 use crate::tor;
 
@@ -81,6 +92,19 @@ const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 /// kind in [`NOTICE_WINDOW`], and the last says that more are not shown.
 const NOTICES_PER_WINDOW: u32 = 5;
 const NOTICE_WINDOW: Duration = Duration::from_secs(60);
+/// Answers to handshakes: per second, and in a burst. With [`Options::file_rate`]
+/// and [`Options::file_ack_rate`] they stay under the relay's limit (see
+/// `server::Limits`), however much friends send. What is over it is answered later.
+const ANSWERS: (f64, u32) = (30.0, 60);
+/// Answers to one friend's handshakes, so that none can use up the others'.
+/// An honest friend starts one every `rekey_after_messages`: at the pace of files, one a second.
+const ANSWERS_PER_PEER: (f64, u32) = (2.0, 10);
+/// What waited for a session, once there is one: per second, and in a burst. Friends who
+/// let messages pile up and then all answer at once must not reach the relay's limit either.
+const QUEUED: (f64, u32) = (20.0, 100);
+/// Closing waits this long for the handshakes that messages wait for: over Tor
+/// one takes seconds, and the last message before you quit should still go out.
+const SEND_ON_CLOSE: Duration = Duration::from_secs(5);
 /// How long `Client::close` waits beyond `Options::close_timeout` (to hang up) before stopping by force.
 const CLOSE_MARGIN: Duration = Duration::from_secs(2);
 
@@ -194,16 +218,22 @@ impl Target {
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub ping_interval: Duration,
-    /// Wait this long for a reply to carry the ack.
+    /// Wait at least this long for a reply to carry the ack, and up to four
+    /// times as long at random: the relay should not see when a message was read.
     pub ack_delay: Duration,
     pub confirm_timeout: Duration,
     /// A new handshake mixes in fresh randomness, so stolen session keys stop working.
+    /// At twice as many messages, texts and files wait for it.
     pub rekey_after_messages: u64,
+    /// From this age on, texts and files wait for the new handshake.
     pub rekey_after: Duration,
     pub old_session_grace: Duration,
     /// File parts sent per second at most (one per recipient), with chat messages
     /// and acks well under the relay's limit of 200 (in bursts of 400).
     pub file_rate: f64,
+    /// Confirmations of file parts sent per second at most, for all files that arrive
+    /// together: one for every other part. What is over it waits for the next.
+    pub file_ack_rate: f64,
     /// File parts per recipient sent but not yet confirmed, at most: fewer on a
     /// slow connection. The relay queues up to `server::MAX_QUEUE_BYTES` for
     /// each recipient.
@@ -228,6 +258,7 @@ impl Default for Options {
             rekey_after: Duration::from_secs(600),
             old_session_grace: Duration::from_secs(30),
             file_rate: 100.0,
+            file_ack_rate: 50.0,
             file_window: 8,
             close_timeout: Duration::from_secs(1),
             write_timeout: Duration::from_secs(30),
@@ -396,6 +427,7 @@ fn expect(message: Message) -> Result<Message, LoginError> {
 enum Command {
     Send { recipients: Vec<String>, body: ChatBody, reply: oneshot::Sender<Result<(), ClientError>> },
     FilePart { recipients: Vec<String>, body: ChatBody, index: u64, reply: oneshot::Sender<Result<(), ClientError>> },
+    StartSession { peer: String, reply: oneshot::Sender<Result<(), ClientError>> },
     Close { done: oneshot::Sender<()> },
 }
 
@@ -407,6 +439,10 @@ pub struct Client {
     /// The actor and the reader, stopped by force if closing takes too long.
     tasks: Arc<[tokio::task::AbortHandle; 2]>,
     close_limit: Duration,
+    /// See [`Client::close_and_report`].
+    report: Arc<AtomicBool>,
+    /// Closing, and sending what waited (see [`SEND_ON_CLOSE`]).
+    finishing: Arc<AtomicBool>,
     next_file_part: Arc<tokio::sync::Mutex<Instant>>,
     file_rate: f64,
 }
@@ -427,6 +463,7 @@ impl Client {
         let (finished_tx, finished) = watch::channel(false);
         let (incoming_tx, incoming) = mpsc::channel(INCOMING_BACKLOG);
         let reading = tokio::spawn(read_loop(reader, incoming_tx, options.read_timeout));
+        let (report, finishing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let mut actor = Actor {
             username: username.to_owned(),
             relay,
@@ -437,10 +474,17 @@ impl Client {
             options,
             writer,
             closing: false,
+            report: report.clone(),
+            finishing: finishing.clone(),
             broken: false,
             links: HashMap::new(),
             pending: HashMap::new(),
             responding: HashMap::new(),
+            file_acks: bucket((options.file_ack_rate, options.file_ack_rate.ceil() as u32)),
+            answers: bucket(ANSWERS),
+            answers_to: HashMap::new(),
+            queued: bucket(QUEUED),
+            unanswered: HashMap::new(),
             outbox: HashMap::new(),
             keys: HashMap::new(),
             undecryptable: Limiter::default(),
@@ -463,6 +507,8 @@ impl Client {
             finished,
             tasks: Arc::new([running.abort_handle(), stop_reading]),
             close_limit: options.close_timeout + CLOSE_MARGIN,
+            report,
+            finishing,
             next_file_part: Arc::new(tokio::sync::Mutex::new(Instant::now())),
             file_rate: options.file_rate,
         })
@@ -478,6 +524,13 @@ impl Client {
         let body = ChatBody::text(text, conversation.group()).map_err(|e| ClientError(format!("cannot send this text: {e}")))?;
         let recipients = conversation.recipients();
         self.ask(|reply| Command::Send { recipients, body, reply }).await
+    }
+
+    /// Set up a session with `peer` before there is anything to send, unless
+    /// there is one. Says nothing to the user if they do not answer.
+    pub async fn start_session(&self, peer: &str) -> Result<(), ClientError> {
+        let peer = peer.to_owned();
+        self.ask(|reply| Command::StartSession { peer, reply }).await
     }
 
     /// Send the parts of a file (see `files::OutgoingFile`), in order.
@@ -527,6 +580,9 @@ impl Client {
 
     /// Confirm what arrived (or the peers' last messages would look withheld), then hang up.
     ///
+    /// What waits for new keys is still sent if they come within [`SEND_ON_CLOSE`];
+    /// if not, the user is told.
+    ///
     /// Always returns within `close_timeout` and a few seconds: if the actor
     /// is stuck (say, writing to a relay that stopped reading), it is stopped.
     pub async fn close(&self) {
@@ -537,13 +593,29 @@ impl Client {
             }
             self.closed().await;
         };
-        if tokio::time::timeout(self.close_limit, orderly).await.is_err() {
+        tokio::pin!(orderly);
+        let mut late = tokio::time::timeout(self.close_limit, &mut orderly).await.is_err();
+        if late && self.finishing.load(Ordering::SeqCst) {
+            late = tokio::time::timeout(SEND_ON_CLOSE, &mut orderly).await.is_err();
+        }
+        if late {
             for task in self.tasks.iter() {
                 task.abort();
             }
             self.closed().await;
         }
     }
+
+    /// As [`close`](Self::close), but the user is told which messages were not
+    /// confirmed or not sent: for a connection that Chatty ends, not the user.
+    pub async fn close_and_report(&self) {
+        self.report.store(true, Ordering::SeqCst);
+        self.close().await;
+    }
+}
+
+fn bucket((rate, burst): (f64, u32)) -> TokenBucket {
+    TokenBucket::new(rate, burst)
 }
 
 /// Read messages and hand them to the actor, waiting while its backlog is full.
@@ -584,6 +656,10 @@ struct Link {
     id: u64,
     session: Session,
     started: Instant,
+    /// The same by the clock on the wall, which goes on while the computer sleeps.
+    started_at: SystemTime,
+    /// Something waits because this session was spent: it stays so, even if the clock is set back.
+    given_up: bool,
     /// Messages received from counter 0 on, with none missing.
     received: u64,
     /// Our texts not confirmed yet.
@@ -593,6 +669,8 @@ struct Link {
     /// File parts received since we last sent `acked`.
     files_unacked: usize,
     ack_timer: bool,
+    /// The same for file parts whose ack was over the pace.
+    file_ack_timer: bool,
     confirm_generation: u64,
     /// So many of our messages may be on the way while a file is sent (see `pace`).
     window: usize,
@@ -602,6 +680,9 @@ struct Link {
     prev_sent: Option<u64>,
     /// Compared with the peer's announcement.
     prev_received: Option<u64>,
+    /// The replaced session had itself replaced one, whose announcement never
+    /// came: what is missing from that one is not in the peer's count.
+    prev_unchecked: bool,
     /// The peer's first message here announced its prev_sent.
     peer_continued: bool,
     /// The replaced session, receive-only, until `previous_until`.
@@ -623,16 +704,20 @@ impl Link {
             id,
             session,
             started,
+            started_at: SystemTime::now(),
+            given_up: false,
             received: 0,
             unconfirmed: VecDeque::new(),
             ack_due: false,
             files_unacked: 0,
             ack_timer: false,
+            file_ack_timer: false,
             confirm_generation: 0,
             window: FILE_ACK_EVERY,
             confirmed: started,
             prev_sent: None,
             prev_received: None,
+            prev_unchecked: false,
             peer_continued: false,
             previous: None,
             previous_until: started,
@@ -656,8 +741,14 @@ impl Link {
                 .collect();
             link.stranded = replaced.unconfirmed.len() - carried.len();
             link.unconfirmed.extend(carried.into_iter().map(|sent| (None, sent)));
+            // The first message that arrives retires the session before.
+            let unheard = replaced.session.next_receive_counter() == 0;
+            link.prev_unchecked = unheard && (replaced.prev_unchecked || replaced.prev_sent.is_some());
             link.previous = Some(replaced.session);
             link.previous_until = started + grace;
+            if grace.is_zero() {
+                link.retire_previous();
+            }
         }
         link
     }
@@ -665,6 +756,25 @@ impl Link {
     /// Texts carried over wait for the peer to show it continued the session.
     fn awaiting_peer(&self) -> bool {
         !self.peer_continued && self.unconfirmed.iter().any(|(counter, _)| counter.is_none())
+    }
+
+    /// Time asleep counts, unless the clock was set back.
+    fn age(&self) -> Duration {
+        self.started.elapsed().max(self.started_at.elapsed().unwrap_or_default())
+    }
+
+    /// Time to renew the keys.
+    fn due(&self, options: &Options) -> bool {
+        self.session.next_send_counter() >= options.rekey_after_messages || self.age() >= options.rekey_after
+    }
+
+    /// Past the time to renew the keys: nothing the user writes is sent with
+    /// these any more. Messages in a row have as much room again, so that they
+    /// need not wait for a handshake that is under way.
+    fn spent(&self, options: &Options) -> bool {
+        self.given_up
+            || self.session.next_send_counter() >= options.rekey_after_messages.saturating_mul(2)
+            || self.age() >= options.rekey_after
     }
 
     fn acked(&self) -> Option<u64> {
@@ -736,10 +846,39 @@ struct Responding {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Timer {
     Ping,
-    Ack { peer: String, link: u64 },
-    Confirm { peer: String, link: u64, generation: u64 },
-    HandshakeOverdue { peer: String, handshake: u64 },
-    ConfirmOverdue { peer: String, handshake: u64 },
+    Ack {
+        peer: String,
+        link: u64,
+    },
+    Confirm {
+        peer: String,
+        link: u64,
+        generation: u64,
+    },
+    HandshakeOverdue {
+        peer: String,
+        handshake: u64,
+    },
+    ConfirmOverdue {
+        peer: String,
+        handshake: u64,
+    },
+    /// The grace period of the replaced session is over.
+    Retire {
+        peer: String,
+        link: u64,
+    },
+    FileAck {
+        peer: String,
+        link: u64,
+    },
+    Answer {
+        peer: String,
+    },
+    Flush {
+        peer: String,
+        link: u64,
+    },
 }
 
 // --- the actor ----------------------------------------------------------------------------
@@ -755,13 +894,24 @@ struct Actor {
     options: Options,
     writer: Writer,
     closing: bool,
+    /// Say what is not confirmed even when closing (see [`Client::close_and_report`]).
+    report: Arc<AtomicBool>,
+    finishing: Arc<AtomicBool>,
     /// The connection failed while writing: stop.
     broken: bool,
     links: HashMap<String, Link>,
     pending: HashMap<String, Pending>,
     /// At most one per peer: a newer Init replaces it.
     responding: HashMap<String, Responding>,
-    outbox: HashMap<String, Vec<ChatBody>>,
+    file_acks: TokenBucket,
+    answers: TokenBucket,
+    answers_to: HashMap<String, TokenBucket>,
+    /// The pace of what leaves the outbox.
+    queued: TokenBucket,
+    /// The newest Init of a peer who sent more than [`ANSWERS_PER_PEER`]: answered a little later.
+    unanswered: HashMap<String, Init>,
+    /// What waits for a session, or for the renewal of one that is spent.
+    outbox: HashMap<String, VecDeque<ChatBody>>,
     /// The key each peer's state above belongs to.
     keys: HashMap<String, PublicIdentity>,
     /// Warnings a relay could trigger at will, each at most once per [`NOTICE_INTERVAL`]:
@@ -794,6 +944,16 @@ impl Limiter {
 
     fn forget(&mut self, key: &str) {
         self.0.remove(key);
+    }
+}
+
+impl Drop for Actor {
+    /// Closing took too long, and the actor was stopped where it was.
+    fn drop(&mut self) {
+        if self.report.load(Ordering::SeqCst) {
+            self.report_lost();
+        }
+        self.report_unsent("the relay stopped accepting messages");
     }
 }
 
@@ -832,9 +992,17 @@ impl Actor {
                     Some(Command::FilePart { recipients, body, index, reply }) => {
                         self.parked.push_back(Parked { recipients, body, index, reply });
                     }
+                    Some(Command::StartSession { peer, reply }) => {
+                        let result = match self.current_key(&peer) {
+                            None => Err(ClientError(format!("not verified contacts: {peer}"))),
+                            Some(_) if self.usable(&peer) => Ok(()),
+                            Some(_) => self.start_handshake(&peer).await,
+                        };
+                        let _ = reply.send(result);
+                    }
                     Some(Command::Close { done }) => {
                         self.closing = true;
-                        let _ = tokio::time::timeout(self.options.close_timeout, self.send_owed_acks()).await;
+                        self.finish(&mut incoming).await;
                         close_done = Some(done);
                         break;
                     }
@@ -853,9 +1021,10 @@ impl Actor {
         if self.broken {
             self.listener.on_notice("disconnected from the server");
         }
-        if !self.closing {
+        if !self.closing || self.broken || self.report.load(Ordering::SeqCst) {
             self.report_lost();
         }
+        self.report_unsent("you left before a secure session was ready");
         self.closing = true;
         self.links.clear();
         if let Some(inbox) = self.inbox.as_mut() {
@@ -902,6 +1071,30 @@ impl Actor {
                 Timer::Confirm { peer, link, generation } => self.confirmation_overdue(&peer, link, generation).await,
                 Timer::HandshakeOverdue { peer, handshake } => self.handshake_overdue(&peer, handshake),
                 Timer::ConfirmOverdue { peer, handshake } => self.confirm_overdue(&peer, handshake).await,
+                Timer::Retire { peer, link: id } => {
+                    if let Some(link) = self.links.get_mut(&peer).filter(|link| link.id == id) {
+                        link.retire_previous();
+                    }
+                }
+                Timer::FileAck { peer, link: id } => {
+                    if let Some(link) = self.links.get_mut(&peer).filter(|link| link.id == id) {
+                        link.file_ack_timer = false;
+                        if link.files_unacked > 0 {
+                            self.ack_files(&peer).await;
+                        }
+                    }
+                }
+                Timer::Flush { peer, link: id } => {
+                    self.current_key(&peer); // they may have been removed meanwhile
+                    if self.links.get(&peer).is_some_and(|link| link.id == id) {
+                        self.flush(&peer, id).await;
+                    }
+                }
+                Timer::Answer { peer } => {
+                    if let Some(init) = self.unanswered.remove(&peer) {
+                        self.on_init(&peer, init).await;
+                    }
+                }
             }
         }
     }
@@ -911,17 +1104,23 @@ impl Actor {
         if self.broken {
             return Err(ClientError("not connected".into()));
         }
+        // Until the frame is out whole: closing may give up on it midway, and nothing can follow then.
+        self.broken = true;
         let sent = match tokio::time::timeout(self.options.write_timeout, self.writer.send(message)).await {
             Ok(sent) => sent,
             Err(_) => Err(ProtocolError::Closed("the relay stopped accepting messages".into())),
         };
         match sent {
-            Ok(()) => Ok(()),
-            Err(ProtocolError::Invalid(e)) => Err(ClientError(e)),
-            Err(e) => {
-                self.broken = true; // a frame cut off midway, or none: either way the stream is unusable
-                Err(ClientError(format!("not connected: {e}")))
+            Ok(()) => {
+                self.broken = false;
+                Ok(())
             }
+            Err(ProtocolError::Invalid(e)) => {
+                self.broken = false; // refused before any of it was sent
+                Err(ClientError(e))
+            }
+            // A frame cut off midway, or none: either way the stream is unusable.
+            Err(e) => Err(ClientError(format!("not connected: {e}"))),
         }
     }
 
@@ -946,6 +1145,36 @@ impl Actor {
 
     // --- sending ----------------------------------------------------------------
 
+    /// Before hanging up: confirm what arrived, and send what waits for a
+    /// handshake if that completes in time.
+    async fn finish(&mut self, incoming: &mut mpsc::Receiver<Result<Message, ProtocolError>>) {
+        let limit = self.options.close_timeout;
+        let _ = tokio::time::timeout(limit, self.send_owed_acks()).await;
+        if self.is_sending() {
+            self.finishing.store(true, Ordering::SeqCst);
+            let _ = tokio::time::timeout(SEND_ON_CLOSE, self.send_queued(incoming)).await;
+            let _ = tokio::time::timeout(limit, self.send_owed_acks()).await; // for what arrived meanwhile
+        }
+    }
+
+    /// Something queued is on its way out, or waits for a handshake that may still come.
+    fn is_sending(&self) -> bool {
+        !self.broken && self.outbox.keys().any(|peer| self.is_queued(peer) && !self.gone(peer))
+    }
+
+    async fn send_queued(&mut self, incoming: &mut mpsc::Receiver<Result<Message, ProtocolError>>) {
+        while self.is_sending() {
+            let wake = self.next_wake().unwrap_or_else(far_future);
+            tokio::select! {
+                message = incoming.recv() => match message {
+                    Some(Ok(message)) => self.handle(message).await,
+                    _ => return,
+                },
+                _ = sleep_until(wake) => self.fire_timers().await,
+            }
+        }
+    }
+
     async fn send_owed_acks(&mut self) {
         let peers: Vec<String> = self.links.keys().cloned().collect();
         for peer in peers {
@@ -959,7 +1188,8 @@ impl Actor {
     async fn send_parked(&mut self) {
         let mut next = 0;
         while let Some(parked) = self.parked.get(next) {
-            if !self.broken && parked.recipients.iter().any(|peer| self.in_flight(peer) >= self.file_window(peer)) {
+            let must_wait = |peer: &String| self.in_flight(peer) >= self.file_window(peer) && !self.gone(peer);
+            if !self.broken && parked.recipients.iter().any(must_wait) {
                 next += 1;
                 continue;
             }
@@ -969,14 +1199,36 @@ impl Actor {
         }
     }
 
-    /// Whether new messages to `peer` can go out on the session we have.
+    /// We have a session with `peer`, and nobody said they went offline.
     fn usable(&self, peer: &str) -> bool {
         self.links.get(peer).is_some_and(|link| !link.stale)
     }
 
+    /// Whether what the user writes to `peer` can go out on the session we have.
+    fn ready(&self, peer: &str) -> bool {
+        self.links.get(peer).is_some_and(|link| !link.stale && !link.spent(&self.options))
+    }
+
+    /// Nothing reaches `peer` now: the relay said they went offline, or they
+    /// did not answer our last handshake.
+    fn gone(&self, peer: &str) -> bool {
+        if self.handshaking(peer) {
+            return false;
+        }
+        match self.links.get(peer) {
+            // A spent session that something waits for already is being renewed, or will be (see `renew`).
+            Some(link) if !link.stale => link.spent(&self.options) && self.is_queued(peer) && !link.awaiting_peer(),
+            _ => true,
+        }
+    }
+
+    fn is_queued(&self, peer: &str) -> bool {
+        self.outbox.get(peer).is_some_and(|queued| !queued.is_empty())
+    }
+
     /// Messages to `peer` that are queued or not yet confirmed.
     fn in_flight(&self, peer: &str) -> usize {
-        let queued = self.outbox.get(peer).map_or(0, Vec::len);
+        let queued = self.outbox.get(peer).map_or(0, VecDeque::len);
         queued + self.links.get(peer).map_or(0, |link| link.unconfirmed.len())
     }
 
@@ -986,8 +1238,7 @@ impl Actor {
     }
 
     async fn file_part(&mut self, recipients: &[String], body: ChatBody, index: u64) -> Result<(), ClientError> {
-        let gone: Vec<&str> =
-            recipients.iter().filter(|r| index > 0 && !self.usable(r) && !self.handshaking(r)).map(String::as_str).collect();
+        let gone: Vec<&str> = recipients.iter().filter(|r| index > 0 && self.gone(r)).map(String::as_str).collect();
         if !gone.is_empty() {
             // The relay said they went offline, or they never answered.
             return Err(ClientError(format!("{} cannot be reached any more", gone.join(", "))));
@@ -1032,14 +1283,32 @@ impl Actor {
     }
 
     async fn send_body(&mut self, peer: &str, body: ChatBody) -> Result<(), ClientError> {
-        if self.usable(peer) {
+        let ready = self.ready(peer);
+        if ready && !self.is_queued(peer) {
             return self.transmit(peer, body).await;
         }
         let outbox = self.outbox.entry(peer.to_owned()).or_default();
         if outbox.len() >= MAX_OUTBOX {
             return Err(ClientError(format!("too many unsent messages for {peer}")));
         }
-        outbox.push(body);
+        outbox.push_back(body);
+        if ready {
+            return Ok(()); // those before it are on their way (see `flush`)
+        }
+        if let Some(link) = self.links.get_mut(peer) {
+            link.given_up = true;
+        }
+        self.renew(peer).await
+    }
+
+    /// Start the handshake that queued messages wait for. A spent session is
+    /// not replaced while texts carried over wait for the peer (see
+    /// `transmit`): then this is called again once the peer has shown it
+    /// continued, or their time is up (`confirmation_overdue`).
+    async fn renew(&mut self, peer: &str) -> Result<(), ClientError> {
+        if self.links.get(peer).is_some_and(|link| !link.stale && link.awaiting_peer()) {
+            return Ok(());
+        }
         self.start_handshake(peer).await
     }
 
@@ -1054,14 +1323,12 @@ impl Actor {
         let (counter, ciphertext) = link.session.encrypt(&plaintext, &ad).map_err(|e| ClientError(e.0))?;
         link.ack_due = false; // this message carries the ack
         link.files_unacked = 0;
-        let due =
-            link.session.next_send_counter() >= self.options.rekey_after_messages || link.started.elapsed() >= self.options.rekey_after;
         // Texts carried over from the replaced session are confirmed only once
         // the peer shows it had that session (see Link). Replacing this one
         // before then would strand them, and report them falsely as
         // unconfirmed, so a routine re-key waits: at most until they run out
         // of time, when the re-key happens anyway.
-        let rekey = due && !link.awaiting_peer();
+        let rekey = link.due(&self.options) && !link.awaiting_peer();
         if body.kind != Kind::Ack {
             link.unconfirmed.push_back((Some(counter), Instant::now()));
             self.watch_confirmations(peer);
@@ -1094,12 +1361,35 @@ impl Actor {
         }
         if waiting {
             // Announce prev_sent soon, even with nothing to say.
-            self.owe_ack(peer);
+            self.owe_ack(peer, Duration::ZERO);
             self.watch_confirmations(peer);
         }
-        for body in self.outbox.remove(peer).unwrap_or_default() {
-            if self.transmit(peer, body).await.is_err() {
-                break;
+        if !grace.is_zero() {
+            self.schedule(grace, Timer::Retire { peer: peer.to_owned(), link: id });
+        }
+        self.flush(peer, id).await;
+    }
+
+    /// Send what waits for `peer` on the new session `link`, the rest a little later when it is much.
+    async fn flush(&mut self, peer: &str, link: u64) {
+        // One at a time: whatever ends this early, the rest is still there to be reported.
+        while !self.broken && self.is_queued(peer) {
+            if !self.ready(peer) {
+                if let Some(link) = self.links.get_mut(peer) {
+                    link.given_up = true;
+                }
+                let _ = self.renew(peer).await;
+                return;
+            }
+            if !self.queued.allow() {
+                self.schedule(Duration::from_secs_f64(1.0 / QUEUED.0), Timer::Flush { peer: peer.to_owned(), link });
+                return;
+            }
+            let Some(body) = self.outbox.get_mut(peer).and_then(VecDeque::pop_front) else { return };
+            if let Err(error) = self.transmit(peer, body).await {
+                if !self.broken {
+                    self.listener.on_notice(&format!("1 message(s) to {peer} not sent: {error}"));
+                }
             }
         }
     }
@@ -1144,7 +1434,11 @@ impl Actor {
     fn current_key(&mut self, peer: &str) -> Option<PublicIdentity> {
         let key = self.contacts.get(peer);
         if self.keys.get(peer) != key.as_ref() {
+            let unconfirmed = self.links.get(peer).map_or(0, |link| link.unconfirmed.len());
             let lost = self.forget_key(peer, "their key was removed or changed in your contacts");
+            if unconfirmed > 0 {
+                self.report_unconfirmed(peer, unconfirmed, "their key was removed or changed in your contacts");
+            }
             if lost > 0 {
                 // The user thinks these went out.
                 self.listener.on_notice(&format!(
@@ -1165,6 +1459,7 @@ impl Actor {
         self.keys.remove(peer);
         self.undecryptable.forget(peer);
         self.invalid_handshake.forget(peer);
+        self.answers_to.remove(peer);
         self.peer_offline(peer, reason)
     }
 
@@ -1188,6 +1483,7 @@ impl Actor {
         }
         self.pending.remove(peer);
         self.responding.remove(peer);
+        self.unanswered.remove(peer);
         self.outbox.remove(peer).map_or(0, |queued| queued.len())
     }
 
@@ -1242,6 +1538,15 @@ impl Actor {
             // initiator, and the peer answers our Init instead.
             return;
         }
+        let own = self.answers_to.entry(peer.to_owned()).or_insert_with(|| bucket(ANSWERS_PER_PEER));
+        if !own.allow() || !self.answers.allow() {
+            // Later, and only the newest: it makes the others useless.
+            if self.unanswered.insert(peer.to_owned(), init).is_none() {
+                self.schedule(Duration::from_secs_f64(1.0 / ANSWERS_PER_PEER.0), Timer::Answer { peer: peer.to_owned() });
+            }
+            return;
+        }
+        self.unanswered.remove(peer);
         let (responder, reply) = match Responder::respond(&self.identity, key, self.context(peer), &init) {
             Ok(answer) => answer,
             Err(_) => return self.warn_invalid_handshake(peer),
@@ -1335,6 +1640,9 @@ impl Actor {
         if current {
             // The accounting of a replaced session was taken over at the switch.
             self.account(peer, &body, counter == 0);
+            if self.is_queued(peer) && self.usable(peer) && !self.ready(peer) {
+                let _ = self.renew(peer).await; // the peer is there, and may have been waited for
+            }
         }
         match body.kind {
             Kind::Text => self.listener.on_message(peer, body.text.as_deref().unwrap_or_default(), body.group.as_deref()),
@@ -1350,7 +1658,7 @@ impl Actor {
                     current && (link.files_unacked >= FILE_ACK_EVERY || last)
                 });
                 if due {
-                    self.send_ack(peer).await;
+                    self.ack_files(peer).await;
                 }
             }
             Kind::Ack => {}
@@ -1373,6 +1681,7 @@ impl Actor {
             }
         }
         let mut lost = 0;
+        let unchecked = link.prev_unchecked;
         if let (Some(sent), Some(received)) = (body.prev_sent, link.prev_received) {
             lost = sent.saturating_sub(received);
         }
@@ -1389,16 +1698,18 @@ impl Actor {
             }
         }
         // Acks are not acked (no ping-pong), except an announcement that the
-        // peer may be waiting on to confirm messages of the previous session.
-        let owe = body.kind != Kind::Ack || body.prev_sent.is_some_and(|n| n > 0);
+        // peer may be waiting on to confirm messages of the sessions before: even
+        // one of 0, when the previous one was replaced before anything was sent in it.
+        let owe = body.kind != Kind::Ack || body.prev_sent.is_some();
         if started_over > 0 {
             self.watch_confirmations(peer);
             self.report_unconfirmed(peer, started_over, &format!("{peer} started over without the previous session"));
         }
         if lost > 0 {
+            let more = if unchecked { ". Others from the session before that may be missing too" } else { "" };
             let text = format!(
                 "WARNING: {lost} message(s) from {peer} in the previous session were never delivered: the relay lost or withheld them, or \
-                 {peer} never sent them"
+                 {peer} never sent them{more}"
             );
             self.notice_some("missing before", peer, &text);
         }
@@ -1406,7 +1717,9 @@ impl Actor {
             self.watch_confirmations(peer);
         }
         if owe {
-            self.owe_ack(peer);
+            // The first ones after a renewal follow from it, not from what anyone does: no need to blur them.
+            let blur = if first { Duration::ZERO } else { self.ack_blur() };
+            self.owe_ack(peer, blur);
         }
     }
 
@@ -1441,15 +1754,23 @@ impl Actor {
 
     // --- timers ------------------------------------------------------------------
 
-    /// Send an ack after `ack_delay` unless another message carries it first.
-    fn owe_ack(&mut self, peer: &str) {
+    /// Send an ack after `ack_delay` and `longer` unless another message carries it first.
+    fn owe_ack(&mut self, peer: &str, longer: Duration) {
+        let delay = self.options.ack_delay + longer;
         let Some(link) = self.links.get_mut(peer) else { return };
         link.ack_due = true;
         if !link.ack_timer {
             link.ack_timer = true;
             let id = link.id;
-            self.schedule(self.options.ack_delay, Timer::Ack { peer: peer.to_owned(), link: id });
+            self.schedule(delay, Timer::Ack { peer: peer.to_owned(), link: id });
         }
+    }
+
+    /// Up to three more ack delays, but never so long that a message would look withheld.
+    fn ack_blur(&self) -> Duration {
+        let longest = (4 * self.options.ack_delay).min(self.options.confirm_timeout / 6);
+        let part = f64::from(u16::from_le_bytes(random_bytes())) / 65536.0;
+        longest.saturating_sub(self.options.ack_delay).mul_f64(part)
     }
 
     async fn ack_timer_fired(&mut self, peer: &str, link_id: u64) {
@@ -1464,6 +1785,19 @@ impl Actor {
     async fn send_ack(&mut self, peer: &str) {
         if self.links.get(peer).is_some_and(|link| link.ack_due) {
             let _ = self.transmit(peer, ChatBody::ack()).await; // the connection may be lost
+        }
+    }
+
+    /// Confirm the file parts that arrived: now, or as soon as the pace allows.
+    async fn ack_files(&mut self, peer: &str) {
+        if self.file_acks.allow() {
+            return self.send_ack(peer).await;
+        }
+        let Some(link) = self.links.get_mut(peer) else { return };
+        if !link.file_ack_timer {
+            link.file_ack_timer = true;
+            let id = link.id;
+            self.schedule(Duration::from_secs_f64(1.0 / self.options.file_ack_rate), Timer::FileAck { peer: peer.to_owned(), link: id });
         }
     }
 
@@ -1506,17 +1840,23 @@ impl Actor {
     /// The connection ended by itself, so nothing more is sent or confirmed on
     /// it: say to whom the last messages may be lost. A relay could otherwise
     /// hold them back and hang up, and they would look sent.
-    fn report_lost(&self) {
-        let peers: BTreeSet<&String> = self.links.keys().chain(self.outbox.keys()).collect();
-        for peer in peers {
-            let unconfirmed = self.links.get(peer).map_or(0, |link| link.unconfirmed.len());
+    /// Each is said once.
+    fn report_lost(&mut self) {
+        let peers: BTreeSet<String> = self.links.keys().cloned().collect();
+        for peer in &peers {
+            let unconfirmed = self.links.get_mut(peer).map_or(0, |link| std::mem::take(&mut link.unconfirmed).len());
             if unconfirmed > 0 {
                 self.report_unconfirmed(peer, unconfirmed, "the connection ended first");
             }
-            let queued = self.outbox.get(peer).map_or(0, Vec::len);
-            if queued > 0 {
-                self.listener.on_notice(&format!("{queued} message(s) to {peer} not sent: the connection ended first"));
-            }
+        }
+        self.report_unsent("the connection ended first");
+    }
+
+    /// Say what still waits in the outbox, once.
+    fn report_unsent(&mut self, reason: &str) {
+        let unsent: BTreeMap<String, VecDeque<ChatBody>> = self.outbox.drain().filter(|(_, queued)| !queued.is_empty()).collect();
+        for (peer, queued) in unsent {
+            self.listener.on_notice(&format!("{} message(s) to {peer} not sent: {reason}", queued.len()));
         }
     }
 
@@ -1527,13 +1867,19 @@ impl Actor {
         }
         self.pending.remove(peer);
         let seconds = fmt_seconds(self.options.confirm_timeout);
-        if self.usable(peer) {
+        let queued = self.outbox.get(peer).map_or(0, VecDeque::len);
+        if self.usable(peer) && queued > 0 {
+            self.listener.on_notice(&format!(
+                "{queued} message(s) to {peer} not sent yet: could not renew the session keys with {peer}, no answer for {seconds} s, \
+                 and the old keys are not used any longer. {peer} may be offline, or the relay may be blocking the renewal. \
+                 Sending again retries."
+            ));
+        } else if self.usable(peer) {
             self.listener.on_notice(&format!(
                 "WARNING: could not renew the session keys with {peer}: no answer for {seconds} s, so messages still use \
                  the old keys. {peer} may be offline, or the relay may be blocking the renewal."
             ));
-        } else {
-            let queued = self.outbox.get(peer).map_or(0, Vec::len);
+        } else if queued > 0 {
             self.listener.on_notice(&format!(
                 "{queued} message(s) to {peer} not sent yet: no answer to the request for a secure session for {seconds} s. \
                  {peer} may not have added you as a contact, or the relay may be blocking it. Sending again retries."
@@ -1544,12 +1890,11 @@ impl Actor {
     /// The peer never confirmed the session we answered: forget it, and if
     /// messages wait for that peer, start a handshake of our own.
     async fn confirm_overdue(&mut self, peer: &str, id: u64) {
-        if self.responding.get(peer).is_none_or(|responding| responding.id != id) {
-            return; // confirmed or replaced
+        if self.responding.get(peer).is_some_and(|responding| responding.id == id) {
+            self.responding.remove(peer);
         }
-        self.responding.remove(peer);
-        let waiting = self.outbox.get(peer).is_some_and(|queued| !queued.is_empty());
-        if waiting && !self.closing && self.current_key(peer).is_some() {
+        // Even if it was replaced by a newer one: a relay can play old ones back without end.
+        if self.is_queued(peer) && !self.ready(peer) && !self.closing && self.current_key(peer).is_some() {
             let _ = self.start_handshake(peer).await;
         }
     }

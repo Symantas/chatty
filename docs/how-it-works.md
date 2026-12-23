@@ -36,9 +36,14 @@ version.
    re-key waits until your friend has picked up the previous one, so quick
    re-keys in a row never mistake messages in flight for lost ones), so someone who
    copied the session keys (say, from a memory dump) can read along only
-   until then (**post-compromise security**). If your friend does not answer
-   a re-key within a minute, you are warned and the next message tries
-   again. Messages already on their way are not lost: your friend keeps
+   until then (**post-compromise security**). In a busy chat, messages go on
+   in the old session while the new one is set up, up to 200 in all. After
+   10 minutes nothing you write uses it any more: it waits for the new keys,
+   so the first message after a pause already has them. If your friend does
+   not answer a re-key within a minute, you are warned (and told how many
+   messages wait), and the next message tries again. If you quit while
+   messages wait, Chatty gives them 5 seconds, then says what was not sent.
+   Messages already on their way are not lost: your friend keeps
    sending in the old session until your confirmation arrives, so when you
    started the re-key the old session still *receives* until the first
    message in the new one arrives, or for 30 seconds (so stolen old keys
@@ -60,7 +65,7 @@ version.
    withheld the *last* ones, so every message also acknowledges what has
    arrived so far (inside the encryption, invisible to the relay). If your
    friend has nothing to say, their Chatty sends an acknowledgement of its
-   own after 2 seconds (or when it quits), padded like any message. If a message you sent is
+   own after 2 to 8 seconds, at random (or when it quits), padded like any message. If a message you sent is
    not acknowledged within a minute, you see "N message(s) to bob not
    confirmed delivered", and Chatty re-keys the session so that the
    accounting starts afresh. If the connection ends first, you see it at
@@ -359,6 +364,8 @@ before use.
   (your messages stay "not confirmed delivered"). Its claim that a friend
   went offline is only believed so far as to stop sending: it cannot erase
   the evidence of what it withheld;
+- a friend who floods your Chatty with handshakes or parts of files: they are
+  answered at a pace that stays under the relay's limit, so your chat goes on;
 - a relay that floods your Chatty with forged messages (at most 64 wait to
   be handled, then Chatty stops reading; one warning per friend every 10
   seconds), or stops reading what you send (the connection is given up
@@ -421,8 +428,9 @@ before use.
   `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
-  the old session stays in use (messages keep flowing; you are warned after
-  a minute). Someone who has your unlocked identity key can simply run new
+  what you write waits, unsent, once the old session has reached its limit
+  (you are warned after a minute). Confirmations, which say nothing you
+  wrote, still use it. Someone who has your unlocked identity key can simply run new
   handshakes as you.
 - **Skipped verification.** If you add a contact without comparing the safety
   number (or with `--yes`), you are trusting whoever handed you the key.
@@ -451,7 +459,7 @@ before use.
   reported "not confirmed delivered" once, even those that did arrive;
   then the re-key restores confirmations.
 - **Timing.** Acknowledgements are padded like messages, but their timing
-  tells the relay that a message was received about two seconds earlier.
+  tells the relay that a message was received some seconds earlier.
 - **Rolling back your contact list, without a keyring or against malware.**
   Without an OS keyring (you are warned), someone who saved an old copy of
   your signed `store.json` could put it back while Chatty is not running,
