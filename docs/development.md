@@ -6,7 +6,8 @@ cargo clippy --all-targets       # lints
 cargo fmt                        # formatting
 cargo build --release --locked   # target/release/chatty
 sudo cargo test guard            # the kernel guard, for real (root and BPF LSM)
-bpf/build.sh                     # rebuild the guard after editing bpf/chatty_guard.bpf.c
+bpf/build.sh                     # rebuild the guard after editing bpf/chatty_guard.bpf.c (clang 18)
+bpf/check-built.sh               # check that the compiled guard is what its source builds
 sudo bpf/check.sh                # test the guard's logic where LSM programs are refused
 ```
 
@@ -20,9 +21,9 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 
 CI (`.github/workflows/tests.yml`) runs the tests on Linux and Windows, on
 the latest stable Rust and on 1.89, the oldest supported. It also checks
-lints and formatting, audits dependencies, and runs both installers. It can't
-test the kernel guard for real, so run `sudo cargo test guard` yourself after
-changing it.
+lints and formatting, audits dependencies, and runs both installers. It tests
+the kernel guard for real in a virtual machine, and rebuilds its compiled file
+to compare it with the one in the repository.
 
 To release, bump `version` in `Cargo.toml` and merge to `main`.
 `release.yml` then builds and tests Linux (x86-64, ARM64) and Windows

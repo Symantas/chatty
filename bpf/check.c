@@ -11,6 +11,8 @@
 //   * enrolment works only inside the loader's window, and protects its executable;
 //   * a second process of the same program (the "victim") is protected from
 //     its first instruction, and is told so;
+//   * a program that starts while it is being debugged or profiled would be
+//     refused, and one that starts normally is not;
 //   * reaching into the victim's memory, or attaching to it, is refused, even
 //     for root; a process reading itself, or an unprotected one, is not;
 //   * each refusal is counted and recorded with who tried and whom.
@@ -29,8 +31,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/perf_event.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -56,6 +60,7 @@ static int guard_answer(unsigned long op)
 #define VERDICT_PRCTL 0
 #define VERDICT_PTRACE 1
 #define VERDICT_VM_READ 2
+#define VERDICT_START 3
 
 static int verdicts_fd;
 
@@ -74,8 +79,38 @@ static void read_memory(pid_t pid)
 	process_vm_readv(pid, &local, 1, &remote, 1, 0); // the verdict is what counts
 }
 
+// Start this program in a child that is traced, profiled or neither, and return
+// the guard's verdict on that start (-1: it could not be tried).
+static long start(int traced, int profiled)
+{
+	pid_t child = fork();
+	if (child == 0) {
+		if (profiled) {
+			struct perf_event_attr attr = {.type = PERF_TYPE_SOFTWARE, .size = sizeof(attr), .config = PERF_COUNT_SW_CPU_CLOCK};
+			int fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+			if (fd < 0)
+				_exit(127);
+			if (profiled == 2)
+				close(fd); // once profiled, no longer
+		}
+		if (traced && ptrace(PTRACE_TRACEME, 0, 0, 0) != 0)
+			_exit(127);
+		execl("/proc/self/exe", "check", "nothing", (char *)NULL);
+		_exit(127);
+	}
+	int status;
+	waitpid(child, &status, 0);
+	if (WIFSTOPPED(status)) { // traced: it stopped as it started
+		ptrace(PTRACE_CONT, child, 0, 0);
+		waitpid(child, &status, 0);
+	}
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? verdict(VERDICT_START) : -1;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && strcmp(argv[1], "nothing") == 0)
+		return 0;
 	if (argc > 1 && strcmp(argv[1], "victim") == 0) {
 		guard_answer(CHATTY_QUERY); // noted by the guard, at once
 		printf("asked\n");
@@ -105,10 +140,13 @@ int main(int argc, char **argv)
 		return 1;
 	struct bpf_link *link = bpf_program__attach(bpf_object__find_program_by_name(obj, "chatty_check_sys_enter"));
 	check(link != NULL, "attached to system call entry");
-	if (!link)
+	struct bpf_link *exec = bpf_program__attach(bpf_object__find_program_by_name(obj, "chatty_check_exec"));
+	check(exec != NULL, "attached to program starts");
+	if (!link || !exec)
 		return 1;
 	int config = bpf_object__find_map_fd_by_name(obj, "config");
 	int events = bpf_object__find_map_fd_by_name(obj, "events");
+	int enrolled = bpf_object__find_map_fd_by_name(obj, "enrolled");
 	int protected = bpf_object__find_map_fd_by_name(obj, "protected");
 	verdicts_fd = bpf_object__find_map_fd_by_name(obj, "verdicts");
 	__u32 zero = 0;
@@ -127,9 +165,17 @@ int main(int argc, char **argv)
 	cfg[0] = 0;
 	bpf_map_update_elem(config, &zero, cfg, BPF_ANY);
 	check(verdict(VERDICT_PRCTL) == EALREADY, "the loader enrols its own executable");
-	check(bpf_map_get_next_key(protected, NULL, key) == 0, "which the guard now protects");
+	bpf_map_lookup_elem(enrolled, &zero, key);
+	check(key[1] != 0, "which the guard tells it");
+	__u32 on = 1;
+	check(bpf_map_update_elem(protected, key, &on, BPF_ANY) == 0, "and the loader protects");
 	guard_answer(CHATTY_QUERY);
 	check(verdict(VERDICT_PRCTL) == EALREADY, "and is then told 'protected'");
+
+	check(start(0, 0) == 0, "a normal start is allowed");
+	check(start(1, 0) == EPERM, "a start under a debugger is refused");
+	check(start(0, 1) == EPERM, "a start under a profiler is refused");
+	check(start(0, 2) == 0, "a start where a profiler once was is allowed");
 
 	int out[2];
 	if (pipe(out) != 0)
@@ -170,6 +216,7 @@ int main(int argc, char **argv)
 	bpf_map_lookup_elem(events, &slot, event);
 	check(event[1] == (__u64)getpid() && event[2] == (__u64)victim, "the last refusal names who tried and whom");
 
+	bpf_link__destroy(exec);
 	bpf_link__destroy(link);
 	kill(victim, SIGKILL);
 	kill(bystander, SIGKILL);

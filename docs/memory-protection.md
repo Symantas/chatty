@@ -116,8 +116,9 @@ put in while the computer was off looks like any other.
 
 Layers 1 to 3 run as you, so root can get past them. The kernel guard is a small
 eBPF program that runs inside the kernel. While it's on, the kernel refuses
-every other process, root's included, that wants to debug Chatty or open its
-memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv` and the like).
+every other process, root's included, that wants to debug or profile Chatty or
+open its memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`, `perf` and the
+like).
 
 ```sh
 chatty guard install          # load it, until the next restart
@@ -136,9 +137,20 @@ chatty guard remove
   gets no such check, so a bug in one can take the computer down.
 - **It covers every Chatty** you start from the same program file, from the first
   instruction. After an upgrade, install it again.
+- **It refuses what was prepared before.** Chatty doesn't start in a process that
+  is already being debugged or profiled ("Operation not permitted"). A Chatty
+  that was open before you installed the guard should be closed and opened again.
+- **It limits one kind of profiling for everyone.** While it's on, `perf`
+  and tools like it can't follow or copy the stack or registers of every program
+  at once (`perf record -a -g`), because Chatty's would be among them. Other
+  profiling works.
 - **It stays while it matters.** If someone removes the guard, it still protects
   each Chatty that is open until that one closes. Its list of protected programs
-  is frozen once it's loaded.
+  is frozen once it's loaded, for other eBPF programs too.
+- **It doesn't take a simple sandbox's word.** Whoever starts Chatty can put it
+  in a sandbox (seccomp) that says the guard is on when it isn't. Under such a
+  filter `chatty guard` says that it can't tell. A sandbox built to deceive can
+  hide itself too.
 - **It keeps a record.** `chatty guard`, run as root, shows who was refused.
 - **`--boot`** adds a systemd service.
 
@@ -164,8 +176,9 @@ driver, but they would open the very hole Chatty wants to close.
   the check, and go on reading ordinary memory: your messages, not your keys.
   Only the kernel guard, which works from the first instruction, stops this.
 - **An administrator.** On Windows they can read Chatty's memory. On Linux the
-  kernel guard is in their way, but not if they load kernel code of their own or
-  use the kernel's tracing tools. Secure Boot makes that harder.
+  kernel guard is in their way, but not if they load kernel code of their own,
+  use kernel probes, or were profiling the whole computer before the guard was
+  loaded. Secure Boot makes that harder.
 - **A copy of all memory,** taken by a device or from a computer that was just
   switched off.
 
@@ -191,7 +204,8 @@ changed keys stay on.
   that test skips itself. Where the kernel refuses such programs, `sudo bpf/check.sh` tests its decisions only.
 - **The compiled guard is in the repository** (`src/guard/chatty_guard.bpf.o`),
   so building Chatty needs no clang. After a change to the C source, run
-  `bpf/build.sh`.
+  `bpf/build.sh` with clang 18 and commit the result: CI rebuilds it with that
+  version (`bpf/check-built.sh`) and fails if a single byte differs.
 - **Its licence.** The kernel loads such programs only under a GPL-compatible
   licence, so `bpf/chatty_guard.bpf.c` and `bpf/check.c` are `GPL-2.0-only OR
   MIT`. The rest of Chatty is Apache-2.0.
