@@ -15,6 +15,7 @@ mod shell;
 #[cfg(test)]
 mod tests;
 mod vault;
+mod wipe;
 
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ use run::*;
 pub use setup::*;
 pub use shell::*;
 use vault::*;
+pub(crate) use wipe::count_down;
+use wipe::*;
 
 /// Why a command stopped: a user-facing error (printed without a trace), or Ctrl-C at a prompt.
 #[derive(Debug)]
@@ -80,6 +83,8 @@ fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
     match command {
         // It hands over to a child process first, or has nothing to hide.
         Command::Guard { .. } => return Ok(()),
+        // It opens nothing, and must work next to a spy tool too.
+        Command::Wipe(_) => return Ok(()),
         // The pages ask first whether Chatty may look at other programs.
         Command::Setup if !store.exists() && pages_fit() => crate::integrity::watch_others(false),
         Command::Setup => {}
@@ -112,8 +117,12 @@ pub fn main(argv: Vec<String>) -> i32 {
     };
     // A Tor that Chatty started ends with it, also when tampering stops Chatty.
     crate::integrity::before_stop(crate::tor::stop_all);
-    let store = Arc::new(KeyStore::new(cli.home.clone().unwrap_or_else(default_home)));
+    let home = cli.home.clone().unwrap_or_else(default_home);
     let opened = cli.command.is_none();
+    if let Some(status) = finish_wipe(&home, opened) {
+        return status; // an erase that was cut short comes before anything else
+    }
+    let store = Arc::new(KeyStore::new(home));
     let command = cli.command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
     if matches!(command, Command::Setup | Command::Chat(_)) {
         offer_protection();
@@ -133,6 +142,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
         Command::Bridges { action } => cmd_bridges(action.as_ref().unwrap_or(&BridgesAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
+        Command::Wipe(args) => cmd_wipe(args, &store),
     });
     window::release();
     match result {

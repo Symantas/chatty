@@ -21,7 +21,7 @@ use crate::keystore::KeyStore;
 use crate::tor_bundle::Program;
 
 /// The file's name, in your Chatty folder.
-const FILE: &str = "bridges.txt";
+pub(crate) const FILE: &str = "bridges.txt";
 /// Far more than anyone has.
 const MAX_FILE: usize = 32 * 1024;
 const MAX_BRIDGES: usize = 50;

@@ -1,0 +1,309 @@
+//! `chatty wipe`, the panic key, and the countdown after a debugger was found.
+//! What is erased, and how a power cut is survived, is in `crate::wipe`.
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::keystore::KeyStore;
+use crate::wipe::{self, Choices, Cut, Installed, Report, Tools};
+
+use super::*;
+
+/// How long you have to stop the erase that follows a debugger.
+const COUNTDOWN: u32 = 60;
+
+const NO_PROMISE: &str = "\
+What this can't do:
+  - reach copies elsewhere: backups, snapshots, a synced folder, the spare blocks of
+    an SSD. Your key goes first, so old copies of the rest open nothing without it.
+    A copy of the key itself still opens with your passphrase (and, if your key was
+    tied to this computer, your recovery code): destroy such copies, and the code.
+  - take back a key that somebody copied already, or what your friends have.
+  - remove what the system noted itself, such as that Chatty ran.";
+
+fn with_tools<T>(work: impl FnOnce(&Tools) -> T) -> T {
+    let store = |home: &Path| KeyStore::new(home);
+    work(&Tools { store: &store, received: &downloads_folder, installed: Installed::here(), power: &|| true })
+}
+
+/// Erase now. (No power goes in a program that runs: only tests see [`Cut`].)
+fn erase(home: &Path, choices: Choices) -> Report {
+    with_tools(|tools| wipe::start(home, choices, tools)).unwrap_or_else(|Cut| Report::default())
+}
+
+/// Before anything else, at every start: finish an erase that a power cut (or a file that was
+/// in use) left half done. The exit status, if there was one: then nothing else is done.
+pub(super) fn finish_wipe(home: &Path, opened: bool) -> Option<i32> {
+    let done = match wipe::pending(home) {
+        Ok(None) => return None,
+        Ok(Some(home)) => {
+            eprintln!("Erasing Chatty was not finished. Finishing it now.");
+            with_tools(|tools| wipe::finish(&home, tools)).map(|report| report.unwrap_or_else(|Cut| Report::default()))
+        }
+        Err(e) => Err(e),
+    };
+    let status = match done {
+        Ok(report) => {
+            eprintln!("{report}");
+            if !report.unfinished.is_empty() {
+                eprintln!("To give up on it, delete {} yourself.", home.join(wipe::MARKER).display());
+            }
+            i32::from(!report.unfinished.is_empty())
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    };
+    if cfg!(windows) && opened && interactive() {
+        let _ = ask("\nPress Enter to close."); // as in main: the window would be gone
+    }
+    Some(status)
+}
+
+pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
+    let home = std::path::absolute(&store.home)?;
+    if let Some(pid) = args.wait_for {
+        return wait_for(pid);
+    }
+    if args.countdown {
+        return countdown(&home);
+    }
+    #[cfg(unix)]
+    if let Ok(info) = std::fs::metadata(&home) {
+        if std::os::unix::fs::MetadataExt::uid(&info) != crate::hardening::euid() {
+            return fail(format!("{} is another user's: nothing was erased", home.display()));
+        }
+    }
+    let profiles = wipe::profile_homes(&home)?;
+    let mut homes = vec![home.clone()];
+    if args.all {
+        homes.extend(profiles.iter().cloned());
+    }
+    let mut received: Vec<(String, usize, PathBuf)> = Vec::new();
+    for folder in homes.iter().map(|home| downloads_folder(home)) {
+        if !received.iter().any(|(_, _, known)| *known == folder) {
+            received.extend(wipe::received_in(&folder).into_iter().map(|(friend, count)| (friend, count, folder.clone())));
+        }
+    }
+    let to_do = homes.iter().any(|home| wipe::anything_in(home));
+    if !to_do && !args.program && !(args.received && !received.is_empty()) {
+        println!("There is nothing of Chatty's in {}.", home.display());
+        return Ok(());
+    }
+    if !args.yes && !interactive() {
+        return fail("this erases your key for good, so it asks first, at a terminal. In a script: chatty wipe --yes");
+    }
+    let mut choices = Choices { all: args.all, received: Vec::new(), program: args.program };
+    let mut with_files = args.received;
+    if !args.yes {
+        println!("This erases Chatty's keys, contacts, groups, settings and your address on Tor from:");
+        homes.iter().for_each(|home| println!("  {}", home.display()));
+        println!("\nNobody can bring them back without a copy from elsewhere: not with your passphrase, nor your recovery code.");
+        println!("Your friends keep you in their lists; tell them if you come back as someone new.");
+        if !args.all && !profiles.is_empty() {
+            println!("Your {} other profiles stay: 'chatty wipe --all' erases them too.", profiles.len());
+        }
+        println!("\n{NO_PROMISE}\n\nClose every other Chatty first.\n");
+        if !received.is_empty() {
+            println!("Files your friends sent you:");
+            for (friend, count, folder) in &received {
+                println!("  {} ({count})", folder.join(friend).display());
+            }
+            println!("Chatty can't tell a file that you put into one of these folders yourself from theirs.");
+            with_files = with_files || confirm("Erase everything in these folders too?")?;
+        }
+        choices.program =
+            args.program || (Installed::here().is_some_and(|i| i.place.program.exists()) && confirm("Remove the program too?")?);
+        println!();
+        if !window::quiet() {
+            return Err(CliError::Interrupted);
+        }
+        if ask("Type erase to go on, or anything else to stop: ")?.to_lowercase() != "erase" {
+            println!("Nothing was erased.");
+            return Ok(());
+        }
+    }
+    if with_files {
+        choices.received = received.into_iter().map(|(friend, ..)| friend).collect();
+        choices.received.sort();
+        choices.received.dedup();
+    }
+    let report = erase(&home, choices);
+    println!("{report}");
+    if report.unfinished.is_empty() {
+        Ok(())
+    } else {
+        fail("not everything could be erased")
+    }
+}
+
+/// What the panic key does, once it is certain that you mean it: your keys, contacts, settings
+/// and address go. Your received files, the program and your other profiles stay: there is no
+/// time to ask. What to say about it, once the window is closed.
+pub(super) fn panic_erase(home: PathBuf) -> impl Fn() -> String + Send + Sync + 'static {
+    move || {
+        crate::tor::stop_all(); // it writes into its folder, and holds files in it
+        erase(&home, Choices::default()).to_string()
+    }
+}
+
+// --- after a debugger ------------------------------------------------------------------------
+
+pub(super) fn cmd_guard_erase(on: bool, store: &Arc<KeyStore>) -> Result<()> {
+    unlock(store, true)?;
+    store.set_erase(on)?;
+    follow_permission(store)?;
+    if on {
+        println!("From now on: if a debugger is attached to Chatty while your chats are open, Chatty wipes its keys from");
+        println!("memory and closes, as always. Then it counts down {COUNTDOWN} seconds, and erases your key, contacts and settings");
+        println!("from this computer. Ctrl-C during the countdown stops that. Your received files and the program stay.");
+        println!("\nThere is no way back from that erase, and your recovery code does not help: it opens identity.key, which");
+        println!("is gone. Nothing else sets it off, not the name of a program and not a spy tool that merely runs.");
+        println!("Whoever controls this computer can stop it, just as you can. Versions of Chatty up to 0.6 can't open");
+        println!("your contact list while this is on. To turn it off: chatty guard erase off");
+    } else {
+        println!("Chatty no longer erases anything by itself.");
+    }
+    Ok(())
+}
+
+/// Called by a Chatty that is about to stop because of a debugger. Its keys are gone from
+/// memory; what else it holds should go now, not in a minute. So another process, which the
+/// debugger is not attached to, counts down. On Unix this one becomes a new, empty one that
+/// only keeps the terminal until then: the shell would take it back, and Ctrl-C with it. On
+/// Windows the countdown gets a window of its own, and this returns.
+pub(crate) fn count_down(home: &Path) {
+    let say = |text: &str| drop(writeln!(std::io::stderr(), "{text}"));
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return say("Your key was not erased from the disk: without a terminal you could not stop that.");
+    }
+    let (Ok(program), Ok(home)) = (std::env::current_exe(), std::path::absolute(home)) else { return };
+    let command = |args: &[&str]| {
+        let mut command = Command::new(&program);
+        command.arg("--home").arg(&home).arg("wipe").args(args);
+        command
+    };
+    let mut counting = command(&["--countdown"]);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut counting, 0x10); // CREATE_NEW_CONSOLE
+    let child = match counting.spawn() {
+        Ok(child) => child,
+        Err(e) => return say(&format!("Your key was not erased from the disk: {e}")),
+    };
+    #[cfg(unix)]
+    {
+        let failed = std::os::unix::process::CommandExt::exec(&mut command(&["--wait-for", &child.id().to_string()]));
+        // The countdown notices that it lost the terminal, and stops.
+        say(&format!("Your key is not erased from the disk: {failed}"));
+    }
+    #[cfg(not(unix))]
+    drop(child);
+}
+
+/// The countdown itself, in a process that never held a secret.
+fn countdown(home: &Path) -> Result<()> {
+    let mut out = console::open()?;
+    let _ = write!(
+        out,
+        "\nA debugger was attached to Chatty while your chats were open. As you chose with 'chatty guard erase on',\n\
+         your key, contacts and settings in {} are erased in {COUNTDOWN} seconds.\n\n\
+         To keep them, press Ctrl-C.\n\n",
+        home.display()
+    );
+    for left in (1..=COUNTDOWN).rev() {
+        if !console::ours() {
+            // You could not stop it any more: then it must not happen.
+            let _ = writeln!(out, "\nNothing was erased: Chatty lost the terminal.");
+            return Ok(());
+        }
+        let _ = write!(out, "\r  {left:2} seconds ");
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if !console::ours() {
+        return Ok(());
+    }
+    let _ = writeln!(out, "\r  Erasing.       \n{}", erase(home, Choices::default()));
+    if cfg!(windows) {
+        let _ = writeln!(out, "\nYou can close this window.");
+        std::thread::sleep(Duration::from_secs(600));
+    }
+    Ok(())
+}
+
+/// Keep the terminal until the countdown is over: see [`count_down`].
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn wait_for(pid: i32) -> Result<()> {
+    let mut status = 0;
+    // SAFETY: signal only has Ctrl-C ignored here (it is for the countdown), and waitpid
+    // writes into a valid integer; both fail harmlessly for a process that is not our child.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        while libc::waitpid(pid, &mut status, 0) == -1 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return fail("nothing to wait for");
+            }
+        }
+    }
+    if libc::WIFSIGNALED(status) {
+        eprintln!("\nStopped: nothing was erased from the disk.");
+    }
+    std::process::exit(crate::integrity::TAMPER_EXIT)
+}
+
+#[cfg(not(unix))]
+fn wait_for(_: i32) -> Result<()> {
+    fail("nothing to wait for")
+}
+
+/// The terminal of the countdown, on which Ctrl-C has to work whatever the chat left behind.
+#[allow(unsafe_code)]
+mod console {
+    use std::io::{Result, Write};
+
+    #[cfg(unix)]
+    pub fn open() -> Result<impl Write> {
+        // SAFETY: plain calls on standard input, with a termios that tcgetattr filled in before it is used.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            let mut settings = std::mem::zeroed::<libc::termios>();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut settings) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            settings.c_iflag |= libc::ICRNL;
+            settings.c_oflag |= libc::OPOST | libc::ONLCR;
+            settings.c_lflag |= libc::ISIG | libc::ICANON | libc::ECHO;
+            settings.c_cc[libc::VINTR] = 3; // Ctrl-C
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(std::io::stderr())
+    }
+
+    /// Whether Ctrl-C reaches this process.
+    #[cfg(unix)]
+    pub fn ours() -> bool {
+        // SAFETY: plain calls without pointers.
+        unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+    }
+
+    /// The new window's, not the handles inherited from the Chatty that started this.
+    #[cfg(windows)]
+    pub fn open() -> Result<impl Write> {
+        use crate::winapi::SetConsoleCtrlHandler;
+        // SAFETY: no handler and FALSE: Ctrl-C ends this process, as it does by default.
+        unsafe { SetConsoleCtrlHandler(None, 0) };
+        std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$")
+    }
+
+    #[cfg(windows)]
+    pub fn ours() -> bool {
+        true // a window of its own
+    }
+}

@@ -151,6 +151,38 @@ impl Timer {
     }
 }
 
+/// The home to erase when a debugger is found, if you chose that.
+static ERASE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Whether a debugger on this Chatty, unlocked now, is a reason to erase the keys in `home`
+/// from the disk too (`chatty guard erase`). None: it is not, which is how Chatty starts.
+pub fn erase_on_debugger(home: Option<std::path::PathBuf>) {
+    *lock(&ERASE) = home;
+}
+
+/// The home to erase after `findings`. Only a debugger that is attached to Chatty is proof
+/// enough. Any program can have the name of a spy tool, or look like one in another way: if
+/// that could erase your key, any program could.
+pub(super) fn to_erase(findings: &Findings) -> Option<std::path::PathBuf> {
+    let debugger = findings.all().iter().any(|finding| matches!(finding, Finding::Debugger(_)));
+    lock(&ERASE).clone().filter(|_| debugger)
+}
+
+/// The full-screen app may own the terminal: give it back, so that what follows is seen.
+fn give_back_terminal() {
+    if std::io::stderr().is_terminal() {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(
+            std::io::stderr(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableFocusChange,
+            crossterm::event::DisableBracketedPaste,
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+    }
+}
+
 /// Stop Chatty after tampering: wipe the keys, say why, exit with `TAMPER_EXIT`.
 pub fn tamper(findings: impl Into<Findings>) -> ! {
     // Several threads may notice at once: the first stops Chatty, the others wait for it.
@@ -175,26 +207,19 @@ pub fn tamper(findings: impl Into<Findings>) -> ! {
         });
         let _ = wait.recv_timeout(ACTIONS_WITHIN); // nothing is ever sent: it ends when `done` is gone
     }
-    // The full-screen app may own the terminal: give it back, so this is seen.
-    if std::io::stderr().is_terminal() {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(
-            std::io::stderr(),
-            crossterm::event::DisableMouseCapture,
-            crossterm::event::DisableFocusChange,
-            crossterm::event::DisableBracketedPaste,
-            crossterm::terminal::LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
-    }
+    give_back_terminal();
+    let findings = findings.into();
     // Not eprintln, which panics if nobody can hear it.
     let _ = writeln!(
         std::io::stderr(),
         "\nchatty: {}.\nChatty {keys}, so whoever did this cannot take them from here on.\n\
          (To debug Chatty on purpose, set {ALLOW_DEBUGGING}=1.)",
-        findings.into()
+        findings
     );
     forget_typed();
+    if let Some(home) = to_erase(&findings) {
+        crate::cli::count_down(&home);
+    }
     std::process::exit(TAMPER_EXIT)
 }
 

@@ -178,7 +178,7 @@ pub fn prepare_relay_directory(directory: &Path) -> io::Result<()> {
     make_private_dir(directory)
 }
 
-fn is_relay_file(name: &str) -> bool {
+pub(crate) fn is_relay_file(name: &str) -> bool {
     let name = name.strip_suffix(".tmp").unwrap_or(name);
     let pair = name.strip_suffix(".crt").or_else(|| name.strip_suffix(".key"));
     match pair {
