@@ -36,6 +36,7 @@ pub mod screen;
 pub mod server;
 pub mod tls;
 pub mod tor;
+pub mod tor_auth;
 pub mod tor_bundle;
 pub mod vault;
 pub mod welcome;

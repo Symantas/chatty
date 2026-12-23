@@ -87,7 +87,7 @@ pub trait Host: Send + Sync + 'static {
     /// Whether this friend can be added; if not, why. For a friend you have, whose code has
     /// another address than the one you saved: the one you saved.
     fn check(&self, invite: &Invite) -> Result<Option<Relay>, Trouble>;
-    /// Add a friend whose number and address you compared. An address you had for
+    /// Add a friend whose number you compared. An address you had for
     /// them is only replaced if it is `replacing`, the one you were shown.
     fn add(&self, invite: &Invite, replacing: Option<&Relay>) -> Result<(), Trouble>;
     /// Put your code on the clipboard; false if that is not possible here.
@@ -703,7 +703,13 @@ impl Pages {
     /// Read the friend's code; if it is one, on to comparing numbers.
     fn try_code(&mut self) {
         let typed: String = self.code.iter().collect();
-        let read = Invite::decode(&typed).map_err(|_| "That is not a whole code. Copy all of it: it starts with \"chatty\".".to_owned());
+        let read = Invite::decode(&typed).map_err(|e| {
+            if typed.starts_with(crate::invite::PREFIX) || !typed.starts_with("chatty") {
+                format!("That is not a whole code, or it was changed. Copy all of it: it starts with \"{}\".", crate::invite::PREFIX)
+            } else {
+                format!("{}{}.", e.0[..1].to_uppercase(), &e.0[1..]) // of another version: what to do
+            }
+        });
         match read.and_then(|invite| self.host.check(&invite).map(|replacing| (invite, replacing))) {
             Ok((invite, replacing)) => {
                 (self.friend, self.replacing) = (Some(invite), replacing);
@@ -715,13 +721,17 @@ impl Pages {
     }
 
     fn compare_key(&mut self, key: KeyCode) {
+        if self.busy.as_ref().is_some_and(|b| !b.is_empty()) {
+            return;
+        }
         let Some(friend) = &self.friend else { return };
         let name = friend.username.clone();
         if self.choose(key, 2) {
             return;
         }
         match key {
-            KeyCode::Enter if self.chosen == 1 => self.go(Page::Address),
+            KeyCode::Enter if self.chosen == 1 && self.replacing.is_some() => self.go(Page::Address),
+            KeyCode::Enter if self.chosen == 1 => self.add_friend(),
             KeyCode::Enter => {
                 self.leave_friend(format!(
                     "{name} was not added: the number did not match. Ask them to send their code again, another way."
@@ -732,28 +742,24 @@ impl Pages {
         }
     }
 
+    fn add_friend(&mut self) {
+        let Some(friend) = self.friend.clone() else { return };
+        let replacing = self.replacing.clone();
+        self.ask("Adding your friend", move |host, _| Told::Added(host.add(&friend, replacing.as_ref())));
+    }
+
+    /// Only for a friend you have: may their new address take the place of the one you know?
     fn address_key(&mut self, key: KeyCode) {
         if self.busy.as_ref().is_some_and(|b| !b.is_empty()) {
             return;
         }
-        let Some(friend) = self.friend.clone() else { return };
+        let Some(name) = self.friend.as_ref().map(|friend| friend.username.clone()) else { return };
         if self.choose(key, 2) {
             return;
         }
         match key {
-            KeyCode::Enter if self.chosen == 1 => {
-                let replacing = self.replacing.clone();
-                self.ask("Adding your friend", move |host, _| Told::Added(host.add(&friend, replacing.as_ref())));
-            }
-            KeyCode::Enter if self.replacing.is_some() => {
-                self.leave_friend(format!("You keep the address you had for {}.", friend.username));
-            }
-            KeyCode::Enter => {
-                self.leave_friend(format!(
-                    "{} was not added: the address did not match. Ask them to send their code again, another way.",
-                    friend.username
-                ));
-            }
+            KeyCode::Enter if self.chosen == 1 => self.add_friend(),
+            KeyCode::Enter => self.leave_friend(format!("You keep the address you had for {name}.")),
             KeyCode::Esc => self.leave_friend(String::new()),
             _ => {}
         }
@@ -1027,10 +1033,10 @@ impl Pages {
         s.hint(after, "← →  Enter");
     }
 
-    /// The safety number doesn't cover the address in a code: it is compared by itself.
+    /// The code is signed, so the address in it is the friend's, but it may be an old one.
     fn draw_address(&self, s: &mut Sheet) {
-        let (Some(me), Some(friend)) = (&self.me, &self.friend) else { return };
-        let (name, Some(address)) = (&friend.username, friend.inbox()) else { return };
+        let (Some(friend), Some(before)) = (&self.friend, &self.replacing) else { return };
+        let (name, address) = (&friend.username, &friend.inbox);
         let width = s.width.min(60) as usize;
         let gap = if s.roomy { 3 } else { 2 };
         let line = |s: &mut Sheet, label: &str, what: &str, style| {
@@ -1038,45 +1044,27 @@ impl Pages {
             s.canvas.text(s.x, s.y + 1, what, style);
             s.y += 1 + gap;
         };
-        let answers = match &self.replacing {
-            Some(before) => {
-                s.title(&format!("{name} has a new address"), &format!("Ask {name} on the call if this is right."));
-                // The same address with another certificate would look the same.
-                let certificate = |address: &Relay| match &address.fingerprint {
-                    Some(fingerprint) if before.host == friend.inbox().map_or("", |new| &new.host) => {
-                        format!("{}, certificate {}", address_ends(address), hex::encode(&fingerprint[..4]))
-                    }
-                    _ => address_ends(address),
-                };
-                line(s, "How it starts and ends, in this code:", &certificate(address), bold(BONE));
-                line(s, "The one you had:", &certificate(before), ink(BONE));
-                let text = format!(
-                    "If {name} has not set up Chatty again, someone may have changed the code on its way to you. Keep the old one then."
-                );
-                s.y = s.canvas.paragraph(s.x, s.y, width, &text, ink(ASH));
-                ["Keep the old one", "Use the new one"]
+        s.title(&format!("{name} has a new address"), &format!("Ask {name} on the call if this is right."));
+        // The same address with another certificate would look the same.
+        let certificate = |one: &Relay| match &one.fingerprint {
+            Some(fingerprint) if before.host == address.host => {
+                format!("{}, certificate {}", address_ends(one), hex::encode(&fingerprint[..4]))
             }
-            None => {
-                s.title(&format!("Is this {name}'s address?"), &format!("{name} reads you how it starts and ends."));
-                line(s, &format!("{name}'s address on Tor:"), &address_ends(address), bold(BONE));
-                if let Some(own) = Invite::decode(&me.code).ok().as_ref().and_then(Invite::inbox) {
-                    line(s, &format!("Then read yours to {name}:"), &address_ends(own), ink(LIME));
-                }
-                let text = format!("Is {name} past this page? Then the command \"chatty direct\" shows it to them.");
-                s.y = s.canvas.paragraph(s.x, s.y, width, &text, ink(ASH));
-                ["No", "Yes, it matches"]
-            }
+            _ => address_ends(one),
         };
-        let after = s.buttons(&answers, 0, self.chosen);
+        line(s, "How it starts and ends, in this code:", &certificate(address), bold(BONE));
+        line(s, "The one you had:", &certificate(before), ink(BONE));
+        let text = format!("If {name} has not set up Chatty again, this may be an old code of theirs. Keep the one you had then.");
+        s.y = s.canvas.paragraph(s.x, s.y, width, &text, ink(ASH));
+        let after = s.buttons(&["Keep the old one", "Use the new one"], 0, self.chosen);
         s.hint(after, "← →  Enter");
     }
 
     fn draw_joined(&self, s: &mut Sheet) {
         let name = self.friend.as_ref().map_or("", |f| &f.username);
-        s.title(&format!("You and {name} are connected"), "Only the two of you can read what you write.");
+        s.title(&format!("{name} is your friend here now"), "Only the two of you can read what you write.");
         s.y += 1;
-        let text =
-            format!("Has {name} added your code too? Once they have, you can write to each other whenever you both have Chatty open.");
+        let text = format!("Has {name} added your code too? Only then can you find each other, whenever you both have Chatty open.");
         s.y = s.canvas.paragraph(s.x, s.y, s.width.min(48) as usize, &text, ink(ASH));
         let after = s.buttons(&["Start chatting"], 0, 0);
         s.hint(after, "Enter");

@@ -13,6 +13,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# Who may find the service, one to a line. Without anyone it would be public, which the real Tor allows.
+cat "$keys"/authorized_clients/*.auth 2>/dev/null | sed 's/descriptor:/\ndescriptor:/g' | grep . > "$CHATTY_TEST_TOR/$CHATTY_TEST_ONION.clients" || {
+    echo '[err] nobody is authorized: this onion service would be public'
+    exit 1
+}
 echo "$CHATTY_TEST_ONION" > "$keys/hostname"
 echo "$port" > "$CHATTY_TEST_TOR/$CHATTY_TEST_ONION.new"
 mv "$CHATTY_TEST_TOR/$CHATTY_TEST_ONION.new" "$CHATTY_TEST_TOR/$CHATTY_TEST_ONION"

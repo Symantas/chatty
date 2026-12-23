@@ -17,7 +17,7 @@ use crate::keystore::{KeyStore, Relay};
 use crate::logging::Log;
 use crate::mesh::{self, Mesh, MeshConfig};
 use crate::screen::{notice, PlainScreen, Screen, SimpleScreen};
-use crate::server::{OnRefused, RelayConfig};
+use crate::server::RelayConfig;
 use crate::tls::{certificate_fingerprint, ensure_certificate, server_config};
 use crate::tor_bundle;
 
@@ -65,7 +65,7 @@ pub(super) fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<
                 return fail("you have no address on Tor yet. Make it first: chatty direct on");
             }
             go_direct(store)?;
-            show_invite(store, *identity.public())?;
+            show_invite(store)?;
             store.direct()?.expect("just made")
         }
     };
@@ -108,18 +108,6 @@ fn lock_for_tools(app: Arc<ChatApp>) -> crate::integrity::OnLock {
     crate::integrity::on_lock(move |findings| {
         app.lock(&format!("{}. Close it, then type your passphrase.", crate::protocol::printable(&findings.to_string(), 300)))
     })
-}
-
-/// What your inbox tells `told`: who it turned away, and its log.
-pub(super) fn watch_inbox(told: &Arc<InboxNotices>, me: &str, own_key: PublicIdentity) -> (OnRefused, Log) {
-    let (knocks, logged, own_name) = (told.clone(), told.clone(), me.to_owned());
-    let knocked: OnRefused = Arc::new(move |username: &str, key: PublicIdentity| {
-        if username != own_name && key != own_key {
-            // not you, turned away while your list is untrusted
-            knocks.knock(username, key);
-        }
-    });
-    (knocked, Arc::new(move |level, text: &str| logged.log(level, text)))
 }
 
 /// Your contacts' inboxes, re-read on every access. Fails closed, as [`LiveContacts`] does.
@@ -182,13 +170,17 @@ pub(super) async fn chat_direct_on(
             "your inbox's certificate is not the one in your invite code; put the inbox folder in your Chatty home back from a backup, or remove it for a new address",
         );
     }
+    store.invite()?; // makes your key for finding friends, if you have none yet
     let notices = Arc::new(InboxNotices::new(screen.clone()));
-    let (knocked, log) = watch_inbox(&notices, &me, *identity.public());
+    let log: Log = {
+        let notices = notices.clone();
+        Arc::new(move |level, text: &str| notices.log(level, text))
+    };
     let mut config = RelayConfig::new(&own.host, Some(server_config(&cert, &key)?), log.clone());
     config.members = Some(Arc::new(LiveMembers { store: store.clone(), log: log.clone() }));
-    config.on_refused = Some(knocked);
     let mut inbox = mesh::Inbox::start(config, &me, 0).await.map_err(|e| CliError::Message(e.to_string()))?;
-    let service = match run_onion_service(&directory, &own.host, own.port, inbox.tor_port(), log).await {
+    let access = live_access(store.clone());
+    let service = match run_onion_service(&directory, &own.host, own.port, inbox.tor_port(), access, log).await {
         Ok(service) => service,
         Err(e) => {
             inbox.stop().await;
@@ -217,13 +209,12 @@ pub(super) async fn chat_direct_on(
     let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
     let mut hello = vec![
         format!("chatting over Tor as {me}. Tor can take a few minutes to connect you with friends who are online"),
-        "friends can reach you while this chat is open. When someone with your invite code connects, you are asked here to let them in"
-            .into(),
+        "friends can reach you while this chat is open, once you have added each other's invite codes".into(),
     ];
     if app.is_some() {
         hello.extend(unanchored(&store)); // the command line said it before, but not the pages
     }
-    let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, notices).await;
+    let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello).await;
     watching.abort();
     if friends_here {
         tokio::time::sleep(GOODBYE).await;
@@ -259,14 +250,8 @@ pub(super) async fn chat_until_done(
     store: &Arc<KeyStore>,
     max_file_size: u64,
     hello: Vec<String>,
-    notices: Arc<InboxNotices>,
 ) -> bool {
-    let state = Arc::new(ChatState {
-        store: store.clone(),
-        current: Mutex::new(None),
-        requests: Some(notices.requests.clone()),
-        linked: Some(mesh.watch_linked()),
-    });
+    let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), linked: Some(mesh.watch_linked()) });
     let mut shell = ChatShell::new(Arc::new(mesh.clone()), state.clone(), screen.clone(), max_file_size).for_app(app.is_some());
     if let Some(app) = &app {
         app.attach(state);
@@ -278,7 +263,7 @@ pub(super) async fn chat_until_done(
     for line in hello {
         screen.show(notice(&line));
     }
-    if let Some(text) = without_inbox(store) {
+    if let Some(text) = swap_codes_with(store) {
         screen.show(notice(&text));
     }
     shell.greet();

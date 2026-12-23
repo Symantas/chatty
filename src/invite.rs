@@ -1,47 +1,45 @@
 //! Invite codes: one copy-pasteable line with everything a friend needs.
 //!
 //! ```text
-//! chatty1.<base64url of: payload, then a 4-byte checksum>
+//! chatty3.<base64url of: payload, then the signature(64)>
 //!
-//! payload  = len(username) username public_key(32) [relay]
-//! relay    = len(host) host port(2, big-endian) has_fingerprint(0|1) [fingerprint(32)]
-//!
-//! chatty2.<base64url of: payload2, then a 4-byte checksum>
-//!
-//! payload2 = len(username) username public_key(32) inbox
-//! inbox    = len(host) host port(2, big-endian) fingerprint(32)    host: a .onion
+//! payload = len(username) username public_key(32) onion(35) port(2, big-endian)
+//!           certificate_fingerprint(32) client_key(32)
 //! ```
 //!
-//! A `chatty2.` code is from someone in relay-free mode: the address in it is
-//! their own inbox, not a relay to share. It is a new version on purpose: a
-//! Chatty from before relay-free mode refuses it (it only knows `chatty1.`),
-//! instead of taking the inbox for a relay and moving you onto it. The checksum
-//! differs too, so no code reads as both versions.
+//! `onion` is the inbox's `.onion` name, decoded from base32. `client_key` is the key your
+//! friend's Tor finds inboxes with: you let it find yours by adding them
+//! ([`crate::tor_auth`]). The signature is by `public_key`, over [`DOMAIN`] and the payload.
 //!
-//! An invite is public, like the public key in it: it grants nothing. What
-//! makes the key trustworthy is comparing its safety number with your friend in
-//! person or on a call, which `chatty add` insists on. The checksum only
-//! catches copy-and-paste typos; anyone can make a code with a valid checksum.
-//! The relay part tells you where your friend chats. A forged one could send
-//! you to someone else's relay, which could then see who you talk to and when
-//! (never what you say, which is end-to-end encrypted); `chatty add` shows it
-//! and asks before replacing a relay you already use.
+//! An invite is public, like the keys in it: it grants nothing. Until its owner has added
+//! you too, it does not even let you find their inbox. What makes the key trustworthy is
+//! comparing its safety number with your friend in person or on a call, which `chatty add`
+//! insists on. The signature then vouches for all the rest: whoever changes the address in
+//! a code on its way to you needs a key of their own, and so has another safety number.
+//! It does not say *when* a code was made, so a friend's older code passes too: that is
+//! why Chatty asks before it replaces an address you have.
+//!
+//! Codes that start with `chatty1.` (with a relay, until 0.5) or `chatty2.` (with an inbox,
+//! unsigned, until 0.6) are not read any more. An older Chatty refuses the new ones.
 
 use std::fmt;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
-use crate::crypto::{sha256, PublicIdentity, KEY_SIZE};
+use crate::crypto::{Identity, PublicIdentity, KEY_SIZE, SIGNATURE_SIZE};
 use crate::keystore::Relay;
 use crate::protocol::check_username;
+use crate::tor_auth::{base32, check_client_key, from_base32, ClientKey};
 
-pub const PREFIX: &str = "chatty1.";
-/// Codes from someone in relay-free mode, with their inbox.
-pub const INBOX_PREFIX: &str = "chatty2.";
-const CHECKSUM_DOMAIN: &[u8] = b"chatty/invite/v1";
-const INBOX_CHECKSUM_DOMAIN: &[u8] = b"chatty/invite/v2";
-const CHECKSUM_SIZE: usize = 4;
+pub const PREFIX: &str = "chatty3.";
+/// The first number of a code that this version reads.
+const VERSION: u32 = 3;
+/// What an identity signs a code under: never anything else.
+const DOMAIN: &[u8] = b"chatty/invite/v3";
+const ONION: &str = ".onion";
+/// An onion name, decoded: a key, a checksum and a version.
+const ONION_SIZE: usize = 35;
 
 /// Not a valid invite code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,162 +53,102 @@ impl fmt::Display for InviteError {
 
 impl std::error::Error for InviteError {}
 
-/// Where the friend in an invite is reached.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Place {
-    /// A relay they chat on, which you may share.
-    Relay(Relay),
-    /// Their own inbox: they are in relay-free mode.
-    Inbox(Relay),
-}
-
+/// What a friend's code says. One that was decoded is signed by `key`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invite {
     pub username: String,
     pub key: PublicIdentity,
-    pub place: Option<Place>,
+    /// Where they are reached: an onion service, with its certificate.
+    pub inbox: Relay,
+    /// What lets them find your inbox, once you have added them.
+    pub client: ClientKey,
+    signature: [u8; SIGNATURE_SIZE],
 }
 
 impl Invite {
-    pub fn new(username: &str, key: PublicIdentity, relay: Option<Relay>) -> Invite {
-        Invite { username: username.to_owned(), key, place: relay.map(Place::Relay) }
+    /// Your invite. `inbox` must pass [`Relay::check_inbox`] (as the store makes sure of it).
+    pub fn new(username: &str, identity: &Identity, inbox: Relay, client: ClientKey) -> Invite {
+        let mut invite = Invite { username: username.to_owned(), key: *identity.public(), inbox, client, signature: [0; SIGNATURE_SIZE] };
+        invite.signature = identity.sign(&[DOMAIN, &invite.payload()].concat());
+        invite
     }
 
-    /// An invite to your inbox, for relay-free mode. `inbox` must pass
-    /// [`Relay::check_inbox`] (as the store makes sure of it).
-    pub fn with_inbox(username: &str, key: PublicIdentity, inbox: Relay) -> Invite {
-        Invite { username: username.to_owned(), key, place: Some(Place::Inbox(inbox)) }
-    }
-
-    /// The relay this friend chats on, if the code names one.
-    pub fn relay(&self) -> Option<&Relay> {
-        match &self.place {
-            Some(Place::Relay(relay)) => Some(relay),
-            _ => None,
-        }
-    }
-
-    /// This friend's inbox, if they are in relay-free mode.
-    pub fn inbox(&self) -> Option<&Relay> {
-        match &self.place {
-            Some(Place::Inbox(inbox)) => Some(inbox),
-            _ => None,
-        }
+    fn payload(&self) -> Vec<u8> {
+        let mut out = vec![u8::try_from(self.username.len()).expect("names are short")];
+        out.extend_from_slice(self.username.as_bytes());
+        out.extend_from_slice(self.key.raw());
+        // an inbox always has both (Relay::check_inbox)
+        out.extend(from_base32(self.inbox.host.trim_end_matches(ONION)).unwrap_or_default());
+        out.extend_from_slice(&self.inbox.port.to_be_bytes());
+        out.extend_from_slice(&self.inbox.fingerprint.unwrap_or_default());
+        out.extend_from_slice(&self.client);
+        out
     }
 
     pub fn encode(&self) -> String {
-        let mut payload = field(self.username.as_bytes());
-        payload.extend_from_slice(self.key.raw());
-        let (prefix, domain) = match &self.place {
-            None => (PREFIX, CHECKSUM_DOMAIN),
-            Some(Place::Relay(relay)) => {
-                payload.extend(address(relay));
-                match relay.fingerprint {
-                    Some(fingerprint) => {
-                        payload.push(1);
-                        payload.extend_from_slice(&fingerprint);
-                    }
-                    None => payload.push(0),
-                }
-                (PREFIX, CHECKSUM_DOMAIN)
-            }
-            Some(Place::Inbox(inbox)) => {
-                payload.extend(address(inbox));
-                // an inbox always has one (Relay::check_inbox)
-                payload.extend_from_slice(&inbox.fingerprint.unwrap_or_default());
-                (INBOX_PREFIX, INBOX_CHECKSUM_DOMAIN)
-            }
-        };
-        payload.extend_from_slice(&checksum(domain, &payload));
-        format!("{prefix}{}", URL_SAFE_NO_PAD.encode(payload))
+        format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode([&self.payload()[..], &self.signature].concat()))
     }
 
-    /// Parse a code strictly: anything malformed or mistyped is an error.
+    /// Parse a code strictly: anything malformed, mistyped or changed is an error.
     ///
     /// Spaces and line breaks are left out first: a long code is often broken
     /// over lines when it is copied from a terminal or an e-mail. They carry
-    /// nothing (they are not in the alphabet), and the checksum still has to
+    /// nothing (they are not in the alphabet), and the signature still has to
     /// match the rest exactly.
     pub fn decode(text: &str) -> Result<Invite, InviteError> {
         let compact: String = text.chars().filter(|c| !(c.is_whitespace() || ('\x1c'..='\x1f').contains(c))).collect();
-        let (payload, inbox) = unarmor(&compact)?;
-        Self::parse(&payload, inbox).map_err(|e| InviteError(format!("this invite code is not valid ({e})")))
+        let raw = unarmor(&compact)?;
+        Self::parse(&raw).map_err(|e| InviteError(format!("this invite code is not valid ({e})")))
     }
 
-    fn parse(payload: &[u8], inbox: bool) -> Result<Invite, String> {
-        let mut reader = Reader { data: payload, pos: 0 };
-        let username = std::str::from_utf8(reader.field()?).map_err(|_| "the name is not text")?.to_owned();
+    fn parse(raw: &[u8]) -> Result<Invite, String> {
+        let mut reader = Reader { data: raw, pos: 0 };
+        let length = reader.take(1)?[0] as usize;
+        let username = std::str::from_utf8(reader.take(length)?).map_err(|_| "the name is not text")?.to_owned();
         check_username("username", &username).map_err(|e| e.to_string())?;
         let key = PublicIdentity::from_raw(reader.take(KEY_SIZE)?).map_err(|e| e.to_string())?;
-        let mut place = None;
-        if inbox {
-            let (host, port) = reader.address()?;
-            let fingerprint = reader.take(32)?.try_into().expect("32 bytes");
-            let inbox = Relay::new(&host, port, Some(fingerprint))?;
-            inbox.check_inbox()?;
-            place = Some(Place::Inbox(inbox));
-        } else if !reader.done() {
-            let (host, port) = reader.address()?;
-            let fingerprint = match reader.take(1)? {
-                [0] => None,
-                [1] => Some(reader.take(32)?.try_into().expect("32 bytes")),
-                _ => return Err("bad relay certificate flag".into()),
-            };
-            place = Some(Place::Relay(Relay::new(&host, port, fingerprint)?));
-        }
-        if !reader.done() {
+        let host = base32(reader.take(ONION_SIZE)?) + ONION;
+        let port = u16::from_be_bytes(reader.array()?);
+        let inbox = Relay::new(&host, port, Some(reader.array()?))?;
+        let client = reader.array()?;
+        let payload = &raw[..reader.pos];
+        let signature = reader.array()?;
+        if reader.pos != raw.len() {
             return Err("unexpected data at the end".into());
         }
-        Ok(Invite { username, key, place })
+        // before what it says is looked at any further
+        key.verify(&signature, &[DOMAIN, payload].concat())
+            .map_err(|_| "its signature does not match: it was mistyped, or changed on its way to you. Ask your friend for it again")?;
+        inbox.check_inbox()?;
+        check_client_key(&client)?;
+        Ok(Invite { username, key, inbox, client, signature })
     }
 }
 
-fn address(relay: &Relay) -> Vec<u8> {
-    let mut out = field(relay.host.as_bytes());
-    out.extend_from_slice(&relay.port.to_be_bytes());
-    out
-}
-
-fn field(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![u8::try_from(data.len()).expect("names are short")];
-    out.extend_from_slice(data);
-    out
-}
-
-fn checksum(domain: &[u8], payload: &[u8]) -> [u8; CHECKSUM_SIZE] {
-    let digest = sha256(&[domain, payload].concat());
-    digest[..CHECKSUM_SIZE].try_into().expect("4 bytes")
-}
-
-/// The payload, and whether it is an inbox code (`chatty2.`).
-fn unarmor(text: &str) -> Result<(Vec<u8>, bool), InviteError> {
-    let typo = || InviteError("this is not a complete Chatty invite code; check it was copied exactly".into());
-    let (body, inbox, domain) = if let Some(body) = text.strip_prefix(PREFIX) {
-        (body, false, CHECKSUM_DOMAIN)
-    } else if let Some(body) = text.strip_prefix(INBOX_PREFIX) {
-        (body, true, INBOX_CHECKSUM_DOMAIN)
-    } else if newer_version(text) {
-        return Err(InviteError("this invite code is from a newer version of Chatty: update Chatty, then add it".into()));
-    } else {
-        return Err(InviteError(format!("a Chatty invite code starts with '{PREFIX}' or '{INBOX_PREFIX}'")));
+fn unarmor(text: &str) -> Result<Vec<u8>, InviteError> {
+    let refused = |why: &str| Err(InviteError(why.to_owned()));
+    let Some(body) = text.strip_prefix(PREFIX) else {
+        return match version(text) {
+            Some(older) if older < VERSION => Err(InviteError(format!(
+                "this invite code is from an older Chatty, and is not used any more. Ask your friend to install the newest Chatty and \
+                 to send you the code it shows: it starts with {PREFIX}"
+            ))),
+            Some(_) => refused("this invite code is from a newer version of Chatty: update Chatty, then add it"),
+            None => Err(InviteError(format!("a Chatty invite code starts with '{PREFIX}'"))),
+        };
     };
-    let raw = URL_SAFE_NO_PAD.decode(body).map_err(|_| typo())?;
-    // Only the canonical spelling: no padding, spaces, or bits that decoding ignores.
-    if URL_SAFE_NO_PAD.encode(&raw) != body || raw.len() <= CHECKSUM_SIZE {
-        return Err(typo());
+    match URL_SAFE_NO_PAD.decode(body) {
+        // Only the canonical spelling: no padding, spaces, or bits that decoding ignores.
+        Ok(raw) if URL_SAFE_NO_PAD.encode(&raw) == body => Ok(raw),
+        _ => refused("this is not a complete Chatty invite code; check it was copied exactly"),
     }
-    let (payload, sum) = raw.split_at(raw.len() - CHECKSUM_SIZE);
-    if sum != checksum(domain, payload) {
-        return Err(typo());
-    }
-    Ok((payload.to_vec(), inbox))
 }
 
-/// "chatty3." and on: a code this version cannot read, but a later one may.
-fn newer_version(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix("chatty") else { return false };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && rest[digits..].starts_with('.') && !rest.starts_with('0')
+/// The version of a code: 2 for "chatty2.".
+fn version(text: &str) -> Option<u32> {
+    let (digits, _) = text.strip_prefix("chatty")?.split_once('.')?;
+    let plain = !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().unwrap_or(u32::MAX))
 }
 
 struct Reader<'a> {
@@ -220,177 +158,146 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, size: usize) -> Result<&'a [u8], String> {
-        if self.pos + size > self.data.len() {
-            return Err("the code is cut short".into());
-        }
-        let chunk = &self.data[self.pos..self.pos + size];
+        let chunk = self.data.get(self.pos..self.pos + size).ok_or("the code is cut short")?;
         self.pos += size;
         Ok(chunk)
     }
 
-    fn field(&mut self) -> Result<&'a [u8], String> {
-        let len = self.take(1)?[0] as usize;
-        self.take(len)
-    }
-
-    fn address(&mut self) -> Result<(String, u16), String> {
-        let host = std::str::from_utf8(self.field()?).map_err(|_| "the relay's name is not text")?.to_owned();
-        let port = u16::from_be_bytes(self.take(2)?.try_into().expect("2 bytes"));
-        Ok((host, port))
-    }
-
-    fn done(&self) -> bool {
-        self.pos == self.data.len()
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        Ok(self.take(N)?.try_into().expect("N bytes"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::Identity;
 
-    fn invite(relay: Option<Relay>) -> Invite {
-        Invite::new("alice", *Identity::generate().public(), relay)
-    }
-
-    fn armor(payload: &[u8]) -> String {
-        armor_as(PREFIX, CHECKSUM_DOMAIN, payload)
-    }
-
-    fn armor_as(prefix: &str, domain: &[u8], payload: &[u8]) -> String {
-        let mut raw = payload.to_vec();
-        raw.extend_from_slice(&checksum(domain, payload));
-        format!("{prefix}{}", URL_SAFE_NO_PAD.encode(raw))
-    }
-
-    const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+    const HOST: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+    /// X25519's base point: a good key as any.
+    const CLIENT: ClientKey = x25519_dalek::X25519_BASEPOINT_BYTES;
 
     fn inbox() -> Relay {
-        Relay::new(ONION, 7878, Some([5; 32])).unwrap()
+        Relay::new(HOST, 7878, Some([5; 32])).unwrap()
+    }
+
+    fn invite(identity: &Identity) -> Invite {
+        Invite::new("alice", identity, inbox(), CLIENT)
+    }
+
+    /// A code of `payload`, signed by `identity` under `domain`.
+    fn signed(identity: &Identity, domain: &[u8], payload: &[u8]) -> String {
+        let signature = identity.sign(&[domain, payload].concat());
+        format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode([payload, &signature].concat()))
+    }
+
+    fn refusal(code: &str) -> String {
+        Invite::decode(code).expect_err(code).0
     }
 
     #[test]
-    fn roundtrip_with_and_without_a_relay() {
-        for relay in
-            [None, Some(Relay::new("relay.example.org", 7878, Some([3; 32])).unwrap()), Some(Relay::new("1.2.3.4", 1, None).unwrap())]
-        {
-            let i = invite(relay);
-            let code = i.encode();
-            assert!(code.starts_with(PREFIX) && !code.contains(char::is_whitespace) && !code.contains('='));
-            assert_eq!(Invite::decode(&code).unwrap(), i);
-        }
-    }
-
-    #[test]
-    fn an_inbox_code_is_a_new_version_and_reads_back_as_an_inbox() {
-        let i = Invite::with_inbox("alice", *Identity::generate().public(), inbox());
+    fn a_code_reads_back_as_it_was() {
+        let i = invite(&Identity::generate());
         let code = i.encode();
-        assert!(code.starts_with(INBOX_PREFIX));
-        let read = Invite::decode(&code).unwrap();
-        assert_eq!(read, i);
-        assert_eq!((read.inbox(), read.relay()), (Some(&inbox()), None));
-        // the same address as a relay is an ordinary code, and stays a relay
-        let shared = Invite::new("alice", i.key, Some(inbox()));
-        assert!(shared.encode().starts_with(PREFIX));
-        assert_eq!(Invite::decode(&shared.encode()).unwrap().relay(), Some(&inbox()));
-        // one code never reads as the other version: the checksums differ
-        let body = &code[INBOX_PREFIX.len()..];
-        assert!(Invite::decode(&format!("{PREFIX}{body}")).is_err());
-        let old = shared.encode();
-        assert!(Invite::decode(&format!("{INBOX_PREFIX}{}", &old[PREFIX.len()..])).is_err());
-    }
-
-    #[test]
-    fn an_inbox_is_an_onion_service_with_its_certificate() {
-        let key = *Identity::generate().public();
-        let head = [field(b"bob"), key.raw().to_vec()].concat();
-        let inbox_code = |host: &[u8], tail: &[u8]| {
-            armor_as(INBOX_PREFIX, INBOX_CHECKSUM_DOMAIN, &[head.clone(), field(host), vec![0x1e, 0xc6], tail.to_vec()].concat())
-        };
-        assert_eq!(Invite::decode(&inbox_code(ONION.as_bytes(), &[5; 32])).unwrap().inbox(), Some(&inbox()));
-        for bad in [
-            inbox_code(b"relay.example.org", &[5; 32]), // not an onion service
-            inbox_code(ONION.as_bytes(), &[5; 31]),     // cut short
-            inbox_code(ONION.as_bytes(), &[5; 33]),     // more after it
-            inbox_code(b"expyuzz4wqqyqhjn.onion", &[5; 32]),
-            armor_as(INBOX_PREFIX, INBOX_CHECKSUM_DOMAIN, &head), // no inbox at all
-        ] {
-            assert!(Invite::decode(&bad).unwrap_err().0.contains("not valid"), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_code_from_a_newer_chatty_says_so() {
-        for newer in ["chatty3.AAAA", "chatty10.xyz"] {
-            assert!(Invite::decode(newer).unwrap_err().0.contains("newer version"), "{newer}");
-        }
-        for other in ["chatty.AAAA", "chatty01.AAAA", "chattyx.AAAA", "chatty3AAAA"] {
-            assert!(Invite::decode(other).unwrap_err().0.contains("starts with"), "{other}");
-        }
-    }
-
-    #[test]
-    fn whitespace_from_copying_is_ignored_and_checked() {
-        let i = invite(None);
-        let code = i.encode();
+        assert!(code.starts_with("chatty3.") && !code.contains(char::is_whitespace) && !code.contains('='));
+        assert_eq!(Invite::decode(&code).unwrap(), i);
+        assert_eq!((i.inbox.host.as_str(), i.inbox.port), (HOST, 7878));
         let broken = format!("  {}\n{} \r\n", &code[..20], &code[20..]);
-        assert_eq!(Invite::decode(&broken).unwrap(), i);
+        assert_eq!(Invite::decode(&broken).unwrap(), i, "spaces from copying do not matter");
+    }
+
+    #[test]
+    fn whatever_is_changed_in_a_code_its_signature_no_longer_matches() {
+        let (alice, mallory) = (Identity::generate(), Identity::generate());
+        let real = invite(&alice);
+        let other_host = crate::tor_auth::base32(&[&[7; 34][..], &[3]].concat()) + ONION;
+        let changes: [fn(&mut Invite, String); 5] = [
+            |i, host| i.inbox.host = host,
+            |i, _| i.inbox.port = 7879,
+            |i, _| i.inbox.fingerprint = Some([6; 32]),
+            |i, _| i.client = x25519_dalek::x25519([9; 32], CLIENT),
+            |i, _| i.username = "alicia".into(),
+        ];
+        for change in changes {
+            let mut forged = real.clone();
+            change(&mut forged, other_host.clone());
+            assert_ne!(forged, real);
+            assert!(refusal(&forged.encode()).contains("signature does not match"));
+            // Signed again by whoever changed it, but as alice's: no better.
+            forged.signature = mallory.sign(&[DOMAIN, &forged.payload()].concat());
+            assert!(refusal(&forged.encode()).contains("signature does not match"));
+        }
+        // With their own key it is a code, but one with another safety number.
+        let mut own = real.clone();
+        own.key = *mallory.public();
+        own.signature = mallory.sign(&[DOMAIN, &own.payload()].concat());
+        assert_ne!(Invite::decode(&own.encode()).unwrap().key.fingerprint(), real.key.fingerprint());
+    }
+
+    #[test]
+    fn only_a_signature_made_for_a_code_counts() {
+        let alice = Identity::generate();
+        let payload = invite(&alice).payload();
+        assert!(Invite::decode(&signed(&alice, DOMAIN, &payload)).is_ok());
+        for domain in [&b""[..], b"chatty/invite/v2", b"chatty/store/v1"] {
+            assert!(refusal(&signed(&alice, domain, &payload)).contains("signature does not match"));
+        }
     }
 
     #[test]
     fn every_single_character_typo_is_caught() {
-        let key = *Identity::generate().public();
-        for code in [
-            invite(Some(Relay::new("relay.example.org", 7878, Some([3; 32])).unwrap())).encode(),
-            Invite::with_inbox("alice", key, inbox()).encode(),
-        ] {
-            every_typo_is_caught(&code);
-        }
-    }
-
-    fn every_typo_is_caught(code: &str) {
-        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let code = invite(&Identity::generate()).encode();
         for pos in PREFIX.len()..code.len() {
-            for c in alphabet.chars() {
+            for c in ['A', 'b', '9', '-', '_', '!', '='] {
                 let mut typo: Vec<char> = code.chars().collect();
-                if typo[pos] == c {
-                    continue;
+                if std::mem::replace(&mut typo[pos], c) != c {
+                    refusal(&typo.into_iter().collect::<String>());
                 }
-                typo[pos] = c;
-                let typo: String = typo.into_iter().collect();
-                assert!(Invite::decode(&typo).is_err(), "{typo}");
             }
         }
-        assert!(Invite::decode(&code[..code.len() - 1]).is_err());
+        refusal(&code[..code.len() - 1]);
+        refusal(&format!("{code}A"));
+        refusal(&format!("{code}="));
     }
 
     #[test]
-    fn malformed_codes_are_refused() {
-        let good = invite(None).encode();
-        for bad in ["", "chatty1.", "chatty2.AAAA", "hello", &good[PREFIX.len()..], &format!("{good}="), &format!("{good}!")] {
-            assert!(Invite::decode(bad).is_err(), "{bad}");
+    fn codes_of_other_versions_say_what_to_do() {
+        for older in ["chatty1.", "chatty1.AAAA", "chatty2.AAAA", "chatty2.!"] {
+            let why = refusal(older);
+            assert!(why.contains("older Chatty") && why.contains("newest Chatty") && why.contains("starts with chatty3."), "{why}");
         }
-        assert!(Invite::decode("hello").unwrap_err().0.contains("starts with"));
+        for newer in ["chatty4.AAAA", "chatty10.xyz", "chatty99999999999.x"] {
+            assert!(refusal(newer).contains("newer version"), "{newer}");
+        }
+        for other in ["", "hello", "chatty.AAAA", "chatty03.AAAA", "chattyx.AAAA", "chatty3AAAA"] {
+            assert!(refusal(other).contains("starts with"), "{other}");
+        }
+        assert!(refusal("chatty3.").contains("cut short"));
     }
 
     #[test]
-    fn codes_with_invalid_content_are_refused_even_with_a_valid_checksum() {
-        let key = *Identity::generate().public();
-        let ok = [field(b"bob"), key.raw().to_vec()].concat();
-        assert!(Invite::decode(&armor(&ok)).is_ok());
-        let bad_payloads = [
-            [field(b"Bob"), key.raw().to_vec()].concat(),
-            [field(b""), key.raw().to_vec()].concat(),
-            [field(b"bob"), key.raw()[..31].to_vec()].concat(),
-            [ok.clone(), vec![0]].concat(),
-            [ok.clone(), field(b"relay.org"), vec![0, 0, 0]].concat(),
-            [ok.clone(), field(b"Relay.org"), vec![0, 1, 0]].concat(),
-            [ok.clone(), field(b"relay.org"), vec![0, 1, 2]].concat(),
-            [ok.clone(), field(b"relay.org"), vec![0, 1, 1, 7]].concat(),
-            [ok.clone(), field(b"relay.org"), vec![0, 1, 0, 9]].concat(),
-        ];
-        for payload in bad_payloads {
-            assert!(Invite::decode(&armor(&payload)).unwrap_err().0.contains("not valid"), "{payload:?}");
+    fn what_makes_no_sense_is_refused_even_when_it_is_signed() {
+        let bob = Identity::generate();
+        let good = Invite::new("bob", &bob, inbox(), CLIENT).payload();
+        let changed = |at: usize, bytes: &[u8]| {
+            let mut payload = good.clone();
+            payload[at..at + bytes.len()].copy_from_slice(bytes);
+            payload
+        };
+        let (key, onion) = (4, 4 + KEY_SIZE);
+        let (port, client) = (onion + ONION_SIZE, onion + ONION_SIZE + 2 + 32);
+        assert_eq!(client + 32, good.len());
+        for payload in [
+            changed(1, b"Bob"),
+            changed(1, &[0xff]),
+            changed(0, &[0]),
+            changed(key, &[0; 32]),
+            changed(port - 1, &[2]), // not a version 3 onion name
+            changed(port, &[0, 0]),
+            changed(client, &[0; 32]), // it would open the inbox to everybody
+            good[..good.len() - 1].to_vec(),
+            [&good[..], &[0]].concat(),
+        ] {
+            assert!(refusal(&signed(&bob, DOMAIN, &payload)).contains("not valid"));
         }
     }
 }

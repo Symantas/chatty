@@ -94,8 +94,6 @@ pub trait ChatList: Send + Sync {
     fn open(&self, conversation: Option<Conversation>);
     /// Commands, contacts and groups, for Tab.
     fn completions(&self) -> (Vec<String>, Vec<String>, Vec<String>);
-    /// Who asks to chat with you.
-    fn requests(&self) -> Vec<String>;
     /// Whether a contact is online, where that is known.
     fn online(&self, name: &str) -> Option<bool>;
     /// The key of a contact, or (None) yours: their rings are drawn from it.
@@ -560,15 +558,13 @@ impl State {
 
     /// Everything Chatty does, to pick from: no commands to remember.
     fn open_menu(&mut self) {
-        let Some(chats) = self.chats.clone() else { return };
+        if self.chats.is_none() {
+            return;
+        }
         self.refresh();
         let directs: Vec<Conversation> = self.list.iter().filter(|c| c.group().is_none()).cloned().collect();
         let groups: Vec<Conversation> = self.list.iter().filter(|c| c.group().is_some()).cloned().collect();
-        let mut choices: Vec<(String, Action)> = chats
-            .requests()
-            .into_iter()
-            .map(|name| (format!("Let {name} in (wants to chat with you)"), Action::Run(format!("/accept {name}"))))
-            .collect();
+        let mut choices: Vec<(String, Action)> = Vec::new();
         if !self.list.is_empty() {
             let talk = self.list.iter().map(|c| (label(Some(c)), Action::Select(Some(c.clone())))).collect();
             choices.push(("Talk to...".into(), Action::Open(Menu::new("Talk to", talk))));
@@ -581,7 +577,7 @@ impl State {
         }
         choices.push((
             "Add a friend (paste their invite code)".into(),
-            Action::Fill("/add ".into(), "paste your friend's invite code (chatty2....) here, then press Enter".into()),
+            Action::Fill("/add ".into(), "paste your friend's invite code (chatty3....) here, then press Enter".into()),
         ));
         choices.push(("Copy my invite code, to send to a friend".into(), Action::CopyInvite));
         choices.push(("Show my invite code and safety number".into(), Action::Run("/invite".into())));
@@ -646,8 +642,6 @@ impl State {
         } else if (sending || ["/to", "/msg"].contains(&command)) && position == 1 {
             paths = sending && !word.is_empty();
             [contacts, groups].concat()
-        } else if command == "/accept" && position == 1 {
-            chats.requests()
         } else {
             return;
         };
@@ -1666,9 +1660,6 @@ pub(super) mod tests {
         }
         fn completions(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
             (vec!["/to".into(), "/send".into(), "/verify".into()], vec!["bob".into(), "bea".into(), "carol".into()], vec!["friends".into()])
-        }
-        fn requests(&self) -> Vec<String> {
-            vec![]
         }
         fn online(&self, name: &str) -> Option<bool> {
             self.online.as_ref().map(|online| online.iter().any(|n| n == name))

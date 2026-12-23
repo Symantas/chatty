@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::chats::Conversation;
 use crate::client::{ClientError, Contacts, Listener};
-use crate::crypto::{Identity, PublicIdentity};
+use crate::crypto::Identity;
 use crate::files::{FilePart, OutgoingFile, MAX_FILE_SIZE};
 use crate::invite::Invite;
 use crate::keystore::{KeyStore, Relay};
@@ -108,14 +108,10 @@ struct Shell {
 impl Shell {
     /// alice's chat with contacts bob and carol, and the group friends of both.
     fn new() -> Shell {
-        Self::with(FakeClient::default(), None, |shell| shell)
+        Self::with(FakeClient::default(), |shell| shell)
     }
 
-    fn with(
-        client: FakeClient,
-        requests: Option<Arc<Mutex<Vec<(String, PublicIdentity)>>>>,
-        configure: fn(ChatShell) -> ChatShell,
-    ) -> Shell {
+    fn with(client: FakeClient, configure: fn(ChatShell) -> ChatShell) -> Shell {
         let dir = tempfile::tempdir().unwrap();
         let store = alice(&dir.path().join("home"));
         for name in ["bob", "carol"] {
@@ -123,14 +119,9 @@ impl Shell {
         }
         store.create_group("friends", &["bob".into(), "carol".into()]).unwrap();
         let (client, screen) = (Arc::new(client), Arc::new(Recording::default()));
-        let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests, linked: None });
+        let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), linked: None });
         let shell = configure(ChatShell::new(client.clone(), state, screen.clone(), MAX_FILE_SIZE).with_clock(|| "12:00".into()));
         Shell { _dir: dir, store, client, screen, shell }
-    }
-
-    /// The inbox is open in this chat: friends it turned away can be let in.
-    fn hosting() -> Shell {
-        Self::with(FakeClient::default(), Some(Arc::default()), |shell| shell)
     }
 
     fn feed(&mut self, lines: &[&str]) -> Vec<bool> {
@@ -147,14 +138,6 @@ impl Shell {
 
     fn sent(&self) -> Vec<(Vec<String>, Option<String>, String)> {
         self.client.sent.lock().unwrap().clone()
-    }
-
-    fn waiting(&self) -> Vec<(String, PublicIdentity)> {
-        self.shell.state.requests.as_ref().unwrap().lock().unwrap().clone()
-    }
-
-    fn knocks(&self, name: &str, key: PublicIdentity) {
-        self.shell.state.requests.as_ref().unwrap().lock().unwrap().push((name.into(), key));
     }
 }
 
@@ -252,7 +235,7 @@ fn shell_fails_closed_when_the_store_is_tampered_with_mid_chat() {
 
 #[test]
 fn shell_client_errors_are_shown_not_raised() {
-    let mut sh = Shell::with(FakeClient { fail: Some("bob is weird".into()), ..Default::default() }, None, |shell| shell);
+    let mut sh = Shell::with(FakeClient { fail: Some("bob is weird".into()), ..Default::default() }, |shell| shell);
     sh.feed(&["/msg bob hi"]);
     assert!(sh.screen.texts().iter().any(|l| l.contains("not sent: bob is weird")));
 }
@@ -285,7 +268,7 @@ fn the_app_shows_what_you_send_and_the_plain_chat_does_not() {
     let mut sh = Shell::new();
     sh.feed(&["/msg bob hi"]);
     assert!(sh.screen.texts().is_empty());
-    let mut sh = Shell::with(FakeClient::default(), None, |shell| shell.for_app(true));
+    let mut sh = Shell::with(FakeClient::default(), |shell| shell.for_app(true));
     sh.feed(&["/msg friends hi all"]);
     let lines = sh.screen.lines.lock().unwrap().clone();
     assert_eq!(lines.len(), 1);
@@ -299,7 +282,7 @@ fn greeting_with_one_contact_talks_to_them_right_away() {
     let store = alice(dir.path());
     store.add_contact("bob", *Identity::generate().public()).unwrap();
     let screen = Arc::new(Recording::default());
-    let state = Arc::new(ChatState { store, current: Mutex::new(None), requests: None, linked: None });
+    let state = Arc::new(ChatState { store, current: Mutex::new(None), linked: None });
     let shell = ChatShell::new(Arc::new(FakeClient::default()), state, screen.clone(), MAX_FILE_SIZE);
     shell.greet();
     assert_eq!(shell.prompt(), "to bob> ");
@@ -312,11 +295,11 @@ fn greeting_with_no_contacts_shows_your_invite_code() {
     let store = alice(dir.path());
     store.set_direct(Some(inbox(3))).unwrap();
     let screen = Arc::new(Recording::default());
-    let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), requests: None, linked: None });
+    let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), linked: None });
     ChatShell::new(Arc::new(FakeClient::default()), state, screen.clone(), MAX_FILE_SIZE).greet();
     let text = screen.texts().join("\n");
     assert!(text.contains("no contacts yet") && text.contains("/add <code>"));
-    let code = screen.texts().into_iter().find(|l| l.starts_with("chatty2.")).unwrap();
+    let code = screen.texts().into_iter().find(|l| l.starts_with("chatty3.")).unwrap();
     assert_eq!(Invite::decode(&code).unwrap().key, store.public_key().unwrap());
 }
 
@@ -327,9 +310,9 @@ fn your_invite_carries_your_inbox_and_never_an_old_relay() {
     sh.store.set_relay(Some(Relay::new("relay.example.org", 7878, None).unwrap())).unwrap();
     sh.store.set_direct(Some(inbox.clone())).unwrap();
     sh.feed(&["/invite"]);
-    let code = sh.screen.texts().into_iter().find(|l| l.starts_with("chatty2.")).unwrap();
+    let code = sh.screen.texts().into_iter().find(|l| l.starts_with("chatty3.")).unwrap();
     let invite = Invite::decode(&code).unwrap();
-    assert_eq!((invite.inbox(), invite.relay()), (Some(&inbox), None));
+    assert_eq!(invite.inbox, inbox);
     assert_eq!(invite.key, sh.store.public_key().unwrap());
 }
 
@@ -387,29 +370,29 @@ fn send_says_what_is_wrong_with_the_file() {
 #[test]
 fn add_a_friend_after_comparing_safety_numbers() {
     let mut sh = Shell::new();
-    let dave = *Identity::generate().public();
-    let code = Invite::with_inbox("dave", dave, inbox(1)).encode();
+    let dave = Identity::generate();
+    let code = code("dave", &dave, 1).encode();
     sh.screen.reply("no");
     sh.feed(&[&format!("/add {code}")]);
     assert!(sh.store.contact("dave").unwrap().is_none() && sh.screen.last() == "* dave not added");
     sh.screen.reply("yes");
     sh.feed(&[&format!("/add {code}")]);
-    assert_eq!(sh.store.contact("dave").unwrap(), Some(dave));
+    assert_eq!(sh.store.contact("dave").unwrap(), Some(*dave.public()));
     let text = sh.screen.texts().join("\n");
-    assert!(text.contains(&dave.fingerprint()) && text.contains("talking to dave"));
+    assert!(text.contains(&dave.public().fingerprint()) && text.contains("talking to dave"));
     assert_eq!(sh.shell.prompt(), "to dave> ");
 }
 
 #[test]
 fn add_saves_an_inbox_and_never_swaps_it_quietly() {
     let mut sh = Shell::new();
-    let dave = *Identity::generate().public();
+    let dave = Identity::generate();
     sh.screen.reply("yes");
-    sh.feed(&[&format!("/add {}", Invite::with_inbox("dave", dave, inbox(1)).encode())]);
+    sh.feed(&[&format!("/add {}", code("dave", &dave, 1).encode())]);
     assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
     let saved = sh.screen.texts().join("\n");
-    assert!(saved.contains("saved their address") && saved.contains("compare with dave"), "{saved}");
-    sh.feed(&[&format!("/add {}", Invite::with_inbox("dave", dave, inbox(2)).encode())]);
+    assert!(saved.contains("saved dave's address") && saved.contains("only once both have added the other"), "{saved}");
+    sh.feed(&[&format!("/add {}", code("dave", &dave, 2).encode())]);
     assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
     assert!(sh.screen.last().contains("you keep the one you had"), "{:?}", sh.screen.texts());
 }
@@ -417,25 +400,29 @@ fn add_saves_an_inbox_and_never_swaps_it_quietly() {
 #[test]
 fn add_refuses_your_own_code_and_bad_codes() {
     let mut sh = Shell::new();
-    let own = Invite::with_inbox("alice", sh.store.public_key().unwrap(), inbox(1)).encode();
+    sh.store.set_direct(Some(inbox(1))).unwrap();
+    let own = sh.store.invite().unwrap().encode();
     sh.feed(&[&format!("/add {own}")]);
     assert!(sh.screen.last().contains("your own invite code"));
     sh.feed(&["/add chatty1.garbage"]);
     assert!(sh.screen.last().starts_with("* not added:"));
-    // one from before 0.5, with a relay or without
-    let relay = Relay::new("relay.example.org", 7878, None).unwrap();
-    for relay in [None, Some(relay)] {
-        sh.screen.reply("yes");
-        sh.feed(&[&format!("/add {}", Invite::new("dave", *Identity::generate().public(), relay).encode())]);
-        assert!(sh.screen.last().contains("chatty2.") && sh.store.contact("dave").unwrap().is_none(), "{}", sh.screen.last());
+    for older in ["chatty1.AAAA", "chatty2.AAAA"] {
+        sh.feed(&[&format!("/add {older}")]);
+        assert!(sh.screen.last().contains("newest Chatty") && sh.screen.last().contains("starts with chatty3."), "{}", sh.screen.last());
     }
+    // A real code, with another address put into it on its way: nothing is asked, and nothing saved.
+    let mut forged = code("dave", &Identity::generate(), 1);
+    forged.inbox = inbox(2);
+    sh.screen.reply("yes");
+    sh.feed(&[&format!("/add {}", forged.encode())]);
+    assert!(sh.screen.last().contains("signature does not match") && sh.store.contact("dave").unwrap().is_none(), "{}", sh.screen.last());
     assert!(sh.store.relay().unwrap().is_none());
 }
 
 #[test]
 fn leaving_instead_of_answering_ends_the_chat() {
     let mut sh = Shell::new();
-    let code = Invite::with_inbox("dave", *Identity::generate().public(), inbox(1)).encode();
+    let code = code("dave", &Identity::generate(), 1).encode();
     assert_eq!(sh.feed(&[&format!("/add {code}")]), vec![false]);
     assert_eq!(sh.feed(&["/remove bob"]), vec![false]);
     assert!(sh.store.contact("bob").unwrap().is_some());
@@ -443,8 +430,8 @@ fn leaving_instead_of_answering_ends_the_chat() {
 
 #[test]
 fn a_chat_that_cannot_ask_says_to_use_a_terminal() {
-    let mut sh = Shell::with(FakeClient::default(), None, ChatShell::without_questions);
-    let code = Invite::with_inbox("dave", *Identity::generate().public(), inbox(1)).encode();
+    let mut sh = Shell::with(FakeClient::default(), ChatShell::without_questions);
+    let code = code("dave", &Identity::generate(), 1).encode();
     assert_eq!(sh.feed(&[&format!("/add {code}"), "/remove bob"]), vec![true, true]);
     let text = sh.screen.texts().join("\n");
     assert!(text.contains("'chatty add <code>' in a terminal") && text.contains("'chatty remove-contact bob' in a terminal"));
@@ -459,7 +446,7 @@ fn remove_a_contact_you_are_talking_to() {
     assert!(sh.store.contact("bob").unwrap().is_some() && sh.screen.last() == "* kept bob");
     sh.screen.reply("yes");
     sh.feed(&["/remove bob"]);
-    assert!(sh.store.contact("bob").unwrap().is_none() && sh.screen.last() == "* removed bob");
+    assert!(sh.store.contact("bob").unwrap().is_none() && sh.screen.last().starts_with("* removed bob. "));
     assert!(sh.shell.current().is_none());
 }
 
@@ -481,89 +468,83 @@ fn contacts_lists_safety_numbers_and_groups() {
     assert!(text.contains("[friends] bob, carol"));
 }
 
-// --- letting friends in ------------------------------------------------------------------
+// --- finding each other ------------------------------------------------------------------
 
-#[test]
-fn accept_lets_in_a_friend_who_asked_after_comparing_safety_numbers() {
-    let mut sh = Shell::hosting();
-    let dave = *Identity::generate().public();
-    sh.knocks("dave", dave);
-    sh.screen.reply("yes");
-    sh.feed(&["/accept"]); // the only one waiting: no need to name them
-    assert_eq!(sh.store.contact("dave").unwrap(), Some(dave));
-    assert!(sh.waiting().is_empty());
-    let text = sh.screen.texts().join("\n");
-    assert!(text.contains(&dave.fingerprint()) && text.contains(&sh.store.public_key().unwrap().fingerprint()));
-    assert!(text.contains("dave gets in at their next try"));
+fn own_inbox() -> Relay {
+    Relay::new(&(crate::tor_auth::base32(&[&[7; 34][..], &[3]].concat()) + ".onion"), 7878, Some([9; 32])).unwrap()
+}
+
+/// A friend's invite; `byte` makes the inbox.
+fn code(name: &str, identity: &Identity, byte: u8) -> Invite {
+    let client = crate::tor_auth::ClientSecret::new(|secret| *secret = [byte; 32]).public();
+    Invite::new(name, identity, inbox(byte), client)
 }
 
 #[test]
-fn accept_adds_nobody_unless_the_safety_numbers_match() {
-    let mut sh = Shell::hosting();
-    sh.knocks("dave", *Identity::generate().public());
-    sh.screen.reply("no");
-    sh.feed(&["/accept dave"]);
-    assert!(sh.store.contact("dave").unwrap().is_none() && sh.waiting().len() == 1);
-    assert_eq!(sh.screen.last(), "* dave not added");
+fn only_contacts_can_find_you_and_only_while_the_list_can_be_trusted() {
+    let sh = Shell::new();
+    sh.store.set_direct(Some(own_inbox())).unwrap();
+    let access = inbox::live_access(sh.store.clone());
+    assert!(access().friends.is_empty(), "contacts from before there were keys have none");
+    let dave = code("dave", &Identity::generate(), 1);
+    sh.store.add_contact("dave", dave.key).unwrap();
+    assert!(access().friends.is_empty());
+    sh.store.set_address("dave", dave.inbox.clone(), dave.client).unwrap();
+    let own = sh.store.invite().unwrap().client;
+    let now = access();
+    assert_eq!((now.friends.len(), now.friends.contains(&dave.client)), (1, true));
+    assert!(now.inboxes.contains(&dave.inbox.host) && now.secret.as_ref().unwrap().public() == own);
+    // Removed, in another terminal too, they are out the next time Tor's keeper asks.
+    let elsewhere = store_at(&sh.store.home);
+    elsewhere.unlock(PW).unwrap();
+    elsewhere.remove_contact("dave").unwrap();
+    assert!(access().friends.is_empty() && access().inboxes.is_empty());
+    elsewhere.add_contact("dave", dave.key).unwrap();
+    elsewhere.set_address("dave", dave.inbox, dave.client).unwrap();
+    assert_eq!(access(), now);
+    std::fs::write(sh.store.home.join("store.json"), "{}").unwrap();
+    assert_eq!(access(), crate::tor_auth::Access::default(), "nobody");
 }
 
 #[test]
-fn accept_never_replaces_the_key_of_a_contact() {
-    let mut sh = Shell::hosting();
-    let bob = sh.store.contact("bob").unwrap();
-    sh.knocks("bob", *Identity::generate().public()); // someone else, calling themselves bob
-    sh.screen.reply("yes");
-    sh.feed(&["/accept bob"]);
-    assert_eq!(sh.store.contact("bob").unwrap(), bob);
-    assert!(sh.screen.last().contains("DIFFERENT key"));
-    assert_eq!(*sh.screen.replies.lock().unwrap(), vec!["yes".to_owned()]); // never asked
-}
-
-#[test]
-fn accept_says_who_is_waiting() {
-    let mut sh = Shell::hosting();
-    sh.feed(&["/accept"]);
-    assert_eq!(sh.screen.last(), "* nobody is asking to chat with you right now");
-    sh.knocks("dave", *Identity::generate().public());
-    sh.knocks("erin", *Identity::generate().public());
-    sh.feed(&["/accept", "/accept mallory"]);
-    let texts = sh.screen.texts();
-    assert!(texts[texts.len() - 2].contains("dave, erin") && texts[texts.len() - 1].contains("not asking to chat"));
+fn contacts_from_before_there_were_keys_are_named_once_and_need_only_new_codes() {
     let mut sh = Shell::new();
-    sh.feed(&["/accept"]);
-    assert!(sh.screen.last().contains("/add"));
+    sh.store.set_direct(Some(own_inbox())).unwrap();
+    let said = swap_codes_with(&sh.store).unwrap();
+    assert!(said.contains("bob, carol") && said.contains("chatty3.") && said.contains("safety numbers stay"), "{said}");
+    // dave is a contact with an address, from 0.6. His new code is taken with no question: it is signed with the key you know.
+    let dave = Identity::generate();
+    sh.store.add_contact("dave", *dave.public()).unwrap();
+    sh.store.set_inbox("dave", Some(inbox(1))).unwrap();
+    assert!(swap_codes_with(&sh.store).unwrap().contains("bob, carol, dave"));
+    sh.feed(&[&format!("/add {}", code("dave", &dave, 1).encode())]);
+    assert_eq!(sh.store.snapshot().unwrap().clients["dave"], code("dave", &dave, 1).client);
+    assert!(!swap_codes_with(&sh.store).unwrap().contains("dave"));
+    for name in ["bob", "carol", "dave"] {
+        sh.store.remove_contact(name).unwrap();
+    }
+    assert_eq!(swap_codes_with(&sh.store), None);
 }
 
 #[test]
-fn friends_who_ask_to_join_are_kept_for_accept_without_flooding_you() {
+fn warnings_of_your_inbox_do_not_flood_you() {
     let screen = Arc::new(Recording::default());
     let notices = InboxNotices::new(screen.clone());
-    let (dave, other) = (*Identity::generate().public(), *Identity::generate().public());
     for _ in 0..50 {
-        notices.knock("dave", dave);
+        notices.log(Level::Warning, "the disk is full");
     }
-    assert_eq!(screen.texts(), vec!["* dave wants to chat with you. Call them, compare safety numbers, and let them in: /accept dave"]);
-    notices.knock("dave", other); // the same name with another key: the latest is what /accept shows
-    assert_eq!(*notices.requests.lock().unwrap(), vec![("dave".to_owned(), other)]);
-    assert_eq!(screen.texts().len(), 1);
-    let strangers = InboxNotices::MOST_REQUESTS + 50;
-    for number in 0..strangers {
-        notices.knock(&format!("x{number}"), other); // a different name each time
+    notices.log(Level::Info, "nothing you need to know");
+    assert_eq!(screen.texts(), vec!["* your inbox: the disk is full"]);
+    for number in 0..50 {
+        notices.log(Level::Warning, &format!("trouble {number}"));
     }
     assert_eq!(screen.texts().len(), InboxNotices::MOST_PER_MINUTE + 1); // and one line for the rest
-    assert_eq!(screen.last(), "* more people want to chat with you; not all are shown. /accept lists them");
-    notices.log(Level::Warning, "the disk is full"); // is not lost among them
-    assert_eq!(screen.last(), "* your inbox: the disk is full");
-    let requests = notices.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), InboxNotices::MOST_REQUESTS);
-    let last = format!("x{}", strangers - 1);
-    assert_eq!(requests.last().unwrap().0, last);
+    assert_eq!(screen.last(), "* your inbox has more warnings; not all are shown");
     // A minute later:
-    let long_ago = Instant::now().checked_sub(InboxNotices::REPEAT_AFTER + Duration::from_secs(1));
-    if let Some(long_ago) = long_ago {
+    if let Some(long_ago) = Instant::now().checked_sub(InboxNotices::REPEAT_AFTER + Duration::from_secs(1)) {
         notices.shown.lock().unwrap().iter_mut().for_each(|(_, at)| *at = long_ago);
-        notices.knock(&last, *Identity::generate().public());
-        assert!(screen.last().ends_with(&format!("/accept {last}")));
+        notices.log(Level::Warning, "the disk is full");
+        assert_eq!(screen.last(), "* your inbox: the disk is full");
     }
 }
 
@@ -847,7 +828,7 @@ fn commands_for_relays_say_what_there_is_now() {
         &["chat"],
         &["direct"],
         &["direct", "on"],
-        &["add", "chatty2.x"],
+        &["add", "chatty3.x"],
         &["guard", "remove"],
         &["--home", "host", "chat"],
         &["--home"],
@@ -862,8 +843,8 @@ fn the_first_run_s_pages_replace_an_address_only_if_it_is_the_one_you_were_shown
     let dir = tempfile::tempdir().unwrap();
     let store = alice(dir.path());
     let pages = setup::Pages::new(store.clone(), None);
-    let bob = *Identity::generate().public();
-    let code = |byte| Invite::with_inbox("bob", bob, inbox(byte));
+    let bob = Identity::generate();
+    let code = |byte| code("bob", &bob, byte);
     assert_eq!(pages.check(&code(1)), Ok(None));
     pages.add(&code(1), None).unwrap();
     assert_eq!(pages.check(&code(1)), Ok(None), "the same address is no news");
@@ -935,7 +916,7 @@ fn clear_and_lock_are_for_the_full_window() {
     assert!(sh.sent().is_empty());
 
     let window = Arc::new(Window::default());
-    let state = Arc::new(ChatState { store: sh.store.clone(), current: Mutex::new(None), requests: None, linked: None });
+    let state = Arc::new(ChatState { store: sh.store.clone(), current: Mutex::new(None), linked: None });
     let mut shell = ChatShell::new(sh.client.clone(), state.clone(), window.clone(), MAX_FILE_SIZE);
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     runtime.block_on(async {

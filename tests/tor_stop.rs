@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chatty::tor::{stop_all, OnionService};
+use chatty::tor_auth::nobody;
 use chatty::tor_bundle::Program;
 
 #[test]
@@ -27,8 +28,9 @@ exec sleep 300
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let find = Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None }));
-    let start =
-        |name: &str| OnionService::start_with(find.clone(), &dir.path().join(name), 7878, 1, false, chatty::logging::silent()).unwrap();
+    let start = |name: &str| {
+        OnionService::start_with(find.clone(), &dir.path().join(name), 7878, 1, false, nobody(), chatty::logging::silent()).unwrap()
+    };
     let services = [start("relay"), start("inbox")];
     stop_all();
     let pids = || std::fs::read_to_string(dir.path().join("pids")).unwrap();

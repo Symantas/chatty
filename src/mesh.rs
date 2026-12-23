@@ -710,6 +710,10 @@ impl Coordinator {
     /// Say why, once, when it is something you can do something about.
     fn dial_failed(&mut self, name: &str, error: &LoginError) {
         let text = match error.kind {
+            _ if error.message.contains(crate::tor::NOT_INVITED) => format!(
+                "{name} does not let you find their address: they have not added your newest invite code yet, or removed you. \
+                 Send them your code"
+            ),
             LoginFailure::NotMember => {
                 format!("{name}'s inbox did not let you in: they have not added you yet (send them your invite code)")
             }

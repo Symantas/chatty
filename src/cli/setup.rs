@@ -47,7 +47,7 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
         return Ok(());
     }
     go_direct(store)?;
-    show_invite(store, *identity.public())?;
+    show_invite(store)?;
     println!("Your safety number, to compare with friends on a call: {}\n", identity.public().fingerprint());
     add_first_friend(store)?;
     println!();
@@ -132,7 +132,7 @@ impl Pages {
         troubles.extend(store.take_warnings().into_iter().map(|warning| format!("Note: {warning}.")));
         let key = store.public_key()?;
         let me = match store.direct()? {
-            Some(_) => Some(Me { key, code: own_invite(store, key)?.encode() }),
+            Some(_) => Some(Me { key, code: store.invite()?.encode() }),
             None => None,
         };
         Ok((me, troubles))
@@ -142,8 +142,6 @@ impl Pages {
         let (name, own) = (&invite.username, self.store.snapshot()?);
         Ok(if *name == own.username || invite.key == own.public_key {
             Some("That is your own code. Send it to your friend, and paste theirs here.".into())
-        } else if let Err(why) = inbox_in(invite) {
-            Some(why)
         } else {
             match own.contacts.get(name) {
                 Some(key) if *key != invite.key => {
@@ -202,8 +200,10 @@ impl welcome::Host for Pages {
 
     fn check(&self, invite: &Invite) -> std::result::Result<Option<Relay>, Trouble> {
         self.refusal(invite).map_err(|e| e.to_string())?.map_or(Ok(()), Err)?;
-        let saved = self.store.inbox(&invite.username).map_err(|e| e.to_string())?;
-        Ok(saved.filter(|saved| Some(saved) != invite.inbox()))
+        if !replaces(&self.store, invite).map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        self.store.inbox(&invite.username).map_err(|e| e.to_string())
     }
 
     fn add(&self, invite: &Invite, replacing: Option<&Relay>) -> std::result::Result<(), Trouble> {
@@ -211,7 +211,7 @@ impl welcome::Host for Pages {
             return Err(format!("{}'s address changed in the meantime. Paste their code again.", invite.username));
         }
         self.store.add_contact(&invite.username, invite.key).map_err(|e| e.to_string())?;
-        self.store.set_inbox(&invite.username, invite.inbox().cloned()).map_err(|e| e.to_string())
+        self.store.set_address(&invite.username, invite.inbox.clone(), invite.client).map_err(|e| e.to_string())
     }
 
     fn copy(&self, code: &str) -> bool {
@@ -242,7 +242,7 @@ pub(super) fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>
 /// Add the friend whose invite code you have, if you have one. `store` must be unlocked.
 pub(super) fn add_first_friend(store: &KeyStore) -> Result<()> {
     if let Some(invite) = ask_invite() {
-        match verify_invite(&invite, false).and_then(|()| add_invited(store, &invite, true)) {
+        match confirm_safety_number(&invite.username, &invite.key, false).and_then(|()| add_invited(store, &invite, true)) {
             Err(CliError::Message(e)) => println!("{e}. You can add them later with: chatty add <code>"),
             other => return other,
         }
@@ -254,12 +254,10 @@ pub(super) fn ask_invite() -> Option<Invite> {
     loop {
         match ask("If a friend sent you an invite code, paste it here (or just press Enter): ") {
             Ok(code) if code.is_empty() => return None,
-            Ok(code) => {
-                match Invite::decode(&code).map_err(|e| e.to_string()).and_then(|invite| inbox_in(&invite).map(|_| ()).map(|()| invite)) {
-                    Ok(invite) => return Some(invite),
-                    Err(e) => println!("{e}. Try again."),
-                }
-            }
+            Ok(code) => match Invite::decode(&code) {
+                Ok(invite) => return Some(invite),
+                Err(e) => println!("{e}. Try again."),
+            },
             Err(_) => {
                 println!(); // input ended: your identity exists, so finish as if no code was given
                 return None;

@@ -13,6 +13,9 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use chatty::tor_auth::base32;
+
 const ALICE_PW: &str = "a tall green lamp sings";
 const BOB_PW: &str = "four boats under moss";
 const WAIT: Duration = Duration::from_secs(30);
@@ -45,9 +48,14 @@ fn set_up(home: &Path, name: &str, passphrase: &str) -> String {
     };
     let output = run(home, &["setup"], &format!("{name}\n{passphrase}\n{passphrase}\n"));
     assert!(output.status.success() && text(&output).contains("chatty direct on"), "{}", text(&output));
-    let key = *KeyStore::with_anchor(home, Box::new(NullAnchor)).unlock(passphrase.as_bytes()).unwrap().public();
+    let identity = KeyStore::with_anchor(home, Box::new(NullAnchor)).unlock(passphrase.as_bytes()).unwrap();
     let inbox = Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([7; 32])).unwrap();
-    Invite::with_inbox(name, key, inbox).encode()
+    Invite::new(name, &identity, inbox, client(1)).encode()
+}
+
+/// A key to find an inbox with.
+fn client(byte: u8) -> chatty::tor_auth::ClientKey {
+    chatty::tor_auth::ClientSecret::new(|secret| *secret = [byte; 32]).public()
 }
 
 /// A program still running, whose output is read line by line as it comes.
@@ -331,36 +339,46 @@ fn invite_contacts_and_remove_contact() {
 }
 
 #[test]
-fn an_invite_saves_the_inbox_and_one_with_a_relay_is_refused() {
+fn an_invite_saves_the_inbox_and_a_forged_or_older_one_is_refused() {
+    use chatty::crypto::Identity;
     use chatty::invite::Invite;
     use chatty::keystore::Relay;
     let dir = tempfile::tempdir().unwrap();
-    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    let alice = dir.path().join("alice");
     set_up(&alice, "alice", ALICE_PW);
-    let bob_key = Invite::decode(&set_up(&bob, "bob", BOB_PW)).unwrap().key;
+    let bob = Identity::generate();
     let inbox = |byte| Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([byte; 32])).unwrap();
-    let code = Invite::with_inbox("bob", bob_key, inbox(1)).encode();
-    assert!(code.starts_with("chatty2."));
+    let real = Invite::new("bob", &bob, inbox(1), client(1));
+    let code = real.encode();
+    assert!(code.starts_with("chatty3."));
+
+    // Changed on its way: refused before anything is asked, or saved.
+    let mut forged = real;
+    forged.inbox = inbox(9);
+    let refused = run(&alice, &["add", "--yes", &forged.encode()], &format!("{ALICE_PW}\n"));
+    assert!(!refused.status.success() && text(&refused).contains("signature does not match"), "{}", text(&refused));
+    assert!(text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n"))).contains("No contacts yet"));
 
     let added = run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n"));
     let said = text(&added);
     assert!(added.status.success(), "{said}");
-    assert!(said.contains("bob's address on Tor: 2gzyxa5") && said.contains("Saved bob's address"), "{said}");
+    assert!(said.contains("Saved bob's address: 2gzyxa5"), "{said}");
     assert!(said.contains("chatty direct on"), "{said}");
-    // one from before 0.5, with a relay
-    let old = Invite::new("bob", bob_key, Some(Relay::new("relay.example.org", 7878, None).unwrap())).encode();
-    let refused = run(&alice, &["add", "--yes", &old], &format!("{ALICE_PW}\n"));
-    assert!(!refused.status.success() && text(&refused).contains("starts with chatty2."), "{}", text(&refused));
+    // from before codes were signed
+    for old in ["chatty1.AAAA", "chatty2.AAAA"] {
+        let refused = run(&alice, &["add", "--yes", old], &format!("{ALICE_PW}\n"));
+        assert!(!refused.status.success() && text(&refused).contains("starts with chatty3."), "{}", text(&refused));
+    }
 
     // a different inbox for bob is not taken without asking
-    let other = Invite::with_inbox("bob", bob_key, inbox(2)).encode();
+    let other = Invite::new("bob", &bob, inbox(2), client(1)).encode();
     let kept = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
     assert!(kept.status.success() && text(&kept).contains("Kept the address you had for bob"), "{}", text(&kept));
     // asked, only a yes takes it: anything else, or no answer, keeps the one you had
     for (answer, taken) in [("n\n", false), ("\n", false), ("y\n", true)] {
         let said = text(&run(&alice, &["add", &other], &format!("y\n{ALICE_PW}\n{answer}")));
         assert!(said.contains("bob has a new address"), "{said}");
-        assert_eq!((said.contains("Kept the address"), said.contains("bob's address is now")), (!taken, taken), "{said}");
+        assert_eq!((said.contains("Kept the address"), said.contains("Saved bob's address")), (!taken, taken), "{said}");
     }
     // removing bob forgets it: added again, it is saved anew
     assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
@@ -594,15 +612,15 @@ fn a_real_tor_makes_the_same_address_each_time() {
         started
     };
     let mut on = start("direct on");
-    let code = on.expect("chatty2.");
+    let code = on.expect("chatty3.");
     assert!(on.finish().success());
     let invite = chatty::invite::Invite::decode(&code).unwrap();
-    assert_eq!(chatty::tor::check_onion(&invite.inbox().unwrap().host), Ok(()));
+    assert_eq!(chatty::tor::check_onion(&invite.inbox.host), Ok(()));
     // The chat starts Tor again, and goes on only if its keys give the same address.
     let mut chat = start("chat");
     chat.expect("chatting over Tor as alice");
     chat.type_line("/invite");
-    assert_eq!(chat.expect("chatty2."), code);
+    assert_eq!(chat.expect("chatty3."), code);
     chat.type_line("/quit");
     assert!(chat.finish().success());
 }
@@ -637,13 +655,15 @@ fn two_friends_chat_over_tor() {
         set_up(home, name, passphrase);
         let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
         on.type_line(passphrase);
-        codes.push(on.expect("chatty2."));
+        codes.push(on.expect("chatty3."));
         assert!(on.finish().success());
         assert!(on.seen.iter().any(|l| l.contains("Nobody in between sees")), "{:?}", on.seen);
     }
     for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
         let added = run(home, &["add", "--yes", code], &format!("{passphrase}\n"));
-        assert!(added.status.success() && text(&added).contains("address on Tor"), "{}", text(&added));
+        assert!(added.status.success() && text(&added).contains("only once both have added the other"), "{}", text(&added));
+        let onion = fake_tor::onion(if home == &alice { "bob" } else { "alice" });
+        assert!(text(&added).contains(&onion), "{}", text(&added));
     }
 
     let mut a = Running::start(chatty_on_tor(&alice, "alice", &tor, &["chat"]));
@@ -659,9 +679,26 @@ fn two_friends_chat_over_tor() {
     a.expect("bob: hi alice");
     a.type_line("/contacts");
     assert!(a.expect("  bob  ").ends_with("  online"));
+    // Tor was told of bob, and of a key that is nobody's; for making the address, only of that one.
+    let authorized = |name: &str| {
+        let network = tor.folder.lock().unwrap().clone().unwrap();
+        std::fs::read_to_string(network.join(format!("{}.clients", fake_tor::onion(name)))).unwrap()
+    };
+    let bobs = format!("descriptor:x25519:{}", base32(&chatty::invite::Invite::decode(&codes[1]).unwrap().client));
+    let now = authorized("alice");
+    assert!(now.lines().count() == 2 && now.lines().any(|line| line == bobs), "{now}");
+    let keys = |folder: &str| std::fs::read_dir(alice.join("inbox").join(folder)).unwrap().count();
+    assert_eq!((keys("onion/authorized_clients"), keys("tor/friends")), (1, 0), "who the friends are is not left in files");
     b.type_line("/quit");
     assert!(b.finish().success());
     a.expect("bob went offline");
+    // Removed in another terminal, bob is not authorized any more in the chat that runs here either.
+    assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
+    let removed = Instant::now();
+    while authorized("alice").lines().count() != 1 || authorized("alice").contains(&bobs) {
+        assert!(removed.elapsed() < WAIT, "bob can still find alice: {}", authorized("alice"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
     a.type_line("/quit");
     assert!(a.finish().success());
     assert!(tor.asked.lock().unwrap().iter().all(|name| name.ends_with(".onion")));
@@ -669,7 +706,7 @@ fn two_friends_chat_over_tor() {
     // Asked again, it is the same address.
     let mut on = Running::start(chatty_on_tor(&alice, "alice", &tor, &["direct", "on"]));
     on.type_line(ALICE_PW);
-    assert_eq!(on.expect("chatty2."), codes[0]);
+    assert_eq!(on.expect("chatty3."), codes[0]);
     assert!(on.finish().success());
     // Relays are gone, and the commands for them say so before they ask anything.
     let gone = run(&alice, &["serve"], "");
@@ -692,7 +729,7 @@ fn the_window_covers_and_locks_the_chats() {
         set_up(home, name, passphrase);
         let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
         on.type_line(passphrase);
-        codes.push(on.expect("chatty2."));
+        codes.push(on.expect("chatty3."));
         assert!(on.finish().success());
     }
     for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {

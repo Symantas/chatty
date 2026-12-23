@@ -106,12 +106,10 @@ impl Messenger for Mesh {
     }
 }
 
-/// What the chat shell shares with the app: who you talk to, and who knocks.
+/// What the chat shell shares with the app: who you talk to.
 pub struct ChatState {
     pub store: Arc<KeyStore>,
     pub current: Mutex<Option<Conversation>>,
-    /// Those your inbox turned away, for /accept.
-    pub requests: Option<Arc<Mutex<Vec<(String, PublicIdentity)>>>>,
     /// The friends you are linked with now.
     pub linked: Option<watch::Receiver<BTreeSet<String>>>,
 }
@@ -160,7 +158,7 @@ impl ChatState {
 }
 
 /// What Tab completes. Not /send!, which is only for those who mean it.
-pub(super) const COMMANDS: [&str; 15] = [
+pub(super) const COMMANDS: [&str; 14] = [
     "/to",
     "/msg",
     "/send",
@@ -168,7 +166,6 @@ pub(super) const COMMANDS: [&str; 15] = [
     "/lock",
     "/invite",
     "/add",
-    "/accept",
     "/verify",
     "/remove",
     "/newgroup",
@@ -213,10 +210,6 @@ impl ChatList for ChatState {
         (COMMANDS.iter().map(|c| c.to_string()).collect(), contacts, groups)
     }
 
-    fn requests(&self) -> Vec<String> {
-        self.requests.as_ref().map(|r| r.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()).unwrap_or_default()
-    }
-
     fn online(&self, name: &str) -> Option<bool> {
         self.linked.as_ref().map(|linked| linked.borrow().contains(name))
     }
@@ -227,7 +220,7 @@ impl ChatList for ChatState {
     }
 
     fn invite(&self) -> Option<String> {
-        Some(own_invite(&self.store, self.store.public_key().ok()?).ok()?.encode())
+        Some(self.store.invite().ok()?.encode())
     }
 }
 
@@ -244,7 +237,6 @@ pub const HELP: &str = "  Talking
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
-  /accept [<name>]             let in a friend who wants to chat with you
   /verify <contact>            show safety numbers to compare in person
   /remove <contact>            forget a contact
   /newgroup <name> <contacts>  make a group of contacts
@@ -351,13 +343,6 @@ impl ChatShell {
             (Ok(c), Ok(g)) => (c.into_keys().collect::<Vec<_>>(), g.into_keys().collect::<Vec<_>>()),
             (Err(e), _) | (_, Err(e)) => return self.say(&format!("cannot use your contact list: {e}")),
         };
-        if contacts.is_empty() && self.state.requests.is_some() {
-            self.say(&format!(
-                "no contacts yet. Send your invite code to friends: when they connect, you are asked here to let them in. {}",
-                self.more()
-            ));
-            return self.show_invite();
-        }
         if contacts.is_empty() {
             let how = if self.menu { "from the menu" } else { "with /add <code>" };
             self.say(&format!("no contacts yet. Send your invite code to a friend, and add theirs here {how}. {}", self.more()));
@@ -415,7 +400,6 @@ impl ChatShell {
                     Ok(true)
                 }
                 "/add" => self.add(rest).await,
-                "/accept" => self.accept(rest).await,
                 "/verify" => self.verify(rest).map(|()| true),
                 "/remove" => self.remove(rest).await,
                 "/newgroup" => self.new_group(rest).map(|()| true),
@@ -614,18 +598,15 @@ impl ChatShell {
 
     fn show_invite(&self) {
         let shown = (|| -> std::result::Result<_, KeyStoreError> {
-            let key = self.store().public_key()?;
-            let invite = own_invite(self.store(), key)?;
-            let address = invite.inbox().map(address_ends).unwrap_or_default();
-            Ok((invite.encode(), key.fingerprint(), address))
+            let invite = self.store().invite()?;
+            Ok((invite.encode(), invite.key.fingerprint()))
         })();
         match shown {
             Err(e) => self.say(&format!("cannot use your contact list: {e}")),
-            Ok((code, fingerprint, address)) => {
-                self.say("your invite code (not secret; send it to friends, they add it with /add):");
+            Ok((code, fingerprint)) => {
+                self.say("your invite code (not secret; send it to friends, they add it with /add, and you add theirs):");
                 self.out(code);
                 self.say(&format!("your safety number, to compare with theirs on a call or in person: {fingerprint}"));
-                self.say(&format!("compare too how your address on Tor starts and ends: {address}"));
             }
         }
     }
@@ -648,7 +629,7 @@ impl ChatShell {
     /// Returns Ok(false) when you left the chat instead of answering.
     async fn add(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
         if rest.is_empty() {
-            self.say("usage: /add <invite code>   (the chatty2.... line a friend sent you)");
+            self.say("usage: /add <invite code>   (the chatty3.... line a friend sent you)");
             return Ok(true);
         }
         let invite = match Invite::decode(rest) {
@@ -662,88 +643,39 @@ impl ChatShell {
             self.say("not added: that is your own invite code. Send it to friends, and add theirs");
             return Ok(true);
         }
-        if let Err(why) = inbox_in(&invite) {
-            self.say(&format!("not added: {why}"));
-            return Ok(true);
-        }
         let known = self.store().contact(&invite.username)? == Some(invite.key);
         match self.verify_and_add(&invite.username, invite.key, "chatty add <code>").await? {
             Some(true) => {}
             Some(false) => {
                 if known {
-                    self.note_inbox(&invite)?;
+                    self.note_address(&invite)?;
                 }
                 return Ok(true);
             }
             None => return Ok(false),
         }
-        self.say("they need your invite code too, if they do not have it yet (/invite)");
-        self.note_inbox(&invite)?;
+        self.note_address(&invite)?;
         Ok(true)
     }
 
-    /// Save the inbox in a contact's invite if they have none, else say it is
-    /// new (replacing one asks, which `chatty add` in a terminal does).
-    fn note_inbox(&self, invite: &Invite) -> std::result::Result<(), KeyStoreError> {
-        let (Some(inbox), name) = (invite.inbox(), &invite.username) else { return Ok(()) };
-        match self.store().inbox(name)? {
-            None => {
-                self.store().set_inbox(name, Some(inbox.clone()))?;
-                self.say(&format!("{name} can be reached over Tor: saved their address, {}", describe_relay(inbox)));
-                self.say(&format!("compare with {name} how it starts and ends: {}", address_ends(inbox)));
-            }
-            Some(current) if current != *inbox => self.say(&format!(
-                "{name} has a new address, {}; you keep the one you had, {}. If {name} says on a call that the new one is right, \
-                 add their code again in a terminal: chatty add <code>",
-                describe_relay(inbox),
-                address_ends(&current)
-            )),
-            Some(_) => {}
+    /// Save the address in a contact's invite, and the key they find yours with, if you have
+    /// none; else say it is new (replacing one asks, which `chatty add` in a terminal does).
+    fn note_address(&self, invite: &Invite) -> std::result::Result<(), KeyStoreError> {
+        let name = &invite.username;
+        if replaces(self.store(), invite)? {
+            self.say(&format!(
+                "{name} has a new address, {}; you keep the one you had. If {name} set up Chatty again, add their code again in a \
+                 terminal: chatty add <code>",
+                describe_relay(&invite.inbox)
+            ));
+        } else if !self.store().snapshot()?.clients.contains_key(name) {
+            self.store().set_address(name, invite.inbox.clone(), invite.client)?;
+            self.say(&format!(
+                "saved {name}'s address. {name} needs your invite code too, if they do not have it yet (/invite): you find each \
+                 other only once both have added the other. Tor starts again for it, so other friends go offline for a minute or so"
+            ));
         }
         Ok(())
-    }
-
-    async fn accept(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
-        let waiting: Vec<(String, PublicIdentity)> = self.state.requests.as_ref().map(|r| r.lock().unwrap().clone()).unwrap_or_default();
-        let mut rest = rest.to_owned();
-        if rest.is_empty() && waiting.len() == 1 {
-            rest = waiting[0].0.clone(); // the one friend waiting: no need to name them
-        }
-        if rest.is_empty() {
-            if self.state.requests.is_none() {
-                self.say("nobody can ask you here: add friends with /add <their invite code>");
-            } else if waiting.is_empty() {
-                self.say("nobody is asking to chat with you right now");
-            } else {
-                // strangers can knock too: only the latest are worth a look
-                let names: Vec<&str> = waiting.iter().rev().take(20).rev().map(|(n, _)| n.as_str()).collect();
-                let more = match waiting.len() - names.len() {
-                    0 => String::new(),
-                    n => format!(" (and {n} before them)"),
-                };
-                self.say(&format!("asking to chat with you: {}{more}. Let one in with /accept <name>", names.join(", ")));
-            }
-            return Ok(true);
-        }
-        let Some((_, key)) = waiting.iter().find(|(name, _)| *name == rest) else {
-            self.say(&format!("'{rest}' is not asking to chat with you. They connect with your invite code, then you are asked here"));
-            return Ok(true);
-        };
-        let added = self.verify_and_add(&rest, *key, "chatty add <code>").await?;
-        if added == Some(true) {
-            if let Some(requests) = &self.state.requests {
-                requests.lock().unwrap().retain(|(name, _)| *name != rest);
-            }
-            if self.store().inbox(&rest)?.is_none() {
-                self.say(&format!(
-                    "{rest} gets in at their next try, in a few minutes at most. Ask for their invite code too, and add it with /add: \
-                     without it, only {rest} can start the connection"
-                ));
-            } else {
-                self.say(&format!("{rest} gets in at their next try, in a few seconds"));
-            }
-        }
-        Ok(added.is_some())
     }
 
     /// Compare safety numbers with `name`, then add them with `key`. Some(true)
@@ -830,7 +762,7 @@ impl ChatShell {
         if let Some(current) = self.current().filter(|c| c.recipients().iter().any(|r| r == rest)) {
             self.state.open(current.group().is_some().then_some(current));
         }
-        self.say(&format!("removed {rest}"));
+        self.say(&format!("removed {rest}. Tor starts again so that they no longer find you: other friends go offline for a minute or so"));
         Ok(true)
     }
 

@@ -12,6 +12,8 @@
 
 use std::io::Write;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chatty::bridges::Bridges;
 use chatty::chats::{open_body, seal_body, unpad, ChatBody};
 use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Stage};
@@ -220,25 +222,35 @@ fn strict_json() {
 
 #[test]
 fn invites() {
-    let key = *Identity::generate().public();
-    let seeds: Vec<Vec<u8>> = [
-        Invite::new("alice", key, None),
-        Invite::new("bob_2", key, Some(Relay::new("relay.example.org", 7878, Some([9; 32])).unwrap())),
-        Invite::new("c", key, Some(Relay::new("::1", 1, None).unwrap())),
-        Invite::with_inbox(
-            "dee",
-            key,
-            Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([4; 32])).unwrap(),
-        ),
-    ]
-    .iter()
-    .map(|i| i.encode().into_bytes())
-    .collect();
+    const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+    let dee = Identity::generate();
+    let inbox = Relay::new(ONION, 7878, Some([4; 32])).unwrap();
+    let client = chatty::tor_auth::ClientSecret::new(|secret| *secret = [3; 32]).public();
+    let real: Vec<Invite> = ["dee", "a_name_as_long_as_names_can_be_32"].map(|name| Invite::new(name, &dee, inbox.clone(), client)).into();
+    let mut seeds: Vec<Vec<u8>> = real.iter().map(|i| i.encode().into_bytes()).collect();
+    seeds.extend(["chatty1.AAAA", "chatty2.AAAA", "chatty4.AAAA"].map(|older| older.as_bytes().to_vec()));
     fuzz("Invite::decode", 0x5eed_0005, seeds, |input| {
         if let Ok(text) = std::str::from_utf8(input) {
             if let Ok(invite) = Invite::decode(text) {
-                assert_eq!(Invite::decode(&invite.encode()).unwrap(), invite);
+                // Whatever is changed in a code that dee signed, it is no code of dee's any more.
+                assert!(real.contains(&invite), "accepted a forged code");
             }
+        }
+    });
+    // The same below the base64, where a change is always one to what the code says.
+    let raw = |i: &Invite| URL_SAFE_NO_PAD.decode(&i.encode()["chatty3.".len()..]).unwrap();
+    fuzz("Invite::decode, changed inside", 0x5eed_0015, real.iter().map(raw).collect(), |input| {
+        if let Ok(invite) = Invite::decode(&format!("chatty3.{}", URL_SAFE_NO_PAD.encode(input))) {
+            assert!(real.contains(&invite), "accepted a forged code");
+        }
+    });
+    // Signed by a friend who means harm: still only what makes sense, and it reads back the same.
+    let payloads = real.iter().map(|i| raw(i)[..raw(i).len() - 64].to_vec()).collect();
+    fuzz("Invite::decode, signed", 0x5eed_0025, payloads, |input| {
+        let signature = dee.sign(&[b"chatty/invite/v3", input].concat());
+        if let Ok(invite) = Invite::decode(&format!("chatty3.{}", URL_SAFE_NO_PAD.encode([input, &signature].concat()))) {
+            assert_eq!(Invite::decode(&invite.encode()).unwrap(), invite);
+            assert!(invite.inbox.check_inbox().is_ok() && chatty::tor_auth::check_client_key(&invite.client).is_ok());
         }
     });
 }
