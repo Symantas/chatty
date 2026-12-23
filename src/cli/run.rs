@@ -139,7 +139,7 @@ pub(super) async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<
         app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *identity.public()));
     }
     let mut locks = None; // for as long as there is a window
-    // The window is there at once, and says what it waits for; the other screens say it in words.
+                          // The window is there at once, and says what it waits for; the other screens say it in words.
     let doing: Box<dyn Fn(&str) + Send + Sync> = match app.clone() {
         Some(app) => {
             app.start();

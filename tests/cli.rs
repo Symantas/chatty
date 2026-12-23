@@ -683,6 +683,7 @@ fn the_window_covers_and_locks_the_chats() {
     let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
     b.type_line(BOB_PW);
     b.expect("chatting over Tor");
+    let tool = format!("ctwin{}", std::process::id() % 100_000);
     let mut a = Terminal::start_with(&alice, "chat", "stty cols 90 rows 24; ", |command| {
         command
             .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
@@ -690,6 +691,8 @@ fn the_window_covers_and_locks_the_chats() {
             .env("CHATTY_TEST_TOR", &network)
             .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
             .env("CHATTY_STILL", "1")
+            .env("CHATTY_EXTRA_KNOWN_TOOLS", &tool) // listed only for this Chatty
+            .env_remove("CHATTY_ALLOW_DEBUGGING")
             .env("TERM", "xterm-256color")
             .env_remove("CHATTY_COVER");
     });
@@ -730,6 +733,24 @@ fn the_window_covers_and_locks_the_chats() {
     a.type_keys("\r");
     a.expect("lasagne");
     assert!(!a.text().contains("pizza") && !a.text().contains("ravioli"), "what was read is gone: {}", a.text());
+    // A spy tool that leaves Chatty alone: the window locks, and stays locked while it runs.
+    let program = dir.path().join(&tool);
+    std::fs::copy("/bin/sleep", &program).unwrap();
+    a.seen.clear();
+    let mut running = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 60", program.display())).spawn().unwrap();
+    a.expect("locked");
+    let unlock = |a: &mut Terminal| {
+        a.type_keys(ALICE_PW);
+        std::thread::sleep(Duration::from_millis(300));
+        a.type_keys("\r");
+    };
+    unlock(&mut a);
+    a.expect("until");
+    running.kill().unwrap();
+    running.wait().unwrap();
+    unlock(&mut a);
+    b.type_line("gnocchi");
+    a.expect("gnocchi");
     a.type_keys("\x11"); // Ctrl-Q
     assert!(a.finish().contains("\x1b[?1004l"), "the terminal is told to stop reporting");
     b.type_line("/quit");
