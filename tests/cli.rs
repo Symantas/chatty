@@ -124,6 +124,17 @@ impl Drop for Running {
     }
 }
 
+/// A program at `path` that does nothing until it is killed: only its name counts.
+///
+/// It is a copy of the shell, waiting for a line that never comes. (Not of `sleep`: that is
+/// one program with many others on some systems, and does nothing under another name.)
+#[cfg(target_os = "linux")]
+fn idle_as(path: &Path) -> Child {
+    std::fs::copy("/bin/sh", path).unwrap();
+    let start = format!("exec '{}' -c 'read line'", path.display());
+    Command::new("/bin/sh").args(["-c", &start]).stdin(Stdio::piped()).spawn().unwrap()
+}
+
 /// The program at a terminal, which `script` (util-linux) makes for it.
 #[cfg(target_os = "linux")]
 struct Terminal {
@@ -175,16 +186,18 @@ impl Terminal {
 
     /// Wait until it shows `text`.
     fn expect(&mut self, text: &str) {
+        let deadline = Instant::now() + WAIT; // (it may go on drawing without ever showing it)
         while !self.text().contains(text) {
-            let more = self.shown.recv_timeout(WAIT);
+            let more = self.shown.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             self.seen.extend(more.unwrap_or_else(|_| panic!("no {text:?} in {}", self.text())));
         }
     }
 
     /// Wait until the program ends; everything it showed.
     fn finish(mut self) -> String {
+        let deadline = Instant::now() + WAIT;
         loop {
-            match self.shown.recv_timeout(WAIT) {
+            match self.shown.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(more) => self.seen.extend(more),
                 Err(RecvTimeoutError::Disconnected) => return self.text(),
                 Err(RecvTimeoutError::Timeout) => panic!("it goes on: {}", self.text()),
@@ -735,9 +748,8 @@ fn the_window_covers_and_locks_the_chats() {
     assert!(!a.text().contains("pizza") && !a.text().contains("ravioli"), "what was read is gone: {}", a.text());
     // A spy tool that leaves Chatty alone: the window locks, and stays locked while it runs.
     let program = dir.path().join(&tool);
-    std::fs::copy("/bin/sleep", &program).unwrap();
     a.seen.clear();
-    let mut running = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 60", program.display())).spawn().unwrap();
+    let mut running = idle_as(&program);
     a.expect("locked");
     let unlock = |a: &mut Terminal| {
         a.type_keys(ALICE_PW);
@@ -800,10 +812,7 @@ fn tor_ends_when_tampering_stops_chatty() {
         children = its_children();
     }
 
-    // Any program will do: only its name counts.
-    let tool = dir.path().join(&name);
-    std::fs::copy("/bin/sleep", &tool).unwrap();
-    let mut tool = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 30", tool.display())).spawn().unwrap();
+    let mut tool = idle_as(&dir.path().join(&name));
     // (Its input stays open: the end of it would end the chat.)
     let asked = Instant::now();
     let status = loop {
