@@ -112,18 +112,19 @@ fn another_program_shown_at_an_installed_path_is_no_proof() {
     let cat = std::fs::canonicalize("/bin/cat").unwrap();
     let shell = std::fs::canonicalize("/bin/sh").unwrap();
     let (cat, shell) = (cat.to_str().unwrap(), shell.to_str().unwrap());
-    // cat, at the path of the shell.
-    let Some(helper) = in_a_namespace(&format!("mount --bind {cat} {shell}; echo ready; exec {shell}")) else { return };
+    // The shell, at the path of cat. (Not the other way round: cat may be one
+    // program with many others, which goes by the name it is started with.)
+    let Some(helper) = in_a_namespace(&format!("mount --bind {shell} {cat}; echo ready; exec {cat}")) else { return };
     let link = format!("/proc/{}/exe", helper.0.id());
     // "ready" comes a moment before it runs what it is to run.
     let shown = (0..100).find_map(|_| {
         std::thread::sleep(Duration::from_millis(20));
         let exe = std::fs::read_link(&link).ok()?;
-        (file_id(&link) == file_id(cat)).then_some(exe)
+        (exe.to_str() == Some(cat)).then_some(exe)
     });
-    let exe = shown.expect("it did not start");
-    assert_eq!(exe.to_str(), Some(shell), "the link does not lie, so this tests nothing");
-    assert!(!runs_installed(helper.0.id(), shell));
+    assert!(shown.is_some(), "it did not start, or the link does not lie, and then this tests nothing");
+    assert_eq!(file_id(&link), file_id(shell));
+    assert!(!runs_installed(helper.0.id(), cat));
 }
 
 #[test]
