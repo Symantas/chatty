@@ -860,6 +860,19 @@ fn commands_for_relays_say_what_there_is_now() {
 }
 
 #[test]
+fn a_profile_does_not_take_the_username_of_another() {
+    use crate::welcome::Host;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(KeyStore::with_anchor(dir.path(), Box::new(NullAnchor)));
+    let mut pages = setup::Pages::new(store, None);
+    pages.taken = vec!["alice".into()];
+    assert_eq!(pages.name("Mallard"), Ok("mallard".into()));
+    for typed in ["alice", "Alice", " \u{e1}lice "] {
+        assert!(pages.name(typed).unwrap_err().contains("Another profile of yours is called alice"), "{typed}");
+    }
+}
+
+#[test]
 fn the_first_run_s_pages_replace_an_address_only_if_it_is_the_one_you_were_shown() {
     use crate::welcome::Host;
     let dir = tempfile::tempdir().unwrap();

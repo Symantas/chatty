@@ -289,7 +289,7 @@ pub type FindTor = Arc<dyn Fn() -> Result<Program, String> + Send + Sync>;
 pub struct OnionService {
     process: Arc<Process>,
     keeper: Option<std::thread::JoinHandle<()>>,
-    /// `….onion`: friends reach the relay there.
+    /// `….onion`: friends reach the relay there. Empty if it is not published.
     pub address: String,
     /// This Tor's SOCKS5 port, if asked for: for reaching other onion services
     /// with the same Tor (relay-free mode needs no other). It stays the same
@@ -453,7 +453,24 @@ impl OnionService {
     ) -> Result<OnionService, String> {
         // Tor may run in another folder, so it is told full paths.
         let relay_dir = std::path::absolute(relay_dir).map_err(|e| format!("cannot find {}: {e}", relay_dir.display()))?;
-        let setup = Setup { find, relay_dir, ports: Some((virtual_port, local_port)), log };
+        Self::keep(Setup { find, relay_dir, ports: Some((virtual_port, local_port)), log }, socks)
+    }
+
+    /// Only the Tor of the inbox in `relay_dir`, without its onion service: nobody can reach you, or
+    /// see that you are online, but you can reach others through its SOCKS5 port. `address` is empty.
+    ///
+    /// It has the same data folder, so it enters the Tor network where you always do.
+    pub fn unpublished(relay_dir: &Path, log: Log) -> Result<OnionService, String> {
+        Self::unpublished_with(Arc::new(crate::tor_bundle::locate), relay_dir, log)
+    }
+
+    /// As [`unpublished`](Self::unpublished), with the `tor` that `find` gives.
+    pub fn unpublished_with(find: FindTor, relay_dir: &Path, log: Log) -> Result<OnionService, String> {
+        let relay_dir = std::path::absolute(relay_dir).map_err(|e| format!("cannot find {}: {e}", relay_dir.display()))?;
+        Self::keep(Setup { find, relay_dir, ports: None, log }, true)
+    }
+
+    fn keep(setup: Setup, socks: bool) -> Result<OnionService, String> {
         let process = Process::registered();
         // Chatty may have been killed and started again: its last Tor still has the data folder for a moment.
         let deadline = Instant::now() + LEFTOVER_TIME;
@@ -540,7 +557,8 @@ impl Setup {
                 if since.elapsed() >= RAN_WELL {
                     failures = 0;
                 }
-                let why = format!("Tor stopped ({how}): friends cannot reach you until it runs again. Starting it again");
+                let cut_off = if self.ports.is_some() { "friends cannot reach you" } else { "you cannot reach your friends" };
+                let why = format!("Tor stopped ({how}): {cut_off} until it runs again. Starting it again");
                 (self.log)(Level::Warning, &why);
             }
             if process.stopped_within(RESTART_AFTER[failures.min(RESTART_AFTER.len() - 1)]) {
@@ -550,7 +568,8 @@ impl Setup {
             match self.start(process, socks, bridged) {
                 Ok(started) if started.address == address => {
                     // As loud as what it follows: else you would think you are still cut off.
-                    (self.log)(Level::Warning, "Tor runs again: friends can reach you in a minute or so");
+                    let who = if self.ports.is_some() { "friends can reach you" } else { "you can reach your friends" };
+                    (self.log)(Level::Warning, &format!("Tor runs again: {who} in a minute or so"));
                     (running, since, told) = (Some(started), Instant::now(), false);
                 }
                 Ok(_) => {

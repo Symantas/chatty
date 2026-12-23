@@ -1,6 +1,6 @@
 //! What you type in the chat and what it shows, whatever the screen.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -92,6 +92,16 @@ pub trait Messenger: Send + Sync {
         file: OutgoingFile,
         progress: Box<dyn FnMut(&FilePart) + Send>,
     ) -> BoxFuture<'static, std::result::Result<(), ClientError>>;
+
+    /// Who must be connected to first, as you appear offline: that takes a while.
+    fn to_dial(&self, _: &Conversation) -> Vec<String> {
+        vec![]
+    }
+}
+
+/// Appearing online or offline: what to say of it once it is done.
+pub trait Appear: Send + Sync {
+    fn appear(&self, online: bool) -> BoxFuture<'_, String>;
 }
 
 impl Messenger for Mesh {
@@ -107,6 +117,10 @@ impl Messenger for Mesh {
     ) -> BoxFuture<'static, std::result::Result<(), ClientError>> {
         let mesh = self.clone();
         Box::pin(async move { Mesh::send_file(&mesh, &conversation, &file, progress).await })
+    }
+
+    fn to_dial(&self, conversation: &Conversation) -> Vec<String> {
+        Mesh::to_dial(self, conversation)
     }
 }
 
@@ -164,12 +178,14 @@ impl ChatState {
 }
 
 /// What Tab completes. Not /send!, which is only for those who mean it.
-pub(super) const COMMANDS: [&str; 15] = [
+pub(super) const COMMANDS: [&str; 17] = [
     "/to",
     "/msg",
     "/send",
     "/clear",
     "/lock",
+    "/offline",
+    "/online",
     "/invite",
     "/add",
     "/accept",
@@ -245,6 +261,8 @@ pub const HELP: &str = "  Talking
   /clear                       forget this chat's messages here; /clear all: every
                                chat's. Your friends keep theirs
   /lock                        hide the chats until you type your passphrase
+  /offline                     appear offline: only those you write to from then on
+                               see you. /online shows you to all again
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
@@ -275,6 +293,22 @@ pub fn typed_path(text: &str) -> PathBuf {
     }
 }
 
+/// Send `text`, and show it as your own line if there is a clock for it.
+async fn deliver(client: &dyn Messenger, screen: &dyn Screen, clock: Option<fn() -> String>, conversation: &Conversation, text: &str) {
+    if let Err(e) = client.send(conversation, text).await {
+        return screen.show(notice(&format!("not sent: {e}")));
+    }
+    if let Some(clock) = clock {
+        let mut parts = vec![(Style::Time, format!("[{}] ", clock()))];
+        if conversation.group().is_some() {
+            parts.push((Style::Group, format!("[{conversation}] ")));
+        }
+        parts.push((Style::Own, "you".into()));
+        parts.push((Style::Plain, format!(": {text}")));
+        screen.show(Line::new(parts).in_chat(chat_key(conversation.name(), conversation.group().is_some()), false));
+    }
+}
+
 /// Turns typed lines into actions. Kept apart from networking so it is testable.
 ///
 /// `ask` says whether the screen can ask questions (yes or no) for the
@@ -293,6 +327,9 @@ pub struct ChatShell {
     clock: fn() -> String,
     /// Files being sent, in the background.
     transfers: Vec<tokio::task::JoinHandle<()>>,
+    /// The last message to each chat that waits for a connection: the next one goes after it.
+    waiting: HashMap<String, tokio::task::JoinHandle<()>>,
+    presence: Option<Arc<dyn Appear>>,
     closing: watch::Sender<bool>,
 }
 
@@ -308,6 +345,8 @@ impl ChatShell {
             menu: false,
             clock,
             transfers: Vec::new(),
+            waiting: HashMap::new(),
+            presence: None,
             closing: watch::channel(false).0,
         }
     }
@@ -315,6 +354,12 @@ impl ChatShell {
     pub fn for_app(mut self, app: bool) -> ChatShell {
         self.echo = app;
         self.menu = app;
+        self
+    }
+
+    /// What /offline and /online change.
+    pub fn with_presence(mut self, presence: Arc<dyn Appear>) -> ChatShell {
+        self.presence = Some(presence);
         self
     }
 
@@ -414,6 +459,10 @@ impl ChatShell {
                     }
                     Ok(true)
                 }
+                "/offline" | "/online" => {
+                    self.appear(name.eq_ignore_ascii_case("/online")).await;
+                    Ok(true)
+                }
                 "/invite" => {
                     self.show_invite();
                     Ok(true)
@@ -452,19 +501,43 @@ impl ChatShell {
         true
     }
 
-    async fn send(&self, conversation: &Conversation, text: &str) {
-        if let Err(e) = self.client.send(conversation, text).await {
-            return self.say(&format!("not sent: {e}"));
+    async fn appear(&self, online: bool) {
+        let Some(presence) = &self.presence else { return self.say("not possible here") };
+        self.say(if online { "going online..." } else { "going offline..." });
+        self.say(&presence.appear(online).await);
+    }
+
+    /// Send `text`, at once or, if you appear offline and have no connection yet, once there is one.
+    async fn send(&mut self, conversation: &Conversation, text: &str) {
+        let chat = chat_key(conversation.name(), conversation.group().is_some());
+        let (client, screen, clock) = (self.client.clone(), self.screen.clone(), self.echo.then_some(self.clock));
+        let (conversation, text) = (conversation.clone(), text.to_owned());
+        let before = self.waiting.remove(&chat).filter(|before| !before.is_finished());
+        let to_dial = client.to_dial(&conversation);
+        if before.is_none() && to_dial.is_empty() {
+            return deliver(&*client, &*screen, clock, &conversation, &text).await;
         }
-        if self.echo {
-            let mut parts = vec![(Style::Time, format!("[{}] ", (self.clock)()))];
-            if conversation.group().is_some() {
-                parts.push((Style::Group, format!("[{conversation}] ")));
+        if before.is_none() {
+            self.say(&format!(
+                "connecting to {} first: they will see you. It can take a minute, and you can go on chatting",
+                to_dial.join(", ")
+            ));
+        }
+        let mut closing = self.closing.subscribe();
+        let sending = tokio::spawn(async move {
+            let sending = async {
+                if let Some(before) = before {
+                    let _ = before.await;
+                }
+                deliver(&*client, &*screen, clock, &conversation, &text).await;
+            };
+            tokio::select! {
+                biased;
+                () = sending => {}
+                _ = closing.wait_for(|c| *c) => screen.show(notice(&format!("not sent to {conversation}: the chat ended"))),
             }
-            parts.push((Style::Own, "you".into()));
-            parts.push((Style::Plain, format!(": {text}")));
-            self.out(Line::new(parts).in_chat(chat_key(conversation.name(), conversation.group().is_some()), false));
-        }
+        });
+        self.waiting.insert(chat, sending);
     }
 
     fn clear(&self, rest: &str) {
@@ -494,7 +567,7 @@ impl ChatShell {
         Ok(())
     }
 
-    async fn msg(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+    async fn msg(&mut self, rest: &str) -> std::result::Result<(), KeyStoreError> {
         let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
         if name.is_empty() || text.trim().is_empty() {
             self.say("usage: /msg <contact|group> <text>");
@@ -571,9 +644,12 @@ impl ChatShell {
         Ok(())
     }
 
-    /// Stop sending files.
+    /// Stop sending files, and what waits for a connection.
     pub async fn close(&mut self) {
         let _ = self.closing.send(true);
+        for (_, waiting) in self.waiting.drain() {
+            let _ = waiting.await;
+        }
         for transfer in self.transfers.drain(..) {
             let _ = transfer.await;
         }

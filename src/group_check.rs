@@ -80,7 +80,7 @@ impl Item {
     }
 
     pub fn decode_all(raw: &[u8]) -> Result<Vec<Item>, ProtocolError> {
-        if raw.is_empty() || raw.len() % Item::SIZE != 0 || raw.len() > MAX_ITEMS * Item::SIZE {
+        if raw.is_empty() || !raw.len().is_multiple_of(Item::SIZE) || raw.len() > MAX_ITEMS * Item::SIZE {
             return Err(ProtocolError::invalid("checks: invalid size"));
         }
         let item = |raw: &[u8]| Item {

@@ -71,6 +71,18 @@ pub(super) async fn run_onion_service(directory: &Path, name: &str, port: u16, t
     Ok(service)
 }
 
+/// The same Tor, but nobody can reach you through it: you appear offline.
+pub(super) async fn run_unpublished(directory: &Path, log: Log) -> Result<tor::OnionService> {
+    if let Some(note) = crate::bridges::take_note() {
+        log(Level::Warning, &note);
+    }
+    let owned = directory.to_owned();
+    tokio::task::spawn_blocking(move || tor::OnionService::unpublished(&owned, log))
+        .await
+        .map_err(|e| CliError::Message(e.to_string()))?
+        .map_err(CliError::Message)
+}
+
 /// Your inbox, while this chat is open: who asks to chat with you, and its warnings.
 ///
 /// A friend who is not your contact yet is turned away by your inbox, which
