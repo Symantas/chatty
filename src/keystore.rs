@@ -1599,7 +1599,7 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 6] {
         ("your name", store.username.clone()),
         ("your relay", or_none(&store.relay)),
         ("reaching relays only through Tor", store.tor.map_or("off".into(), |tor| format!("on ({})", tor.socks))),
-        ("relay-free mode", store.direct.as_ref().map_or("off".into(), |own| format!("on, your inbox is {}", relay_text(own)))),
+        ("your address on Tor", store.direct.as_ref().map_or("none".into(), relay_text)),
         ("looking for spy tools", on(store.watch)),
         ("looking at devices", on(store.devices)),
     ]

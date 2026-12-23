@@ -26,7 +26,8 @@ other's code.
 - The keys of your address stay in `~/.chatty/inbox/`.
 
 If Tor stops while you chat, Chatty starts it again by itself. It doesn't
-use a `tor` older than 0.4.9.14, which is no longer safe.
+use a `tor` older than 0.4.9.14, which is no longer safe: `chatty direct on`
+then offers to get Chatty's own, and your address stays the same.
 
 ## If you used a relay before
 

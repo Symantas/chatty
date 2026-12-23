@@ -520,7 +520,7 @@ impl Coordinator {
 
     /// Your inbox does not take you back.
     async fn end(&mut self, events: &mut mpsc::UnboundedReceiver<Event>) {
-        self.config.listener.on_notice("your inbox stopped: relay-free chat has ended");
+        self.config.listener.on_notice("your inbox stopped: the chat has ended");
         self.shutdown(events).await;
     }
 
@@ -859,7 +859,7 @@ mod tests {
         }
         login().close().await;
         tokio::time::timeout(Duration::from_secs(10), mesh.closed()).await.expect("ended");
-        assert!(notices.0.lock().unwrap().iter().any(|n| n.contains("relay-free chat has ended")));
+        assert!(notices.0.lock().unwrap().iter().any(|n| n.contains("the chat has ended")));
         assert!(mesh.linked().is_empty());
         mesh.close().await; // returns at once
     }
