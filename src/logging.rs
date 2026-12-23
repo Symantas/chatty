@@ -128,7 +128,8 @@ mod tests {
         let gate = Gate::default();
         let log = to_writer(Level::Info, gate.clone(), 10);
         let started = Instant::now();
-        for i in 0..10_000 {
+        // Far more than wait at most. Not so many that the time it takes tells how busy the computer is.
+        for i in 0..1_000 {
             log(Level::Warning, &format!("record {i}"));
         }
         log(Level::Debug, "below the level");
