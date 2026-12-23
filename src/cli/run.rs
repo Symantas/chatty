@@ -23,6 +23,10 @@ use crate::tor_bundle;
 
 use super::*;
 
+/// How long Tor goes on after your chat, if a friend was online: the goodbye,
+/// and what confirms their last messages, are still on their way through it.
+const GOODBYE: Duration = Duration::from_secs(2);
+
 /// Where received files are saved: a folder of Chatty's own in your Downloads, if you have one.
 pub(super) fn downloads_folder(home: &Path) -> PathBuf {
     let downloads = user_home().join("Downloads");
@@ -190,8 +194,11 @@ pub(super) async fn chat_direct_on(
     if app.is_some() {
         hello.extend(unanchored(&store)); // the command line said it before, but not the pages
     }
-    chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, notices).await;
+    let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, notices).await;
     watching.abort();
+    if friends_here {
+        tokio::time::sleep(GOODBYE).await;
+    }
     drop(service); // and its Tor
     Ok(())
 }
@@ -215,6 +222,7 @@ pub(super) async fn tell_who_is_online(mut linked: watch::Receiver<BTreeSet<Stri
     }
 }
 
+/// Chat until you leave. Whether a friend was online then.
 pub(super) async fn chat_until_done(
     screen: Arc<dyn Screen>,
     app: Option<Arc<ChatApp>>,
@@ -223,7 +231,7 @@ pub(super) async fn chat_until_done(
     max_file_size: u64,
     hello: Vec<String>,
     notices: Arc<InboxNotices>,
-) {
+) -> bool {
     let state = Arc::new(ChatState {
         store: store.clone(),
         current: Mutex::new(None),
@@ -249,8 +257,10 @@ pub(super) async fn chat_until_done(
     converse(&screen, &mut shell, &mesh).await;
     noticing.abort();
     shell.close().await;
+    let friends_here = !mesh.linked().is_empty();
     mesh.close().await;
     screen.close().await;
+    friends_here
 }
 
 /// Show what was noticed: about your files when they were read, and by the
