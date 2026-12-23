@@ -292,3 +292,17 @@ impl FakeRelay {
         }
     }
 }
+
+/// A data folder (`XDG_DATA_HOME`) with Chatty's own Tor in it, got from torproject.org as Chatty gets it.
+pub fn data_with_tor() -> &'static std::path::Path {
+    static DATA: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        // Kept for the next test program: Tor is downloaded once.
+        let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("data with tor");
+        let home = data.join("chatty").join("tor");
+        if chatty::tor_bundle::own_in(&home).is_err() {
+            chatty::tor_bundle::get_into(&home, &|_| {}).unwrap();
+        }
+        data
+    })
+}

@@ -57,6 +57,7 @@ which workflow made each file. Keep the two apart when you change
 | `src/server.rs`, `src/logging.rs` | the relay, and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, chatting without a relay |
+| `src/bridges.rs` | bridges, for where Tor is blocked |
 | `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
 | `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
 | `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
@@ -72,7 +73,8 @@ which workflow made each file. Keep the two apart when you change
 clients against real and malicious relays (`client.rs`), the relay's limits
 (`server.rs`), relay-free mode (`mesh.rs`), Tor (`tor.rs`), damaged input
 (`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
-themselves where `tor` isn't installed.
+themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
+own from torproject.org.
 
 The kernel guard's C source, `bpf/chatty_guard.bpf.c`, is compiled ahead of
 time into `src/guard/chatty_guard.bpf.o`, so building Chatty needs no clang.

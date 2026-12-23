@@ -12,6 +12,7 @@
 
 use std::io::Write;
 
+use chatty::bridges::Bridges;
 use chatty::chats::{open_body, seal_body, unpad, ChatBody};
 use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Stage};
 use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
@@ -19,6 +20,7 @@ use chatty::invite::Invite;
 use chatty::json;
 use chatty::keystore::{KeyringAnchor, Relay};
 use chatty::protocol::{FrameReader, Message};
+use chatty::tor_bundle::Program;
 
 /// xorshift64*: small, fast, and the same everywhere.
 struct Rng(u64);
@@ -442,6 +444,27 @@ fn tor_proxy_answers() {
             }
             let _ = Relay::new(text, 7878, None);
         }
+    });
+}
+
+#[test]
+fn bridges() {
+    let print = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let seeds = vec![
+        format!("# mine\nBridge 192.0.2.1:443 {print}\n").into_bytes(),
+        format!("obfs4 [2001:db8::1]:443 {print} cert=a/b+c iat-mode=0\r\nsnowflake\n").into_bytes(),
+        format!("webtunnel 192.0.2.3:1 {print} url=https://example.org/a ver=0.0.1").into_bytes(),
+    ];
+    fuzz("bridges", 14, seeds, |data| {
+        let Ok(text) = std::str::from_utf8(data) else { return };
+        let program = Program { path: "tor".into(), libraries: None, transports: Some("/lyrebird".into()) };
+        let Ok(bridges) = Bridges::parse(text) else { return };
+        // Whatever is accepted gives these settings only.
+        let Ok(settings) = bridges.settings(&program, &mut std::process::Command::new("tor")) else { return };
+        let mut lines = settings.lines();
+        assert_eq!(lines.next(), Some("UseBridges 1"));
+        assert!(lines.all(|l| l.starts_with("Bridge ") || l.starts_with("ClientTransportPlugin ")), "{settings:?}");
+        assert!(settings.bytes().all(|c| c == b'\n' || c == b' ' || c.is_ascii_graphic()), "{settings:?}");
     });
 }
 

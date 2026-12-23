@@ -235,12 +235,29 @@ version.
    supports it), so each new circuit costs a stranger real work, as a new
    address would.
    **Where Tor comes from.** For an onion service (this one, or relay-free
-   mode's) Chatty runs `CHATTY_TOR` if set, else the `tor` on your PATH, else
-   its own. It gets its own only after you agree: the Tor Project's Expert
+   mode's) Chatty runs `CHATTY_TOR` if set, else its own, else the `tor` on
+   your PATH. It gets its own only after you agree: the Tor Project's Expert
    Bundle, over HTTPS from torproject.org, in the exact version whose
    SHA-256 is built into Chatty. Any other file is refused, whoever sent it.
    It is unpacked into Chatty's own data folder and changes nothing else on
    the system. A newer Tor comes with a newer Chatty, which replaces it.
+   Every time before its own Tor starts, Chatty checks each of its files
+   against the SHA-256 built in, and that no other file is there; if
+   anything differs, it runs neither that Tor nor another in its place. A
+   Tor from elsewhere (and `CHATTY_TOR`) must be version 0.4.9.14 or newer: older ones lack
+   fixes that protect you. (These checks stop a swapped or damaged Tor, not
+   a program that already runs as you and changes files at the right moment.)
+   **If Tor dies**, Chatty says so and starts it again, checked again, with
+   the same address and SOCKS port.
+   **Bridges.** With a [`bridges.txt`](connecting.md#where-tor-is-blocked-bridges),
+   every Tor that Chatty starts reaches the network only through the bridges
+   in it, disguised by lyrebird, which comes with Chatty's own Tor. If the
+   file is there but has a mistake, or goes away while Chatty runs, Tor is not
+   started without it. The bridges go to Tor through a pipe, not as arguments,
+   which others on the computer could see. The file isn't signed: a program
+   that can change your files can remove it. Chatty looks for it in the
+   relay's or inbox's own folder, in the Chatty folder around that, and in
+   your usual Chatty folder (`CHATTY_HOME` or `~/.chatty`).
 12. **Relay-free mode** ("Connect privately" in the first run, or
    `chatty direct on`). There is no shared relay. Everyone's Chatty runs an **inbox**: a relay of their own, on
    127.0.0.1, behind an onion service of its own (keys in

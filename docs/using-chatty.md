@@ -138,6 +138,7 @@ environment variables change how Chatty runs:
 | `CHATTY_STILL=1` | nothing moves on the screen |
 | `NO_COLOR=1` | no colours |
 | `CHATTY_NO_KEYRING=1` | don't use the [keyring](installing.md#the-keyring) |
-| `CHATTY_TOR` | the `tor` program Chatty starts, instead of the one on your PATH or its own |
+| `CHATTY_TOR` | the `tor` program Chatty starts, instead of its own or the one on your PATH |
+| `CHATTY_BRIDGES` | the file with your [bridges](connecting.md#where-tor-is-blocked-bridges), instead of `bridges.txt` in your Chatty folder |
 | `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2` | more programs that make Chatty close when it [watches for spy tools](memory-protection.md#3-watching-for-spy-tools-and-devices) |
 | `CHATTY_ALLOW_DEBUGGING=1` | for [debugging Chatty itself](memory-protection.md#debugging-chatty-on-purpose): turns off its checks for debuggers and memory tools |
