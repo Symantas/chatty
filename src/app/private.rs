@@ -120,6 +120,8 @@ pub type Erase = Arc<dyn Fn() -> String + Send + Sync>;
 const WORD: &str = "erase";
 /// How long Chatty waits for it.
 const PANIC_FOR: Duration = Duration::from_secs(10);
+/// Nobody types the word faster than this. On Windows a paste comes key by key, all at once.
+const TYPED_IN: Duration = Duration::from_millis(80);
 
 /// The panic key: Ctrl-X, then the word "erase". One key alone could be hit by accident, or held
 /// down by something on the keyboard; a paste never does it. It works at the lock too: whoever
@@ -129,6 +131,8 @@ pub(super) struct Panic {
     pub erase: Option<Erase>,
     /// When Ctrl-X was pressed, and how much of the word came since.
     asked: Option<(Instant, usize)>,
+    /// When the first letter came.
+    began: Option<Instant>,
     meant: bool,
 }
 
@@ -164,8 +168,16 @@ impl Panic {
                 let next = WORD.chars().nth(*typed);
                 if plain && key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Char(c) if Some(c.to_ascii_lowercase()) == next)
                 {
+                    if *typed == 0 {
+                        self.began = Some(now);
+                    }
                     *typed += 1;
-                    self.meant = *typed == WORD.len();
+                    if *typed == WORD.len() {
+                        self.meant = self.began.is_some_and(|began| now.saturating_duration_since(began) >= TYPED_IN);
+                        if !self.meant {
+                            *typed = 0; // pasted: it still waits for you to type it
+                        }
+                    }
                 } else {
                     self.asked = None;
                 }
@@ -478,6 +490,14 @@ mod tests {
         text.chars().for_each(|c| handle(state, key(KeyCode::Char(c)), typed));
     }
 
+    /// As fingers do it.
+    fn type_by_hand(state: &mut State, text: &str, typed: &Typing) {
+        for c in text.chars() {
+            handle(state, key(KeyCode::Char(c)), typed);
+            std::thread::sleep(TYPED_IN / 3);
+        }
+    }
+
     /// Enter on the lock's page, and the answer.
     fn enter(state: &mut State, typed: &Typing) {
         handle(state, key(KeyCode::Enter), typed);
@@ -513,6 +533,8 @@ mod tests {
             [vec![ctrl('x')], word("era"), vec![key(KeyCode::Enter)], word("se")].concat(),
             [vec![ctrl('x')], word("era"), vec![ctrl('x')], word("se")].concat(),
             vec![ctrl('x'), Event::Paste("erase".into())],
+            [vec![ctrl('x')], crate::window::gather(word("erase"))].concat(), // a paste, on Windows
+            [vec![ctrl('x')], word("erase"), word("erase")].concat(),
             [vec![ctrl('x')], vec![ctrl('e'); 5]].concat(),
         ] {
             quick(&mut state, near);
@@ -527,7 +549,7 @@ mod tests {
         // Meant, in the chat; nothing of it is sent.
         handle(&mut state, ctrl('x'), &typed);
         assert!(screen_text(&mut state).contains("type: erase"));
-        type_text(&mut state, "Erase", &typed);
+        type_by_hand(&mut state, "Erase", &typed);
         assert_eq!(state.panic.take_meant().unwrap()(), "erased");
         assert!(state.panic.take_meant().is_none(), "once");
         // And with the window locked, without the passphrase.
@@ -535,7 +557,9 @@ mod tests {
         assert!(state.lock(""));
         handle(&mut state, ctrl('x'), &typed);
         type_text(&mut state, "erase", &typed);
-        assert!(state.panic.take_meant().is_some());
+        assert!(state.panic.take_meant().is_none(), "pasted");
+        type_by_hand(&mut state, "erase", &typed);
+        assert!(state.panic.take_meant().is_some(), "typed after all, in the same ten seconds");
         while let Ok(sent) = received.try_recv() {
             assert!(!matches!(sent, Typed::Line(_)));
         }

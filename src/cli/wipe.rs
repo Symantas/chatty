@@ -49,9 +49,11 @@ pub(super) fn finish_wipe(home: &Path, opened: bool, wiping: bool) -> std::resul
             shared => shared.ok().flatten(), // (nothing can be written there, perhaps: it still opens)
         };
     }
-    let done = match wipe::pending(home) {
+    let pending = wipe::pending(home);
+    let home = pending.as_ref().ok().and_then(|pending| pending.as_deref()).unwrap_or(home).to_owned();
+    let done = match pending {
         Ok(None) => return Ok(open),
-        Ok(Some(home)) => {
+        Ok(Some(_)) => {
             drop(open);
             eprintln!("Erasing Chatty was not finished. Finishing it now.");
             wipe::alone_to_finish(&home).and_then(|_alone| {
@@ -162,8 +164,9 @@ pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
 /// time to ask. What to say about it, once the window is closed.
 pub(super) fn panic_erase(home: PathBuf) -> impl Fn() -> String + Send + Sync + 'static {
     move || {
+        crate::keystore::erasing(&home); // the chat behind this window still runs
         crate::tor::stop_all(); // it writes into its folder, and holds files in it
-        erase(&home, Choices::default()).to_string()
+        format!("{}\nIf another Chatty is open here, close it, then run: chatty wipe", erase(&home, Choices::default()))
     }
 }
 
@@ -174,7 +177,7 @@ pub(super) fn cmd_guard_erase(on: bool, store: &Arc<KeyStore>) -> Result<()> {
     store.set_erase(on)?;
     follow_permission(store)?;
     if on {
-        println!("From now on: if a debugger is attached to Chatty while your chats are open, Chatty wipes its keys from");
+        println!("From now on, if a debugger is attached to Chatty while your chats are open, Chatty wipes its keys from");
         println!("memory and closes, as always. Then it counts down {COUNTDOWN} seconds, and erases your key, contacts and settings");
         println!("from this computer. Ctrl-C during the countdown stops that. Your received files and the program stay.");
         println!("\nThere is no way back from that erase, and your recovery code does not help: it opens identity.key, which");
@@ -243,7 +246,10 @@ fn countdown(home: &Path) -> Result<()> {
     if !console::ours() {
         return Ok(());
     }
-    let _ = writeln!(out, "\r  Erasing.       \n{}", erase(home, Choices::default()));
+    match wipe::alone(&[home.to_owned()]) {
+        Ok(_alone) => drop(writeln!(out, "\r  Erasing.       \n{}", erase(home, Choices::default()))),
+        Err(why) => drop(writeln!(out, "\nNothing was erased. {why}: chatty wipe")),
+    }
     if cfg!(windows) {
         let _ = writeln!(out, "\nYou can close this window.");
         std::thread::sleep(Duration::from_secs(600));

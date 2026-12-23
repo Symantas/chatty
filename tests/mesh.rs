@@ -644,7 +644,9 @@ fn friends_in_a_group_compare_what_they_got_whatever_link_it_came_by() {
         for at in 0..people.len() {
             let others = people.iter().filter(|p| p.name != people[at].name).map(|p| p.name.clone()).collect();
             people[at].book.groups.lock().unwrap().insert("friends".into(), others);
-            people[at].options = Options { check_delay: Duration::from_millis(100), check_grace: grace, ..fast() };
+            // (a busy computer may be slow to confirm, which is not what this is about)
+            let confirm_timeout = Duration::from_secs(30);
+            people[at].options = Options { check_delay: Duration::from_millis(100), check_grace: grace, confirm_timeout, ..fast() };
             // Everyone dials only those before them in the list.
             for later in ["alice", "bob", "carol"].into_iter().skip(at + 1) {
                 people[at].book.inboxes.lock().unwrap().remove(later);

@@ -174,20 +174,25 @@ fn not_ours(path: &Path, why: &str) -> String {
 }
 
 /// The home whose erase has to be finished before anything is done with `home`: that one,
-/// or the one that `home` is a profile of, if all profiles were to go.
+/// the one that `home` is a profile of, or another profile beside it.
 pub fn pending(home: &Path) -> Result<Option<PathBuf>, String> {
     if Marker::read(home)?.is_some() {
         return Ok(Some(home.to_path_buf()));
     }
     let main = profiles::base(home);
-    Ok(Marker::read(main)?.filter(|marker| marker.choices.all).map(|_| main.to_path_buf()))
+    if Marker::read(main)?.is_some_and(|marker| marker.choices.all) {
+        return Ok(Some(main.to_path_buf()));
+    }
+    // Another profile's, whose key is there until somebody goes on. (What is wrong with a marker is said when that one is opened.)
+    let others = std::iter::once(main.to_path_buf()).chain(profile_homes(main).unwrap_or_default());
+    Ok(others.into_iter().find(|other| matches!(Marker::read(other), Ok(Some(_)))))
 }
 
 // --- erasing -------------------------------------------------------------------------------
 
 /// Erase what is in `home`. First the choice is written down.
 pub fn start(home: &Path, choices: Choices, tools: &Tools) -> Step<Report> {
-    let mut eraser = Eraser { tools, report: Report::default() };
+    let mut eraser = Eraser { tools, main: home, report: Report::default() };
     let marker = Marker { choices, device: None };
     eraser.mark(home, &marker)?;
     eraser.all(home, marker)?;
@@ -197,7 +202,7 @@ pub fn start(home: &Path, choices: Choices, tools: &Tools) -> Step<Report> {
 /// Finish the erase that [`pending`] found in `home`.
 pub fn finish(home: &Path, tools: &Tools) -> Result<Step<Report>, String> {
     let Some(marker) = Marker::read(home)? else { return Ok(Ok(Report::default())) };
-    let mut eraser = Eraser { tools, report: Report::default() };
+    let mut eraser = Eraser { tools, main: home, report: Report::default() };
     Ok(eraser.all(home, marker).map(|()| eraser.report))
 }
 
@@ -208,6 +213,9 @@ pub fn anything_in(home: &Path) -> bool {
 
 /// The friends whose files are in `folder`, and how many files each sent.
 pub fn received_in(folder: &Path) -> Vec<(String, usize)> {
+    if !is_folder(folder) {
+        return vec![]; // a link: it is not followed when erasing either
+    }
     let friends = names(folder).into_iter().filter(|name| is_friend(name) && is_folder(&folder.join(name)));
     friends
         .map(|name| (files_in(&folder.join(&name)).len(), name))
@@ -287,10 +295,17 @@ pub fn alone(homes: &[PathBuf]) -> Result<Vec<InUse>, String> {
 
 struct Eraser<'a> {
     tools: &'a Tools<'a>,
+    /// The home that was opened. It alone may be a link to a folder, as when it was moved to another disk.
+    main: &'a Path,
     report: Report,
 }
 
 impl Eraser<'_> {
+    /// A folder that Chatty's files are in, whether a link leads to it or not.
+    fn holds_ours(&self, folder: &Path) -> bool {
+        is_folder(folder) || (folder == self.main && folder.is_dir())
+    }
+
     fn step(&self) -> Step {
         if (self.tools.power)() {
             Ok(())
@@ -353,6 +368,9 @@ impl Eraser<'_> {
         self.remove(&home.join(MARKER), false)?;
         self.sync(home);
         self.remove_folder(home)?;
+        if self.holds_ours(home) && !is_folder(home) {
+            self.report.kept.push(format!("{} (a link, and the folder it leads to)", home.display()));
+        }
         if profiles::is_profile(home) {
             self.remove_folder(&profiles::base(home).join(PROFILES))?;
         }
@@ -433,6 +451,9 @@ impl Eraser<'_> {
 
     fn received(&mut self, folder: &Path, choices: &Choices) -> Step {
         if !is_folder(folder) {
+            if is_there(folder) {
+                self.report.kept.push(format!("{} (a link: the files you received there were not erased)", folder.display()));
+            }
             return Ok(());
         }
         for friend in &choices.received {
@@ -450,7 +471,7 @@ impl Eraser<'_> {
 
     /// Everything in Chatty's own `folders` that is not one of them.
     fn name_what_is_left(&mut self, folder: &Path, folders: &[&Path]) {
-        if !is_folder(folder) {
+        if !self.holds_ours(folder) {
             return;
         }
         for name in names(folder) {
@@ -530,7 +551,7 @@ impl Eraser<'_> {
 
     /// Remove the regular files in `folder` with a name that `is_own`, then the folder if it is empty.
     fn sweep(&mut self, folder: &Path, is_own: impl Fn(&str) -> bool) -> Step {
-        if !is_folder(folder) {
+        if !self.holds_ours(folder) {
             return Ok(());
         }
         if let Err(e) = fs::read_dir(folder) {
@@ -588,7 +609,7 @@ impl Eraser<'_> {
 
     /// What was removed from `folder` stays removed after a power cut.
     fn sync(&self, folder: &Path) {
-        if is_folder(folder) {
+        if self.holds_ours(folder) {
             let _ = sync_parent(&folder.join(MARKER));
         }
     }
@@ -905,6 +926,41 @@ mod tests {
         }
         assert!(cfg!(windows) || kept.contains("store.last.old7 (a link"), "{kept}");
         assert_eq!(pending(&here.home()), Ok(None));
+    }
+
+    /// As when somebody moved it to another disk. The same for received files, which then stay, and are named.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_behind_a_link_is_erased_like_any_other() {
+        let here = Computer::new();
+        for (folder, moved) in [(here.home(), "disk"), (here.received(), "files")] {
+            fs::rename(&folder, here.root().join(moved)).unwrap();
+            std::os::unix::fs::symlink(here.root().join(moved), &folder).unwrap();
+        }
+        assert!(received_in(&here.received()).is_empty(), "not offered");
+        let (report, steps) = here.with_power(usize::MAX, |tools| start(&here.home(), everything(), tools).unwrap());
+        assert!(report.unfinished.is_empty(), "{report}");
+        let disk = here.root().join("disk");
+        for name in OURS.iter().chain(&[KEY, MARKER]) {
+            assert!(!fs::symlink_metadata(disk.join(name)).is_ok_and(|info| info.is_file()), "{name}");
+        }
+        assert_eq!(fs::read_to_string(disk.join("notes.txt")).unwrap(), "not ours");
+        assert!(here.root().join("files/bob/photo.jpg").exists());
+        let kept = report.kept.join("\n");
+        assert!(kept.contains("notes.txt") && kept.contains("chatty (a link: the files you received"), "{kept}");
+        assert!(steps > OURS.len());
+    }
+
+    #[test]
+    fn whichever_profile_is_started_finishes_the_erase_of_another() {
+        let here = Computer::new();
+        let (cut, _) = here.with_power(3, |tools| start(&here.profile(), Choices::default(), tools));
+        assert_eq!(cut, Err(Cut));
+        assert_eq!(pending(&here.home()), Ok(Some(here.profile())));
+        let (report, _) = here.with_power(usize::MAX, |tools| finish(&here.profile(), tools));
+        assert!(report.unwrap().unwrap().unfinished.is_empty());
+        assert_eq!(pending(&here.home()), Ok(None));
+        assert!(!here.profile().join(KEY).exists() && here.home().join(KEY).exists());
     }
 
     #[test]

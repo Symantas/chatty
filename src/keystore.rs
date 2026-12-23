@@ -1788,6 +1788,9 @@ impl KeyStore {
     /// without the lock if the lock file cannot be opened (a read-only home):
     /// reads only ever see a whole file.
     fn lock(&self, exclusive: bool) -> Result<LockGuard, KeyStoreError> {
+        if is_erased(&self.home) {
+            return Err(KeyStoreError::unavailable("Chatty is being erased"));
+        }
         if !self.home.is_dir() {
             return Ok(LockGuard(None)); // no home yet: reading fails with a clear message anyway
         }
@@ -1948,6 +1951,9 @@ impl KeyStore {
     }
 
     fn write(&self, name: &str, data: &[u8]) -> Result<(), KeyStoreError> {
+        if is_erased(&self.home) {
+            return Err(KeyStoreError::unavailable("Chatty is being erased"));
+        }
         write_private(&self.home.join(name), data).map_err(|e| KeyStoreError::unavailable(format!("cannot write {name}: {e}")))
     }
 }
@@ -2424,8 +2430,24 @@ fn verified_members(state: &State, members: &[String]) -> Result<Vec<String>, Ke
     Ok(unique)
 }
 
+/// The homes that this Chatty is erasing from itself, while the rest of it still runs.
+static ERASING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// From now on nothing in this process makes files in `home`, but the erase of it: a chat that
+/// looks at its store or starts its Tor again meanwhile would bring some of them back.
+pub(crate) fn erasing(home: &Path) {
+    ERASING.lock().unwrap_or_else(|e| e.into_inner()).push(home.to_owned());
+}
+
+fn is_erased(path: &Path) -> bool {
+    ERASING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|home| path.starts_with(home))
+}
+
 /// Make `path` (and its parents) a directory, then make it readable only by you.
 pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
+    if is_erased(path) {
+        return Err(std::io::Error::other("Chatty is being erased"));
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -3401,6 +3423,21 @@ pub(crate) mod tests {
         let after = store.snapshot().unwrap();
         assert_eq!((&after.contacts, &after.inboxes, &after.groups), (&before.contacts, &before.inboxes, &before.groups));
         assert_eq!(store.access(&after).unwrap().friends, [client(1)].into());
+    }
+
+    #[test]
+    fn nothing_is_written_into_a_home_that_is_being_erased() {
+        let (_d, anchor, store) = setup();
+        let home = store.home.clone();
+        let other = tempfile::tempdir().unwrap();
+        let before = fs::read(home.join(STORE)).unwrap();
+        fs::remove_file(home.join(LOCK)).unwrap();
+        erasing(&home);
+        assert!(store.add_contact("bob", key()).is_err() && store_at(&home, &anchor).snapshot().is_err());
+        assert!(make_private_dir(&home.join("inbox/tor/friends")).is_err());
+        assert!(!home.join(LOCK).exists() && !home.join("inbox").exists());
+        assert_eq!(fs::read(home.join(STORE)).unwrap(), before);
+        make_private_dir(&other.path().join("inbox")).unwrap();
     }
 
     fn client(byte: u8) -> ClientKey {

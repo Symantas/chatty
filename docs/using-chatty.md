@@ -226,7 +226,8 @@ so: close that one first. In a script, add `--yes`.
 type `erase` within 10 seconds. There is no other question. Your key goes first,
 then the rest; received files, the program and other profiles stay. Any other key
 goes back to your chats, and pasting the word does nothing. The simple view has
-no panic key.
+no panic key. If a second Chatty has the same folder open, close it and run
+`chatty wipe`, as it may write there again.
 
 **After a debugger.** With `chatty guard erase on`, Chatty also erases itself
 when it finds a debugger attached to it while your chats are open. It is off

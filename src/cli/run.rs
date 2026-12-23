@@ -243,6 +243,7 @@ pub(super) async fn chat_direct_on(
         agreed,
         running: tokio::sync::Mutex::new(Running { service: Some(service), open }),
     });
+    let following = tokio::spawn(follow_erase_setting(store.clone()));
     let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
     let mut hello = vec![
         format!("chatting over Tor as {me}. Tor can take a few minutes to connect you with friends who are online"),
@@ -253,6 +254,7 @@ pub(super) async fn chat_direct_on(
     }
     let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, presence.clone()).await;
     watching.abort();
+    following.abort();
     if friends_here {
         tokio::time::sleep(GOODBYE).await;
     }
@@ -357,6 +359,16 @@ impl Appear for Presence {
             let done = if online { self.show().await } else { self.hide().await };
             done.unwrap_or_else(|e| e.to_string())
         })
+    }
+}
+
+/// 'chatty guard erase' in another terminal counts for the chat that runs here too.
+async fn follow_erase_setting(store: Arc<KeyStore>) {
+    loop {
+        if let Ok(erase) = store.erase() {
+            crate::integrity::erase_on_debugger(erase.then(|| store.home.clone()));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
