@@ -38,6 +38,16 @@ which workflow made each file. Keep the two apart when you change
 `.github/test-installers.sh` and `test-installers.ps1` test what the
 installers refuse.
 
+## The formal model
+
+`formal/` holds models of the login and the handshake, which
+[ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/) proves against an
+attacker who controls everything in between. `formal/run.sh` proves them in a
+few minutes, and checks that versions weakened on purpose fail. CI runs it too.
+If you change what the login or the handshake sends, signs or derives keys
+from, change the model with it: nothing checks that the two agree.
+[formal/README.md](../formal/README.md) says what is proved, and what isn't.
+
 ## Rules of the code
 
 - **`unsafe` is off**, except where the code says `#[allow(unsafe_code)]`:
