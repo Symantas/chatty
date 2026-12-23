@@ -1,6 +1,6 @@
 # Install Chatty for you on Windows, or upgrade it, in one command. In PowerShell:
 #
-#   irm https://raw.githubusercontent.com/Symantas/chatty/main/install.ps1 | iex
+#   irm https://github.com/Symantas/chatty/releases/latest/download/install.ps1 | iex
 #
 # or double-click install.bat in a release archive or the source code.
 #

@@ -2,7 +2,7 @@
 # Install Chatty for the current user, or upgrade it, in one command. (On
 # Windows, see install.ps1.) From anywhere:
 #
-#   curl -fsSL https://raw.githubusercontent.com/Symantas/chatty/main/install.sh | sh
+#   curl -fsSL https://github.com/Symantas/chatty/releases/latest/download/install.sh | sh
 #
 # or in a release archive or the source code: ./install.sh
 #
@@ -177,7 +177,7 @@ build() { # into $1
 
 # Never without being asked: a build runs newer code than any release, and may install Rust.
 from_source="To build Chatty from its newest source code instead (this installs Rust in ~/.cargo if you do not have it), add --source:
-    curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --source"
+    curl -fsSL https://github.com/$REPO/releases/latest/download/install.sh | sh -s -- --source"
 
 if [ "$(uname -s)" = Darwin ] && [ -n "$source_only" ]; then
     say "warning: macOS is deprecated. Chatty is not tested on it; this builds it as it stands, without fixes for macOS."

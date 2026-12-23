@@ -34,13 +34,13 @@ can still [build Chatty there](docs/installing.md#building-from-source).
 Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Symantas/chatty/main/install.sh | sh
+curl -fsSL https://github.com/Symantas/chatty/releases/latest/download/install.sh | sh
 ```
 
 Windows, in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/Symantas/chatty/main/install.ps1 | iex
+irm https://github.com/Symantas/chatty/releases/latest/download/install.ps1 | iex
 ```
 
 The installer downloads the release for your computer, checks its SHA-256,
