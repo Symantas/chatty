@@ -14,7 +14,7 @@ use crate::files::{clean_name, file_saved, human_size, FilePart, OutgoingFile};
 use crate::invite::Invite;
 use crate::keystore::{KeyStore, KeyStoreError};
 use crate::mesh::Mesh;
-use crate::screen::{chat_key, notice, BoxFuture, Line, Screen, Style, YES_OR_NO};
+use crate::screen::{chat_key, notice, BoxFuture, Clear, Line, Screen, Style, YES_OR_NO};
 
 use super::*;
 
@@ -160,8 +160,23 @@ impl ChatState {
 }
 
 /// What Tab completes. Not /send!, which is only for those who mean it.
-pub(super) const COMMANDS: [&str; 13] =
-    ["/to", "/msg", "/send", "/invite", "/add", "/accept", "/verify", "/remove", "/newgroup", "/groupadd", "/contacts", "/help", "/quit"];
+pub(super) const COMMANDS: [&str; 15] = [
+    "/to",
+    "/msg",
+    "/send",
+    "/clear",
+    "/lock",
+    "/invite",
+    "/add",
+    "/accept",
+    "/verify",
+    "/remove",
+    "/newgroup",
+    "/groupadd",
+    "/contacts",
+    "/help",
+    "/quit",
+];
 
 impl ChatList for ChatState {
     fn prompt(&self) -> String {
@@ -223,6 +238,9 @@ pub const HELP: &str = "  Talking
                                or to <name>, without its place, camera and name
   /send! [<name>] <file>       send any file; what can't be cleaned goes as it is,
                                with all it says about you
+  /clear                       forget this chat's messages here; /clear all: every
+                               chat's. Your friends keep theirs
+  /lock                        hide the chats until you type your passphrase
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
@@ -382,6 +400,16 @@ impl ChatShell {
                 "/msg" => self.msg(rest).await.map(|()| true),
                 "/send" => self.send_file(rest, false).map(|()| true),
                 "/send!" => self.send_file(rest, true).map(|()| true),
+                "/clear" => {
+                    self.clear(rest);
+                    Ok(true)
+                }
+                "/lock" => {
+                    if !self.screen.lock() {
+                        self.say("only Chatty's full window can be locked: /quit is as good here");
+                    }
+                    Ok(true)
+                }
                 "/invite" => {
                     self.show_invite();
                     Ok(true)
@@ -432,6 +460,17 @@ impl ChatShell {
             parts.push((Style::Own, "you".into()));
             parts.push((Style::Plain, format!(": {text}")));
             self.out(Line::new(parts).in_chat(chat_key(conversation.name(), conversation.group().is_some()), false));
+        }
+    }
+
+    fn clear(&self, rest: &str) {
+        let what = match rest {
+            "" => Clear::Chat(self.current().map(|chat| chat_key(chat.name(), chat.group().is_some()))),
+            "all" => Clear::All,
+            _ => return self.say("usage: /clear, or /clear all"),
+        };
+        if !self.screen.clear(what) {
+            self.say("only Chatty's full window can be cleared: what is printed here stays in your terminal");
         }
     }
 

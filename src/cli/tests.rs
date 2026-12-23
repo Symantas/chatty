@@ -856,3 +856,68 @@ fn commands_for_relays_say_what_there_is_now() {
         assert!(!gone(words), "{words:?}");
     }
 }
+
+// --- the locked window ------------------------------------------------------------
+
+#[test]
+fn clear_and_lock_are_for_the_full_window() {
+    /// A screen that can do both.
+    #[derive(Default)]
+    struct Window(Mutex<Vec<Option<crate::screen::Clear>>>);
+    impl Screen for Window {
+        fn show(&self, line: Line) {
+            panic!("nothing to say, but: {line}");
+        }
+        fn read_line(&self, _prompt: String) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn lock(&self) -> bool {
+            self.0.lock().unwrap().push(None);
+            true
+        }
+        fn clear(&self, what: crate::screen::Clear) -> bool {
+            self.0.lock().unwrap().push(Some(what));
+            true
+        }
+    }
+    use crate::screen::Clear;
+    let mut sh = Shell::new();
+    sh.feed(&["/to friends", "/clear"]);
+    assert!(sh.screen.last().contains("only Chatty's full window can be cleared"));
+    sh.feed(&["/lock"]);
+    assert!(sh.screen.last().contains("only Chatty's full window can be locked"));
+    sh.feed(&["/clear bob"]);
+    assert!(sh.screen.last().contains("usage"));
+    assert!(sh.sent().is_empty());
+
+    let window = Arc::new(Window::default());
+    let state = Arc::new(ChatState { store: sh.store.clone(), current: Mutex::new(None), requests: None, linked: None });
+    let mut shell = ChatShell::new(sh.client.clone(), state.clone(), window.clone(), MAX_FILE_SIZE);
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    runtime.block_on(async {
+        shell.handle_line("/clear").await;
+        *state.current.lock().unwrap() = Some(Conversation::group_chat("friends", names(&["bob", "carol"])).unwrap());
+        for line in ["/clear", "/clear all", "/lock"] {
+            assert!(shell.handle_line(line).await);
+        }
+    });
+    let done = [Some(Clear::Chat(None)), Some(Clear::Chat(Some("#friends".into()))), Some(Clear::All), None];
+    assert_eq!(*window.0.lock().unwrap(), done);
+}
+
+#[test]
+fn only_the_passphrase_of_who_chats_opens_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = alice(dir.path());
+    let me = store.public_key().unwrap();
+    let typed = |text: &[u8]| Typed { text: zeroize::Zeroizing::new(String::from_utf8(text.to_vec()).unwrap()), ..Typed::default() };
+    let same = dir.path().to_owned();
+    let opens = opens_for(move || store_at(&same), me);
+    assert_eq!(opens(typed(PW)), Ok(()));
+    assert!(opens(typed(b"not the passphrase")).is_err());
+    // Someone put their own keys there, to open the window with their own passphrase.
+    let other = dir.path().join("other");
+    store_at(&other).create("alice", b"mallory's own").unwrap();
+    let opens = opens_for(move || store_at(&other), me);
+    assert!(opens(typed(b"mallory's own")).unwrap_err().contains("not the ones"));
+}

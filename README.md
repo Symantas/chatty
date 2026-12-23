@@ -87,8 +87,9 @@ Chatty removes its hidden details, such as where it was taken. It sends other
 kinds of files only with `/send!`, because it can't clean them. Files from
 friends are saved to `Downloads/chatty/<friend>/`, and Chatty never opens them.
 
-Chatty keeps no history: messages exist only on the screen, and are gone when
-you quit.
+Chatty keeps no history: messages exist only in its window, and are gone when
+you quit. It covers your chats while you are in another window, and locks after
+10 minutes, or at once with Ctrl-L.
 
 All keys, commands and settings are in [Using Chatty](docs/using-chatty.md).
 

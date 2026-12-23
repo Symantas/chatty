@@ -12,6 +12,7 @@ pub mod chats;
 pub mod clean;
 pub mod cli;
 pub mod client;
+pub mod clipboard;
 pub mod crypto;
 pub mod download;
 pub mod files;
