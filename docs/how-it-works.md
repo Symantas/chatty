@@ -187,7 +187,7 @@ version.
    your identity key, so also when the folder is moved. A signed but older copy of `store.json`, or a
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
-   `chatty reanchor` (it asks you to confirm, and for your passphrase).
+   `chatty reanchor` (it asks for your passphrase, then to confirm).
    It says what the backup changes, compared with `store.last`, a copy of
    the newest list that Chatty keeps beside it, or lists all it holds if
    that copy is gone too. The backup is then saved as the newest version,

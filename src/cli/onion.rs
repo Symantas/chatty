@@ -98,6 +98,7 @@ pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result
                     }
                     println!("Making your inbox, a Tor onion service (Tor runs for a moment to make its address)...");
                     make_inbox(store)?;
+                    say_warnings(store);
                     println!(
                         "Relay-free mode is on: from now on 'chatty' connects you and your friends directly, over Tor, with no relay."
                     );

@@ -18,6 +18,7 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
     if store.exists() {
         return fail(format!("you are already set up in {}. Start chatting with: chatty", store.home.display()));
     }
+    store.can_create()?; // before you are asked anything
     if pages_fit() {
         return match first_run(store, None)? {
             Some(identity) => cmd_chat(&ChatArgs::default(), store, Some(identity)),
@@ -30,6 +31,7 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
     println!("\n2/3  Your passphrase: at least 8 characters. It locks your keys on this computer,");
     println!("     and Chatty asks for it each time you start. Nobody can recover it for you.");
     let identity = store.create(&username, ask_passphrase(true)?.text.as_bytes())?;
+    say_warnings(store);
     warn_if_unanchored(store);
     println!("Created your identity in {}.\n", store.home.display());
     println!("3/3  Your relay: the small server you and your friends chat through. It passes");
@@ -120,6 +122,7 @@ impl Pages {
             doing("Making your private address, through Tor");
             troubles.extend(make_inbox(store).err().map(|e| format!("Your private address could not be made: {e}.")));
         }
+        troubles.extend(store.take_warnings().into_iter().map(|warning| format!("Note: {warning}.")));
         let key = store.public_key()?;
         Ok((Me { key, code: own_invite(store, key)?.encode() }, troubles))
     }

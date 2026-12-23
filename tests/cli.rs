@@ -881,3 +881,49 @@ fn chatty_does_not_need_microsofts_cpp_runtime() {
     assert!(asks_for("kernel32.dll"), "the names of the libraries are there to be read");
     assert!(!asks_for("vcruntime140.dll"));
 }
+
+#[test]
+fn a_missing_key_is_told_before_any_question_and_the_contact_list_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let code = set_up(&bob, "bob", "another long passphrase");
+    assert!(run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n")).status.success());
+    let (key, list) = (alice.join("identity.key"), alice.join("store.json"));
+    let (saved_key, saved_list) = (std::fs::read(&key).unwrap(), std::fs::read(&list).unwrap());
+    std::fs::remove_file(&key).unwrap();
+    for command in [&[][..], &["setup"], &["contacts"], &["reanchor"], &["serve"]] {
+        let output = run(&alice, command, "");
+        let said = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{command:?}: {said}");
+        assert!(said.contains("identity.key is missing") && said.contains("backup"), "{command:?}: {said}");
+        assert!(!said.contains("username") && !said.contains("Passphrase"), "{command:?}: {said}");
+    }
+    assert!(std::fs::read(&list).unwrap() == saved_list);
+    std::fs::write(&key, saved_key).unwrap();
+    assert!(text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n"))).contains("bob"));
+}
+
+#[test]
+fn reanchor_shows_what_an_old_list_changes_before_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let code = set_up(&bob, "bob", "another long passphrase");
+    assert!(run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n")).status.success());
+    let list = alice.join("store.json");
+    let old = std::fs::read(&list).unwrap();
+    assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
+    std::fs::write(&list, &old).unwrap();
+    // no, or no answer: nothing is changed
+    for answer in ["n\n", ""] {
+        let output = run(&alice, &["reanchor"], &format!("{ALICE_PW}\n{answer}"));
+        let said = text(&output);
+        assert!(!output.status.success() && !said.contains("trusted again"), "{said}");
+        let (shown, asked) = (said.find("bob is a contact again").unwrap(), said.find("Trust the contacts, groups").unwrap());
+        assert!(shown < asked, "{said}");
+        assert!(std::fs::read(&list).unwrap() == old);
+    }
+    let said = text(&run(&alice, &["reanchor"], &format!("{ALICE_PW}\ny\n")));
+    assert!(said.contains("store.json is trusted again. Contacts: bob"), "{said}");
+}

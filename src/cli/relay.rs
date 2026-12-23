@@ -200,6 +200,7 @@ pub(super) fn cmd_serve(args: &ServeArgs, store: &Arc<KeyStore>) -> Result<()> {
         Some(path) => (Arc::new(load_members(path)?), None),
         None => {
             if !store.exists() {
+                store.can_create()?; // only the key is missing: setting up is not the answer
                 return fail(format!(
                     "no Chatty identity in {}, so there is no contact list to admit. Run 'chatty setup' first (then you and \
                      your contacts may use the relay), or pass --members FILE",

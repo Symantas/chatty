@@ -1,6 +1,6 @@
 //! Unlocking your identity, and what is checked and said on the way.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::crypto::{Identity, PublicIdentity};
 use crate::keystore::KeyStore;
@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
     if !store.exists() {
         // say so before asking for a passphrase that cannot unlock anything
-        return fail(format!("no Chatty identity in {}; run 'chatty setup' first", store.home.display()));
+        return Err(not_set_up(store));
     }
     await_permission(store);
     let identity = ask_passphrase(false)?.open(store, |passphrase| store.unlock(passphrase));
@@ -29,6 +29,14 @@ pub(super) fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         eprintln!("warning: rollback protection is off (no OS keyring found)");
     }
     Ok(identity)
+}
+
+/// Why there is nothing to unlock: nobody set up here, or only the key is missing.
+pub(super) fn not_set_up(store: &KeyStore) -> CliError {
+    match store.can_create() {
+        Ok(()) => CliError::Message(format!("no Chatty identity in {}; run 'chatty setup' first", store.home.display())),
+        Err(e) => e.into(),
+    }
 }
 
 /// What was found wrong with your files on the way, such as a key file others could read.
@@ -92,14 +100,28 @@ pub(super) fn confirm_safety_number(name: &str, key: &PublicIdentity, yes: bool)
 }
 
 pub(super) fn cmd_reanchor(store: &Arc<KeyStore>) -> Result<()> {
+    if !store.exists() {
+        return Err(not_set_up(store));
+    }
     println!("This makes Chatty trust the store.json now in {} as your newest", store.home.display());
     println!("contact list, for example after you restored it from a backup yourself.");
-    println!("If you did not restore it, someone may have put back an old copy: say no.");
-    if !confirm("Trust the contacts and groups in this file?")? {
-        return fail("nothing changed");
-    }
-    let trusted = ask_passphrase(false)?.open(store, |passphrase| store.reanchor(passphrase));
+    println!("You see what that changes, and are asked, before anything is done.");
+    // Asked while the list is open but not trusted yet; a prompt that ends (Ctrl-C) is a no.
+    let ended = Mutex::new(None);
+    let trusted = ask_passphrase(false)?.open(store, |passphrase| {
+        store.reanchor_if(passphrase, |restored| {
+            println!("\n{restored}\n");
+            println!("If you did not restore it, someone may have put back an old copy: say no.");
+            confirm("Trust the contacts, groups and settings in this file?").unwrap_or_else(|e| {
+                *ended.lock().unwrap() = Some(e);
+                false
+            })
+        })
+    });
     say_warnings(store);
+    if let Some(e) = ended.into_inner().unwrap() {
+        return Err(e);
+    }
     trusted?;
     warn_if_unanchored(store);
     let contacts: Vec<String> = store.contacts()?.into_keys().collect();
