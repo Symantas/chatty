@@ -1065,7 +1065,7 @@ fn sweep_stale_parts(folder: &Path, timeout: Duration) {
 }
 
 /// Whether `name` is exactly what `tempfile` makes with our prefix and suffix.
-fn is_part_name(name: &str) -> bool {
+pub(crate) fn is_part_name(name: &str) -> bool {
     let middle = name.strip_prefix(PART_PREFIX).and_then(|rest| rest.strip_suffix(PART_SUFFIX));
     middle.is_some_and(|m| m.len() == 6 && m.bytes().all(|b| b.is_ascii_alphanumeric()))
 }

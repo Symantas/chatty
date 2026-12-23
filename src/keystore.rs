@@ -57,10 +57,10 @@ const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups",
 /// means none, no tor means off, no inboxes none, no direct means relay-free
 /// mode is off, no watch means that Chatty may look for spy tools, no devices
 /// that it may look at devices too if it may look for those, no bridges that Tor
-/// is reached without them. A version of Chatty that does not know a field refuses the
+/// is reached without them, no erase that Chatty never erases itself. A version of Chatty that does not know a field refuses the
 /// file, so an older Chatty never connects without Tor, through a relay, or
 /// without your bridges, by mistake.
-const NEWER_FIELDS: [&str; 8] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges"];
+const NEWER_FIELDS: [&str; 9] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges", "erase"];
 /// The longest list of bridges, in bytes: far more than anyone has.
 pub const MAX_BRIDGES_TEXT: usize = 32 * 1024;
 const IDENTITY: &str = "identity.key";
@@ -288,6 +288,9 @@ struct State {
     /// The bridges you set, a line each (see `bridges`, which checks them).
     /// Left out of the file when not set.
     bridges: Option<String>,
+    /// You want your keys erased from the disk once a debugger is found on an
+    /// open Chatty (see `wipe`). In the file only as `true`.
+    erase: bool,
     /// Incremented by every save.
     version: u64,
     /// Contacts whose inbox in the file cannot be right (see
@@ -311,6 +314,7 @@ impl State {
             watch: true,
             devices: true,
             bridges: None,
+            erase: false,
             version: 0,
             left_out: Vec::new(),
         }
@@ -342,6 +346,9 @@ impl State {
         }
         if let Some(bridges) = &self.bridges {
             fields.push(("bridges", Value::str(bridges)));
+        }
+        if self.erase {
+            fields.push(("erase", Value::Bool(true)));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -425,6 +432,11 @@ impl State {
             Some(Value::Str(text)) if plausible_bridges(text) => Some(text.clone()),
             Some(_) => return err("store.json is corrupt: invalid bridges"),
         };
+        let erase = match data.get("erase") {
+            None => false,
+            Some(Value::Bool(true)) => true, // written only when on
+            Some(_) => return err("store.json is corrupt: invalid erase setting"),
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
         // Earlier versions saved any inbox. Refusing the whole file would take every contact away.
         let (inboxes, left_out) = plausible_inboxes(inboxes, direct.as_ref());
@@ -440,6 +452,7 @@ impl State {
             watch,
             devices,
             bridges,
+            erase,
             version,
             left_out,
         })
@@ -479,6 +492,10 @@ pub trait RollbackAnchor: Send + Sync {
     fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError>;
     /// Replace the anchored value.
     fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError>;
+    /// Remove it, for [`crate::wipe`]. False: something that names your identity may be left.
+    fn forget(&self) -> Result<bool, KeyStoreError> {
+        Ok(true)
+    }
 }
 
 /// No anchor available: every validly signed store.json is accepted.
@@ -508,6 +525,10 @@ impl RollbackAnchor for MemoryAnchor {
         *self.0.lock().unwrap() = Some((version, digest.to_owned()));
         Ok(())
     }
+    fn forget(&self) -> Result<bool, KeyStoreError> {
+        *self.0.lock().unwrap() = None;
+        Ok(true)
+    }
 }
 
 /// The anchor kept in the OS keyring (Keychain, Credential Locker, Secret Service).
@@ -529,6 +550,8 @@ pub struct KeyringAnchor {
 trait Keyring: Send + Sync {
     fn get(&self, name: &str) -> keyring::Result<Option<String>>;
     fn set(&self, name: &str, value: &str) -> keyring::Result<()>;
+    /// Fine if there is no such entry.
+    fn remove(&self, name: &str) -> keyring::Result<()>;
 }
 
 struct OsKeyring;
@@ -543,6 +566,12 @@ impl Keyring for OsKeyring {
     }
     fn set(&self, name: &str, value: &str) -> keyring::Result<()> {
         keyring::Entry::new(KEYRING_SERVICE, name)?.set_password(value)
+    }
+    fn remove(&self, name: &str) -> keyring::Result<()> {
+        match keyring::Entry::new(KEYRING_SERVICE, name)?.delete_credential() {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -583,6 +612,13 @@ fn identity_name(own: &PublicIdentity) -> String {
     format!("identity:{}", own.hex())
 }
 
+/// Where the keyring says whose store is at `path`. Your store is sealed, so
+/// without this an erase that has no passphrase could not find the entry of
+/// your identity. No path looks like it.
+fn owner_name(path: &str) -> String {
+    format!("owner:{path}")
+}
+
 impl RollbackAnchor for KeyringAnchor {
     fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
         let name = identity_name(own);
@@ -599,7 +635,28 @@ impl RollbackAnchor for KeyringAnchor {
 
     fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError> {
         self.set(&identity_name(own), version, digest)?;
-        self.set(&self.path, version, digest)
+        self.set(&self.path, version, digest)?;
+        // Only an erase needs this one: nothing depends on it, so it may fail.
+        let (owner, own) = (owner_name(&self.path), own.hex());
+        if !matches!(self.keyring.get(&owner), Ok(Some(known)) if known == own) {
+            let _ = self.keyring.set(&owner, &own);
+        }
+        Ok(())
+    }
+
+    /// The owner goes last: cut short, this can be done again.
+    fn forget(&self) -> Result<bool, KeyStoreError> {
+        let failed = |e| KeyStoreError::unavailable(format!("cannot remove the rollback anchor from your OS keyring: {e}"));
+        let owner = self.keyring.get(&owner_name(&self.path)).map_err(failed)?;
+        let own = owner.and_then(|hex| PublicIdentity::from_hex(&hex).ok());
+        // Nothing here at all: also nothing that could be left.
+        let known = own.is_some() || self.keyring.get(&self.path).map_err(failed)?.is_none();
+        if let Some(own) = own {
+            self.keyring.remove(&identity_name(&own)).map_err(failed)?;
+        }
+        self.keyring.remove(&self.path).map_err(failed)?;
+        self.keyring.remove(&owner_name(&self.path)).map_err(failed)?;
+        Ok(known)
     }
 }
 
@@ -688,6 +745,8 @@ pub struct Snapshot {
     pub devices: bool,
     /// The bridges Tor is reached through, a line each, if you set any.
     pub bridges: Option<String>,
+    /// Your keys are erased once a debugger is found on an open Chatty.
+    pub erase: bool,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -706,6 +765,7 @@ impl Snapshot {
             watch: state.watch,
             devices: state.devices,
             bridges: state.bridges.clone(),
+            erase: state.erase,
             version: state.version,
         }
     }
@@ -1497,6 +1557,39 @@ impl KeyStore {
         self.save(state)
     }
 
+    /// Whether Chatty erases your keys once it finds a debugger attached while it is open (`wipe`).
+    pub fn erase(&self) -> Result<bool, KeyStoreError> {
+        Ok(self.snapshot()?.erase)
+    }
+
+    pub fn set_erase(&self, erase: bool) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.erase = erase;
+        self.save(state)
+    }
+
+    // --- erasing -----------------------------------------------------------------
+
+    /// The name of the secret that identity.key is tied to. None: it is tied to nothing, or not there.
+    pub(crate) fn device_name(&self) -> Result<Option<String>, KeyStoreError> {
+        if !is_there(&self.home.join(IDENTITY)) {
+            return Ok(None);
+        }
+        Ok(self.key_file()?.tie().map(|tie| tie.name()))
+    }
+
+    /// Forget the secret with this name. False: no keyring is here that could hold it.
+    pub(crate) fn forget_device(&self, name: &str) -> Result<bool, KeyStoreError> {
+        self.keeper().forget(name)?;
+        Ok(self.keeper().available())
+    }
+
+    /// Forget what the keyring knows of this home; see [`RollbackAnchor::forget`].
+    pub(crate) fn forget_anchor(&self) -> Result<bool, KeyStoreError> {
+        self.anchor().forget()
+    }
+
     // --- reading, cached ---------------------------------------------------------
 
     /// The whole store, verified: one read for a username, key, contacts,
@@ -1796,7 +1889,7 @@ fn relay_text(relay: &Relay) -> String {
 }
 
 /// Every setting of the store, by name, in words.
-fn settings(store: &Snapshot) -> [(&'static str, String); 7] {
+fn settings(store: &Snapshot) -> [(&'static str, String); 8] {
     let or_none = |relay: &Option<Relay>| relay.as_ref().map_or("none".to_owned(), relay_text);
     let on = |on: bool| if on { "on" } else { "off" }.to_owned();
     [
@@ -1807,6 +1900,7 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 7] {
         ("your bridges", store.bridges.as_ref().map_or("none".into(), |lines| lines.trim_end().replace('\n', "; "))),
         ("looking for spy tools", on(store.watch)),
         ("looking at devices", on(store.devices)),
+        ("erasing your keys when a debugger is found", on(store.erase)),
     ]
 }
 
@@ -1970,7 +2064,7 @@ fn unseal(data: &Value, key: &[u8; 32]) -> Result<Vec<u8>, KeyStoreError> {
 
 /// Whether anything has this name, a link that leads nowhere included. Yes if
 /// that cannot be told: the caller would write there.
-fn is_there(path: &Path) -> bool {
+pub(crate) fn is_there(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
@@ -1998,7 +2092,7 @@ fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
 
 /// Open for reading without following a symlink at the last step (Unix
 /// O_NOFOLLOW, Windows: the link itself is opened, and then refused).
-fn no_follow(options: &mut OpenOptions) {
+pub(crate) fn no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
@@ -2009,7 +2103,7 @@ fn no_follow(options: &mut OpenOptions) {
 /// Read one of the home's private files: never through a symlink, only a
 /// regular file you own. Unix: if others may read or write it, it is made
 /// private (0600) and a warning returned.
-fn read_private(path: &Path) -> std::io::Result<(Vec<u8>, Option<String>)> {
+pub(crate) fn read_private(path: &Path) -> std::io::Result<(Vec<u8>, Option<String>)> {
     let refused = |why: String| std::io::Error::new(ErrorKind::InvalidData, why);
     let mut options = OpenOptions::new();
     options.read(true);
@@ -2263,7 +2357,7 @@ fn write_private_new(target: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 /// Make a rename in `target`'s folder durable (Unix); Windows' move already is.
-fn sync_parent(target: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent(target: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -2567,6 +2661,10 @@ pub(crate) mod tests {
             self.0.lock().unwrap().insert(name.to_owned(), value.to_owned());
             Ok(())
         }
+        fn remove(&self, name: &str) -> keyring::Result<()> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
     }
 
     impl FakeKeyring {
@@ -2601,6 +2699,46 @@ pub(crate) mod tests {
         keyring.store_at(&elsewhere).unlock(b"pw").unwrap();
         // Another identity's store is not measured against this one's.
         keyring.store_at(&dir.path().join("other")).create("dave", b"pw").unwrap();
+    }
+
+    #[test]
+    fn the_keyring_forgets_an_identity_without_its_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = FakeKeyring::default();
+        let (home, other) = (dir.path().join("home"), dir.path().join("other"));
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&other).unwrap();
+        keyring.store_at(&other).create("dave", b"pw").unwrap();
+        let others = keyring.0.lock().unwrap().clone();
+        let own = *keyring.store_at(&home).create("alice", b"pw").unwrap().public();
+        assert!(keyring.0.lock().unwrap().contains_key(&identity_name(&own)));
+        // Also if it was cut short after any of its entries.
+        let all = keyring.0.lock().unwrap().clone();
+        for gone in [vec![], vec![identity_name(&own)], vec![identity_name(&own), anchor_name(&home)]] {
+            *keyring.0.lock().unwrap() = all.clone();
+            gone.iter().for_each(|name| drop(keyring.0.lock().unwrap().remove(name)));
+            assert!(keyring.store_at(&home).forget_anchor().unwrap());
+            assert_eq!(*keyring.0.lock().unwrap(), others, "and nobody else's entries go");
+        }
+        assert!(keyring.store_at(&home).forget_anchor().unwrap(), "there is nothing left");
+        // An earlier version did not write down whose it is: then it says that something stays.
+        *keyring.0.lock().unwrap() = all;
+        keyring.0.lock().unwrap().remove(&owner_name(&anchor_name(&home)));
+        assert!(!keyring.store_at(&home).forget_anchor().unwrap());
+    }
+
+    #[test]
+    fn erasing_after_a_debugger_is_off_until_turned_on_and_signed() {
+        let (_d, anchor, store) = setup();
+        assert!(!store.erase().unwrap());
+        assert!(!inner(&store).0.iter().any(|(k, _)| k == "erase"), "an older Chatty reads the store as long as it is off");
+        store.set_erase(true).unwrap();
+        assert!(reopen(&store, &anchor).erase().unwrap());
+        store.set_erase(false).unwrap();
+        assert!(!reopen(&store, &anchor).erase().unwrap());
+        let mut fields = State::new("alice", key()).payload().as_object().unwrap().to_vec();
+        fields.push(("erase".into(), Value::Bool(false))); // never written so
+        assert!(State::parse(&Value::Object(fields)).is_err());
     }
 
     #[test]

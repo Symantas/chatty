@@ -147,10 +147,13 @@ pub(super) async fn chat_direct(
     args: &ChatArgs,
     open: Option<Open>,
 ) -> Result<()> {
+    // (also if setup has only just made this home)
+    let _in_use = crate::wipe::InUse::share(&store.home).ok().flatten();
     let (screen, app) = open_screen(args.simple, &format!("Chatty · {} · over Tor", store.username()?));
     if let Some(app) = &app {
         let home = store.home.clone();
         app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *identity.public()));
+        app.erase_with(Arc::new(panic_erase(store.home.clone())));
     }
     let mut locks = None; // for as long as there is a window
                           // The window is there at once, and says what it waits for; the other screens say it in words.

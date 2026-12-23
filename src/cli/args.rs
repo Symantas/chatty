@@ -102,6 +102,30 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: Option<GuardAction>,
     },
+    /// Erase Chatty from this computer: your key, contacts and settings, for good. Asks first
+    Wipe(WipeArgs),
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub(super) struct WipeArgs {
+    /// The homes of your other profiles too
+    #[arg(long)]
+    pub(super) all: bool,
+    /// The files your friends sent you too (without this you are asked, and they stay unless you say yes)
+    #[arg(long)]
+    pub(super) received: bool,
+    /// The installed program too, and the Tor it downloaded
+    #[arg(long)]
+    pub(super) program: bool,
+    /// Do not ask (for scripts)
+    #[arg(long)]
+    pub(super) yes: bool,
+    /// Count down first (Chatty runs this itself, after it found a debugger)
+    #[arg(long, hide = true, conflicts_with_all = ["all", "received", "program", "yes"])]
+    pub(super) countdown: bool,
+    /// Keep the terminal for the countdown in this process (Chatty runs this itself)
+    #[arg(long, hide = true, value_name = "PID", conflicts_with = "countdown")]
+    pub(super) wait_for: Option<i32>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -162,6 +186,11 @@ pub(super) enum GuardAction {
     },
     /// Whether Chatty may look at the devices connected to this computer for ones that can read its memory or type for you
     Devices {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Whether Chatty erases your key from this computer when it finds a debugger attached while it is open, after 60 seconds in which you can stop it. Off unless you turn it on
+    Erase {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },

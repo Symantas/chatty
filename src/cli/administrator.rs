@@ -89,6 +89,7 @@ pub(super) fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<(
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot, store),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
         GuardAction::Devices { state } => cmd_guard_devices(state == "on", store),
+        GuardAction::Erase { state } => cmd_guard_erase(state == "on", store),
         GuardAction::Lock { yes, undo: false, .. } => guard_lock(*yes, store),
         GuardAction::Lock { yes, undo: true, as_administrator } => guard_unlock(*yes, *as_administrator, store),
         GuardAction::Remove { yes } => guard_remove(*yes, store),
@@ -146,7 +147,8 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
             println!("  injected threads, executable memory no file backs, new DLLs: stop Chatty");
             println!("  code of Chatty and every loaded DLL (system DLLs too): hashed, hooks stop Chatty");
         }
-        println!("  when Chatty stops: keys wiped, exit status {}", crate::integrity::TAMPER_EXIT);
+        println!("  when Chatty stops: keys wiped from memory, exit status {}", crate::integrity::TAMPER_EXIT);
+        println!("  your key on the disk: stays, unless you chose otherwise ('chatty guard erase on')");
     }
     if let Err(why) = crate::integrity::working() {
         println!("  tamper watchdog: NOT WORKING, so Chatty does not unlock your keys: {why}");
