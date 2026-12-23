@@ -217,10 +217,10 @@ impl Input {
         self.set(&text);
     }
 
-    /// Forget what was sent `until` then, or (None) all of it; not what is being typed.
-    fn forget_history(&mut self, until: Option<Instant>) {
+    /// Forget what was sent at a time that `goes`; not what is being typed.
+    fn forget_history(&mut self, goes: impl Fn(Instant) -> bool) {
         let before = self.history.len();
-        self.history.retain(|(at, _)| until.is_some_and(|until| *at > until));
+        self.history.retain(|(at, _)| !goes(*at));
         if self.history.len() < before {
             self.browsing = None;
         }

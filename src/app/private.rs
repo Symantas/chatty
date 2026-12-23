@@ -137,7 +137,7 @@ impl State {
         }
         self.drop_lines(|kept| kept.read.is_some());
         for input in self.drafts.values_mut().chain([&mut self.input]) {
-            input.forget_history(None);
+            input.forget_history(|_| true);
         }
         // Shown, but maybe to an empty chair: it waits for you.
         self.lines.values_mut().flatten().for_each(|kept| kept.drawn = false);
@@ -254,7 +254,7 @@ impl State {
                 self.wipe_window();
             }
             for input in self.drafts.values_mut().chain([&mut self.input]) {
-                input.forget_history(now.checked_sub(after));
+                input.forget_history(old);
             }
         }
         let (active, active_clock) = *self.door.active.get_or_insert((now, clock));
@@ -275,7 +275,7 @@ impl State {
                 }
                 let input = if key == self.input_of && !self.answering { Some(&mut self.input) } else { self.drafts.get_mut(&key) };
                 if let Some(input) = input {
-                    input.forget_history(None);
+                    input.forget_history(|_| true);
                 }
             }
             Clear::All => {
