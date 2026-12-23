@@ -9,13 +9,12 @@ use std::time::Duration;
 
 use chatty::chats::{open_body, pad, seal_body, ChatBody, PADDED_SIZES};
 use chatty::client::{Client, LoginFailure, Options, Security, Target};
-use chatty::crypto::{
-    handshake_payload, Confirm, Context, Handshake, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage, TAG_SIZE,
-};
+use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage, Step, TAG_SIZE};
 use chatty::logging::Level;
-use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, PROTOCOL_VERSION};
+use chatty::protocol::{FrameReader, FrameWriter, Message, PROTOCOL_VERSION};
 use chatty::server::Limits;
 use common::*;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::sleep;
 
@@ -25,13 +24,7 @@ type Conn = (FrameReader<tokio::net::tcp::OwnedReadHalf>, FrameWriter<tokio::net
 async fn raw_login(net: &Network, username: &str, identity: &Identity) -> Conn {
     let (read, write) = TcpStream::connect((HOST, net.server.port())).await.unwrap().into_split();
     let (mut reader, mut writer) = (FrameReader::new(read, Some(TIMEOUT)), FrameWriter::new(write));
-    writer
-        .send(&Message::Hello { username: username.into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION })
-        .await
-        .unwrap();
-    let Message::Challenge { nonce, .. } = reader.receive().await.unwrap() else { panic!("no challenge") };
-    writer.send(&Message::Auth { signature: identity.sign(&auth_payload(&nonce, username, HOST)) }).await.unwrap();
-    assert_eq!(reader.receive().await.unwrap(), Message::Welcome);
+    assert_eq!(Visit::default().run(&mut reader, &mut writer, username, identity).await.unwrap(), Message::Welcome);
     (reader, writer)
 }
 
@@ -44,38 +37,43 @@ fn context(own: &str, peer: &str) -> Context {
 }
 
 fn init_message(peer: &str, init: &Init) -> Message {
-    Message::Offer { peer: peer.into(), stage: Stage::Init, ephemeral: init.ephemeral, answers: None, signature: init.signature }
+    Message::Offer { peer: peer.into(), step: Step::Init(init.clone()) }
 }
 
 fn reply_message(peer: &str, reply: &Reply) -> Message {
-    Message::Offer {
-        peer: peer.into(),
-        stage: Stage::Reply,
-        ephemeral: reply.ephemeral,
-        answers: Some(reply.answers),
-        signature: reply.signature,
-    }
+    Message::Offer { peer: peer.into(), step: Step::Reply(reply.clone()) }
 }
 
 fn confirm_message(peer: &str, confirm: &Confirm) -> Message {
-    Message::Offer {
-        peer: peer.into(),
-        stage: Stage::Confirm,
-        ephemeral: confirm.ephemeral,
-        answers: Some(confirm.answers),
-        signature: confirm.signature,
+    Message::Offer { peer: peer.into(), step: Step::Confirm(confirm.clone()) }
+}
+
+fn is_offer(message: &Message, stage: Stage) -> bool {
+    matches!(message, Message::Offer { step, .. } if step.stage() == stage)
+}
+
+/// The next handshake message that `pick` wants, skipping anything else.
+async fn next_step<T>(reader: &mut Reader, pick: impl Fn(Step) -> Option<T>) -> T {
+    loop {
+        let message = tokio::time::timeout(TIMEOUT, reader.receive()).await.expect("no handshake message in time").unwrap();
+        if let Message::Offer { step, .. } = message {
+            if let Some(found) = pick(step) {
+                return found;
+            }
+        }
     }
 }
 
-/// The next handshake message of `stage` that arrives, skipping anything else.
-async fn next_offer(reader: &mut Reader, stage: Stage) -> ([u8; 32], Option<[u8; 32]>, [u8; 64]) {
-    loop {
-        let message = tokio::time::timeout(TIMEOUT, reader.receive()).await.expect("no handshake message in time").unwrap();
-        match message {
-            Message::Offer { stage: got, ephemeral, answers, signature, .. } if got == stage => return (ephemeral, answers, signature),
-            _ => continue,
-        }
-    }
+async fn next_init(reader: &mut Reader) -> Init {
+    next_step(reader, |step| if let Step::Init(init) = step { Some(init) } else { None }).await
+}
+
+async fn next_reply(reader: &mut Reader) -> Reply {
+    next_step(reader, |step| if let Step::Reply(reply) = step { Some(reply) } else { None }).await
+}
+
+async fn next_confirm(reader: &mut Reader) -> Confirm {
+    next_step(reader, |step| if let Step::Confirm(confirm) = step { Some(confirm) } else { None }).await
 }
 
 /// Who a handshake is between, and how its messages are addressed: to the
@@ -101,20 +99,19 @@ impl Between<'_> {
 async fn raw_handshake(reader: &mut Reader, writer: &mut Writer, identity: &Identity, who: &Between<'_>) -> Session {
     let (mut handshake, init) = Handshake::initiate(identity, who.key, context(who.name, who.peer)).unwrap();
     writer.send(&init_message(who.address(), &init)).await.unwrap();
-    let (ephemeral, answers, signature) = next_offer(reader, Stage::Reply).await;
-    let (session, confirm) = handshake.complete(identity, &Reply { ephemeral, answers: answers.unwrap(), signature }).unwrap();
+    let reply = next_reply(reader).await;
+    let (session, confirm) = handshake.complete(identity, &reply).unwrap();
     writer.send(&confirm_message(who.address(), &confirm)).await.unwrap();
     session
 }
 
 /// As `name`, answer `peer`'s next Init and its Confirm, as an honest client would.
 async fn raw_answer(reader: &mut Reader, writer: &mut Writer, identity: &Identity, who: &Between<'_>) -> Session {
-    let (ephemeral, _, signature) = next_offer(reader, Stage::Init).await;
-    let init = Init { ephemeral, signature };
+    let init = next_init(reader).await;
     let (mut responder, reply) = Responder::respond(identity, who.key, context(who.name, who.peer), &init).unwrap();
     writer.send(&reply_message(who.address(), &reply)).await.unwrap();
-    let (ephemeral, answers, signature) = next_offer(reader, Stage::Confirm).await;
-    responder.confirm(&Confirm { ephemeral, answers: answers.unwrap(), signature }).unwrap()
+    let confirm = next_confirm(reader).await;
+    responder.confirm(&confirm).unwrap()
 }
 
 /// Log in as `name` and complete a handshake with `peer`, to send hand-made messages.
@@ -284,14 +281,15 @@ fn the_client_refuses_a_challenge_for_another_relay() {
             let (read, write) = tcp.into_split();
             let (mut reader, mut writer) = (FrameReader::new(read, Some(TIMEOUT)), FrameWriter::new(write));
             let hello = reader.receive().await.unwrap();
-            seen.lock().unwrap().push(hello);
-            writer.send(&Message::Challenge { nonce: [1; 32], server: "victim.example.org".into() }).await.unwrap();
+            seen.lock().unwrap().push(hello.clone());
+            let Message::Hello { nonce, .. } = hello else { panic!("no hello") };
+            writer.send(&challenge(&nonce, &host(), "victim.example.org")).await.unwrap();
             loop {
                 let Ok(message) = reader.receive().await else { break };
                 seen.lock().unwrap().push(message);
             }
         });
-        let target = Target::new(HOST, port, Security::Plain);
+        let target = plain_target(port);
         let contacts = live_contacts(&[]);
         let error = Client::connect(
             "alice",
@@ -313,6 +311,93 @@ fn the_client_refuses_a_challenge_for_another_relay() {
     });
 }
 
+/// Dial a relay that answers the hello with `answer`: how it went for "alice", and every byte it got from her.
+async fn dial_a_relay_that_answers(
+    answer: impl FnOnce([u8; 32]) -> Message + Send + 'static,
+    alice: Arc<Identity>,
+) -> (LoginFailure, Vec<u8>) {
+    let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
+    let target = plain_target(listener.local_addr().unwrap().port());
+    let relay = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (mut read, write) = tcp.into_split();
+        let mut writer = FrameWriter::new(write);
+        let mut size = [0; 4];
+        read.read_exact(&mut size).await.unwrap();
+        let mut hello = vec![0; u32::from_be_bytes(size) as usize];
+        read.read_exact(&mut hello).await.unwrap();
+        let Ok(Message::Hello { nonce, .. }) = Message::decode(&hello) else { panic!("no hello") };
+        writer.send(&answer(nonce)).await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(TIMEOUT, read.read_to_end(&mut rest)).await.expect("she hangs up");
+        [hello, rest].concat()
+    });
+    let recorder = Arc::new(Recorder::default());
+    let error = Client::connect("alice", alice, live_contacts(&[]), recorder, None, Options::default(), &target).await.err().unwrap();
+    (error.kind, relay.await.unwrap())
+}
+
+/// Whoever took over an inbox's address, but lacks its owner's key, learns neither who came nor their key.
+#[test]
+fn an_impostor_inbox_never_sees_the_visitor_s_name_or_key() {
+    use base64::Engine;
+    run(async {
+        let alice = Arc::new(Identity::generate());
+        let old = [5; 32]; // the nonce of an earlier login, of the impostor's own
+        type Answer = Box<dyn FnOnce([u8; 32]) -> Message + Send>;
+        let signature = |edit: fn(&mut [u8; 64], &mut [u8; 32])| -> Answer {
+            Box::new(move |nonce| {
+                let Message::Challenge { mut nonce, server, mut signature } = challenge(&nonce, &host(), HOST) else { panic!() };
+                edit(&mut signature, &mut nonce);
+                Message::Challenge { nonce, server, signature }
+            })
+        };
+        let answers: Vec<(&str, Answer)> = vec![
+            ("signed with a key of its own", Box::new(|nonce| challenge(&nonce, &Identity::generate(), HOST))),
+            ("a genuine signature of another login", Box::new(move |_| challenge(&old, &host(), HOST))),
+            (
+                "a genuine signature of another connection",
+                Box::new(|nonce| {
+                    let visit = Visit { nonce, binding: [1; 32], ..Visit::default() };
+                    let signature = host().sign(&visit.login().owner_payload(&[9; 32]));
+                    Message::Challenge { nonce: [9; 32], server: HOST.into(), signature }
+                }),
+            ),
+            ("a changed signature", signature(|signature, _| signature[63] ^= 1)),
+            ("a changed nonce", signature(|_, nonce| nonce[0] ^= 1)),
+            ("no signature", signature(|signature, _| *signature = [0; 64])),
+        ];
+        for (what, answer) in answers {
+            let (failure, seen) = dial_a_relay_that_answers(answer, alice.clone()).await;
+            assert_eq!(failure, LoginFailure::NotTheirs, "{what}");
+            let key = alice.public().raw();
+            let forms = [b"alice".to_vec(), key.to_vec(), base64::engine::general_purpose::STANDARD.encode(key).into_bytes()];
+            for form in forms {
+                assert!(!seen.windows(form.len()).any(|w| w == form), "{what}: {}", String::from_utf8_lossy(&seen));
+            }
+        }
+        // To the genuine one she does say who she is, so the test sees what it looks for.
+        let (failure, seen) = dial_a_relay_that_answers(|nonce| challenge(&nonce, &host(), HOST), alice.clone()).await;
+        assert!(failure != LoginFailure::NotTheirs && seen.windows(5).any(|w| w == b"alice"));
+    });
+}
+
+/// An inbox that asks for the older login, or says it speaks only that, gets nothing more either.
+#[test]
+fn an_inbox_cannot_talk_a_visitor_into_an_older_login() {
+    run(async {
+        let alice = Arc::new(Identity::generate());
+        for answer in [Message::OtherHello { version: 3 }, Message::Error { reason: "your Chatty is too new".into() }, Message::Welcome] {
+            let (_, seen) = dial_a_relay_that_answers(move |_| answer, alice.clone()).await;
+            let hello = Message::decode(&seen).expect("one hello, and nothing after it");
+            assert!(matches!(hello, Message::Hello { .. }));
+        }
+        // The challenge of Chatty 0.6, which nobody signed, is not even a message here.
+        let old = format!(r#"{{"type":"challenge","nonce":"{}=","server":"{HOST}"}}"#, "A".repeat(43));
+        assert!(Message::decode(old.as_bytes()).is_err());
+    });
+}
+
 #[test]
 fn an_impostor_cannot_complete_the_handshake() {
     run(async {
@@ -323,11 +408,16 @@ fn an_impostor_cannot_complete_the_handshake() {
         let (mut reader, mut writer) = raw_login(&net, "bob", &mallory).await;
         let (alice, alice_inbox) = net.join("alice", Options::default()).await;
         alice.send(&direct("bob"), "my secret").await.unwrap();
-        let (answered, _, _) = next_offer(&mut reader, Stage::Init).await;
+        let init = next_init(&mut reader).await;
         let alice_key = *net.identities["alice"].public();
-        let ephemeral = [7; 32];
-        let signed = handshake_payload(Stage::Reply, &context("bob", "alice"), mallory.public(), &alice_key, &answered, Some(&ephemeral));
-        let reply = Reply { ephemeral, answers: answered, signature: mallory.sign(&signed) };
+        let mut reply = Reply {
+            ephemeral: [7; 32],
+            kem_ciphertext: Box::new([7; chatty::crypto::KEM_CIPHERTEXT_SIZE]),
+            answers: init.hash(),
+            signature: [0; 64],
+        };
+        let signed = Step::Reply(reply.clone()).payload(&context("bob", "alice"), mallory.public(), &alice_key);
+        reply.signature = mallory.sign(&signed);
         writer.send(&reply_message("alice", &reply)).await.unwrap();
         alice_inbox.wait_for_notice(&["WARNING", "bob", "impersonating"]).await;
         reader.read_timeout = Some(Duration::from_millis(200));
@@ -540,7 +630,7 @@ fn a_relay_that_never_answers_gives_a_readable_error() {
                 open.push(tcp); // a firewall that drops packets, or something else listening
             }
         });
-        let mut target = Target::new(HOST, port, Security::Pinned([0; 32]));
+        let mut target = Target::new(HOST, port, Security::Pinned([0; 32]), *host().public());
         target.timeout = Duration::from_millis(200);
         let error = Client::connect(
             "alice",
@@ -562,7 +652,7 @@ fn a_relay_that_never_answers_gives_a_readable_error() {
 fn a_relay_without_tls_gives_a_readable_error() {
     run(async {
         let net = Network::new(&["alice"]).await;
-        let target = Target::new(HOST, net.server.port(), Security::Pinned([0; 32]));
+        let target = Target::new(HOST, net.server.port(), Security::Pinned([0; 32]), *host().public());
         let error = Client::connect(
             "alice",
             Arc::new(Identity::generate()),
@@ -582,7 +672,7 @@ fn a_relay_without_tls_gives_a_readable_error() {
 
 #[test]
 fn a_relay_that_hangs_up_on_hello_may_need_an_upgrade() {
-    // A relay of Chatty 0.2 refuses a hello with a version by closing the connection.
+    // A relay of Chatty 0.6 or older refuses this version's hello by closing the connection.
     run(async {
         let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -591,7 +681,7 @@ fn a_relay_that_hangs_up_on_hello_may_need_an_upgrade() {
             let mut reader = FrameReader::new(stream, None);
             let _ = reader.receive().await; // the hello, then hang up
         });
-        let target = Target::new(HOST, port, Security::Plain);
+        let target = plain_target(port);
         let error = Client::connect(
             "alice",
             Arc::new(Identity::generate()),
@@ -604,7 +694,7 @@ fn a_relay_that_hangs_up_on_hello_may_need_an_upgrade() {
         .await
         .err()
         .unwrap();
-        assert!(error.message.contains("ask its host to upgrade"), "{error}");
+        assert!(error.kind == LoginFailure::OtherVersion && error.message.contains("everyone has to upgrade"), "{error}");
     });
 }
 
@@ -918,11 +1008,7 @@ fn messages_to_an_offline_peer_are_not_also_reported_unconfirmed() {
 /// The handshake messages of `stage` the relay saw from `sender`.
 fn offers_from(net: &Network, sender: &str, stage: Stage) -> Vec<Message> {
     let routed = net.spy.routed.lock().unwrap();
-    routed
-        .iter()
-        .filter(|(s, m)| s == sender && matches!(m, Message::Offer { stage: got, .. } if *got == stage))
-        .map(|(_, m)| m.clone())
-        .collect()
+    routed.iter().filter(|(s, m)| s == sender && is_offer(m, stage)).map(|(_, m)| m.clone()).collect()
 }
 
 fn inits_from(net: &Network, sender: &str) -> usize {
@@ -1391,8 +1477,8 @@ fn a_forged_undeliverable_and_a_replayed_init_install_nothing() {
         let bob_key = relay.key();
         let (mut handshake, init) = Handshake::initiate(&alice, bob_key, context("alice", "bob")).unwrap();
         relay.send(&init_message("alice", &init)).await;
-        let (ephemeral, answers, signature) = next_offer(&mut relay.reader, Stage::Reply).await;
-        let (mut session, confirm) = handshake.complete(&alice, &Reply { ephemeral, answers: answers.unwrap(), signature }).unwrap();
+        let reply = next_reply(&mut relay.reader).await;
+        let (mut session, confirm) = handshake.complete(&alice, &reply).unwrap();
         relay.send(&confirm_message("alice", &confirm)).await;
         relay.send(&cipher_from_alice(&mut session, &ChatBody::text("one", None).unwrap())).await;
         assert_eq!(relay.recorder.next_text().await, "one");
@@ -1401,8 +1487,7 @@ fn a_forged_undeliverable_and_a_replayed_init_install_nothing() {
         relay.send(&init_message("alice", &init)).await;
         relay.send(&confirm_message("alice", &confirm)).await;
         // Bob answers the Init (with a fresh key), but the old Confirm does not confirm that.
-        let (_, answers, _) = next_offer(&mut relay.reader, Stage::Reply).await;
-        assert_eq!(answers, Some(init.ephemeral));
+        assert_eq!(next_reply(&mut relay.reader).await.answers, init.hash());
         // The session was not replaced: alice's next message in it still arrives.
         relay.send(&cipher_from_alice(&mut session, &ChatBody::text("two", None).unwrap())).await;
         assert_eq!(relay.recorder.next_text().await, "two");
@@ -1430,11 +1515,11 @@ fn an_old_init_played_back_does_not_hold_up_a_rekey() {
             let (_, old) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
             raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
             relay.send(&init_message("alice", &old)).await;
-            next_offer(&mut relay.reader, Stage::Reply).await;
+            next_reply(&mut relay.reader).await;
             for text in ["one", "two"] {
                 relay.client.send(&direct("alice"), text).await.unwrap();
             }
-            next_offer(&mut relay.reader, Stage::Init).await;
+            next_init(&mut relay.reader).await;
             // Withheld, it is reported, whatever else the relay sends.
             for _ in 0..4 {
                 relay.send(&init_message("alice", &old)).await;
@@ -1532,7 +1617,7 @@ fn a_delayed_init_does_not_disturb_a_working_session() {
         let withheld = Arc::new(Mutex::new(None));
         let (keep, mut inits) = (withheld.clone(), 0);
         net.spy.set(move |sender, m| {
-            if sender == "alice" && matches!(m, Message::Offer { stage: Stage::Init, .. }) {
+            if sender == "alice" && is_offer(&m, Stage::Init) {
                 inits += 1;
                 if inits == 2 {
                     *keep.lock().unwrap() = Some(m); // the relay holds back Alice's first re-key
@@ -1583,7 +1668,7 @@ fn an_init_made_for_another_relay_is_refused() {
         // The same, made for this relay, is answered.
         let (_, init) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
         relay.send(&init_message("alice", &init)).await;
-        assert!(matches!(relay.next().await, Some(Message::Offer { stage: Stage::Reply, .. })));
+        assert!(is_offer(&relay.next().await.expect("an answer"), Stage::Reply));
     });
 }
 
@@ -1595,8 +1680,8 @@ fn a_late_genuine_reply_is_not_called_impersonation() {
         let mut relay = bob_on_a_fake_relay(&alice, options).await;
         let alice_with_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         relay.client.send(&direct("alice"), "one").await.unwrap();
-        let (ephemeral, _, signature) = next_offer(&mut relay.reader, Stage::Init).await;
-        let (_, late) = Responder::respond(&alice, relay.key(), context("alice", "bob"), &Init { ephemeral, signature }).unwrap();
+        let init = next_init(&mut relay.reader).await;
+        let (_, late) = Responder::respond(&alice, relay.key(), context("alice", "bob"), &init).unwrap();
         // The relay withholds alice's answer until bob gave up and started again.
         relay.recorder.wait_for_notice(&["not sent yet"]).await;
         relay.client.send(&direct("alice"), "two").await.unwrap();
@@ -1627,22 +1712,21 @@ fn a_simultaneous_start_settles_on_one_handshake() {
                 relay.client.close().await;
             };
             relay.client.send(&direct("alice"), "hello").await.unwrap();
-            let (bob_init, _, bob_signature) = next_offer(&mut relay.reader, Stage::Init).await;
+            let bob_init = next_init(&mut relay.reader).await;
             // Alice's Init crosses bob's.
             let (mut handshake, init) = Handshake::initiate(&alice, relay.key(), context("alice", "bob")).unwrap();
             relay.send(&init_message("alice", &init)).await;
             let mut session = if bob_is_lower {
                 // Bob ignores alice's Init; alice (higher) answers his.
                 assert_eq!(relay.next().await, None, "the lower side answered");
-                let bob_init = Init { ephemeral: bob_init, signature: bob_signature };
                 let (mut responder, reply) = Responder::respond(&alice, relay.key(), context("alice", "bob"), &bob_init).unwrap();
                 relay.send(&reply_message("alice", &reply)).await;
-                let (ephemeral, answers, signature) = next_offer(&mut relay.reader, Stage::Confirm).await;
-                responder.confirm(&Confirm { ephemeral, answers: answers.unwrap(), signature }).unwrap()
+                let confirm = next_confirm(&mut relay.reader).await;
+                responder.confirm(&confirm).unwrap()
             } else {
                 // Bob gives up his Init and answers alice's.
-                let (ephemeral, answers, signature) = next_offer(&mut relay.reader, Stage::Reply).await;
-                let (session, confirm) = handshake.complete(&alice, &Reply { ephemeral, answers: answers.unwrap(), signature }).unwrap();
+                let reply = next_reply(&mut relay.reader).await;
+                let (session, confirm) = handshake.complete(&alice, &reply).unwrap();
                 relay.send(&confirm_message("alice", &confirm)).await;
                 session
             };
@@ -1704,7 +1788,7 @@ fn a_flood_of_forged_messages_gives_one_warning_and_one_rekey() {
         tokio::time::timeout(Duration::from_secs(20), flood).await.expect("the client stopped reading for good");
         let mut inits = 0;
         while let Some(message) = relay.next().await {
-            inits += matches!(message, Message::Offer { stage: Stage::Init, .. }) as usize;
+            inits += is_offer(&message, Stage::Init) as usize;
         }
         assert_eq!(inits, 1, "one re-key");
         let warnings: Vec<String> = relay.recorder.notices().into_iter().filter(|n| n.contains("could not decrypt")).collect();
@@ -1729,10 +1813,10 @@ fn a_flood_of_handshakes_is_answered_at_a_pace_and_the_newest_wins() {
         let (mut handshake, init) = newest.unwrap();
         let mut answers = 0;
         let reply = loop {
-            let (ephemeral, answered, signature) = next_offer(&mut relay.reader, Stage::Reply).await;
+            let reply = next_reply(&mut relay.reader).await;
             answers += 1;
-            if answered == Some(init.ephemeral) {
-                break Reply { ephemeral, answers: init.ephemeral, signature };
+            if reply.answers == init.hash() {
+                break reply;
             }
         };
         assert!(answers < 30, "{answers} answers");
@@ -1784,7 +1868,7 @@ fn withhold_inits(net: &Network) -> Arc<Mutex<Vec<Message>>> {
     let withheld = Arc::new(Mutex::new(Vec::new()));
     let keep = withheld.clone();
     net.spy.set(move |sender, m| {
-        if sender == "alice" && matches!(m, Message::Offer { stage: Stage::Init, .. }) {
+        if sender == "alice" && is_offer(&m, Stage::Init) {
             keep.lock().unwrap().push(m);
             return None;
         }

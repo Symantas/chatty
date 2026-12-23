@@ -427,7 +427,7 @@ fn joined(failed: Vec<String>) -> Result<(), ClientError> {
 
 /// Your own login to your inbox, which listens on 127.0.0.1:`port`.
 fn log_in_at_home(config: &MeshConfig, port: u16, pin: [u8; 32]) -> impl Future<Output = Result<Client, LoginError>> + Send + 'static {
-    let mut target = Target::new("127.0.0.1", port, Security::Pinned(pin));
+    let mut target = Target::new("127.0.0.1", port, Security::Pinned(pin), *config.identity.public());
     target.name = Some(config.own.host.clone());
     let (username, identity, contacts) = (config.username.clone(), config.identity.clone(), config.contacts.clone());
     let (listener, files, options) = (config.listener.clone(), (config.files)(), config.options);
@@ -657,9 +657,10 @@ impl Coordinator {
 
     fn dial(&mut self, name: String, inbox: Relay, waits: Vec<Duration>) {
         let Some(pin) = inbox.fingerprint else { return };
+        let Some(owner) = self.config.contacts.get(&name) else { return }; // removed just now
         self.dialing.insert(name.clone());
         self.tried.insert(name.clone(), inbox.clone());
-        let mut target = Target::new(&inbox.host, inbox.port, Security::Pinned(pin));
+        let mut target = Target::new(&inbox.host, inbox.port, Security::Pinned(pin), owner);
         target.proxy = Some(self.config.proxy);
         target.timeout = self.config.timing.dial_timeout;
         let config = &self.config;
@@ -716,6 +717,14 @@ impl Coordinator {
             LoginFailure::PinMismatch => format!(
                 "{name}'s inbox showed another certificate than the one in their invite code: nothing was sent there. Ask {name} \
                  for their invite code again"
+            ),
+            LoginFailure::NotTheirs => format!(
+                "WARNING: what answers at {name}'s address did not prove that it is {name}'s inbox. It was not told who you are. \
+                 Ask {name} for their invite code again, and compare how your addresses start and end"
+            ),
+            LoginFailure::OtherVersion => format!(
+                "{name}'s inbox hung up, or runs another version of Chatty. If one of you has not upgraded yet, you can't chat with \
+                 each other: everyone has to upgrade"
             ),
             _ => return, // offline, most likely: they dial you when they start
         };
@@ -830,7 +839,8 @@ mod tests {
         let (cert, key) = crate::tls::ensure_certificate(dir.path(), host).unwrap();
         let own = Relay::new(host, 7878, Some(crate::tls::certificate_fingerprint(&cert).unwrap())).unwrap();
         let identity = Arc::new(Identity::generate());
-        let mut relay = RelayConfig::new(host, Some(crate::tls::server_config(&cert, &key).unwrap()), crate::logging::silent());
+        let mut relay =
+            RelayConfig::new(host, identity.clone(), Some(crate::tls::server_config(&cert, &key).unwrap()), crate::logging::silent());
         relay.members = Some(Arc::new(HashMap::from([("alice".to_string(), *identity.public())])));
         let notices = Arc::new(Notices::default());
         let config = MeshConfig {

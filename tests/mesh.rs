@@ -126,7 +126,7 @@ impl Person {
     }
 
     async fn start(&mut self, tor: &FakeTor) {
-        let mut relay = RelayConfig::new(&self.own.host, Some(self.tls.clone()), logging::silent());
+        let mut relay = RelayConfig::new(&self.own.host, self.identity.clone(), Some(self.tls.clone()), logging::silent());
         relay.members = Some(Arc::new(Members { me: (self.name.clone(), self.key()), book: self.book.clone() }));
         relay.limits = Limits { member_recheck: Duration::from_millis(100), login_burst: 20, ..Limits::default() };
         let inbox = Inbox::start(relay, &self.name, 0).await.unwrap();
@@ -268,7 +268,7 @@ fn starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing() 
 }
 
 fn config(person: &Person) -> RelayConfig {
-    let mut relay = RelayConfig::new(&person.own.host, Some(person.tls.clone()), logging::silent());
+    let mut relay = RelayConfig::new(&person.own.host, person.identity.clone(), Some(person.tls.clone()), logging::silent());
     relay.members = Some(Arc::new(Members { me: (person.name.clone(), person.key()), book: person.book.clone() }));
     relay
 }
@@ -432,11 +432,11 @@ fn a_forged_inbox_address_gets_nothing_and_never_wins_over_the_real_friend() {
         mallory.add_as("bob", bob.key(), bob.own.clone()); // mallory lets bob in
         mallory.start(&tor).await;
         bob.start(&tor).await;
-        assert!(until(|| bob.mesh().dialed().contains("alice")).await, "bob reached mallory's inbox");
-        bob.say("alice", "secret").await;
-        // nothing reached anyone: no session starts at mallory's inbox
+        bob.recorder.wait_for_notice(&["WARNING", "alice", "was not told who you are"]).await;
+        let _ = bob.mesh().send(&direct("alice"), "secret").await;
+        // nothing reached anyone, and mallory does not learn that bob came: there is not even a link
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(mallory.recorder.no_messages());
+        assert!(mallory.recorder.no_messages() && mallory.linked().is_empty() && bob.mesh().dialed().is_empty());
 
         // the real alice comes online and dials bob: she is at his inbox, which
         // beats the link he dialed, whatever the keys

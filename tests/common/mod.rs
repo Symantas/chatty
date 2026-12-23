@@ -13,7 +13,7 @@ use chatty::client::{Client, Contacts, Listener, LoginError, Options, Security, 
 use chatty::crypto::{Identity, PublicIdentity};
 use chatty::files::FileInbox;
 use chatty::logging;
-use chatty::protocol::Message;
+use chatty::protocol::{FrameReader, FrameWriter, Login, Message, ProtocolError};
 use chatty::server::{Limits, Meddler, RelayConfig, RelayServer};
 use tokio::sync::mpsc;
 
@@ -22,6 +22,73 @@ use tokio::sync::mpsc;
 /// and then.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const HOST: &str = "127.0.0.1";
+
+/// The owner of every relay in the tests that is not somebody's own.
+pub fn host() -> Arc<Identity> {
+    static OWNER: std::sync::OnceLock<Arc<Identity>> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| Arc::new(Identity::generate())).clone()
+}
+
+/// The host's relay on this port, without TLS.
+pub fn plain_target(port: u16) -> Target {
+    Target::new(HOST, port, Security::Plain, *host().public())
+}
+
+/// The steps of a login, made by hand, for tests that change some part of it.
+/// Every part is as an honest visitor of the host's relay without TLS would have it.
+#[derive(Clone)]
+pub struct Visit {
+    pub owner: PublicIdentity,
+    pub server: String,
+    pub binding: [u8; 32],
+    pub nonce: [u8; 32],
+}
+
+impl Default for Visit {
+    fn default() -> Visit {
+        Visit { owner: *host().public(), server: HOST.into(), binding: [0; 32], nonce: chatty::crypto::random_bytes() }
+    }
+}
+
+impl Visit {
+    pub fn login(&self) -> Login<'_> {
+        Login { owner: &self.owner, server: &self.server, binding: &self.binding, nonce: &self.nonce }
+    }
+
+    pub fn hello(&self) -> Message {
+        Message::Hello { nonce: self.nonce, proof: self.login().knock() }
+    }
+
+    /// The answer to a challenge with `nonce`.
+    pub fn auth(&self, nonce: &[u8; 32], username: &str, identity: &Identity) -> Message {
+        let signature = identity.sign(&self.login().visitor_payload(nonce, identity.public(), username));
+        Message::Auth { username: username.into(), identity: *identity.public().raw(), signature }
+    }
+
+    /// Log in, up to the relay's last word.
+    pub async fn run<R, W>(
+        &self,
+        reader: &mut FrameReader<R>,
+        writer: &mut FrameWriter<W>,
+        username: &str,
+        identity: &Identity,
+    ) -> Result<Message, ProtocolError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        writer.send(&self.hello()).await?;
+        let Message::Challenge { nonce, .. } = reader.receive().await? else { panic!("no challenge") };
+        writer.send(&self.auth(&nonce, username, identity)).await?;
+        reader.receive().await
+    }
+}
+
+/// What the relay `server` of `owner`, without TLS, answers a hello with `nonce`.
+pub fn challenge(nonce: &[u8; 32], owner: &Identity, server: &str) -> Message {
+    let visit = Visit { owner: *owner.public(), server: server.into(), nonce: *nonce, ..Visit::default() };
+    Message::Challenge { nonce: [9; 32], server: server.into(), signature: owner.sign(&visit.login().owner_payload(&[9; 32])) }
+}
 
 pub type Received = (String, String, Option<String>);
 
@@ -166,7 +233,7 @@ impl Network {
         let relay_log = Arc::new(Mutex::new(Vec::new()));
         let record = relay_log.clone();
         let log: logging::Log = Arc::new(move |level, text: &str| record.lock().unwrap().push((level, text.to_owned())));
-        let mut config = RelayConfig::new(HOST, None, log);
+        let mut config = RelayConfig::new(HOST, host(), None, log);
         config.limits = limits;
         config.members = members;
         config.meddle = Some(meddler);
@@ -177,7 +244,7 @@ impl Network {
     }
 
     pub fn target(&self) -> Target {
-        Target::new(HOST, self.server.port(), Security::Plain)
+        plain_target(self.server.port())
     }
 
     /// Everyone knows everyone.
@@ -253,20 +320,19 @@ impl FakeRelay {
         contacts: &[(&str, PublicIdentity)],
         options: Options,
     ) -> FakeRelay {
-        use chatty::protocol::{FrameReader, FrameWriter};
         let port = listener.local_addr().unwrap().port();
         let contacts: HashMap<String, PublicIdentity> = contacts.iter().map(|(n, k)| (n.to_string(), *k)).collect();
         let recorder = Arc::new(Recorder::default());
         let (listening, username, own) = (recorder.clone(), name.to_owned(), identity.clone());
-        let target = Target::new(HOST, port, Security::Plain);
+        let target = plain_target(port);
         let connecting = tokio::spawn(async move {
             Client::connect(&username, own, Arc::new(Mutex::new(contacts)), listening, None, options, &target).await.unwrap()
         });
         let (socket, _) = listener.accept().await.unwrap();
         let (read, write) = socket.into_split();
         let (mut reader, mut writer) = (FrameReader::new(read, None), FrameWriter::new(write));
-        let Message::Hello { .. } = reader.receive().await.unwrap() else { panic!("no hello") };
-        writer.send(&Message::Challenge { nonce: [9; 32], server: HOST.into() }).await.unwrap();
+        let Message::Hello { nonce, .. } = reader.receive().await.unwrap() else { panic!("no hello") };
+        writer.send(&challenge(&nonce, &host(), HOST)).await.unwrap();
         let Message::Auth { .. } = reader.receive().await.unwrap() else { panic!("no auth") };
         writer.send(&Message::Welcome).await.unwrap();
         let client = connecting.await.unwrap();

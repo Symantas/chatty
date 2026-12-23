@@ -184,7 +184,7 @@ pub(super) async fn chat_direct_on(
     }
     let notices = Arc::new(InboxNotices::new(screen.clone()));
     let (knocked, log) = watch_inbox(&notices, &me, *identity.public());
-    let mut config = RelayConfig::new(&own.host, Some(server_config(&cert, &key)?), log.clone());
+    let mut config = RelayConfig::new(&own.host, identity.clone(), Some(server_config(&cert, &key)?), log.clone());
     config.members = Some(Arc::new(LiveMembers { store: store.clone(), log: log.clone() }));
     config.on_refused = Some(knocked);
     let mut inbox = mesh::Inbox::start(config, &me, 0).await.map_err(|e| CliError::Message(e.to_string()))?;
