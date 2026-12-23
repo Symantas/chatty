@@ -43,6 +43,24 @@ pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
+/// For inboxes, on both ends: only the key exchange that a quantum computer cannot
+/// undo later. Every Chatty that speaks TLS 1.3 to an inbox has it, so nobody on the
+/// way can have a weaker one chosen: what a login says stays between the two.
+fn inbox_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
+}
+
+const LOGIN_LABEL: &[u8] = b"EXPORTER-chatty-login-v4";
+
+/// What ties a login to its TLS connection (RFC 8446, 7.5): the same on both ends,
+/// and another on every other connection. An error only before the handshake is over.
+pub fn login_binding<Side>(connection: &rustls::ConnectionCommon<Side>) -> Result<[u8; 32], rustls::Error> {
+    connection.export_keying_material([0; 32], LOGIN_LABEL, None)
+}
+
 /// The SHA-256 of a certificate in DER form.
 pub fn fingerprint(der: &[u8]) -> [u8; 32] {
     sha256(der)
@@ -225,7 +243,7 @@ pub fn server_config(cert: &Path, key: &Path) -> io::Result<Arc<ServerConfig>> {
     let pem = Zeroizing::new(fs::read(key)?);
     let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&pem)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("no usable private key in {}: {e}", key.display())))?;
-    let config = ServerConfig::builder_with_provider(provider())
+    let config = ServerConfig::builder_with_provider(inbox_provider())
         .with_protocol_versions(VERSIONS)
         .map_err(io::Error::other)?
         .with_no_client_auth()
@@ -234,14 +252,23 @@ pub fn server_config(cert: &Path, key: &Path) -> io::Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
-/// A client configuration that trusts the system's certificate authorities.
+/// A client configuration that trusts the system's certificate authorities, for downloads.
 pub fn system_config() -> Arc<ClientConfig> {
+    trusting_the_system(provider())
+}
+
+/// The same, for a relay with a certificate from one of them.
+pub fn system_relay_config() -> Arc<ClientConfig> {
+    trusting_the_system(inbox_provider())
+}
+
+fn trusting_the_system(provider: Arc<CryptoProvider>) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert); // an unusable system certificate is skipped, not fatal
     }
     Arc::new(
-        ClientConfig::builder_with_provider(provider())
+        ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(VERSIONS)
             .expect("TLS 1.3 is supported")
             .with_root_certificates(roots)
@@ -252,7 +279,7 @@ pub fn system_config() -> Arc<ClientConfig> {
 /// A client configuration that accepts exactly one certificate: the pinned one.
 /// `mismatch` is set when the relay showed any other.
 pub fn pinned_config(pin: [u8; 32], mismatch: Arc<AtomicBool>) -> Arc<ClientConfig> {
-    let provider = provider();
+    let provider = inbox_provider();
     let verifier = PinnedVerifier { pin, mismatch, algorithms: provider.signature_verification_algorithms };
     Arc::new(
         ClientConfig::builder_with_provider(provider)

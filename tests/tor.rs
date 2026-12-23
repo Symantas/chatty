@@ -99,11 +99,11 @@ async fn fake_tor_with(relay_port: u16, circuits: Option<Circuits>) -> (SocketAd
 }
 
 async fn relay() -> RelayServer {
-    RelayServer::start(RelayConfig::new(RELAY_NAME, None, logging::silent()), HOST, 0).await.unwrap()
+    RelayServer::start(RelayConfig::new(RELAY_NAME, host(), None, logging::silent()), HOST, 0).await.unwrap()
 }
 
-fn through(proxy: Option<SocketAddr>, host: &str, port: u16) -> Target {
-    let mut target = Target::new(host, port, Security::Plain);
+fn through(proxy: Option<SocketAddr>, relay: &str, port: u16) -> Target {
+    let mut target = Target::new(relay, port, Security::Plain, *host().public());
     target.proxy = proxy;
     target
 }
@@ -216,7 +216,7 @@ fn live() -> Arc<Mutex<HashMap<String, chatty::crypto::PublicIdentity>>> {
 
 /// A relay behind Tor, where a network, or a circuit, may open one connection (and hardly another).
 async fn onion_relay() -> (RelayServer, u16) {
-    let mut config = RelayConfig::new(RELAY_NAME, None, logging::silent());
+    let mut config = RelayConfig::new(RELAY_NAME, host(), None, logging::silent());
     config.limits = Limits { connect_rate: 0.001, connect_burst: 1, circuit_rate: 0.001, circuit_burst: 1, ..Limits::default() };
     let mut server = RelayServer::start(config, HOST, 0).await.unwrap();
     let tor_port = server.accept_from_tor().await.unwrap();
@@ -270,7 +270,7 @@ fn behind_tor_one_circuit_is_limited_like_one_network() {
 #[test]
 fn a_login_through_tor_has_more_time() {
     run(async {
-        let mut config = RelayConfig::new(RELAY_NAME, None, logging::silent());
+        let mut config = RelayConfig::new(RELAY_NAME, host(), None, logging::silent());
         let (short, long) = (Duration::from_millis(200), Duration::from_millis(1200));
         config.limits = Limits { login_timeout: short, onion_login_timeout: long, ..Limits::default() };
         assert!(Limits::default().onion_login_timeout > Limits::default().login_timeout);

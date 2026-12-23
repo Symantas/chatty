@@ -8,11 +8,11 @@ use std::time::Duration;
 use std::collections::HashMap;
 
 use chatty::client::Contacts;
-use chatty::crypto::{Identity, PublicIdentity, Stage};
+use chatty::crypto::{Confirm, Identity, PublicIdentity, Step};
 use chatty::logging::{Level, Log};
-use chatty::protocol::{auth_payload, FrameReader, FrameWriter, Message, MAX_FRAME, PROTOCOL_VERSION};
+use chatty::protocol::{FrameReader, FrameWriter, Message, MAX_FRAME, PROTOCOL_VERSION};
 use chatty::server::{Limits, RelayConfig, RelayServer};
-use common::{run, HOST};
+use common::{host, run, Visit, HOST};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -73,7 +73,7 @@ async fn running_with(limits: Limits, members: Option<Arc<dyn Contacts>>) -> Rel
     let log = Arc::new(Mutex::new(Vec::new()));
     let records = log.clone();
     let logger: Log = Arc::new(move |level, text: &str| records.lock().unwrap().push((level, text.to_owned())));
-    let mut config = RelayConfig::new(HOST, None, logger);
+    let mut config = RelayConfig::new(HOST, host(), None, logger);
     config.limits = limits;
     let refused = Arc::new(Mutex::new(Vec::new()));
     if members.is_some() {
@@ -89,18 +89,19 @@ async fn connect(relay: &Relay) -> Conn {
     Conn { reader: FrameReader::new(read, Some(Duration::from_secs(2))), writer: FrameWriter::new(write) }
 }
 
-async fn login_signed(relay: &Relay, username: &str, identity: &Identity, signer: &Identity, server: &str) -> (Conn, Message) {
+async fn login(relay: &Relay, username: &str, identity: &Identity) -> (Conn, Message) {
     let mut conn = connect(relay).await;
-    conn.send(&Message::Hello { username: username.into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION }).await;
-    let Message::Challenge { nonce, server: name } = conn.receive().await else { panic!("no challenge") };
-    assert_eq!(name, HOST); // as an honest client checks
-    conn.send(&Message::Auth { signature: signer.sign(&auth_payload(&nonce, username, server)) }).await;
-    let reply = conn.receive().await;
+    let reply = Visit::default().run(&mut conn.reader, &mut conn.writer, username, identity).await.unwrap();
     (conn, reply)
 }
 
-async fn login(relay: &Relay, username: &str, identity: &Identity) -> (Conn, Message) {
-    login_signed(relay, username, identity, identity, HOST).await
+/// Say hello, and take the challenge.
+async fn challenged(conn: &mut Conn, visit: &Visit) -> [u8; 32] {
+    conn.send(&visit.hello()).await;
+    let Message::Challenge { nonce, server, signature } = conn.receive().await else { panic!("no challenge") };
+    assert_eq!(server, visit.server); // as an honest client checks
+    visit.owner.verify(&signature, &visit.login().owner_payload(&nonce)).expect("the owner's signature");
+    nonce
 }
 
 fn cipher(to: &str) -> Message {
@@ -125,7 +126,7 @@ fn the_log_names_no_user_and_no_network() {
         assert!(is_error(&login(&relay, "alice", &alice).await.1)); // too often
         assert!(is_error(&login(&relay, "mallory", &mallory).await.1)); // not a member
         let mut old = connect(&relay).await;
-        old.send(&Message::Hello { username: "oldie".into(), identity: *alice.public().raw(), version: 1 }).await;
+        old.send(&Message::OtherHello { version: 1 }).await;
         old.assert_closed().await;
         for _ in 0..3 {
             connect(&relay).await.assert_closed().await; // its network connects too often, in the end
@@ -146,24 +147,73 @@ fn login_succeeds_and_wrong_signatures_are_rejected() {
         let (_conn, reply) = login(&relay, "alice", &alice).await;
         assert_eq!(reply, Message::Welcome);
 
-        let (conn, reply) = login_signed(&relay, "bob", &alice, &mallory, HOST).await;
-        assert_eq!(reply, Message::Error { reason: "authentication failed".into() });
-        conn.assert_closed().await;
-
-        // A signature made for another username, or for another relay, is worthless here.
-        let (conn, reply) = {
+        // What is signed for anything else is worthless here.
+        let visit = Visit::default();
+        type Change = fn(&mut Visit);
+        let changes: [Change; 4] = [
+            |v| v.server = "other.example.org".into(), // another relay
+            |v| v.owner = *Identity::generate().public(),
+            |v| v.binding = [1; 32], // another TLS connection
+            |v| v.nonce = [1; 32],   // another login
+        ];
+        for (at, change) in changes.iter().enumerate() {
             let mut conn = connect(&relay).await;
-            conn.send(&Message::Hello { username: "carol".into(), identity: *mallory.public().raw(), version: PROTOCOL_VERSION }).await;
-            let Message::Challenge { nonce, .. } = conn.receive().await else { panic!() };
-            conn.send(&Message::Auth { signature: mallory.sign(&auth_payload(&nonce, "dave", HOST)) }).await;
-            let reply = conn.receive().await;
-            (conn, reply)
-        };
-        assert!(is_error(&reply));
-        conn.assert_closed().await;
-        let (conn, reply) = login_signed(&relay, "erin", &mallory, &mallory, "other.example.org").await;
-        assert!(is_error(&reply));
-        conn.assert_closed().await;
+            let nonce = challenged(&mut conn, &visit).await;
+            let mut other = visit.clone();
+            change(&mut other);
+            conn.send(&other.auth(&nonce, "bob", &mallory)).await;
+            assert_eq!(conn.receive().await, Message::Error { reason: "authentication failed".into() }, "change {at}");
+            conn.assert_closed().await;
+        }
+
+        // Every field of a genuine auth, changed.
+        for field in 0..4 {
+            let mut conn = connect(&relay).await;
+            let mut nonce = challenged(&mut conn, &visit).await;
+            if field == 3 {
+                nonce[0] ^= 1; // of the relay's nonce
+            }
+            let Message::Auth { mut username, mut identity, mut signature } = visit.auth(&nonce, "bob", &mallory) else { panic!() };
+            match field {
+                0 => username = "carol".into(),
+                1 => identity = *alice.public().raw(),
+                2 => signature[40] ^= 1,
+                _ => {}
+            }
+            conn.send(&Message::Auth { username, identity, signature }).await;
+            assert_eq!(conn.receive().await, Message::Error { reason: "authentication failed".into() }, "field {field}");
+            conn.assert_closed().await;
+        }
+        assert!(!relay.server.is_online("bob") && !relay.server.is_online("carol"));
+    });
+}
+
+/// Who does not know the owner's key learns nothing: no signature, no name, always the same words.
+#[test]
+fn a_visitor_without_the_owner_s_key_gets_no_signature() {
+    run(async {
+        let relay = running(Limits::default(), None).await;
+        let honest = Visit::default();
+        let Message::Hello { nonce, proof } = honest.hello() else { panic!() };
+        let mut other_nonce = nonce;
+        other_nonce[0] ^= 1;
+        let mut other_proof = proof;
+        other_proof[31] ^= 1;
+        let hellos = [
+            Message::Hello { nonce: other_nonce, proof },
+            Message::Hello { nonce, proof: other_proof },
+            Visit { owner: *Identity::generate().public(), ..honest.clone() }.hello(),
+            Visit { server: "other.example.org".into(), ..honest.clone() }.hello(),
+            Visit { binding: [1; 32], ..honest.clone() }.hello(),
+        ];
+        let mut answers = Vec::new();
+        for hello in hellos {
+            let mut conn = connect(&relay).await;
+            conn.send(&hello).await;
+            answers.push(conn.receive().await);
+            conn.assert_closed().await;
+        }
+        assert!(is_error(&answers[0]) && answers.iter().all(|answer| *answer == answers[0]), "{answers:?}");
     });
 }
 
@@ -182,10 +232,15 @@ fn a_connection_must_start_with_hello() {
 fn another_protocol_version_is_told_who_should_upgrade() {
     run(async {
         let relay = running(Limits::default(), None).await;
-        let identity = Identity::generate();
-        for (version, words) in [(2, "your Chatty is older"), (PROTOCOL_VERSION + 1, "ask its host to upgrade")] {
+        for (version, words) in
+            [(2, "everyone has to upgrade"), (3, "everyone has to upgrade"), (PROTOCOL_VERSION + 1, "ask your friend to upgrade")]
+        {
             let mut conn = connect(&relay).await;
-            conn.send(&Message::Hello { username: "alice".into(), identity: *identity.public().raw(), version }).await;
+            // As Chatty 0.6 writes it, with its name and key: neither is looked at.
+            let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+            let hello = format!(r#"{{"type":"hello","username":"alice","identity":"{key}","version":{version}}}"#);
+            let frame = [&(hello.len() as u32).to_be_bytes(), hello.as_bytes()].concat();
+            conn.writer.send_frame(&frame).await.unwrap();
             let Message::Error { reason } = conn.receive().await else { panic!("no error") };
             assert!(reason.contains(words), "{reason}");
             conn.assert_closed().await;
@@ -274,7 +329,8 @@ fn messages_are_routed_with_the_authenticated_sender() {
         let relay = running(Limits::default(), None).await;
         let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
         let (mut bob, _) = login(&relay, "bob", &Identity::generate()).await;
-        let offer = Message::Offer { peer: "bob".into(), stage: Stage::Init, ephemeral: [1; 32], answers: None, signature: [2; 64] };
+        let offer =
+            Message::Offer { peer: "bob".into(), step: Step::Confirm(Confirm { init: [1; 32], answers: [3; 32], signature: [2; 64] }) };
         alice.send(&offer).await;
         alice.send(&cipher("bob")).await;
         assert_eq!(bob.receive().await, offer.with_peer("alice").unwrap());
@@ -405,10 +461,10 @@ fn strangers_get_small_frames_and_one_deadline_before_login() {
         let mut slow = connect(&relay).await;
         let identity = Identity::generate();
         sleep(Duration::from_millis(400)).await;
-        slow.send(&Message::Hello { username: "slow".into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION }).await;
-        let Message::Challenge { nonce, .. } = slow.receive().await else { panic!("no challenge") };
+        let visit = Visit::default();
+        let nonce = challenged(&mut slow, &visit).await;
         sleep(Duration::from_millis(400)).await; // each step under 600 ms, together over it
-        let _ = slow.writer.send(&Message::Auth { signature: identity.sign(&auth_payload(&nonce, "slow", HOST)) }).await;
+        let _ = slow.writer.send(&visit.auth(&nonce, "slow", &identity)).await;
         assert!(!matches!(slow.reader.receive().await, Ok(Message::Welcome)));
 
         // After login, full-size frames are fine.
@@ -433,22 +489,24 @@ struct TlsRelay {
 async fn running_tls(limits: Limits) -> TlsRelay {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = chatty::tls::ensure_certificate(&dir.path().join("relay"), HOST).unwrap();
-    let mut config = RelayConfig::new(HOST, Some(chatty::tls::server_config(&cert, &key).unwrap()), chatty::logging::silent());
+    let mut config = RelayConfig::new(HOST, host(), Some(chatty::tls::server_config(&cert, &key).unwrap()), chatty::logging::silent());
     config.limits = limits;
     let pin = chatty::tls::certificate_fingerprint(&cert).unwrap();
     let relay = Relay { server: RelayServer::start(config, HOST, 0).await.unwrap(), log: Default::default(), refused: Default::default() };
     TlsRelay { relay, pin, _dir: dir }
 }
 
-type TlsConn = (FrameReader<tokio::io::ReadHalf<TlsStream>>, FrameWriter<tokio::io::WriteHalf<TlsStream>>);
+/// And a visit bound to the connection.
+type TlsConn = (FrameReader<tokio::io::ReadHalf<TlsStream>>, FrameWriter<tokio::io::WriteHalf<TlsStream>>, Visit);
 type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// The TLS handshake (pinned, as clients do) on a connection already open.
 async fn tls_handshake(relay: &TlsRelay, tcp: TcpStream) -> std::io::Result<TlsConn> {
     let config = chatty::tls::pinned_config(relay.pin, Default::default());
     let stream = tokio_rustls::TlsConnector::from(config).connect(chatty::tls::server_name(HOST)?, tcp).await?;
+    let visit = Visit { binding: chatty::tls::login_binding(stream.get_ref().1).unwrap(), ..Visit::default() };
     let (read, write) = tokio::io::split(stream);
-    Ok((FrameReader::new(read, Some(Duration::from_secs(2))), FrameWriter::new(write)))
+    Ok((FrameReader::new(read, Some(Duration::from_secs(2))), FrameWriter::new(write), visit))
 }
 
 /// A TLS 1.2 ClientHello, made by hand (this build of rustls speaks only 1.3).
@@ -478,12 +536,8 @@ fn the_relay_speaks_tls_1_3_and_refuses_1_2() {
     run(async {
         let relay = running_tls(Limits::default()).await;
         let tcp = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
-        let (mut reader, mut writer) = tls_handshake(&relay, tcp).await.unwrap();
-        let identity = Identity::generate();
-        writer
-            .send(&Message::Hello { username: "alice".into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION })
-            .await
-            .unwrap();
+        let (mut reader, mut writer, visit) = tls_handshake(&relay, tcp).await.unwrap();
+        writer.send(&visit.hello()).await.unwrap();
         assert!(matches!(reader.receive().await.unwrap(), Message::Challenge { .. }));
 
         let mut old = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
@@ -496,6 +550,123 @@ fn the_relay_speaks_tls_1_3_and_refuses_1_2() {
     });
 }
 
+/// Both ends insist on the key exchange that a quantum computer cannot undo: whoever is
+/// on the way, or an older or modified Chatty, cannot have a weaker one used.
+#[test]
+fn the_tls_key_exchange_cannot_be_downgraded_by_either_side() {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    run(async {
+        let relay = running_tls(Limits::default()).await;
+        let with = |group| Arc::new(rustls::crypto::CryptoProvider { kx_groups: vec![group], ..default_provider() });
+        // A visitor with only classical groups.
+        for (group, works) in [(kx_group::X25519, false), (kx_group::SECP256R1, false), (kx_group::X25519MLKEM768, true)] {
+            let mut config = rustls::ClientConfig::builder_with_provider(with(group))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            config.dangerous().set_certificate_verifier(Arc::new(AnyCertificate));
+            let tcp = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
+            let connected = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(chatty::tls::server_name(HOST).unwrap(), tcp).await;
+            assert_eq!(connected.is_ok(), works, "{group:?}");
+        }
+        // An inbox with only classical groups, but the pinned certificate.
+        for (group, works) in [(kx_group::X25519, false), (kx_group::X25519MLKEM768, true)] {
+            let dir = relay._dir.path().join("relay");
+            let (cert, key) = chatty::tls::ensure_certificate(&dir, HOST).unwrap();
+            use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+            let config = rustls::ServerConfig::builder_with_provider(with(group))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![CertificateDer::from_pem_file(&cert).unwrap()], PrivateKeyDer::from_pem_file(&key).unwrap())
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let (_, connected) = tokio::join!(acceptor.accept(accepted), tls_handshake(&relay, tcp));
+            assert_eq!(connected.is_ok(), works, "{group:?}");
+        }
+    });
+}
+
+/// For a test's own TLS client, which only looks at the key exchange.
+#[derive(Debug)]
+struct AnyCertificate;
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Someone in the middle who has even the inbox's TLS key, and passes every word of a login
+/// on between two connections: the inbox refuses the visitor's proof already, as it is bound to
+/// the other connection, and nothing the inbox signs would convince the visitor.
+#[test]
+fn a_relayed_login_is_refused_at_both_ends() {
+    run(async {
+        let relay = running_tls(Limits::default()).await;
+        let port = relay.relay.server.port();
+        let connect = || async { tls_handshake(&relay, TcpStream::connect((HOST, port)).await.unwrap()).await.unwrap() };
+        let alice = Identity::generate();
+        let (_, _, at_visitor) = connect().await; // what alice's own connection, to the one in the middle, is bound to
+        let (mut reader, mut writer, at_inbox) = connect().await;
+        assert_ne!(at_visitor.binding, at_inbox.binding);
+
+        // Her hello, passed on.
+        writer.send(&at_visitor.hello()).await.unwrap();
+        assert!(is_error(&reader.receive().await.unwrap()));
+
+        // One of the middle's own, as it knows the owner's key; the challenge it gets does not convince alice.
+        let (mut reader, mut writer, middle) = connect().await;
+        let passed_on = Visit { nonce: at_visitor.nonce, ..middle.clone() }; // even with her nonce
+        writer.send(&passed_on.hello()).await.unwrap();
+        let Message::Challenge { nonce, signature, .. } = reader.receive().await.unwrap() else { panic!("no challenge") };
+        assert!(middle.owner.verify(&signature, &passed_on.login().owner_payload(&nonce)).is_ok());
+        assert!(at_visitor.owner.verify(&signature, &at_visitor.login().owner_payload(&nonce)).is_err());
+
+        // And had she signed all the same, it would not log anyone in here.
+        writer.send(&at_visitor.auth(&nonce, "alice", &alice)).await.unwrap();
+        assert_eq!(reader.receive().await.unwrap(), Message::Error { reason: "authentication failed".into() });
+        assert!(!relay.relay.server.is_online("alice"));
+
+        // Over one connection it works.
+        let (mut reader, mut writer, visit) = connect().await;
+        assert_eq!(visit.run(&mut reader, &mut writer, "alice", &alice).await.unwrap(), Message::Welcome);
+    });
+}
+
 #[test]
 fn the_relay_speaks_tls_1_3_and_one_deadline_covers_the_handshake_and_the_login() {
     run(async {
@@ -505,14 +676,11 @@ fn the_relay_speaks_tls_1_3_and_one_deadline_covers_the_handshake_and_the_login(
         // after it), together past the deadline: the login does not succeed.
         let tcp = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
         sleep(Duration::from_millis(500)).await;
-        let (mut reader, mut writer) = tls_handshake(&relay, tcp).await.unwrap();
-        writer
-            .send(&Message::Hello { username: "slow".into(), identity: *identity.public().raw(), version: PROTOCOL_VERSION })
-            .await
-            .unwrap();
+        let (mut reader, mut writer, visit) = tls_handshake(&relay, tcp).await.unwrap();
+        writer.send(&visit.hello()).await.unwrap();
         let Ok(Message::Challenge { nonce, .. }) = reader.receive().await else { panic!("no challenge") };
         sleep(Duration::from_millis(500)).await;
-        let _ = writer.send(&Message::Auth { signature: identity.sign(&auth_payload(&nonce, "slow", HOST)) }).await;
+        let _ = writer.send(&visit.auth(&nonce, "slow", &identity)).await;
         assert!(!matches!(reader.receive().await, Ok(Message::Welcome)));
         assert!(!relay.relay.server.is_online("slow"));
     });
@@ -584,9 +752,7 @@ fn a_network_s_oldest_waiting_connection_makes_room_and_fast_connectors_are_turn
         assert!(closed_within(connect(&relay).await, Duration::from_secs(1)).await); // before any TLS or login
         assert!(relay.log.lock().unwrap().iter().any(|(_, t)| t == "refusing a connection: its network connects too often"));
         let mut still = allowed.pop().unwrap();
-        still
-            .send(&Message::Hello { username: "ok".into(), identity: *Identity::generate().public().raw(), version: PROTOCOL_VERSION })
-            .await;
+        still.send(&Visit::default().hello()).await;
         assert!(matches!(still.receive().await, Message::Challenge { .. }));
     });
 }
@@ -638,11 +804,7 @@ fn slow_member_lookups_for_strangers_delay_no_member() {
                 let _ = tokio::time::timeout(Duration::from_secs(10), async {
                     let stranger = Identity::generate();
                     let name = format!("s{i}");
-                    conn.send(&Message::Hello { username: name.clone(), identity: *stranger.public().raw(), version: PROTOCOL_VERSION })
-                        .await;
-                    let Message::Challenge { nonce, .. } = conn.receive().await else { return };
-                    conn.send(&Message::Auth { signature: stranger.sign(&auth_payload(&nonce, &name, HOST)) }).await;
-                    let _ = conn.reader.receive().await;
+                    let _ = Visit::default().run(&mut conn.reader, &mut conn.writer, &name, &stranger).await;
                 })
                 .await;
             }));

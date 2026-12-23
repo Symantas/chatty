@@ -12,7 +12,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chatty::client::{Client, Options, Security, Target};
+use chatty::client::{Client, Options};
 use chatty::files::{FileInbox, InboxLimits, OutgoingFile};
 use chatty::server::Limits;
 use common::*;
@@ -69,7 +69,7 @@ fn file_throughput_with_default_limits() {
     run(async {
         let net = Network::with_limits(&["alice", "bob"], Limits::default(), None).await;
         let port = if rtt.is_zero() { net.server.port() } else { slow_link(net.server.port(), rtt).await };
-        let target = Target::new(HOST, port, Security::Plain);
+        let target = plain_target(port);
         let folder = tempfile::tempdir().unwrap();
         let downloads = folder.path().join("downloads");
         let (alice_recorder, bob) = (Arc::new(Recorder::default()), Arc::new(Recorder::default()));

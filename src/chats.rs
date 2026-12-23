@@ -2,11 +2,13 @@
 
 use std::fmt;
 
-use crate::crypto::TAG_SIZE;
+use crate::crypto::{random_bytes, TAG_SIZE};
 use crate::files::FilePart;
+use crate::group_check::{Item, MAX_ITEMS};
 use crate::json::{self, Value};
 use crate::protocol::{
-    check_text, check_username, int_value, parse_object, text_value, username_value, Fields, ProtocolError, MAX_CIPHERTEXT,
+    blob, blob_value, check_text, check_username, int_value, parse_object, text_value, username_value, Fields, ProtocolError,
+    MAX_CIPHERTEXT,
 };
 
 pub const MAX_TEXT: usize = 2000;
@@ -93,6 +95,15 @@ pub enum Kind {
     Ack,
     /// One part of a file.
     File,
+    /// What we got in a group, for its other members to compare (see `group_check`).
+    Check,
+}
+
+/// Names a group message: random, and the same in every member's copy.
+pub type MessageId = [u8; 16];
+
+pub fn new_id() -> MessageId {
+    random_bytes()
 }
 
 impl Kind {
@@ -101,6 +112,7 @@ impl Kind {
             Kind::Text => "text",
             Kind::Ack => "ack",
             Kind::File => "file",
+            Kind::Check => "check",
         }
     }
 }
@@ -118,6 +130,8 @@ impl Kind {
 ///   with nothing missing before it; None until something arrived.
 /// * `prev_sent`: only in the first message of a session that replaced an
 ///   earlier one: how many messages the sender sent in that earlier session.
+///
+/// `id` is in each group text, and in the last part of a file for a group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatBody {
     pub text: Option<String>,
@@ -126,6 +140,8 @@ pub struct ChatBody {
     pub acked: Option<u64>,
     pub prev_sent: Option<u64>,
     pub file: Option<FilePart>,
+    pub id: Option<MessageId>,
+    pub checks: Vec<Item>,
 }
 
 impl ChatBody {
@@ -134,25 +150,39 @@ impl ChatBody {
             text: Some(text.to_owned()),
             group: group.map(str::to_owned),
             kind: Kind::Text,
-            acked: None,
-            prev_sent: None,
-            file: None,
+            id: group.map(|_| new_id()),
+            ..ChatBody::ack()
         })
     }
 
     pub fn ack() -> ChatBody {
-        ChatBody { text: None, group: None, kind: Kind::Ack, acked: None, prev_sent: None, file: None }
+        ChatBody { text: None, group: None, kind: Kind::Ack, acked: None, prev_sent: None, file: None, id: None, checks: Vec::new() }
     }
 
     pub fn file(part: FilePart, group: Option<&str>) -> Result<ChatBody, ProtocolError> {
         Self::checked(ChatBody {
-            text: None,
             group: group.map(str::to_owned),
             kind: Kind::File,
-            acked: None,
-            prev_sent: None,
+            id: group.filter(|_| part.last()).map(|_| new_id()),
             file: Some(part),
+            ..ChatBody::ack()
         })
+    }
+
+    pub fn check(group: &str, items: Vec<Item>) -> Result<ChatBody, ProtocolError> {
+        Self::checked(ChatBody { group: Some(group.to_owned()), kind: Kind::Check, checks: items, ..ChatBody::ack() })
+    }
+
+    /// With this id, if it has one: for a message whose copies are made one by one.
+    pub fn with_id(mut self, id: MessageId) -> ChatBody {
+        self.id = self.id.map(|_| id);
+        self
+    }
+
+    /// Only for the delivery itself or for `group_check`, nothing the user sent:
+    /// it is neither confirmed on its own nor missed.
+    pub fn is_automatic(&self) -> bool {
+        matches!(self.kind, Kind::Ack | Kind::Check)
     }
 
     fn checked(body: ChatBody) -> Result<ChatBody, ProtocolError> {
@@ -179,6 +209,16 @@ impl ChatBody {
         if self.kind == Kind::Ack && self.group.is_some() {
             return Err(ProtocolError::invalid("an ack belongs to no conversation"));
         }
+        let whole = self.kind == Kind::Text || self.file.as_ref().is_some_and(FilePart::last);
+        if self.id.is_some() != (whole && self.group.is_some()) {
+            return Err(ProtocolError::invalid("group texts and a file's last part, and only they, have an id"));
+        }
+        if self.kind == Kind::Check && self.group.is_none() {
+            return Err(ProtocolError::invalid("a check is about a group"));
+        }
+        if (self.kind == Kind::Check) == self.checks.is_empty() || self.checks.len() > MAX_ITEMS {
+            return Err(ProtocolError::invalid("a check, and only it, says what arrived"));
+        }
         Ok(())
     }
 
@@ -193,7 +233,13 @@ impl ChatBody {
             ("prev_sent".to_owned(), num(self.prev_sent)),
         ];
         if let Some(file) = &self.file {
-            members.push(("file".to_owned(), file.to_value())); // left out when absent
+            members.push(("file".to_owned(), file.to_value())); // left out when absent, as the next ones
+        }
+        if let Some(id) = &self.id {
+            members.push(("id".to_owned(), blob(id)));
+        }
+        if !self.checks.is_empty() {
+            members.push(("checks".to_owned(), blob(&Item::encode_all(&self.checks))));
         }
         Value::Object(members)
     }
@@ -217,11 +263,12 @@ impl ChatBody {
             None => (raw, None),
         };
         let value = parse_object(raw)?;
-        let f = Fields::new(&value, &["text", "group", "kind", "acked", "prev_sent"], &["file"])?;
-        let kind = match f.text("kind", 4, None)?.as_str() {
+        let f = Fields::new(&value, &["text", "group", "kind", "acked", "prev_sent"], &["file", "id", "checks"])?;
+        let kind = match f.text("kind", 5, None)?.as_str() {
             "text" => Kind::Text,
             "ack" => Kind::Ack,
             "file" => Kind::File,
+            "check" => Kind::Check,
             _ => return Err(ProtocolError::invalid("kind: invalid format")),
         };
         let body = ChatBody {
@@ -234,6 +281,11 @@ impl ChatBody {
                 (Some(file), Some(data)) => Some(FilePart::from_value(file, data)?),
                 (None, None) => None,
                 _ => return Err(ProtocolError::invalid("file data, and only it, follows the fields")),
+            },
+            id: f.omittable("id")?.map(|_| f.blob_exact("id")).transpose()?,
+            checks: match f.omittable("checks")? {
+                Some(items) => Item::decode_all(&blob_value("checks", items)?)?,
+                None => Vec::new(),
             },
         };
         body.validate()?;
@@ -327,6 +379,37 @@ mod tests {
             r#"{"type":"ping","text":null,"group":null,"kind":"ack","acked":null,"prev_sent":null}"#,
         ];
         for raw in bad {
+            assert!(ChatBody::decode(raw.as_bytes()).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn ids_and_checks_are_where_they_belong_and_nowhere_else() {
+        let item = |n| Item { reference: [n; 16], sender: [n; 16], digest: [n; 32] };
+        let check = ChatBody::check("friends", vec![item(1), item(2)]).unwrap();
+        assert_eq!(open_body(&seal_body(&check).unwrap()).unwrap(), check);
+        assert!(seal_body(&ChatBody::check("friends", vec![item(1); MAX_ITEMS]).unwrap()).unwrap().len() <= 16384);
+        // A small check looks like any short message or ack.
+        assert_eq!(seal_body(&ChatBody::check("friends", vec![item(1)]).unwrap()).unwrap().len(), PADDED_SIZES[0]);
+        assert!(ChatBody::check("friends", vec![]).is_err());
+        assert!(ChatBody::check("friends", vec![item(1); MAX_ITEMS + 1]).is_err());
+
+        let (group, direct) = (ChatBody::text("x", Some("friends")).unwrap(), ChatBody::text("x", None).unwrap());
+        assert!(group.id.is_some() && direct.id.is_none() && group.id != ChatBody::text("x", Some("friends")).unwrap().id);
+        assert_eq!((group.clone().with_id([1; 16]).id, direct.clone().with_id([1; 16]).id), (Some([1; 16]), None));
+        let wrong = [
+            ChatBody { id: None, ..group.clone() },
+            ChatBody { id: Some([1; 16]), ..direct.clone() },
+            ChatBody { id: Some([1; 16]), ..ChatBody::ack() },
+            ChatBody { id: Some([1; 16]), ..check.clone() },
+            ChatBody { checks: vec![item(1)], ..group.clone() },
+            ChatBody { checks: vec![item(1)], ..ChatBody::ack() },
+            ChatBody { group: None, ..check.clone() },
+            ChatBody { text: Some("x".into()), ..check.clone() },
+        ];
+        for body in wrong {
+            assert!(body.validate().is_err() && body.encode().is_err(), "{body:?}");
+            let raw = json::dumps(&body.to_value(), false).unwrap();
             assert!(ChatBody::decode(raw.as_bytes()).is_err(), "{raw}");
         }
     }

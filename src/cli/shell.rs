@@ -30,6 +30,10 @@ impl Contacts for LiveContacts {
     fn get(&self, name: &str) -> Option<PublicIdentity> {
         self.0.contact(name).ok().flatten()
     }
+
+    fn group(&self, name: &str) -> Vec<String> {
+        self.0.group(name).ok().flatten().unwrap_or_default()
+    }
 }
 
 pub struct TerminalListener {

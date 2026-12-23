@@ -53,7 +53,7 @@ impl Person {
     async fn start(&self, tor: &FakeTor, hidden: bool) -> (Mesh, u16) {
         let mut members = self.contacts.lock().unwrap().clone();
         members.insert(self.name.clone(), *self.identity.public());
-        let mut relay = RelayConfig::new(&self.own.host, Some(self.tls.clone()), logging::silent());
+        let mut relay = RelayConfig::new(&self.own.host, self.identity.clone(), Some(self.tls.clone()), logging::silent());
         relay.members = Some(Arc::new(members));
         let inbox = Inbox::start(relay, &self.name, 0).await.unwrap();
         let port = inbox.tor_port();

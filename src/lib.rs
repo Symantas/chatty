@@ -16,6 +16,7 @@ pub mod clipboard;
 pub mod crypto;
 pub mod download;
 pub mod files;
+pub mod group_check;
 pub mod guard;
 pub mod hardening;
 pub mod hardware;

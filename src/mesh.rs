@@ -60,10 +60,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use crate::chats::Conversation;
+use crate::chats::{new_id, Conversation};
 use crate::client::{not_sent_to, Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
 use crate::crypto::{Identity, PublicIdentity};
 use crate::files::{FileInbox, FilePart, OutgoingFile};
+use crate::group_check::GroupCheck;
 use crate::keystore::{plausible_inboxes, Relay};
 use crate::server::{RelayConfig, RelayServer, StartError};
 use crate::tor;
@@ -290,7 +291,8 @@ impl Mesh {
             inbox.server.stop().await;
             return Err(LoginError { message: "your inbox has no certificate".into(), kind: LoginFailure::Other });
         };
-        let local = log_in_at_home(&config, inbox.port(), pin).await;
+        let checks = Arc::new(GroupCheck::new(config.contacts.clone(), config.listener.clone(), config.options.check_grace));
+        let local = log_in_at_home(&config, inbox.port(), pin, checks.clone()).await;
         let local = match local {
             Ok(local) => local,
             Err(e) => {
@@ -307,6 +309,7 @@ impl Mesh {
             config,
             server: inbox.server,
             pin,
+            checks,
             returning: None,
             returned: Instant::now(),
             short_returns: 0,
@@ -425,8 +428,9 @@ impl Mesh {
         self.at_home().await;
         self.reach(conversation).await;
         let (mut failed, mut sent) = (Vec::new(), false);
+        let id = new_id(); // one, whatever way each copy goes
         for (client, part) in self.split(conversation) {
-            match client.send(&part, text).await {
+            match client.send_as(&part, text, id).await {
                 Ok(()) => sent = true,
                 Err(e) => failed.push((part.recipients(), e)),
             }
@@ -451,11 +455,12 @@ impl Mesh {
         self.at_home().await;
         self.reach(conversation).await;
         let mut sending = JoinSet::new();
+        let id = new_id();
         let mut progress = Some(progress);
         for (client, part) in self.split(conversation) {
             let parts = file.parts().map_err(|e| ClientError(e.0))?;
             let mut shown = progress.take().unwrap_or_else(|| Box::new(|_: &FilePart| {}));
-            sending.spawn(async move { client.send_file(&part, parts, |p| shown(p)).await });
+            sending.spawn(async move { client.send_file_as(&part, parts, id, |p| shown(p)).await });
         }
         let mut failed = Vec::new();
         while let Some(result) = sending.join_next().await {
@@ -503,12 +508,17 @@ fn joined(failed: Vec<String>) -> Result<(), ClientError> {
 }
 
 /// Your own login to your inbox, which listens on 127.0.0.1:`port`.
-fn log_in_at_home(config: &MeshConfig, port: u16, pin: [u8; 32]) -> impl Future<Output = Result<Client, LoginError>> + Send + 'static {
-    let mut target = Target::new("127.0.0.1", port, Security::Pinned(pin));
+fn log_in_at_home(
+    config: &MeshConfig,
+    port: u16,
+    pin: [u8; 32],
+    checks: Arc<GroupCheck>,
+) -> impl Future<Output = Result<Client, LoginError>> + Send + 'static {
+    let mut target = Target::new("127.0.0.1", port, Security::Pinned(pin), *config.identity.public());
     target.name = Some(config.own.host.clone());
     let (username, identity, contacts) = (config.username.clone(), config.identity.clone(), config.contacts.clone());
     let (listener, files, options) = (config.listener.clone(), (config.files)(), config.options);
-    async move { Client::connect(&username, identity, contacts, listener, files, options, &target).await }
+    async move { Client::connect_with(&username, identity, contacts, listener, files, options, &target, checks).await }
 }
 
 /// A link to a friend's inbox carries that friend only.
@@ -533,6 +543,8 @@ struct Coordinator {
     server: RelayServer,
     /// Your inbox's certificate.
     pin: [u8; 32],
+    /// What arrived in groups, over any link.
+    checks: Arc<GroupCheck>,
     /// Your own login to your inbox has dropped, and is being renewed.
     returning: Option<AbortHandle>,
     /// When you last logged in there, and how many such logins in a row dropped soon.
@@ -624,7 +636,7 @@ impl Coordinator {
             return false;
         }
         let wait = waits.remove(0);
-        let login = log_in_at_home(&self.config, self.server.port(), self.pin);
+        let login = log_in_at_home(&self.config, self.server.port(), self.pin, self.checks.clone());
         let events = self.events.clone();
         let renewing = tokio::spawn(async move {
             tokio::time::sleep(wait).await;
@@ -781,9 +793,10 @@ impl Coordinator {
 
     fn dial(&mut self, name: String, inbox: Relay, waits: Vec<Duration>) {
         let Some(pin) = inbox.fingerprint else { return };
+        let Some(owner) = self.config.contacts.get(&name) else { return }; // removed just now
         self.dialing.insert(name.clone());
         self.tried.insert(name.clone(), inbox.clone());
-        let mut target = Target::new(&inbox.host, inbox.port, Security::Pinned(pin));
+        let mut target = Target::new(&inbox.host, inbox.port, Security::Pinned(pin), owner);
         target.proxy = Some(self.config.proxy);
         target.timeout = self.config.timing.dial_timeout;
         let config = &self.config;
@@ -791,9 +804,9 @@ impl Coordinator {
             (config.username.clone(), config.identity.clone(), config.listener.clone(), config.options);
         let contacts: Arc<dyn Contacts> = Arc::new(Only { contacts: config.contacts.clone(), name: name.clone() });
         let files = (config.files)();
-        let events = self.events.clone();
+        let (events, checks) = (self.events.clone(), self.checks.clone());
         tokio::spawn(async move {
-            let result = Client::connect(&username, identity, contacts, listener, files, options, &target).await;
+            let result = Client::connect_with(&username, identity, contacts, listener, files, options, &target, checks).await;
             let _ = events.send(Event::Dialed { name, inbox, waits, result });
         });
     }
@@ -849,6 +862,14 @@ impl Coordinator {
             LoginFailure::PinMismatch => format!(
                 "{name}'s inbox showed another certificate than the one in their invite code: nothing was sent there. Ask {name} \
                  for their invite code again"
+            ),
+            LoginFailure::NotTheirs => format!(
+                "WARNING: what answers at {name}'s address did not prove that it is {name}'s inbox. It was not told who you are. \
+                 Ask {name} for their invite code again, and compare how your addresses start and end"
+            ),
+            LoginFailure::OtherVersion => format!(
+                "{name}'s inbox hung up, or runs another version of Chatty. If one of you has not upgraded yet, you can't chat with \
+                 each other: everyone has to upgrade"
             ),
             _ => return, // offline, most likely: they dial you when they start
         };
@@ -964,7 +985,8 @@ mod tests {
         let (cert, key) = crate::tls::ensure_certificate(dir.path(), host).unwrap();
         let own = Relay::new(host, 7878, Some(crate::tls::certificate_fingerprint(&cert).unwrap())).unwrap();
         let identity = Arc::new(Identity::generate());
-        let mut relay = RelayConfig::new(host, Some(crate::tls::server_config(&cert, &key).unwrap()), crate::logging::silent());
+        let mut relay =
+            RelayConfig::new(host, identity.clone(), Some(crate::tls::server_config(&cert, &key).unwrap()), crate::logging::silent());
         relay.members = Some(Arc::new(HashMap::from([("alice".to_string(), *identity.public())])));
         let notices = Arc::new(Notices::default());
         let config = MeshConfig {
