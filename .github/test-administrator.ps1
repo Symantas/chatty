@@ -7,11 +7,13 @@ $ErrorActionPreference = 'Stop'
 $locked = Join-Path $env:ProgramFiles 'Chatty\chatty.exe'
 if (Test-Path $locked) { throw "$locked is there already" }
 $user = 'chatty-test'
-$password = 'Aa1!' + [guid]::NewGuid()
-New-LocalUser -Name $user -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+$password = ConvertTo-SecureString "Aa1!$([guid]::NewGuid())" -AsPlainText -Force
+$credential = [pscredential]::new("$env:COMPUTERNAME\$user", $password)
+New-LocalUser -Name $user -Password $password | Out-Null
 Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user # an administrator, who still has to be asked
 $work = Join-Path $env:PUBLIC 'chatty-test'
 New-Item -ItemType Directory -Path $work | Out-Null
+icacls $work /grant "${user}:(OI)(CI)M" | Out-Null
 $program = Join-Path $work 'chatty.exe'
 Copy-Item $Chatty $program
 $agreed = (Get-FileHash $program).Hash
@@ -20,16 +22,24 @@ $agreed = (Get-FileHash $program).Hash
 function Ordinary($name, $command) {
   $script = Join-Path $work "$name.cmd"
   $said = Join-Path $work "$name.txt"
-  Set-Content -Path $script -Value '@echo off', 'set CHATTY_NO_KEYRING=1', 'whoami /groups | findstr S-1-16-', $command, 'echo exit code %ERRORLEVEL%'
-  $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument "/d /c `"`"$script`" >`"$said`" 2>&1`""
-  Register-ScheduledTask -TaskName "chatty-$name" -Action $action -User "$env:COMPUTERNAME\$user" -Password $password -RunLevel Limited | Out-Null
-  Start-ScheduledTask -TaskName "chatty-$name"
-  $text = ''
-  for ($try = 0; $try -lt 60 -and $text -notmatch 'exit code \d'; $try++) {
-    Start-Sleep -Seconds 1
-    if (Test-Path $said) { $text = [string](Get-Content -Raw $said) }
-  }
-  Unregister-ScheduledTask -TaskName "chatty-$name" -Confirm:$false
+  $own = "$env:SystemDrive\Users\$user"
+  Set-Content -Path $script -Value @(
+    '@echo off'
+    'set CHATTY_NO_KEYRING=1'
+    "set USERPROFILE=$own"
+    "set APPDATA=$own\AppData\Roaming"
+    "set LOCALAPPDATA=$own\AppData\Local"
+    "set TEMP=$own\AppData\Local\Temp"
+    "set TMP=$own\AppData\Local\Temp"
+    'whoami /groups | findstr S-1-16-'
+    $command
+    'echo exit code %ERRORLEVEL%'
+  )
+  # (A scheduled task would have all rights of an administrator, even with RunLevel Limited.)
+  $process = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /c `"`"$script`" >`"$said`" 2>&1`"" `
+    -Credential $credential -LoadUserProfile -WorkingDirectory $work -PassThru
+  if (-not $process.WaitForExit(60000)) { $process.Kill($true) }
+  $text = [string](Get-Content -Raw $said)
   Write-Host "--- $name`n$text"
   if ($text -notmatch 'S-1-16-8192') { throw "$name did not run as an ordinary program" }
   if ($text -notmatch 'exit code 0') { throw "$name failed" }
