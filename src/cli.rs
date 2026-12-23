@@ -16,7 +16,7 @@ use crate::app::{ChatApp, ChatList};
 use crate::chats::Conversation;
 use crate::client::{Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
 use crate::crypto::{Identity, PublicIdentity};
-use crate::files::{file_saved, human_size, FileInbox, FilePart, InboxLimits, OutgoingFile, SentLately, MAX_FILE_SIZE};
+use crate::files::{clean_name, file_saved, human_size, FileInbox, FilePart, InboxLimits, OutgoingFile, SentLately, MAX_FILE_SIZE};
 use crate::guard;
 use crate::hardening::harden_process;
 use crate::hosting::{self, Address};
@@ -30,7 +30,8 @@ use crate::protocol::{self, check_server_name, valid_username};
 use crate::screen::{chat_key, notice, BoxFuture, Line, PlainScreen, Screen, SimpleScreen, Style, YES_OR_NO};
 use crate::server::{OnRefused, RelayConfig, RelayServer};
 use crate::tls::{
-    certificate_fingerprint, ensure_certificate, format_fingerprint, parse_fingerprint, prepare_relay_directory, server_config, CERT_FILE,
+    certificate_fingerprint, ensure_certificate, format_fingerprint, holds_certificate, parse_fingerprint, prepare_relay_directory,
+    server_config,
 };
 use crate::tor;
 use crate::tor_bundle;
@@ -275,8 +276,11 @@ fn read_secret(prompt: &str) -> Result<Typed> {
 /// the passphrase as it is typed and the keys once unlocked. Say so and ask,
 /// once per run, before unlocking anything.
 fn check_startup_risks() -> Result<()> {
+    ask_about(crate::integrity::startup_risks(), "Unlock your keys anyway?", "stopped: your keys stay locked")
+}
+
+fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Result<()> {
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let risks = crate::integrity::startup_risks();
     if risks.is_empty() || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
@@ -285,10 +289,10 @@ fn check_startup_risks() -> Result<()> {
         eprintln!("  - {risk}");
     }
     eprintln!("If you did not set this up yourself, something on this computer may be spying on programs.");
-    if confirm("Unlock your keys anyway?")? {
+    if confirm(question)? {
         Ok(())
     } else {
-        fail("stopped: your keys stay locked")
+        fail(stopped)
     }
 }
 
@@ -756,14 +760,11 @@ fn show_address(address: &Address, port: u16) {
     }
 }
 
-/// Your saved relay, if it is the relay on this computer (its certificate is the one in `directory`).
+/// Your saved relay, if it is the relay on this computer (its certificate is in `directory`).
 fn own_relay(store: &KeyStore, directory: &Path) -> Result<Option<Relay>> {
-    let (relay, cert) = (store.relay()?, directory.join(CERT_FILE));
-    let Some(relay) = relay else { return Ok(None) };
-    if relay.fingerprint.is_none() || !cert.exists() {
-        return Ok(None);
-    }
-    Ok((relay.fingerprint == Some(certificate_fingerprint(&cert)?)).then_some(relay))
+    let Some(relay) = store.relay()? else { return Ok(None) };
+    let Some(pin) = &relay.fingerprint else { return Ok(None) };
+    Ok(holds_certificate(directory, &relay.host, pin)?.then_some(relay))
 }
 
 fn cmd_host(port: u16, onion: bool, store: &Arc<KeyStore>) -> Result<()> {
@@ -1141,7 +1142,18 @@ fn serve_here(args: &mut ServeArgs, operator: Option<&KeyStore>) -> Result<Optio
         return fail("give the address friends connect to with --name (only your own relay, with its own certificate, is found by itself)");
     };
     let directory = args.dir.clone().unwrap_or_else(|| operator.home.join("relay"));
-    let relay = own_relay(operator, &directory)?;
+    let relay = match own_relay(operator, &directory) {
+        Err(_) if args.onion => None, // whatever is wrong with its certificate: it gets a new one
+        relay => relay?,
+    };
+    // Never go from an onion address to an IP address by accident.
+    let was_onion = operator.relay()?.is_some_and(|saved| tor::is_onion(&saved.host)) && directory.join("onion").exists();
+    if relay.is_none() && was_onion && !args.onion {
+        return fail(
+            "your saved relay is an onion service, but its certificate is not in the relay's directory. To set it up again there, add \
+             --onion (friends then need your new invite code). To run a relay at your IP address instead: chatty host",
+        );
+    }
     let set_up = match &relay {
         None => true,
         Some(relay) => args.onion && !tor::is_onion(&relay.host),
@@ -1621,6 +1633,7 @@ impl ChatState {
     }
 }
 
+/// What Tab completes. Not /send!, which is only for those who mean it.
 const COMMANDS: [&str; 13] =
     ["/to", "/msg", "/send", "/invite", "/add", "/accept", "/verify", "/remove", "/newgroup", "/groupadd", "/contacts", "/help", "/quit"];
 
@@ -1680,7 +1693,10 @@ impl ChatList for ChatState {
 pub const HELP: &str = "  Talking
   /to <contact|group>          talk to someone; then just type your messages
   /msg <contact|group> <text>  send one message elsewhere, staying where you are
-  /send [<name>] <file>        send a file, to the current chat or to <name>
+  /send [<name>] <file>        send a JPEG, PNG or WebP photo, to the current chat
+                               or to <name>, without its place, camera and name
+  /send! [<name>] <file>       send any file; what can't be cleaned goes as it is,
+                               with all it says about you
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
@@ -1838,7 +1854,8 @@ impl ChatShell {
             let result = match name.to_lowercase().as_str() {
                 "/to" => self.to(rest).map(|()| true),
                 "/msg" => self.msg(rest).await.map(|()| true),
-                "/send" => self.send_file(rest).map(|()| true),
+                "/send" => self.send_file(rest, false).map(|()| true),
+                "/send!" => self.send_file(rest, true).map(|()| true),
                 "/invite" => {
                     self.show_invite();
                     Ok(true)
@@ -1922,9 +1939,11 @@ impl ChatShell {
         Ok(())
     }
 
-    fn send_file(&mut self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+    /// A photo is cleaned first; any other file is sent only if you `insist`.
+    fn send_file(&mut self, rest: &str, insist: bool) -> std::result::Result<(), KeyStoreError> {
         if rest.is_empty() {
-            self.say("usage: /send <file>, or /send <contact|group> <file>");
+            let send = if insist { "/send!" } else { "/send" };
+            self.say(&format!("usage: {send} <file>, or {send} <contact|group> <file>"));
             return Ok(());
         }
         let (name, path) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -1941,18 +1960,25 @@ impl ChatShell {
             self.say("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>");
             return Ok(());
         };
-        let outgoing = match OutgoingFile::open(&typed_path(path), self.max_file_size) {
+        let outgoing = match OutgoingFile::for_sending(&typed_path(path), self.max_file_size, insist) {
             Ok(outgoing) => outgoing,
             Err(e) => {
                 self.say(&format!("not sent: {e}"));
                 return Ok(());
             }
         };
-        self.say(&format!("sending {} ({}) to {conversation}; you can go on chatting", outgoing.name, human_size(outgoing.size)));
+        // You see your own name for it, your friend the one that says nothing.
+        let own_name = clean_name(&outgoing.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let how = if outgoing.cleaned { "cleaned" } else { "NOT cleaned" };
+        self.say(&format!(
+            "sending {own_name} ({}) to {conversation}, {how}, as {}; you can go on chatting",
+            human_size(outgoing.size),
+            outgoing.name
+        ));
         let (client, screen, mut closing) = (self.client.clone(), self.screen.clone(), self.closing.subscribe());
         self.transfers.retain(|t| !t.is_finished());
         self.transfers.push(tokio::spawn(async move {
-            let (name, to) = (outgoing.name.clone(), conversation.to_string());
+            let (name, to) = (own_name, conversation.to_string());
             let mut shown = 0; // percent
             let (progress_screen, progress_name, progress_to) = (screen.clone(), name.clone(), to.clone());
             let progress = Box::new(move |part: &FilePart| {
@@ -2819,7 +2845,7 @@ fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
             store.set_tor(Some(setting))?;
             println!("Tor is on: from now on Chatty reaches relays only through Tor at {socks}, never directly.");
             println!("Relays see a Tor exit (or nothing, for a .onion relay), not your IP address.");
-            if own_relay(store, &store.home.join("relay"))?.is_some() {
+            if own_relay(store, &store.home.join("relay")).is_ok_and(|own| own.is_some()) {
                 println!(
                     "Your own relay runs on this computer, though: friends still reach it at your address. \
                      To hide that too, run the relay as an onion service."
@@ -2967,12 +2993,12 @@ fn cmd_guard_devices(on: bool, store: &Arc<KeyStore>) -> Result<()> {
 fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<()> {
     match action {
         GuardAction::Status => guard_status(store),
-        GuardAction::Install { yes, boot } => guard_install(*yes, *boot),
+        GuardAction::Install { yes, boot } => guard_install(*yes, *boot, store),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
         GuardAction::Devices { state } => cmd_guard_devices(state == "on", store),
-        GuardAction::Lock { yes, undo: false, .. } => guard_lock(*yes),
-        GuardAction::Lock { yes, undo: true, as_administrator } => guard_unlock(*yes, *as_administrator),
-        GuardAction::Remove { yes } => guard_remove(*yes),
+        GuardAction::Lock { yes, undo: false, .. } => guard_lock(*yes, store),
+        GuardAction::Lock { yes, undo: true, as_administrator } => guard_unlock(*yes, *as_administrator, store),
+        GuardAction::Remove { yes } => guard_remove(*yes, store),
     }
 }
 
@@ -3079,16 +3105,89 @@ fn guard_status(store: &KeyStore) -> Result<()> {
     Ok(())
 }
 
+/// Before anything that ends in administrator rights: close this process to your
+/// other programs, as before a passphrase. What it hands over then (the program,
+/// its SHA-256, the command) is what you agree to. As root there is no one to
+/// close it to: ordinary programs cannot reach it.
+///
+/// It cannot undo what was done to Chatty before this, as it started: that is
+/// like replacing Chatty's file, which only a locked one is safe from.
+fn protect_before_administrator(store: &KeyStore) -> Result<()> {
+    if is_root() {
+        return Ok(());
+    }
+    await_permission(store);
+    #[cfg(target_os = "linux")]
+    go_on_in_fresh_memory()?;
+    harden_process();
+    // Not even with CHATTY_ALLOW_DEBUGGING=1.
+    if let Some(pid) = crate::hardening::tracer() {
+        return fail(format!("another program (process {pid}) is tracing Chatty, so it does not ask for administrator rights"));
+    }
+    let mut risks = crate::integrity::startup_risks();
+    risks.retain(|risk| !risk.starts_with("/etc/")); // only root can change those, and they are in root's programs too
+    ask_about(risks, "Ask for administrator rights anyway?", "stopped: nothing changed")
+}
+
+/// Go on in a child process, closed to your other programs from its first
+/// moment; this one only waits for it, and exits as it does. A program that
+/// opened this one's memory before it was closed can use it still, but the
+/// child's memory is another.
+///
+/// (The child has no watchdog: that needs its memory open to itself. It is
+/// there for one question and one command.)
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn go_on_in_fresh_memory() -> Result<()> {
+    let cannot = |what: &str| CliError::Message(format!("cannot {what}: {}", std::io::Error::last_os_error()));
+    // SAFETY: prctl takes plain integers. Nothing has started a thread yet, so the child of fork
+    // is whole, and may do anything.
+    let child = unsafe {
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) != 0 {
+            return Err(cannot("close Chatty to other programs"));
+        }
+        libc::fork()
+    };
+    match child {
+        -1 => Err(cannot("start a process")),
+        0 => Ok(()),
+        child => {
+            let mut status = 0;
+            // SAFETY: waits for our own child, and writes its status into an integer of ours.
+            while unsafe { libc::waitpid(child, &mut status, 0) } == -1 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return Err(cannot("wait for Chatty"));
+                }
+            }
+            std::process::exit(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) })
+        }
+    }
+}
+
+/// The menu entry and the link in your folders are yours to change: as root,
+/// locking stays out of them, as your other programs could lead it elsewhere.
+fn refuse_root_in_your_folders(place: &install::Place) -> Result<()> {
+    for file in [&place.program, &place.entry] {
+        let folder = file.ancestors().skip(1).find(|folder| folder.exists()).unwrap_or(Path::new("/"));
+        if is_root() && lockdown::changeable_by_others(folder)?.is_some() {
+            return fail("run this as yourself, without sudo: Chatty asks for administrator rights when it needs them");
+        }
+    }
+    Ok(())
+}
+
 /// `chatty guard lock`: see `lockdown`.
-fn guard_lock(yes: bool) -> Result<()> {
+fn guard_lock(yes: bool, store: &KeyStore) -> Result<()> {
     let target = lockdown::program().ok_or_else(|| CliError::Message("this system does not say where programs go".into()))?;
     if lockdown::running_locked() {
         println!("Chatty is locked: only an administrator can change {}", target.display());
         return Ok(());
     }
+    protect_before_administrator(store)?;
     // Read now, before you are asked: what is locked is the Chatty you agree with, whatever is put in its file meanwhile.
     let program = running_program()?;
     let place = install::Place::here().ok_or_else(|| CliError::Message("this system does not say where your programs go".into()))?;
+    refuse_root_in_your_folders(&place)?;
     let locked = || lockdown::locked().and_then(|locked| std::fs::read(locked).ok()).is_some_and(|bytes| bytes == program);
     if !locked() {
         if !yes {
@@ -3120,7 +3219,7 @@ fn guard_lock(yes: bool) -> Result<()> {
 }
 
 /// `chatty guard lock --undo`
-fn guard_unlock(yes: bool, as_administrator: bool) -> Result<()> {
+fn guard_unlock(yes: bool, as_administrator: bool, store: &KeyStore) -> Result<()> {
     #[cfg(windows)]
     if as_administrator {
         // Chatty runs this itself, from the locked program.
@@ -3132,7 +3231,9 @@ fn guard_unlock(yes: bool, as_administrator: bool) -> Result<()> {
         println!("Chatty is not locked.");
         return Ok(());
     };
+    protect_before_administrator(store)?;
     let place = install::Place::here().ok_or_else(|| CliError::Message("this system does not say where your programs go".into()))?;
+    refuse_root_in_your_folders(&place)?;
     if Path::new(BOOT_UNIT).exists() || matches!(guard::status(), guard::Status::Protected | guard::Status::NotThisBinary) {
         return fail("the kernel guard needs the locked program: run 'chatty guard remove' first");
     }
@@ -3153,10 +3254,11 @@ fn guard_unlock(yes: bool, as_administrator: bool) -> Result<()> {
     Ok(())
 }
 
-fn guard_install(yes: bool, boot: bool) -> Result<()> {
+fn guard_install(yes: bool, boot: bool, store: &KeyStore) -> Result<()> {
     if let Some(reason) = guard::unsupported_reason() {
         return fail(format!("the kernel guard cannot run here: {reason}"));
     }
+    protect_before_administrator(store)?;
     let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
     let movable = lockdown::changeable_by_others(&exe)?.is_some();
     if !yes {
@@ -3197,12 +3299,13 @@ fn guard_install(yes: bool, boot: bool) -> Result<()> {
     Ok(())
 }
 
-fn guard_remove(yes: bool) -> Result<()> {
+fn guard_remove(yes: bool, store: &KeyStore) -> Result<()> {
     let installed = Path::new(guard::PIN_DIR).exists() || Path::new(BOOT_UNIT).exists();
     if guard::status() == guard::Status::Off && !installed && is_root() {
         println!("The kernel guard is not loaded.");
         return Ok(());
     }
+    protect_before_administrator(store)?;
     if !yes && !confirm("Unload Chatty's kernel guard? Programs with administrator rights could then read Chatty's memory again.")? {
         println!("Nothing changed.");
         return Ok(());
@@ -3261,7 +3364,8 @@ fn ask_for_root(program: &Path, instead: &str) -> Result<std::process::Command> 
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut command = if let Some(sudo) = root_tool("sudo", &path) {
         let mut c = std::process::Command::new(sudo);
-        c.arg("--");
+        // -k: always your password, which sudo then does not remember for your other programs.
+        c.args(["-k", "--"]);
         c
     } else if let Some(pkexec) = root_tool("pkexec", &path) {
         std::process::Command::new(pkexec)
@@ -3290,32 +3394,39 @@ fn finished(status: std::process::ExitStatus) -> Result<()> {
     }
 }
 
-/// Puts the program on its input ($1 bytes of it) at $2, owned by root, and
-/// runs it with the other arguments; if $2 is empty, runs it and leaves no copy.
+/// Puts the program on its input at $2, owned by root, and runs it with the
+/// other arguments; if $2 is empty, runs it and leaves no copy. But only if its
+/// SHA-256 is $1, checked on the copy, where nobody but root can change it.
 const COPY_AND_RUN: &str = r#"set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-size=$1 to=$2
+hash=$1 to=$2
 shift 2
 umask 022
 mkdir -p /usr/local/bin
 new=$(mktemp /usr/local/bin/.chatty.XXXXXX)
 trap 'rm -f "$new"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
 cat > "$new"
-[ "$(wc -c < "$new")" -eq "$size" ] || { echo "error: the copy of Chatty is not whole" >&2; exit 1; }
+if command -v sha256sum >/dev/null; then sum=$(sha256sum < "$new")
+elif command -v shasum >/dev/null; then sum=$(shasum -a 256 < "$new")
+elif command -v sha256 >/dev/null; then sum=$(sha256 -q < "$new")
+else echo "error: this system has no sha256sum, which checks the copy of Chatty" >&2; exit 1; fi
+[ "${sum%% *}" = "$hash" ] || { echo "error: the copy of Chatty is not the program you agreed to: thrown away" >&2; exit 1; }
 chown 0:0 "$new"
 chmod 755 "$new"
 if [ -n "$to" ]; then
     [ ! -d "$to" ] || { echo "error: $to is a folder" >&2; exit 1; }
     mv -f "$new" "$to"
     new=$to
-    trap - EXIT
+    trap - EXIT INT HUP TERM
 fi
 "$new" "$@""#;
 
 /// Run `program` with `args` as root, from a copy that only root can change. It
 /// stays as the locked program if `keep`. The copy is made of these bytes, not
-/// of what is in Chatty's file by then, and until it is made root runs only the
-/// system's own shell.
+/// of what is in Chatty's file by then, and until root has checked its SHA-256
+/// it runs only the system's own tools.
 fn run_copy_as_root(program: &[u8], args: &[&str], keep: bool) -> Result<()> {
     let target = lockdown::program().unwrap_or_default();
     // Where others can change the copy too, it is no better than the original.
@@ -3328,13 +3439,13 @@ fn run_copy_as_root(program: &[u8], args: &[&str], keep: bool) -> Result<()> {
         ));
     }
     let cannot = |e: std::io::Error| CliError::Message(format!("cannot copy Chatty: {e}"));
-    let size = program.len().to_string();
+    let hash = hex::encode(crate::crypto::sha256(program));
     let mut command = if is_root() {
         std::process::Command::new("/bin/sh")
     } else {
         ask_for_root(Path::new("/bin/sh"), &format!("chatty {}", args.join(" ")))?
     };
-    command.args(["-c", COPY_AND_RUN, "chatty", &size]).arg(if keep { &*target } else { Path::new("") }).args(args);
+    command.args(["-c", COPY_AND_RUN, "chatty", &hash]).arg(if keep { &*target } else { Path::new("") }).args(args);
     let mut child = command.stdin(std::process::Stdio::piped()).spawn().map_err(cannot)?;
     // An error here means that it ended early, and it says why.
     let _ = child.stdin.take().map(|mut input| input.write_all(program));
@@ -3364,9 +3475,17 @@ fn remove_boot_service() -> Result<bool> {
     Ok(true)
 }
 
+/// Where the system's own tools are. Not the PATH, which may be yours even as root.
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin";
+
 fn systemctl(args: &[&str]) -> Result<()> {
-    let status =
-        std::process::Command::new("systemctl").args(args).status().map_err(|e| CliError::Message(format!("cannot run systemctl: {e}")))?;
+    let program = std::env::split_paths(SYSTEM_PATH).map(|folder| folder.join("systemctl")).find(|file| file.is_file());
+    let program = program.ok_or_else(|| CliError::Message("this system has no systemctl".into()))?;
+    let status = std::process::Command::new(program)
+        .env("PATH", SYSTEM_PATH)
+        .args(args)
+        .status()
+        .map_err(|e| CliError::Message(format!("cannot run systemctl: {e}")))?;
     if status.success() {
         Ok(())
     } else {
@@ -3614,6 +3733,8 @@ pub fn main(argv: Vec<String>) -> i32 {
             return e.exit_code();
         }
     };
+    // A Tor that Chatty started ends with it, also when tampering stops Chatty.
+    crate::integrity::before_stop(crate::tor::stop_all);
     let store = Arc::new(KeyStore::new(cli.home.clone().unwrap_or_else(default_home)));
     let opened = cli.command.is_none();
     let command = cli.command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });

@@ -36,9 +36,14 @@ version.
    re-key waits until your friend has picked up the previous one, so quick
    re-keys in a row never mistake messages in flight for lost ones), so someone who
    copied the session keys (say, from a memory dump) can read along only
-   until then (**post-compromise security**). If your friend does not answer
-   a re-key within a minute, you are warned and the next message tries
-   again. Messages already on their way are not lost: your friend keeps
+   until then (**post-compromise security**). In a busy chat, messages go on
+   in the old session while the new one is set up, up to 200 in all. After
+   10 minutes nothing you write uses it any more: it waits for the new keys,
+   so the first message after a pause already has them. If your friend does
+   not answer a re-key within a minute, you are warned (and told how many
+   messages wait), and the next message tries again. If you quit while
+   messages wait, Chatty gives them 5 seconds, then says what was not sent.
+   Messages already on their way are not lost: your friend keeps
    sending in the old session until your confirmation arrives, so when you
    started the re-key the old session still *receives* until the first
    message in the new one arrives, or for 30 seconds (so stolen old keys
@@ -60,7 +65,7 @@ version.
    withheld the *last* ones, so every message also acknowledges what has
    arrived so far (inside the encryption, invisible to the relay). If your
    friend has nothing to say, their Chatty sends an acknowledgement of its
-   own after 2 seconds (or when it quits), padded like any message. If a message you sent is
+   own after 2 to 8 seconds, at random (or when it quits), padded like any message. If a message you sent is
    not acknowledged within a minute, you see "N message(s) to bob not
    confirmed delivered", and Chatty re-keys the session so that the
    accounting starts afresh. If the connection ends first, you see it at
@@ -78,7 +83,7 @@ version.
    authenticated sender on every message, so it cannot be spoofed by other
    users. The connection uses TLS 1.3 (only: older versions are refused,
    both ways). A relay's own self-signed certificate (a server certificate,
-   not a certificate authority) is
+   not a certificate authority, naming no address) is
    **pinned** like an SSH host key: your Chatty knows its SHA-256
    fingerprint (from an invite code or `chatty relay`) and compares it right
    after the TLS handshake, before sending a single byte, so a machine that
@@ -106,7 +111,12 @@ version.
    are shown at most a few times a minute: strangers cannot flood your chat.
    A request never replaces a contact's key (`/accept bob` for a different
    key than bob's is refused).
-8. **Files** travel inside ordinary messages, in parts of 252 KiB, so they
+8. **Files.** `/send` sends only photos, and cleans them first. A photo (JPEG, PNG or WebP, told
+   by its content) is written anew with only the parts that make up the
+   picture, taken from a list of what may stay; of its metadata, only the
+   orientation is kept. Anything else is refused unless you insist
+   (`/send!`). The name sent is `photo` or `file` with the extension. The file
+   is opened once, so another one can't take its place. Files travel inside ordinary messages, in parts of 252 KiB, so they
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
    verified contacts are accepted, at most 3 at once from each, none larger
@@ -123,7 +133,7 @@ version.
    normalised), no runs of spaces (which could push `.exe` out of sight),
    not too long. Types that run something when opened (programs, scripts,
    shortcuts such as `.lnk`, `.url` or `.library-ms`, installers, disk
-   images, documents with macros, web pages and SVG pictures) get `_` appended, and names Windows acts
+   images, documents with macros, older Office documents, web pages and SVG pictures) get `_` appended, and names Windows acts
    on by themselves (`desktop.ini`) a `_` in front. A file is refused unless
    it fits on the disk with 1 GB to spare, counting what files already on
    their way will still take, and its space is set aside when it starts;
@@ -178,6 +188,12 @@ version.
    different copy with the same version, is refused: it could bring back a
    contact you removed. If you restored a backup on purpose, run
    `chatty reanchor` (it asks you to confirm, and for your passphrase).
+   It says what the backup changes, compared with `store.last`, a copy of
+   the newest list that Chatty keeps beside it, or lists all it holds if
+   that copy is gone too. The backup is then saved as the newest version,
+   so every older copy stays refused.
+   If only `identity.key` is missing, Chatty makes no new identity over
+   your list: put the key back from a backup, or move the list away first.
    If the copy is exactly one change behind, the likely cause is a power
    cut that lost your last change: Chatty says so (reanchor, then redo
    it); saves now also flush the folder (Unix) or move write-through
@@ -224,12 +240,29 @@ version.
    supports it), so each new circuit costs a stranger real work, as a new
    address would.
    **Where Tor comes from.** For an onion service (this one, or relay-free
-   mode's) Chatty runs `CHATTY_TOR` if set, else the `tor` on your PATH, else
-   its own. It gets its own only after you agree: the Tor Project's Expert
+   mode's) Chatty runs `CHATTY_TOR` if set, else its own, else the `tor` on
+   your PATH. It gets its own only after you agree: the Tor Project's Expert
    Bundle, over HTTPS from torproject.org, in the exact version whose
    SHA-256 is built into Chatty. Any other file is refused, whoever sent it.
    It is unpacked into Chatty's own data folder and changes nothing else on
    the system. A newer Tor comes with a newer Chatty, which replaces it.
+   Every time before its own Tor starts, Chatty checks each of its files
+   against the SHA-256 built in, and that no other file is there; if
+   anything differs, it runs neither that Tor nor another in its place. A
+   Tor from elsewhere (and `CHATTY_TOR`) must be version 0.4.9.14 or newer: older ones lack
+   fixes that protect you. (These checks stop a swapped or damaged Tor, not
+   a program that already runs as you and changes files at the right moment.)
+   **If Tor dies**, Chatty says so and starts it again, checked again, with
+   the same address and SOCKS port.
+   **Bridges.** With a [`bridges.txt`](connecting.md#where-tor-is-blocked-bridges),
+   every Tor that Chatty starts reaches the network only through the bridges
+   in it, disguised by lyrebird, which comes with Chatty's own Tor. If the
+   file is there but has a mistake, or goes away while Chatty runs, Tor is not
+   started without it. The bridges go to Tor through a pipe, not as arguments,
+   which others on the computer could see. The file isn't signed: a program
+   that can change your files can remove it. Chatty looks for it in the
+   relay's or inbox's own folder, in the Chatty folder around that, and in
+   your usual Chatty folder (`CHATTY_HOME` or `~/.chatty`).
 12. **Relay-free mode** ("Connect privately" in the first run, or
    `chatty direct on`). There is no shared relay. Everyone's Chatty runs an **inbox**: a relay of their own, on
    127.0.0.1, behind an onion service of its own (keys in
@@ -247,6 +280,8 @@ version.
    whose inbox you do not know cannot be dialed, and Chatty never falls
    back to a shared relay for them: otherwise someone who strips the inbox
    from an invite could move your chat back to a relay that sees it.
+   An inbox belongs to one person, so Chatty neither saves nor dials one
+   that is your own or that another contact has already.
 
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
@@ -329,6 +364,8 @@ before use.
   (your messages stay "not confirmed delivered"). Its claim that a friend
   went offline is only believed so far as to stop sending: it cannot erase
   the evidence of what it withheld;
+- a friend who floods your Chatty with handshakes or parts of files: they are
+  answered at a pace that stays under the relay's limit, so your chat goes on;
 - a relay that floods your Chatty with forged messages (at most 64 wait to
   be handled, then Chatty stops reading; one warning per friend every 10
   seconds), or stops reading what you send (the connection is given up
@@ -353,6 +390,9 @@ before use.
   connects from. With `chatty tor on` it sees a Tor exit instead (see
   "Tor" above), but still your username and everything else listed under
   "Metadata".
+- **What your files say about you**, beyond the hidden details of a photo.
+  What it shows stays, and so do traces and marks in the picture itself. Files
+  sent with `/send!` go out as they are, if they can't be cleaned.
 - **Metadata, unless you chat without a relay.** The relay knows who talks
   to whom, when, and how many messages. In relay-free mode only the friend
   you write to sees that; still visible are, to anyone with your invite
@@ -363,9 +403,10 @@ before use.
   that a large transfer happens and roughly how large it is (to within
   252 KiB), though not the file's name, type or content.
   An honest relay does not *keep* this: its log never records who wrote to
-  whom, not even with `--verbose`, and records who comes online or goes
-  offline only with `--verbose`. A malicious relay can of course record
-  whatever it sees.
+  whom, and names nobody: no usernames, addresses or networks, not even with
+  `--verbose`, which adds that *someone* came online or went offline, why
+  connections ended, and warnings from an onion relay's Tor. A malicious
+  relay can of course record whatever it sees.
 - **What a friend sends you.** Chatty checks that a file comes from your
   friend and arrived exactly as sent, not that it is harmless: a friend
   whose computer is infected can send you malware. Chatty never opens it;
@@ -387,8 +428,9 @@ before use.
   `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
-  the old session stays in use (messages keep flowing; you are warned after
-  a minute). Someone who has your unlocked identity key can simply run new
+  what you write waits, unsent, once the old session has reached its limit
+  (you are warned after a minute). Confirmations, which say nothing you
+  wrote, still use it. Someone who has your unlocked identity key can simply run new
   handshakes as you.
 - **Skipped verification.** If you add a contact without comparing the safety
   number (or with `--yes`), you are trusting whoever handed you the key.
@@ -417,7 +459,7 @@ before use.
   reported "not confirmed delivered" once, even those that did arrive;
   then the re-key restores confirmations.
 - **Timing.** Acknowledgements are padded like messages, but their timing
-  tells the relay that a message was received about two seconds earlier.
+  tells the relay that a message was received some seconds earlier.
 - **Rolling back your contact list, without a keyring or against malware.**
   Without an OS keyring (you are warned), someone who saved an old copy of
   your signed `store.json` could put it back while Chatty is not running,

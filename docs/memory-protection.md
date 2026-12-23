@@ -7,12 +7,13 @@ them, and what it can't stop. `chatty guard` shows what is on for you.
 | Layer | When | What it does | Code |
 |---|---|---|---|
 | [1. Closed to other programs](#1-closed-to-other-programs) | always | keeps your other programs from reading Chatty's memory, and your keys out of swap and crash dumps | `hardening.rs`, `locked.rs`, `alloc.rs` |
-| [2. Watching itself](#2-watching-itself) | always | notices a debugger, changed or injected code, and changed keys | `integrity.rs` |
-| [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | if you allow it | notices programs and devices that can read other programs' memory | `integrity.rs`, `hardware.rs` |
+| [2. Watching itself](#2-watching-itself) | always | notices a debugger, changed or injected code, and changed keys | `integrity.rs`, `integrity/` |
+| [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | if you allow it | notices programs and devices that can read other programs' memory | `integrity.rs`, `integrity/`, `hardware.rs` |
 | [4. The kernel guard](#4-the-kernel-guard-linux) | if you turn it on, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
 
 When layer 2 or 3 finds something that could take your keys, Chatty wipes them
-from memory, says what it saw, and exits with status 70.
+from memory, says what it saw (all of it, up to ten things), and exits with
+status 70.
 
 ## 1. Closed to other programs
 
@@ -33,7 +34,9 @@ to your contact list each have a page of memory to themselves:
 - between two pages that nobody can touch, so a read or write past the end
   crashes Chatty instead of leaking the key;
 - locked in RAM, so never written to swap, and left out of dumps and child
-  processes;
+  processes. Windows can lock it only while Chatty uses the key; in between,
+  what it might write there is encrypted (see below). If your system refuses to
+  lock all keys, Chatty says so as it starts;
 - readable only for the moment Chatty uses the key;
 - sealed with a keyed hash, checked at every use and every two seconds, so a
   change behind Chatty's back shows;
@@ -44,9 +47,9 @@ to your contact list each have a page of memory to themselves:
 - on Windows, encrypted between uses with a key that only the Windows kernel
   has.
 
-A key for a single message lives in ordinary memory while it's in use. So do
-the keys that Chatty works out ahead when messages go missing; normally there
-are none.
+A key for a single message lives in ordinary memory while it's in use. The
+keys that Chatty works out ahead when messages go missing are guarded like the
+others, except while it works them out; normally there are none.
 
 **Everything else.** Every block of memory that Chatty frees is overwritten with
 zeros first, also the copies that libraries make.
@@ -55,7 +58,7 @@ zeros first, also the copies that libraries make.
 
 Chatty checks itself as it starts, and then every two seconds:
 
-- **Is a debugger attached?**
+- **Is a debugger attached,** to any of its threads?
 - **Is the code still the same?** Chatty hashes its own code and that of every
   library it loaded, and compares. On Linux it also compares them with the files
   on disk at the start, so a change made before that shows too.
@@ -89,7 +92,7 @@ until then, and a file put there by someone else does no more than that.
 
 - **a known memory tool running,** even one that leaves Chatty alone: Cheat
   Engine, x64dbg, WinDbg, IDA, Frida, GDB, strace and others (`KNOWN_TOOLS` in
-  `integrity.rs`). Add your own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
+  `integrity/tools.rs`). Add your own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
 - **a program of yours that holds Chatty's memory open:** `/proc/<pid>/mem` on
   Linux, a handle with access to memory on Windows. On Windows, programs that
   already had one when Chatty started, like the one that started it, are
@@ -113,8 +116,9 @@ put in while the computer was off looks like any other.
 
 Layers 1 to 3 run as you, so root can get past them. The kernel guard is a small
 eBPF program that runs inside the kernel. While it's on, the kernel refuses
-every other process, root's included, that wants to debug Chatty or open its
-memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv` and the like).
+every other process, root's included, that wants to debug or profile Chatty or
+open its memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`, `perf` and the
+like).
 
 ```sh
 chatty guard install          # load it, until the next restart
@@ -133,9 +137,20 @@ chatty guard remove
   gets no such check, so a bug in one can take the computer down.
 - **It covers every Chatty** you start from the same program file, from the first
   instruction. After an upgrade, install it again.
+- **It refuses what was prepared before.** Chatty doesn't start in a process that
+  is already being debugged or profiled ("Operation not permitted"). A Chatty
+  that was open before you installed the guard should be closed and opened again.
+- **It limits one kind of profiling for everyone.** While it's on, `perf`
+  and tools like it can't follow or copy the stack or registers of every program
+  at once (`perf record -a -g`), because Chatty's would be among them. Other
+  profiling works.
 - **It stays while it matters.** If someone removes the guard, it still protects
   each Chatty that is open until that one closes. Its list of protected programs
-  is frozen once it's loaded.
+  is frozen once it's loaded, for other eBPF programs too.
+- **It doesn't take a simple sandbox's word.** Whoever starts Chatty can put it
+  in a sandbox (seccomp) that says the guard is on when it isn't. Under such a
+  filter `chatty guard` says that it can't tell. A sandbox built to deceive can
+  hide itself too.
 - **It keeps a record.** `chatty guard`, run as root, shows who was refused.
 - **`--boot`** adds a systemd service.
 
@@ -161,8 +176,9 @@ driver, but they would open the very hole Chatty wants to close.
   the check, and go on reading ordinary memory: your messages, not your keys.
   Only the kernel guard, which works from the first instruction, stops this.
 - **An administrator.** On Windows they can read Chatty's memory. On Linux the
-  kernel guard is in their way, but not if they load kernel code of their own or
-  use the kernel's tracing tools. Secure Boot makes that harder.
+  kernel guard is in their way, but not if they load kernel code of their own,
+  use kernel probes, or were profiling the whole computer before the guard was
+  loaded. Secure Boot makes that harder.
 - **A copy of all memory,** taken by a device or from a computer that was just
   switched off.
 
@@ -188,7 +204,8 @@ changed keys stay on.
   that test skips itself. Where the kernel refuses such programs, `sudo bpf/check.sh` tests its decisions only.
 - **The compiled guard is in the repository** (`src/guard/chatty_guard.bpf.o`),
   so building Chatty needs no clang. After a change to the C source, run
-  `bpf/build.sh`.
+  `bpf/build.sh` with clang 18 and commit the result: CI rebuilds it with that
+  version (`bpf/check-built.sh`) and fails if a single byte differs.
 - **Its licence.** The kernel loads such programs only under a GPL-compatible
   licence, so `bpf/chatty_guard.bpf.c` and `bpf/check.c` are `GPL-2.0-only OR
   MIT`. The rest of Chatty is Apache-2.0.

@@ -329,13 +329,30 @@ fn send_a_file_to_the_current_chat_or_to_someone_named() {
     let file = sh._dir.path().join("my notes.txt");
     std::fs::write(&file, b"hello").unwrap();
     let escaped = file.display().to_string().replace(' ', "\\ ");
-    sh.feed(&[&format!("/send bob '{}'", file.display()), "/to friends", &format!("/send {escaped}")]);
+    sh.feed(&[&format!("/send bob '{}'", file.display())]);
+    let refused = sh.screen.last();
+    assert!(refused.starts_with("* not sent:") && refused.contains("/send!"), "{refused}");
+    assert!(sh.client.files.lock().unwrap().is_empty());
+    sh.feed(&[&format!("/send! bob '{}'", file.display()), "/to friends", &format!("/send! {escaped}")]);
     assert_eq!(
         *sh.client.files.lock().unwrap(),
-        vec![("bob".to_owned(), "my notes.txt".to_owned()), ("friends".to_owned(), "my notes.txt".to_owned())]
+        vec![("bob".to_owned(), "file.txt".to_owned()), ("friends".to_owned(), "file.txt".to_owned())]
     );
     let text = sh.screen.texts().join("\n");
-    assert!(text.contains("sending my notes.txt (5 bytes) to bob") && text.contains("sent my notes.txt to friends"));
+    assert!(
+        text.contains("sending my notes.txt (5 bytes) to bob, NOT cleaned, as file.txt") && text.contains("sent my notes.txt to friends")
+    );
+}
+
+#[test]
+fn a_photo_is_sent_clean() {
+    let mut sh = Shell::new();
+    let file = sh._dir.path().join("Anna in Vilnius.png");
+    std::fs::write(&file, crate::clean::tests::png_photo(6)).unwrap();
+    sh.feed(&[&format!("/send bob {}", file.display())]);
+    assert_eq!(*sh.client.files.lock().unwrap(), vec![("bob".to_owned(), "photo.png".to_owned())]);
+    let text = sh.screen.texts().join("\n");
+    assert!(text.contains("sending Anna in Vilnius.png (") && text.contains("to bob, cleaned, as photo.png;"), "{text}");
 }
 
 #[test]
@@ -815,4 +832,41 @@ fn a_sudo_that_others_can_change_is_passed_over() {
     assert_eq!(root_tool("sh", &path), Some("/bin/sh".into()));
     assert_eq!(root_tool("linked", &path), None);
     assert_eq!(root_tool("sh", dir.path().as_os_str()), None);
+}
+
+/// Root runs, and keeps, only the program whose SHA-256 it was told.
+#[test]
+#[cfg(unix)]
+fn root_runs_only_the_program_that_was_agreed_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let folder = dir.path().join("bin");
+    let target = folder.join("chatty");
+    // The same script, with a folder of the test's own, which it need not be root for.
+    let script = COPY_AND_RUN.replace("/usr/local/bin", folder.to_str().unwrap()).replace("chown 0:0", "true");
+    let program = |name: &str| format!("#!/bin/sh\necho {name} \"$@\" >>'{}'\n", ran.display());
+    let copy = |input: &str, agreed: &str, to: &Path| {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &script, "chatty", &hex::encode(crate::crypto::sha256(agreed.as_bytes()))])
+            .arg(to)
+            .args(["guard", "a b"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait().unwrap().success()
+    };
+    let files = || std::fs::read_dir(&folder).unwrap().count();
+    let (good, evil) = (program("good"), program("evil"));
+    assert_eq!(good.len(), evil.len());
+
+    assert!(!copy(&evil, &good, &target) && !copy(&good[..good.len() - 1], &good, &target) && !copy("", &good, Path::new("")));
+    assert!(!ran.exists() && files() == 0, "nothing ran, and nothing is left");
+    assert!(copy(&good, &good, &target));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), good);
+    assert!(!copy(&evil, &good, &target));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), good, "the one that was there stays");
+    assert!(copy(&good, &good, Path::new("")));
+    assert_eq!(files(), 1, "no copy is kept unless asked for");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "good guard a b\ngood guard a b\n");
 }

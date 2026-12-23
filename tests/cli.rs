@@ -461,6 +461,52 @@ fn guard_lock_asks_first() {
     assert!(said.contains("only an administrator can change") && said.contains("Nothing changed."), "{said}");
 }
 
+/// By the time Chatty asks, your other programs cannot reach into it any more:
+/// what an administrator gets from it is what you agreed to.
+#[test]
+#[cfg(target_os = "linux")]
+fn guard_lock_protects_itself_before_it_asks() {
+    use std::io::Read;
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("skipped: root can reach into every program");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lock = |preload: &str| {
+        let mut command = chatty(dir.path());
+        command.args(["guard", "lock"]).env("LD_PRELOAD", preload).env("CHATTY_ALLOW_DEBUGGING", "0");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let mut child = lock("");
+    let mut said = Vec::new();
+    while !String::from_utf8_lossy(&said).contains("[y/N]") {
+        let mut byte = [0];
+        assert_eq!(child.stdout.as_mut().unwrap().read(&mut byte).unwrap(), 1, "it did not ask");
+        said.push(byte[0]);
+    }
+    // What asks is a process of its own: one that opened the first one's memory in time has nothing in it.
+    let parent = child.id().to_string();
+    let asks = std::fs::read_dir("/proc").unwrap().filter_map(|entry| entry.ok()?.file_name().into_string().ok()).find(|pid| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        stat.rsplit(')').next().unwrap().split_whitespace().nth(1) == Some(parent.as_str())
+    });
+    let asks = asks.expect("it asks from the process that was started");
+    for (pid, file) in [(&parent, "mem"), (&parent, "fd"), (&asks, "mem"), (&asks, "fd")] {
+        let path = format!("/proc/{pid}/{file}");
+        let error = if file == "mem" { std::fs::File::open(&path).err() } else { std::fs::read_dir(&path).err() };
+        assert_eq!(error.map(|e| e.kind()), Some(std::io::ErrorKind::PermissionDenied), "{path}");
+    }
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let mut child = lock("/nonexistent/spy.so"); // the loader skips it, with a warning
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let said = text(&output);
+    assert!(!output.status.success() && said.contains("spy.so") && said.contains("Ask for administrator rights anyway?"), "{said}");
+}
+
 /// Windows takes the DLLs Chatty is linked with from its own folder only: fakes
 /// next to chatty.exe (not even DLLs, so loading one would fail) are not looked at.
 #[test]
@@ -579,19 +625,32 @@ fn tor_once_on_stays_on_and_never_falls_back_to_a_direct_connection() {
     assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
 }
 
-/// With a real `tor` (skipped where none is installed; there is no Tor network
-/// here, so only the set-up and this computer's side are checked).
+/// With a real `tor` (in CI, Chatty's own; elsewhere skipped where there is none it would run. There is
+/// no Tor network here, so only the set-up and this computer's side are checked).
 #[test]
 fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
-    if Command::new("tor").arg("--version").output().is_err() {
-        eprintln!("tor is not installed: skipped");
+    let own = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    if !own && chatty::tor_bundle::find().is_none() {
+        eprintln!("there is no recent tor: skipped");
         return;
     }
+    let chatty = |home: &Path| {
+        #[allow(unused_mut)] // (elsewhere than on Linux)
+        let mut command = chatty(home);
+        #[cfg(target_os = "linux")]
+        if own {
+            command.env("XDG_DATA_HOME", common::data_with_tor());
+        }
+        command
+    };
     let dir = tempfile::tempdir().unwrap();
     let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
     set_up(&alice, "alice", ALICE_PW);
     set_up(&bob, "bob", BOB_PW);
-    let hosted = run(&alice, &["host", "--onion"], &format!("{ALICE_PW}\n"));
+    let mut host = chatty(&alice);
+    let mut host = host.args(["host", "--onion"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    host.stdin.take().unwrap().write_all(format!("{ALICE_PW}\n").as_bytes()).unwrap();
+    let hosted = host.wait_with_output().unwrap();
     assert!(hosted.status.success(), "{}", text(&hosted));
     let onion = text(&hosted).split_whitespace().find(|w| w.contains(".onion:")).expect("an onion address").to_owned();
     let onion = onion.split(':').next().unwrap().to_owned();
@@ -683,6 +742,118 @@ fn two_friends_chat_without_a_relay() {
     on.type_line(ALICE_PW);
     assert_eq!(on.expect("chatty2."), codes[0]);
     assert!(on.finish().success());
+}
+
+/// An onion relay whose certificate is another address's, or gone: it is never
+/// started with that one, and never becomes a relay at this computer's IP address.
+#[cfg(unix)]
+#[test]
+fn an_onion_relay_without_its_own_certificate_waits_for_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network);
+    let (home, pass) = (dir.path().join("alice"), format!("{ALICE_PW}\n"));
+    set_up(&home, "alice", ALICE_PW);
+    let host = || {
+        let mut host = Running::start(chatty_on_tor(&home, "alice", &tor, &["host", "--onion"]));
+        host.type_line(ALICE_PW);
+        let code = host.expect("chatty1.");
+        assert!(host.finish().success());
+        code
+    };
+    let first = host();
+    assert_eq!(host(), first, "the same address and certificate");
+
+    // As an older version left a relay that had an IP address before: one certificate for both.
+    let relay = home.join("relay");
+    for entry in std::fs::read_dir(&relay).unwrap() {
+        let path = entry.unwrap().path();
+        if let Some(kind) = path.extension() {
+            std::fs::rename(&path, relay.join("relay").with_extension(kind)).unwrap();
+        }
+    }
+    for command in ["serve", "chat"] {
+        let refused = run(&home, &[command], &pass);
+        assert!(!refused.status.success());
+        assert!(text(&refused).contains("chatty host --onion"), "{command}: {}", text(&refused));
+        assert!(!text(&refused).contains("Looking for your address"), "{command}: {}", text(&refused));
+    }
+    let second = host();
+    assert_ne!(second, first, "a new certificate");
+
+    // Gone altogether: told, and set up again only as an onion service.
+    for entry in std::fs::read_dir(&relay).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some() {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let refused = run(&home, &["serve"], &pass);
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains("--onion") && !text(&refused).contains("Looking for your address"), "{}", text(&refused));
+    let mut serve = Running::start(chatty_on_tor(&home, "alice", &tor, &["serve", "--onion", "--port", "17878"]));
+    serve.type_line(ALICE_PW);
+    assert!(serve.expect("Your relay:").contains(&fake_tor::onion("alice")));
+}
+
+/// Tampering ends Chatty without its usual clean-up. The Tor it started must end
+/// with it all the same, or your onion address would stay up without you.
+#[cfg(target_os = "linux")]
+#[test]
+fn tor_ends_when_tampering_stops_chatty() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network);
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    // Listed only for this Chatty, so no other one running now reacts to it.
+    let name = format!("cttor{}", std::process::id() % 100_000);
+    let mut command = chatty_on_tor(&home, "alice", &tor, &["serve", "--onion", "--port", "17879"]);
+    command.env("CHATTY_EXTRA_KNOWN_TOOLS", &name).env_remove("CHATTY_ALLOW_DEBUGGING");
+    let mut serve = Running::start(command);
+    serve.type_line(ALICE_PW);
+    serve.expect("Your relay:");
+
+    let parent = |pid: &str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_name = stat.rsplit_once(')')?.1; // state, parent, ...
+        let mut fields = after_name.split_whitespace();
+        (fields.next()? != "Z").then(|| fields.next().map(str::to_owned))?
+    };
+    let chatty = serve.child.id().to_string();
+    let its_children = || -> Vec<String> {
+        let processes = std::fs::read_dir("/proc").unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
+        processes.filter(|pid| parent(pid).as_ref() == Some(&chatty)).collect()
+    };
+    // The Tor that made the address has ended by now; the one for the relay starts next.
+    let asked = Instant::now();
+    let mut children = its_children();
+    while children.is_empty() {
+        assert!(asked.elapsed() < WAIT, "its Tor never ran");
+        std::thread::sleep(Duration::from_millis(20));
+        children = its_children();
+    }
+
+    // Any program will do: only its name counts.
+    let tool = dir.path().join(&name);
+    std::fs::copy("/bin/sleep", &tool).unwrap();
+    let mut tool = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 30", tool.display())).spawn().unwrap();
+    let status = serve.finish();
+    let _ = tool.kill();
+    let _ = tool.wait();
+    assert_eq!(status.code(), Some(70), "{}", serve.seen.join("\n"));
+    // Without Chatty's help it would go on for up to 15 seconds.
+    let asked = Instant::now();
+    while children.iter().any(|pid| parent(pid).is_some()) {
+        assert!(asked.elapsed() < Duration::from_secs(3), "Tor goes on without Chatty");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]

@@ -48,6 +48,19 @@ struct Relay {
     refused: Arc<Mutex<Vec<(String, PublicIdentity)>>>,
 }
 
+impl Drop for Relay {
+    /// In every test, whatever happens in it: the log names no user and no network.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        for (_, text) in self.log.lock().unwrap().iter() {
+            let named = ["alice", "bob", "carol", "dave", "mallory", "oldie", "127.0.0"].iter().find(|name| text.contains(*name));
+            assert_eq!(named, None, "{text}");
+        }
+    }
+}
+
 async fn running(limits: Limits, members: Option<Vec<(&str, PublicIdentity)>>) -> Relay {
     let members = members.map(|members| {
         let members: HashMap<String, PublicIdentity> = members.into_iter().map(|(n, k)| (n.to_owned(), k)).collect();
@@ -99,6 +112,31 @@ fn is_error(message: &Message) -> bool {
 }
 
 // --- login ---------------------------------------------------------------------------
+
+/// At every level: what `--verbose` shows, too.
+#[test]
+fn the_log_names_no_user_and_no_network() {
+    run(async {
+        let (alice, mallory) = (Identity::generate(), Identity::generate());
+        let limits = Limits { login_burst: 1, login_rate: 0.001, connect_burst: 5, connect_rate: 0.001, ..Limits::default() };
+        let relay = running(limits, Some(vec![("alice", *alice.public())])).await;
+        let (_online, welcome) = login(&relay, "alice", &alice).await;
+        assert_eq!(welcome, Message::Welcome);
+        assert!(is_error(&login(&relay, "alice", &alice).await.1)); // too often
+        assert!(is_error(&login(&relay, "mallory", &mallory).await.1)); // not a member
+        let mut old = connect(&relay).await;
+        old.send(&Message::Hello { username: "oldie".into(), identity: *alice.public().raw(), version: 1 }).await;
+        old.assert_closed().await;
+        for _ in 0..3 {
+            connect(&relay).await.assert_closed().await; // its network connects too often, in the end
+        }
+        let log = relay.log.lock().unwrap().clone();
+        for happened in ["online", "too often", "not a member", "older than this relay", "refusing a connection"] {
+            assert!(log.iter().any(|(_, text)| text.contains(happened)), "{happened}: {log:?}");
+        }
+        // That none of it names anyone is checked as the relay is dropped, here as in every test.
+    });
+}
 
 #[test]
 fn login_succeeds_and_wrong_signatures_are_rejected() {
@@ -170,7 +208,7 @@ fn the_allowlist_rejects_strangers_and_wrong_keys_and_tells_the_operator() {
         }
         let refused = relay.refused.lock().unwrap().clone();
         assert_eq!(refused, vec![("mallory".to_string(), *mallory.public()), ("alice".to_string(), *mallory.public())]);
-        assert!(relay.log.lock().unwrap().iter().any(|(_, t)| t == "login refused: mallory is not a member of this relay"));
+        assert!(relay.log.lock().unwrap().iter().any(|(_, t)| t == "login refused: not a member of this relay"));
     });
 }
 
@@ -544,7 +582,7 @@ fn a_network_s_oldest_waiting_connection_makes_room_and_fast_connectors_are_turn
         }
         sleep(Duration::from_millis(50)).await;
         assert!(closed_within(connect(&relay).await, Duration::from_secs(1)).await); // before any TLS or login
-        assert!(relay.log.lock().unwrap().iter().any(|(_, t)| t == "refusing a connection from 127.0.0.0/24: it connects too often"));
+        assert!(relay.log.lock().unwrap().iter().any(|(_, t)| t == "refusing a connection: its network connects too often"));
         let mut still = allowed.pop().unwrap();
         still
             .send(&Message::Hello { username: "ok".into(), identity: *Identity::generate().public().raw(), version: PROTOCOL_VERSION })
@@ -684,7 +722,7 @@ fn a_client_whose_socket_takes_nothing_is_dropped() {
             writer
         });
         assert!(common::until(|| !relay.server.is_online("bob")).await);
-        assert!(relay.log.lock().unwrap().iter().any(|(_, t)| t == "dropping bob: not reading its messages"));
+        assert!(relay.log.lock().unwrap().iter().any(|(_, t)| t == "dropping a client: not reading its messages"));
         drop(flood);
     });
 }

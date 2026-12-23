@@ -515,8 +515,8 @@ impl State {
         }
         if let Some(current) = self.current() {
             choices.push((
-                format!("Send a file to {}", label(Some(&current))),
-                Action::Fill("/send ".into(), "type or drop the file here (Tab completes its name), then press Enter".into()),
+                format!("Send a photo to {}", label(Some(&current))),
+                Action::Fill("/send ".into(), "type or drop the photo here (Tab completes its name), then press Enter".into()),
             ));
         }
         choices.push((
@@ -565,10 +565,11 @@ impl State {
         let words: Vec<&str> = text.split(' ').collect();
         let word = *words.last().unwrap_or(&"");
         let (command, position) = (words[0], words.len() - 1);
+        let sending = ["/send", "/send!"].contains(&command);
         let mut paths = false;
         let names: Vec<String> = if position == 0 {
             commands
-        } else if command == "/send" && position >= 2 {
+        } else if sending && position >= 2 {
             paths = true;
             Vec::new()
         } else if ["/newgroup", "/groupadd"].contains(&command) && position >= 2 {
@@ -577,8 +578,8 @@ impl State {
             groups
         } else if ["/verify", "/remove"].contains(&command) && position == 1 {
             contacts
-        } else if ["/to", "/msg", "/send"].contains(&command) && position == 1 {
-            paths = command == "/send" && !word.is_empty();
+        } else if (sending || ["/to", "/msg"].contains(&command)) && position == 1 {
+            paths = sending && !word.is_empty();
             [contacts, groups].concat()
         } else if command == "/accept" && position == 1 {
             chats.requests()
@@ -2047,7 +2048,9 @@ mod tests {
         assert_eq!(state.input.value(), "/to b"); // bob or bea: both are offered
         assert!(state.hint.contains("bob") && state.hint.contains("bea"));
         // Your home folder, but not somebody else's.
-        for (start, completed) in [("/send ~", "/send ~/"), ("/send bob ~", "/send bob ~/"), ("/send ~nobody", "/send ~nobody")] {
+        for (start, completed) in
+            [("/send ~", "/send ~/"), ("/send! ~", "/send! ~/"), ("/send bob ~", "/send bob ~/"), ("/send ~nobody", "/send ~nobody")]
+        {
             state.input.set(start);
             handle(&mut state, key(KeyCode::Tab), &typed);
             assert_eq!(state.input.value(), completed);

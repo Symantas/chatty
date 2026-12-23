@@ -6,7 +6,8 @@ cargo clippy --all-targets       # lints
 cargo fmt                        # formatting
 cargo build --release --locked   # target/release/chatty
 sudo cargo test guard            # the kernel guard, for real (root and BPF LSM)
-bpf/build.sh                     # rebuild the guard after editing bpf/chatty_guard.bpf.c
+bpf/build.sh                     # rebuild the guard after editing bpf/chatty_guard.bpf.c (clang 18)
+bpf/check-built.sh               # check that the compiled guard is what its source builds
 sudo bpf/check.sh                # test the guard's logic where LSM programs are refused
 ```
 
@@ -20,9 +21,9 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 
 CI (`.github/workflows/tests.yml`) runs the tests on Linux and Windows, on
 the latest stable Rust and on 1.89, the oldest supported. It also checks
-lints and formatting, audits dependencies, and runs both installers. It can't
-test the kernel guard for real, so run `sudo cargo test guard` yourself after
-changing it.
+lints and formatting, audits dependencies, and runs both installers. It tests
+the kernel guard for real in a virtual machine, and rebuilds its compiled file
+to compare it with the one in the repository.
 
 To release, bump `version` in `Cargo.toml` and merge to `main`.
 `release.yml` then builds and tests Linux (x86-64, ARM64) and Windows
@@ -57,7 +58,8 @@ which workflow made each file. Keep the two apart when you change
 | `src/server.rs`, `src/logging.rs` | the relay, and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, chatting without a relay |
-| `src/chats.rs`, `src/files.rs` | conversations, file transfer, safe file names |
+| `src/bridges.rs` | bridges, for where Tor is blocked |
+| `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
 | `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
 | `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
@@ -65,14 +67,15 @@ which workflow made each file. Keep the two apart when you change
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
-| `src/integrity.rs`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
+| `src/integrity.rs`, `src/integrity/`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 clients against real and malicious relays (`client.rs`), the relay's limits
 (`server.rs`), relay-free mode (`mesh.rs`), Tor (`tor.rs`), damaged input
 (`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
-themselves where `tor` isn't installed.
+themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
+own from torproject.org.
 
 The kernel guard's C source, `bpf/chatty_guard.bpf.c`, is compiled ahead of
 time into `src/guard/chatty_guard.bpf.o`, so building Chatty needs no clang.

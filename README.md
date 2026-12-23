@@ -81,10 +81,13 @@ press F1 and pick "Copy my invite code", or "Add a friend" for theirs.
 Pick a chat on the left with the arrow keys or the mouse, type, and press
 Enter. **Enter on an empty line** opens a menu with everything Chatty can do.
 
-To send a file, type `/send ` and drop the file onto the terminal. Files from
-friends are saved to `Downloads/chatty/<friend>/`, and Chatty never opens
-them. Chatty keeps no history: messages exist only on the screen, and are
-gone when you quit.
+To send a JPEG, PNG or WebP photo, type `/send ` and drop it onto the terminal.
+Chatty removes its hidden details, such as where it was taken. It sends other
+kinds of files only with `/send!`, because it can't clean them. Files from
+friends are saved to `Downloads/chatty/<friend>/`, and Chatty never opens them.
+
+Chatty keeps no history: messages exist only on the screen, and are gone when
+you quit.
 
 All keys, commands and settings are in [Using Chatty](docs/using-chatty.md).
 
@@ -135,6 +138,8 @@ The full list, with the reasoning behind each item, is in
   Chatty [makes it harder](docs/memory-protection.md).
 - **What your friends send you.** Chatty proves a file came from your
   friend unchanged, not that it's safe.
+- **What your files say about you.** Chatty cleans only JPEG, PNG and WebP
+  photos, and what a photo shows stays.
 - **Skipping verification.** If you don't compare safety numbers, you're
   trusting whoever handed you the key.
 - **What a relay sees**, if you use one: who talks to whom and when, and your

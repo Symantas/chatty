@@ -9,8 +9,8 @@
 //! A program that others can change is never run as administrator, not even to
 //! copy itself: it could be replaced while you type your password. The system's
 //! own tools do the copying. They get the program from the Chatty you agreed
-//! with, not from its file, and on Windows check the SHA-256 of the copy
-//! before it takes its place.
+//! with, not from its file, and check the SHA-256 of the copy before it takes
+//! its place or runs.
 //!
 //! What it does not stop: a program of yours can still change what *leads* to
 //! Chatty (your shortcuts, your PATH), and an administrator can change anything.
@@ -134,7 +134,11 @@ mod windows {
             return Ok(status.map_err(|e| format!("cannot start {}: {e}", program.display()))?.code().unwrap_or(1));
         }
         println!("This needs administrator rights; Windows asks you now.");
-        let (verb, file, parameters, directory) = (wide("runas"), wide_path(program), wide(parameters), wide_path(&system));
+        ask_windows(program, parameters, &system)
+    }
+
+    fn ask_windows(program: &Path, parameters: &str, system: &Path) -> Result<i32, String> {
+        let (verb, file, parameters, directory) = (wide("runas"), wide_path(program), wide(parameters), wide_path(system));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -261,6 +265,29 @@ mod windows {
                     assert_eq!(files(target.parent().unwrap()), ["chatty.exe"], "no leftovers");
                 }
             }
+        }
+
+        /// `chatty guard lock` protects itself before it asks: Windows must still be able to ask for
+        /// administrator rights then, and what it loads for that must not look like an attack.
+        #[test]
+        fn a_protected_chatty_can_still_ask_for_administrator_rights() {
+            if !is_administrator() {
+                eprintln!("skipped: Windows would ask you");
+                return;
+            }
+            if std::env::var_os("CHATTY_LOCKDOWN_CHILD").is_none() {
+                let name = "lockdown::windows::tests::a_protected_chatty_can_still_ask_for_administrator_rights";
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", name, "--nocapture", "--test-threads=1"]).env("CHATTY_LOCKDOWN_CHILD", "1");
+                assert!(child.status().unwrap().success());
+                return;
+            }
+            crate::integrity::watch_others(false);
+            crate::hardening::harden_process();
+            let system = system().unwrap();
+            assert_eq!(ask_windows(&system.join("cmd.exe"), "/d /c exit 7", &system), Ok(7));
+            crate::hardening::protect_threads();
+            assert_eq!(crate::integrity::check_now(), Ok(()));
         }
 
         #[test]
