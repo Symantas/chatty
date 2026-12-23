@@ -60,9 +60,7 @@ pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
     let devices = store.devices()?;
     crate::hardware::watch(devices);
     if (watch || devices) && crate::integrity::watching() {
-        if let Err(finding) = crate::integrity::check_now() {
-            crate::integrity::tamper(finding);
-        }
+        crate::integrity::check_and_stop();
     }
     Ok(())
 }

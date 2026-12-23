@@ -206,7 +206,7 @@ pub(super) async fn chat_direct_on(
         doing("Getting the new Tor");
         let got = tokio::task::spawn_blocking(|| tor_bundle::get(&|_| {})).await;
         if let Ok(Err(e)) = got {
-            screen.show(notice(&format!("{e}; going on with the Tor you have")));
+            screen.show(notice(&e));
         }
     }
     doing("Starting Tor");
@@ -435,6 +435,9 @@ pub(super) async fn chat_until_done(
     if let Some(app) = &app {
         app.attach(state);
         app.set_connection("connected");
+        if let Some(risk) = crate::locked::swap_risk() {
+            screen.show(notice(&format!("WARNING: {risk}"))); // said as Chatty started, but hidden by the pages since
+        }
     }
     for line in hello {
         screen.show(notice(&line));

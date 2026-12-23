@@ -67,6 +67,20 @@ pub(super) fn cmd_tor(action: &TorAction, store: &Arc<KeyStore>) -> Result<()> {
     Ok(())
 }
 
+/// Offer to get Tor, if there is none here that Chatty can use.
+pub(super) fn offer_tor() -> Result<()> {
+    let chosen = std::env::var_os("CHATTY_TOR").is_some(); // that one is used, whatever is here
+    if !chosen
+        && tor_bundle::find().is_none()
+        && interactive()
+        && confirm("Chatty needs a newer Tor, or has none. Get it from torproject.org, for Chatty only?")?
+    {
+        println!("Getting Tor...");
+        tor_bundle::get(&|_| {}).map_err(CliError::Message)?;
+    }
+    Ok(())
+}
+
 /// Your inbox's certificate and onion keys, in your Chatty home: apart from `relay/`, a relay you share.
 pub(super) const INBOX_DIR: &str = "inbox";
 
@@ -86,16 +100,10 @@ pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result
             }
         },
         DirectAction::On => {
+            offer_tor()?;
             match on {
                 Some(_) => println!("Relay-free mode is already on."),
                 None => {
-                    if tor_bundle::find().is_none()
-                        && interactive()
-                        && confirm("Tor is not installed. Get it from torproject.org, for Chatty only?")?
-                    {
-                        println!("Getting Tor...");
-                        tor_bundle::get(&|_| {}).map_err(CliError::Message)?;
-                    }
                     println!("Making your inbox, a Tor onion service (Tor runs for a moment to make its address)...");
                     make_inbox(store)?;
                     println!(
