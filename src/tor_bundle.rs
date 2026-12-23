@@ -26,7 +26,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::crypto::sha256;
-use crate::hosting::download;
+use crate::download::download;
 use crate::install;
 
 /// The Tor Browser release the bundle belongs to.
@@ -170,8 +170,7 @@ fn get_another() -> &'static str {
     if bundle().is_none() {
         return "Install a newer 'tor' package, or set CHATTY_TOR to a newer tor program";
     }
-    "To have Chatty get its own from torproject.org: 'chatty direct on' (if relay-free mode is on, 'chatty direct off' first; \
-     if you use a relay, 'chatty direct off' afterwards). Your address stays the same"
+    "To have Chatty get its own from torproject.org: 'chatty direct on'. Your address stays the same"
 }
 
 /// The Tor to run, checked; see [`locate`]. None: there is none that can be

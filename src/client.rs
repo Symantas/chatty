@@ -300,10 +300,7 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     if via_tor.is_none() && tor::is_onion(host) {
         // Never looked up outside Tor: the DNS query alone would tell your
         // network, and its resolver, which onion service you use.
-        return Err(LoginError::new(
-            LoginFailure::Other,
-            format!("{host} is a Tor onion service: only Tor can reach it. Start Tor, then turn it on with 'chatty tor on'"),
-        ));
+        return Err(LoginError::new(LoginFailure::Other, format!("{host} is a Tor onion service: only Tor can reach it")));
     }
     let tcp = match via_tor {
         Some(proxy) => match tokio::time::timeout(target.timeout, tor::connect(proxy, host, port)).await {
@@ -953,7 +950,7 @@ impl Drop for Actor {
         if self.report.load(Ordering::SeqCst) {
             self.report_lost();
         }
-        self.report_unsent("the relay stopped accepting messages");
+        self.report_unsent("the connection takes no more messages");
     }
 }
 
@@ -975,11 +972,11 @@ impl Actor {
                     Some(Ok(message)) => self.handle(message).await,
                     Some(Err(e)) => {
                         let reason = match e {
-                            ProtocolError::Closed(why) if why == "read timed out" => " (the relay fell silent)".to_owned(),
+                            ProtocolError::Closed(why) if why == "read timed out" => " (nothing came any more)".to_owned(),
                             ProtocolError::Closed(_) => String::new(),
                             other => format!(" ({other})"),
                         };
-                        self.listener.on_notice(&format!("disconnected from the server{reason}"));
+                        self.listener.on_notice(&format!("disconnected{reason}"));
                         break;
                     }
                     None => break,
@@ -1019,7 +1016,7 @@ impl Actor {
             let _ = parked.reply.send(Err(ClientError("not connected".into())));
         }
         if self.broken {
-            self.listener.on_notice("disconnected from the server");
+            self.listener.on_notice("disconnected");
         }
         if !self.closing || self.broken || self.report.load(Ordering::SeqCst) {
             self.report_lost();
@@ -1108,7 +1105,7 @@ impl Actor {
         self.broken = true;
         let sent = match tokio::time::timeout(self.options.write_timeout, self.writer.send(message)).await {
             Ok(sent) => sent,
-            Err(_) => Err(ProtocolError::Closed("the relay stopped accepting messages".into())),
+            Err(_) => Err(ProtocolError::Closed("the connection takes no more messages".into())),
         };
         match sent {
             Ok(()) => {
@@ -1633,7 +1630,7 @@ impl Actor {
         let missing = counter - expected;
         if missing > 0 {
             let text = format!(
-                "WARNING: {missing} message(s) from {peer} are missing: the relay lost or withheld them, or {peer} never sent them"
+                "WARNING: {missing} message(s) from {peer} are missing: they were lost or held back on the way, or {peer} never sent them"
             );
             self.notice_some("missing", peer, &text);
         }
@@ -1708,7 +1705,7 @@ impl Actor {
         if lost > 0 {
             let more = if unchecked { ". Others from the session before that may be missing too" } else { "" };
             let text = format!(
-                "WARNING: {lost} message(s) from {peer} in the previous session were never delivered: the relay lost or withheld them, or \
+                "WARNING: {lost} message(s) from {peer} in the previous session were never delivered: they were lost or held back on the way, or \
                  {peer} never sent them{more}"
             );
             self.notice_some("missing before", peer, &text);
@@ -1743,7 +1740,7 @@ impl Actor {
         if unconfirmed > 0 {
             // The relay's word only: it may be hiding what it withheld.
             notice.push_str(". ");
-            notice.push_str(&unconfirmed_text(peer, unconfirmed, "the relay says they went offline"));
+            notice.push_str(&unconfirmed_text(peer, unconfirmed, "they seem to have gone offline"));
         }
         if lost > 0 || unconfirmed > 0 {
             self.listener.on_notice(&notice); // something you wrote: always said, and as rare as what you write
@@ -1871,18 +1868,18 @@ impl Actor {
         if self.usable(peer) && queued > 0 {
             self.listener.on_notice(&format!(
                 "{queued} message(s) to {peer} not sent yet: could not renew the session keys with {peer}, no answer for {seconds} s, \
-                 and the old keys are not used any longer. {peer} may be offline, or the relay may be blocking the renewal. \
+                 and the old keys are not used any longer. {peer} may be offline, or something on the way blocks the renewal. \
                  Sending again retries."
             ));
         } else if self.usable(peer) {
             self.listener.on_notice(&format!(
                 "WARNING: could not renew the session keys with {peer}: no answer for {seconds} s, so messages still use \
-                 the old keys. {peer} may be offline, or the relay may be blocking the renewal."
+                 the old keys. {peer} may be offline, or something on the way blocks the renewal."
             ));
         } else if queued > 0 {
             self.listener.on_notice(&format!(
                 "{queued} message(s) to {peer} not sent yet: no answer to the request for a secure session for {seconds} s. \
-                 {peer} may not have added you as a contact, or the relay may be blocking it. Sending again retries."
+                 {peer} may not have added you as a contact, or something on the way blocks it. Sending again retries."
             ));
         }
     }
@@ -1910,7 +1907,7 @@ pub fn not_sent_to(names: &[String], error: &ClientError) -> String {
 }
 
 fn unconfirmed_text(peer: &str, count: usize, reason: &str) -> String {
-    format!("{count} message(s) to {peer} not confirmed delivered: {reason}. The relay may be withholding them.")
+    format!("{count} message(s) to {peer} not confirmed delivered: {reason}. They may be lost, or held back on the way.")
 }
 
 fn offer_message(peer: &str, stage: Stage, ephemeral: [u8; 32], answers: Option<[u8; 32]>, signature: [u8; 64]) -> Message {

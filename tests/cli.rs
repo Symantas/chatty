@@ -1,5 +1,5 @@
 //! The `chatty` program itself, driven through pipes as a script would:
-//! two friends set up, exchange invites, one runs the relay, and they chat.
+//! two friends set up, exchange invites, and chat over a stand-in for Tor.
 
 #[cfg(unix)]
 mod common;
@@ -37,16 +37,17 @@ fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
 }
 
-fn invite_in(text: &str) -> String {
-    let line = text.lines().rev().find(|l| l.trim().starts_with("chatty1.")).unwrap_or_else(|| panic!("no invite in {text}"));
-    line.trim().to_owned()
-}
-
+/// Set up, and an invite code with an address on Tor that nobody is at.
 fn set_up(home: &Path, name: &str, passphrase: &str) -> String {
-    // username, passphrase twice, no invite code, do not host
-    let output = run(home, &["setup"], &format!("{name}\n{passphrase}\n{passphrase}\n\nn\n"));
-    assert!(output.status.success(), "{}", text(&output));
-    invite_in(&text(&output))
+    use chatty::{
+        invite::Invite,
+        keystore::{KeyStore, NullAnchor, Relay},
+    };
+    let output = run(home, &["setup"], &format!("{name}\n{passphrase}\n{passphrase}\n"));
+    assert!(output.status.success() && text(&output).contains("chatty direct on"), "{}", text(&output));
+    let key = *KeyStore::with_anchor(home, Box::new(NullAnchor)).unlock(passphrase.as_bytes()).unwrap().public();
+    let inbox = Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([7; 32])).unwrap();
+    Invite::with_inbox(name, key, inbox).encode()
 }
 
 /// A program still running, whose output is read line by line as it comes.
@@ -123,76 +124,6 @@ impl Drop for Running {
     }
 }
 
-#[test]
-fn two_friends_set_up_exchange_invites_and_chat() {
-    let dir = tempfile::tempdir().unwrap();
-    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
-    set_up(&alice, "alice", ALICE_PW);
-    let bob_code = set_up(&bob, "bob", BOB_PW);
-
-    // alice runs the relay; it saves itself as her relay and prints her invite with it
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_chatty"));
-    serve.arg("--home").arg(&alice).env("CHATTY_NO_KEYRING", "1");
-    serve.args(["serve", "--name", "127.0.0.1", "--host", "127.0.0.1", "--port", "0"]);
-    let mut relay = Running::start(serve);
-    relay.type_line(ALICE_PW);
-    relay.expect("Chatty relay 127.0.0.1 on 127.0.0.1:");
-    relay.expect("Saved as your relay");
-    let alice_code = invite_in(&relay.expect("chatty1."));
-
-    // they add each other: the relay admits bob at once, without a restart
-    let added = run(&alice, &["add", "--yes", &bob_code], &format!("{ALICE_PW}\n"));
-    assert!(added.status.success(), "{}", text(&added));
-    let added = run(&bob, &["add", "--yes", &alice_code], &format!("{BOB_PW}\n"));
-    assert!(added.status.success() && text(&added).contains("Your relay is now 127.0.0.1"), "{}", text(&added));
-
-    let mut alice_chat = Running::start({
-        let mut c = chatty(&alice);
-        c.arg("chat");
-        c
-    });
-    alice_chat.type_line(ALICE_PW);
-    alice_chat.expect("talking to bob");
-    let mut bob_chat = Running::start({
-        let mut c = chatty(&bob);
-        c.arg("chat");
-        c
-    });
-    bob_chat.type_line(BOB_PW);
-    bob_chat.expect("talking to alice");
-
-    bob_chat.type_line("hello from bob");
-    let got = alice_chat.expect("bob: hello from bob");
-    assert!(got.starts_with('['), "{got}"); // [HH:MM]
-    alice_chat.type_line("/msg bob hi bob, ünïcode ok");
-    bob_chat.expect("alice: hi bob, ünïcode ok");
-
-    bob_chat.type_line("/quit");
-    assert!(bob_chat.finish().success());
-    alice_chat.type_line("/quit");
-    assert!(alice_chat.finish().success());
-    // the relay saw them come and go, and never a message (it cannot read them)
-    assert!(!relay.seen.iter().any(|l| l.contains("hello from bob")));
-}
-
-#[test]
-fn a_relay_with_another_certificate_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let alice = dir.path().join("alice");
-    set_up(&alice, "alice", ALICE_PW);
-    let mut serve = chatty(&alice);
-    serve.args(["serve", "--name", "127.0.0.1", "--host", "127.0.0.1", "--port", "0"]);
-    let mut relay = Running::start(serve);
-    relay.type_line(ALICE_PW);
-    let line = relay.expect("Chatty relay 127.0.0.1 on 127.0.0.1:");
-    let port = line.rsplit(':').next().unwrap().split(',').next().unwrap().trim().to_owned();
-    let wrong = ["00"; 32].join(":");
-    let output = run(&alice, &["chat", "127.0.0.1", "--port", &port, "--fingerprint", &wrong], &format!("{ALICE_PW}\n"));
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-    let said = text(&output);
-    assert!(said.contains("someone may be posing as the relay"), "{said}");
-}
-
 /// The program at a terminal, which `script` (util-linux) makes for it.
 #[cfg(target_os = "linux")]
 struct Terminal {
@@ -208,6 +139,11 @@ impl Terminal {
         let command = format!("'{}' --home '{}' {args}", env!("CARGO_BIN_EXE_chatty"), home.display());
         let mut script = Command::new("script");
         script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+        // Asked already whether to move Chatty where only an administrator can change it.
+        let data = home.with_extension("data");
+        std::fs::create_dir_all(data.join("chatty")).unwrap();
+        std::fs::write(data.join("chatty/protection-asked"), "").unwrap();
+        script.env("XDG_DATA_HOME", &data).env("CHATTY_TOR", data.join("no-tor"));
         let mut child = script.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (sender, shown) = channel();
         let mut stream = child.stdout.take().unwrap();
@@ -299,7 +235,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
     terminal.type_keys(TYPED);
     terminal.expect("Repeat passphrase: ");
     terminal.type_keys(TYPED);
-    terminal.expect("invite code");
+    terminal.expect("Created your identity");
     assert!(!terminal.text().contains("horse"), "{}", terminal.text());
     drop(terminal);
     assert!(opens(&new, WHOLE));
@@ -355,11 +291,10 @@ fn files_others_could_read_are_closed_and_you_are_told() {
 fn invite_contacts_and_remove_contact() {
     let dir = tempfile::tempdir().unwrap();
     let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
-    let alice_code = set_up(&alice, "alice", ALICE_PW);
+    set_up(&alice, "alice", ALICE_PW);
     let bob_code = set_up(&bob, "bob", BOB_PW);
     let shown = run(&alice, &["invite"], &format!("{ALICE_PW}\n"));
-    assert!(shown.status.success());
-    assert_eq!(invite_in(&text(&shown)), alice_code);
+    assert!(!shown.status.success() && text(&shown).contains("chatty direct on"), "no address yet: {}", text(&shown));
 
     assert!(run(&alice, &["add", "--yes", &bob_code], &format!("{ALICE_PW}\n")).status.success());
     let listed = run(&alice, &["contacts"], &format!("{ALICE_PW}\n"));
@@ -371,7 +306,7 @@ fn invite_contacts_and_remove_contact() {
 }
 
 #[test]
-fn an_inbox_code_saves_the_inbox_and_never_becomes_your_relay() {
+fn an_invite_saves_the_inbox_and_one_with_a_relay_is_refused() {
     use chatty::invite::Invite;
     use chatty::keystore::Relay;
     let dir = tempfile::tempdir().unwrap();
@@ -385,11 +320,12 @@ fn an_inbox_code_saves_the_inbox_and_never_becomes_your_relay() {
     let added = run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n"));
     let said = text(&added);
     assert!(added.status.success(), "{said}");
-    assert!(said.contains("Their inbox: 2gzyxa5") && said.contains("Saved bob's inbox"), "{said}");
-    assert!(said.contains("once you do too"), "{said}");
-    // an inbox is never taken for a relay to share
-    let relay = run(&alice, &["relay"], &format!("{ALICE_PW}\n"));
-    assert!(text(&relay).contains("No relay saved yet"), "{}", text(&relay));
+    assert!(said.contains("bob's address on Tor: 2gzyxa5") && said.contains("Saved bob's inbox"), "{said}");
+    assert!(said.contains("chatty direct on"), "{said}");
+    // one from before 0.5, with a relay
+    let old = Invite::new("bob", bob_key, Some(Relay::new("relay.example.org", 7878, None).unwrap())).encode();
+    let refused = run(&alice, &["add", "--yes", &old], &format!("{ALICE_PW}\n"));
+    assert!(!refused.status.success() && text(&refused).contains("starts with chatty2."), "{}", text(&refused));
 
     // a different inbox for bob is not taken without asking
     let other = Invite::with_inbox("bob", bob_key, inbox(2)).encode();
@@ -408,7 +344,7 @@ fn help_and_version() {
         let output = run(dir.path(), &[word], "");
         assert!(output.status.success(), "{word}");
         let said = text(&output);
-        assert!(said.contains("setup") && said.contains("chat") && said.contains("serve"), "{said}");
+        assert!(said.contains("setup") && said.contains("chat") && !said.contains("serve"), "{said}");
     }
     let output = run(dir.path(), &["--version"], "");
     assert!(output.status.success() && text(&output).contains(env!("CARGO_PKG_VERSION")));
@@ -579,7 +515,7 @@ fn preloaded_code_is_named_before_keys_are_unlocked() {
     set_up(dir.path(), "alice", ALICE_PW);
     let preloaded = |input: &str| {
         let mut child = chatty(dir.path())
-            .arg("invite")
+            .arg("contacts")
             .env("LD_PRELOAD", "/nonexistent/spy.so") // the loader skips it, with a warning
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -595,40 +531,13 @@ fn preloaded_code_is_named_before_keys_are_unlocked() {
     assert!(said.contains("LD_PRELOAD") && said.contains("/nonexistent/spy.so") && said.contains("your keys stay locked"), "{said}");
     let agreed = preloaded(&format!("y\n{ALICE_PW}\n"));
     assert!(agreed.status.success(), "{}", text(&agreed));
-    assert!(text(&agreed).contains("chatty1."));
-}
-
-#[test]
-fn tor_once_on_stays_on_and_never_falls_back_to_a_direct_connection() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("alice");
-    set_up(&home, "alice", ALICE_PW);
-    let pass = format!("{ALICE_PW}\n");
-    assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
-
-    // a port nothing listens on: Tor is "not running"
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let on = run(&home, &["tor", "on", "--socks", &closed], &pass);
-    assert!(on.status.success(), "{}", text(&on));
-    assert!(text(&on).contains("nothing answers"), "{}", text(&on));
-    let status = text(&run(&home, &["tor"], &pass));
-    assert!(status.contains("Tor is on") && status.contains("does not answer"), "{status}");
-
-    // a relay only Tor could find: chatting fails on Tor, not on a lookup of its own
-    assert!(run(&home, &["relay", "relay.chatty-test.invalid"], &pass).status.success());
-    let chat = run(&home, &["chat"], &pass);
-    assert!(!chat.status.success());
-    assert!(text(&chat).contains("Is Tor running?"), "{}", text(&chat));
-
-    let off = run(&home, &["tor", "off", "--yes"], &pass);
-    assert!(off.status.success() && text(&off).contains("Tor is off"), "{}", text(&off));
-    assert!(text(&run(&home, &["tor"], &pass)).contains("Tor is off"));
+    assert!(text(&agreed).contains("No contacts yet"));
 }
 
 /// With a real `tor` (in CI, Chatty's own; elsewhere skipped where there is none it would run. There is
 /// no Tor network here, so only the set-up and this computer's side are checked).
 #[test]
-fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
+fn a_real_tor_makes_the_same_address_each_time() {
     let own = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
     if !own && chatty::tor_bundle::find().is_none() {
         eprintln!("there is no recent tor: skipped");
@@ -644,32 +553,27 @@ fn an_onion_relay_is_set_up_and_listens_on_this_computer_only() {
         command
     };
     let dir = tempfile::tempdir().unwrap();
-    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    let alice = dir.path().join("alice");
     set_up(&alice, "alice", ALICE_PW);
-    set_up(&bob, "bob", BOB_PW);
-    let mut host = chatty(&alice);
-    let mut host = host.args(["host", "--onion"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    host.stdin.take().unwrap().write_all(format!("{ALICE_PW}\n").as_bytes()).unwrap();
-    let hosted = host.wait_with_output().unwrap();
-    assert!(hosted.status.success(), "{}", text(&hosted));
-    let onion = text(&hosted).split_whitespace().find(|w| w.contains(".onion:")).expect("an onion address").to_owned();
-    let onion = onion.split(':').next().unwrap().to_owned();
-    assert_eq!(chatty::tor::check_onion(&onion), Ok(()));
-    assert!(!text(&hosted).contains("router now forwards"), "nothing is opened on the router");
-    let code = invite_in(&text(&hosted));
-
-    // a friend without Tor on is told how to reach it
-    let added = run(&bob, &["add", "--yes", &code], &format!("{BOB_PW}\n"));
-    assert!(added.status.success() && text(&added).contains("only Tor reaches it"), "{}", text(&added));
-
-    // serve starts Tor again, and goes on only if its keys give the same address
-    let mut serve = chatty(&alice);
-    serve.arg("serve");
-    let mut relay = Running::start(serve);
-    relay.type_line(ALICE_PW);
-    relay.expect("taking connections from Tor on 127.0.0.1:");
-    let line = relay.expect("Chatty relay");
-    assert!(line.contains(&format!("{onion} on 127.0.0.1:7878")), "{line}");
+    let start = |command: &str| {
+        let mut started = chatty(&alice);
+        started.args(command.split(' '));
+        let mut started = Running::start(started);
+        started.type_line(ALICE_PW);
+        started
+    };
+    let mut on = start("direct on");
+    let code = on.expect("chatty2.");
+    assert!(on.finish().success());
+    let invite = chatty::invite::Invite::decode(&code).unwrap();
+    assert_eq!(chatty::tor::check_onion(&invite.inbox().unwrap().host), Ok(()));
+    // The chat starts Tor again, and goes on only if its keys give the same address.
+    let mut chat = start("chat");
+    chat.expect("chatting over Tor as alice");
+    chat.type_line("/invite");
+    assert_eq!(chat.expect("chatty2."), code);
+    chat.type_line("/quit");
+    assert!(chat.finish().success());
 }
 
 /// `chatty` with a stand-in `tor` program, whose onion address is `name`'s.
@@ -685,10 +589,10 @@ fn chatty_on_tor(home: &Path, name: &str, tor: &fake_tor::FakeTor, args: &[&str]
     command
 }
 
-/// The program end to end without a relay: turn the mode on, exchange codes, chat, turn it off.
+/// The program end to end: make addresses, exchange codes, chat.
 #[cfg(unix)]
 #[test]
-fn two_friends_chat_without_a_relay() {
+fn two_friends_chat_over_tor() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let tor = runtime.block_on(fake_tor::FakeTor::start());
@@ -704,16 +608,16 @@ fn two_friends_chat_without_a_relay() {
         on.type_line(passphrase);
         codes.push(on.expect("chatty2."));
         assert!(on.finish().success());
-        assert!(on.seen.iter().any(|l| l.contains("Relay-free mode is on")), "{:?}", on.seen);
+        assert!(on.seen.iter().any(|l| l.contains("Nobody in between sees")), "{:?}", on.seen);
     }
     for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
         let added = run(home, &["add", "--yes", code], &format!("{passphrase}\n"));
-        assert!(added.status.success() && text(&added).contains("inbox"), "{}", text(&added));
+        assert!(added.status.success() && text(&added).contains("address on Tor"), "{}", text(&added));
     }
 
     let mut a = Running::start(chatty_on_tor(&alice, "alice", &tor, &["chat"]));
     a.type_line(ALICE_PW);
-    a.expect("chatting without a relay");
+    a.expect("chatting over Tor");
     let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
     b.type_line(BOB_PW);
     a.expect("bob is online");
@@ -731,72 +635,14 @@ fn two_friends_chat_without_a_relay() {
     assert!(a.finish().success());
     assert!(tor.asked.lock().unwrap().iter().all(|name| name.ends_with(".onion")));
 
-    // off: only after a yes, and back on it is the same address
-    let pass = format!("{ALICE_PW}\n");
-    assert!(!run(&alice, &["direct", "off"], &format!("{pass}no\n")).status.success());
-    assert!(text(&run(&alice, &["direct"], &pass)).contains("Relay-free mode is on"));
-    assert!(run(&alice, &["direct", "off", "--yes"], &pass).status.success());
-    assert!(text(&run(&alice, &["direct"], &pass)).contains("Relay-free mode is off"));
-    assert!(text(&run(&alice, &["invite"], &pass)).contains("chatty1."));
+    // Asked again, it is the same address.
     let mut on = Running::start(chatty_on_tor(&alice, "alice", &tor, &["direct", "on"]));
     on.type_line(ALICE_PW);
     assert_eq!(on.expect("chatty2."), codes[0]);
     assert!(on.finish().success());
-}
-
-/// An onion relay whose certificate is another address's, or gone: it is never
-/// started with that one, and never becomes a relay at this computer's IP address.
-#[cfg(unix)]
-#[test]
-fn an_onion_relay_without_its_own_certificate_waits_for_a_new_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let tor = runtime.block_on(fake_tor::FakeTor::start());
-    let network = dir.path().join("network");
-    std::fs::create_dir(&network).unwrap();
-    *tor.folder.lock().unwrap() = Some(network);
-    let (home, pass) = (dir.path().join("alice"), format!("{ALICE_PW}\n"));
-    set_up(&home, "alice", ALICE_PW);
-    let host = || {
-        let mut host = Running::start(chatty_on_tor(&home, "alice", &tor, &["host", "--onion"]));
-        host.type_line(ALICE_PW);
-        let code = host.expect("chatty1.");
-        assert!(host.finish().success());
-        code
-    };
-    let first = host();
-    assert_eq!(host(), first, "the same address and certificate");
-
-    // As an older version left a relay that had an IP address before: one certificate for both.
-    let relay = home.join("relay");
-    for entry in std::fs::read_dir(&relay).unwrap() {
-        let path = entry.unwrap().path();
-        if let Some(kind) = path.extension() {
-            std::fs::rename(&path, relay.join("relay").with_extension(kind)).unwrap();
-        }
-    }
-    for command in ["serve", "chat"] {
-        let refused = run(&home, &[command], &pass);
-        assert!(!refused.status.success());
-        assert!(text(&refused).contains("chatty host --onion"), "{command}: {}", text(&refused));
-        assert!(!text(&refused).contains("Looking for your address"), "{command}: {}", text(&refused));
-    }
-    let second = host();
-    assert_ne!(second, first, "a new certificate");
-
-    // Gone altogether: told, and set up again only as an onion service.
-    for entry in std::fs::read_dir(&relay).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some() {
-            std::fs::remove_file(path).unwrap();
-        }
-    }
-    let refused = run(&home, &["serve"], &pass);
-    assert!(!refused.status.success());
-    assert!(text(&refused).contains("--onion") && !text(&refused).contains("Looking for your address"), "{}", text(&refused));
-    let mut serve = Running::start(chatty_on_tor(&home, "alice", &tor, &["serve", "--onion", "--port", "17878"]));
-    serve.type_line(ALICE_PW);
-    assert!(serve.expect("Your relay:").contains(&fake_tor::onion("alice")));
+    // Relays are gone, and the commands for them say so before they ask anything.
+    let gone = run(&alice, &["serve"], "");
+    assert!(!gone.status.success() && text(&gone).contains("no relays any more"), "{}", text(&gone));
 }
 
 /// Tampering ends Chatty without its usual clean-up. The Tor it started must end
@@ -812,13 +658,16 @@ fn tor_ends_when_tampering_stops_chatty() {
     *tor.folder.lock().unwrap() = Some(network);
     let home = dir.path().join("alice");
     set_up(&home, "alice", ALICE_PW);
+    let mut on = Running::start(chatty_on_tor(&home, "alice", &tor, &["direct", "on"]));
+    on.type_line(ALICE_PW);
+    assert!(on.finish().success());
     // Listed only for this Chatty, so no other one running now reacts to it.
     let name = format!("cttor{}", std::process::id() % 100_000);
-    let mut command = chatty_on_tor(&home, "alice", &tor, &["serve", "--onion", "--port", "17879"]);
+    let mut command = chatty_on_tor(&home, "alice", &tor, &["chat"]);
     command.env("CHATTY_EXTRA_KNOWN_TOOLS", &name).env_remove("CHATTY_ALLOW_DEBUGGING");
-    let mut serve = Running::start(command);
-    serve.type_line(ALICE_PW);
-    serve.expect("Your relay:");
+    let mut chat = Running::start(command);
+    chat.type_line(ALICE_PW);
+    chat.expect("chatting over Tor");
 
     let parent = |pid: &str| {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -826,12 +675,11 @@ fn tor_ends_when_tampering_stops_chatty() {
         let mut fields = after_name.split_whitespace();
         (fields.next()? != "Z").then(|| fields.next().map(str::to_owned))?
     };
-    let chatty = serve.child.id().to_string();
+    let chatty = chat.child.id().to_string();
     let its_children = || -> Vec<String> {
         let processes = std::fs::read_dir("/proc").unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
         processes.filter(|pid| parent(pid).as_ref() == Some(&chatty)).collect()
     };
-    // The Tor that made the address has ended by now; the one for the relay starts next.
     let asked = Instant::now();
     let mut children = its_children();
     while children.is_empty() {
@@ -844,10 +692,18 @@ fn tor_ends_when_tampering_stops_chatty() {
     let tool = dir.path().join(&name);
     std::fs::copy("/bin/sleep", &tool).unwrap();
     let mut tool = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 30", tool.display())).spawn().unwrap();
-    let status = serve.finish();
+    // (Its input stays open: the end of it would end the chat.)
+    let asked = Instant::now();
+    let status = loop {
+        match chat.child.try_wait().unwrap() {
+            Some(status) => break status,
+            None => assert!(asked.elapsed() < WAIT, "it goes on"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let _ = tool.kill();
     let _ = tool.wait();
-    assert_eq!(status.code(), Some(70), "{}", serve.seen.join("\n"));
+    assert_eq!(status.code(), Some(70), "{}", chat.seen.join("\n"));
     // Without Chatty's help it would go on for up to 15 seconds.
     let asked = Instant::now();
     while children.iter().any(|pid| parent(pid).is_some()) {
@@ -858,7 +714,7 @@ fn tor_ends_when_tampering_stops_chatty() {
 
 #[cfg(unix)]
 #[test]
-fn relay_free_mode_without_tor_installed_says_so_and_stays_off() {
+fn without_tor_installed_there_is_no_address() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("alice");
     set_up(&home, "alice", ALICE_PW);
@@ -868,7 +724,7 @@ fn relay_free_mode_without_tor_installed_says_so_and_stays_off() {
     on.type_line(ALICE_PW);
     on.expect("Tor is not installed");
     assert!(!on.finish().success());
-    assert!(text(&run(&home, &["direct"], &format!("{ALICE_PW}\n"))).contains("Relay-free mode is off"));
+    assert!(text(&run(&home, &["direct"], &format!("{ALICE_PW}\n"))).contains("no address yet"));
 }
 
 /// Microsoft's C++ runtime is a separate installation that not every computer has:
@@ -880,4 +736,50 @@ fn chatty_does_not_need_microsofts_cpp_runtime() {
     let asks_for = |library: &str| program.windows(library.len()).any(|bytes| bytes.eq_ignore_ascii_case(library.as_bytes()));
     assert!(asks_for("kernel32.dll"), "the names of the libraries are there to be read");
     assert!(!asks_for("vcruntime140.dll"));
+}
+
+#[test]
+fn a_missing_key_is_told_before_any_question_and_the_contact_list_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let code = set_up(&bob, "bob", "another long passphrase");
+    assert!(run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n")).status.success());
+    let (key, list) = (alice.join("identity.key"), alice.join("store.json"));
+    let (saved_key, saved_list) = (std::fs::read(&key).unwrap(), std::fs::read(&list).unwrap());
+    std::fs::remove_file(&key).unwrap();
+    for command in [&[][..], &["setup"], &["contacts"], &["reanchor"], &["direct", "on"]] {
+        let output = run(&alice, command, "");
+        let said = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{command:?}: {said}");
+        assert!(said.contains("identity.key is missing") && said.contains("backup"), "{command:?}: {said}");
+        assert!(!said.contains("username") && !said.contains("Passphrase"), "{command:?}: {said}");
+    }
+    assert!(std::fs::read(&list).unwrap() == saved_list);
+    std::fs::write(&key, saved_key).unwrap();
+    assert!(text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n"))).contains("bob"));
+}
+
+#[test]
+fn reanchor_shows_what_an_old_list_changes_before_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    set_up(&alice, "alice", ALICE_PW);
+    let code = set_up(&bob, "bob", "another long passphrase");
+    assert!(run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n")).status.success());
+    let list = alice.join("store.json");
+    let old = std::fs::read(&list).unwrap();
+    assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
+    std::fs::write(&list, &old).unwrap();
+    // no, or no answer: nothing is changed
+    for answer in ["n\n", ""] {
+        let output = run(&alice, &["reanchor"], &format!("{ALICE_PW}\n{answer}"));
+        let said = text(&output);
+        assert!(!output.status.success() && !said.contains("trusted again"), "{said}");
+        let (shown, asked) = (said.find("bob is a contact again").unwrap(), said.find("Trust the contacts, groups").unwrap());
+        assert!(shown < asked, "{said}");
+        assert!(std::fs::read(&list).unwrap() == old);
+    }
+    let said = text(&run(&alice, &["reanchor"], &format!("{ALICE_PW}\ny\n")));
+    assert!(said.contains("store.json is trusted again. Contacts: bob"), "{said}");
 }

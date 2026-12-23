@@ -1,40 +1,10 @@
 //! The commands and their options, as `chatty --help` shows them.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::files::MAX_FILE_SIZE;
-use crate::protocol::check_server_name;
-use crate::tls::parse_fingerprint;
-use crate::tor;
-
-use super::*;
-
-/// A relay's name: a hostname or IP address, lowercased.
-pub(super) fn relay_name(text: &str) -> std::result::Result<String, String> {
-    let name = text.to_lowercase();
-    check_server_name("name", &name).map_err(|_| format!("'{text}' is not a hostname or IP address"))?;
-    Ok(name)
-}
-
-/// A TCP port a relay listens on.
-pub(super) fn port_number(text: &str) -> std::result::Result<u16, String> {
-    match text.parse::<u32>() {
-        Ok(port) if (1..65536).contains(&port) => Ok(port as u16),
-        _ => Err(format!("'{text}' is not a port number (1-65535)")),
-    }
-}
-
-/// The port a relay listens on; 0 picks a free one.
-pub(super) fn listen_port(text: &str) -> std::result::Result<u16, String> {
-    if text == "0" {
-        Ok(0)
-    } else {
-        port_number(text)
-    }
-}
 
 pub(super) fn megabytes(text: &str) -> std::result::Result<u64, String> {
     match text.parse::<u64>() {
@@ -43,8 +13,20 @@ pub(super) fn megabytes(text: &str) -> std::result::Result<u64, String> {
     }
 }
 
-pub(super) fn fingerprint_arg(text: &str) -> std::result::Result<[u8; 32], String> {
-    parse_fingerprint(text)
+/// What to say about a command that is no more: Chatty had relays before 0.5.
+pub(super) fn gone(argv: &[String]) -> Option<&'static str> {
+    let mut words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    if let Some(home) = words.iter().position(|word| *word == "--home") {
+        words.drain(home..words.len().min(home + 2));
+    }
+    words.retain(|word| !word.starts_with('-'));
+    match words[..] {
+        ["host" | "serve" | "relay" | "tor", ..] | ["direct", "off", ..] => Some(
+            "Chatty has no relays any more: it connects you and your friends directly, over Tor. \
+             'chatty direct on' shows your invite code for that",
+        ),
+        _ => None,
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -73,11 +55,9 @@ pub(super) enum Command {
         /// Skip the verification question (for scripts; never switches relays)
         #[arg(long)]
         yes: bool,
-        /// Their invite code (chatty1.... or chatty2....)
+        /// Their invite code (chatty2....)
         code: String,
     },
-    /// Show or set the relay you chat on
-    Relay(RelayArgs),
     /// Forget a contact
     RemoveContact { name: String },
     /// List contacts
@@ -89,24 +69,9 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: Option<GroupAction>,
     },
-    /// Make this computer the relay: find its address, open the port on your router, and add the relay to your invite
-    Host {
-        #[arg(long, value_parser = port_number, default_value_t = DEFAULT_PORT)]
-        port: u16,
-        /// As a Tor onion service: no IP address in your invite, nothing opened on your router (needs Tor installed; friends need Tor on)
-        #[arg(long)]
-        onion: bool,
-    },
-    /// Run a relay server
-    Serve(ServeArgs),
-    /// Connect to a relay and chat (default: your saved relay)
+    /// Chat with your friends: directly, over Tor
     Chat(ChatArgs),
-    /// Reach your relay only through Tor, so it never learns your IP address
-    Tor {
-        #[command(subcommand)]
-        action: Option<TorAction>,
-    },
-    /// Chat without a relay: you and your friends connect directly, over Tor
+    /// Your address on Tor, where friends reach you, and your invite code for it
     Direct {
         #[command(subcommand)]
         action: Option<DirectAction>,
@@ -119,35 +84,11 @@ pub(super) enum Command {
 }
 
 #[derive(Subcommand, Debug)]
-pub(super) enum TorAction {
-    /// Show whether Tor is on, and check that Tor answers (the default)
-    Status,
-    /// From now on, reach relays only through Tor: never directly, not even while Tor is not running
-    On {
-        /// Where Tor listens (SOCKS5). Tor Browser: 127.0.0.1:9150
-        #[arg(long, default_value = tor::DEFAULT_SOCKS)]
-        socks: SocketAddr,
-    },
-    /// Reach relays directly again: they then see your IP address
-    Off {
-        /// Do not ask
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
 pub(super) enum DirectAction {
-    /// Show whether relay-free mode is on (the default)
+    /// Show your address (the default)
     Status,
-    /// From now on, chat without a relay, and make your inbox (needs Tor installed)
+    /// Make your address, if you have none (it needs Tor, and offers to get it), and show your invite code
     On,
-    /// Chat through a relay again
-    Off {
-        /// Do not ask
-        #[arg(long)]
-        yes: bool,
-    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -193,18 +134,6 @@ pub(super) enum GuardAction {
     },
 }
 
-#[derive(Args, Debug)]
-pub(super) struct RelayArgs {
-    /// The relay's name, e.g. relay.example.org
-    #[arg(value_parser = relay_name)]
-    pub(super) host: Option<String>,
-    #[arg(long, value_parser = port_number, default_value_t = DEFAULT_PORT)]
-    pub(super) port: u16,
-    /// SHA-256 of the relay's own certificate, as 'chatty serve' prints it (without: the certificate must be signed by a certificate authority)
-    #[arg(long, value_parser = fingerprint_arg)]
-    pub(super) fingerprint: Option<[u8; 32]>,
-}
-
 #[derive(Subcommand, Debug)]
 pub(super) enum GroupAction {
     /// Create a group of contacts
@@ -218,44 +147,7 @@ pub(super) enum GroupAction {
 }
 
 #[derive(Args, Debug, Clone)]
-pub(super) struct ServeArgs {
-    /// The address friends use to connect, e.g. relay.example.org (default: your relay on this computer, found and set up by itself)
-    #[arg(long, value_parser = relay_name)]
-    pub(super) name: Option<String>,
-    #[arg(long, default_value = "0.0.0.0")]
-    pub(super) host: String,
-    /// Default: your relay's, or 7878
-    #[arg(long, value_parser = listen_port)]
-    pub(super) port: Option<u16>,
-    /// JSON allowlist {username: public key} (default: you and your contacts)
-    #[arg(long)]
-    pub(super) members: Option<PathBuf>,
-    /// Where the relay's own certificate is kept (default: relay/ in your Chatty home)
-    #[arg(long)]
-    pub(super) dir: Option<PathBuf>,
-    /// Use this TLS certificate (PEM) instead of the relay's own
-    #[arg(long)]
-    pub(super) tls_cert: Option<PathBuf>,
-    /// TLS private key (PEM) of --tls-cert
-    #[arg(long)]
-    pub(super) tls_key: Option<PathBuf>,
-    /// Set your relay up as a Tor onion service (if it is not one yet): see 'chatty host --onion'
-    #[arg(long)]
-    pub(super) onion: bool,
-    #[arg(short, long)]
-    pub(super) verbose: bool,
-}
-
-#[derive(Args, Debug, Clone)]
 pub(super) struct ChatArgs {
-    /// A relay other than your saved one
-    #[arg(value_parser = relay_name)]
-    pub(super) host: Option<String>,
-    #[arg(long, value_parser = port_number)]
-    pub(super) port: Option<u16>,
-    /// The relay's certificate fingerprint, as 'chatty serve' prints it (without: a certificate authority must vouch for its certificate)
-    #[arg(long, value_parser = fingerprint_arg)]
-    pub(super) fingerprint: Option<[u8; 32]>,
     /// The largest file you send or accept, in MB
     #[arg(long, value_name = "MB", value_parser = megabytes, default_value_t = MAX_FILE_SIZE >> 20)]
     pub(super) max_file_size: u64,
@@ -266,6 +158,6 @@ pub(super) struct ChatArgs {
 
 impl Default for ChatArgs {
     fn default() -> Self {
-        ChatArgs { host: None, port: None, fingerprint: None, max_file_size: MAX_FILE_SIZE >> 20, simple: false }
+        ChatArgs { max_file_size: MAX_FILE_SIZE >> 20, simple: false }
     }
 }

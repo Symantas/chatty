@@ -8,12 +8,24 @@ use crate::keystore::{KeyStore, KeyStoreError, Relay};
 
 use super::*;
 
-/// Your invite: with your inbox in relay-free mode, else with your relay.
+/// Your invite: who you are, and your inbox.
 pub(super) fn own_invite(store: &KeyStore, key: PublicIdentity) -> std::result::Result<Invite, KeyStoreError> {
     let snapshot = store.snapshot()?;
-    Ok(match &snapshot.direct {
-        Some(inbox) => Invite::with_inbox(&snapshot.username, key, inbox.clone()),
-        None => Invite::new(&snapshot.username, key, snapshot.relay.clone()),
+    let inbox = snapshot
+        .direct
+        .clone()
+        .ok_or_else(|| KeyStoreError::refused("you have no address to put in an invite code yet: chatty direct on"))?;
+    Ok(Invite::with_inbox(&snapshot.username, key, inbox))
+}
+
+/// The inbox in a friend's invite. Codes from before 0.5 have a relay in it, or nothing.
+pub(super) fn inbox_in(invite: &Invite) -> std::result::Result<&Relay, String> {
+    invite.inbox().ok_or_else(|| {
+        format!(
+            "this code is from a Chatty that uses a relay, and there are none any more. Ask {} to install the newest Chatty \
+             and to send you the code it shows: it starts with chatty2.",
+            invite.username
+        )
     })
 }
 
@@ -30,44 +42,25 @@ pub(super) fn cmd_invite(store: &Arc<KeyStore>) -> Result<()> {
 
 pub(super) fn cmd_add(code: &str, yes: bool, store: &Arc<KeyStore>) -> Result<()> {
     let invite = Invite::decode(code)?;
+    inbox_in(&invite).map_err(CliError::Message)?;
     verify_invite(&invite, yes)?;
     unlock(store, true)?;
     add_invited(store, &invite, !yes)
 }
 
 pub(super) fn verify_invite(invite: &Invite, yes: bool) -> Result<()> {
-    if let Some(relay) = invite.relay() {
-        println!("{} chats on relay {}", invite.username, describe_relay(relay));
-    }
     if let Some(inbox) = invite.inbox() {
-        println!("{} chats without a relay, over Tor. Their inbox: {}", invite.username, describe_relay(inbox));
+        println!("{}'s address on Tor: {}", invite.username, describe_relay(inbox));
     }
     confirm_safety_number(&invite.username, &invite.key, yes)
 }
 
-/// Add a verified invite's contact, and learn its relay if you have none, or
-/// its inbox.
+/// Add a verified invite's contact, and their inbox.
 pub(super) fn add_invited(store: &KeyStore, invite: &Invite, ask_first: bool) -> Result<()> {
+    let inbox = inbox_in(invite).map_err(CliError::Message)?;
     store.add_contact(&invite.username, invite.key)?;
     println!("Added {}.", invite.username);
-    if let Some(inbox) = invite.inbox() {
-        return save_inbox(store, &invite.username, inbox, ask_first);
-    }
-    let (Some(relay), current) = (invite.relay(), store.relay()?) else { return Ok(()) };
-    if Some(relay) == current.as_ref() {
-        return Ok(());
-    }
-    if let Some(current) = current {
-        println!("Your relay is {}.", describe_relay(&current));
-        let switch = ask_first && confirm(&format!("Switch to {}'s relay, {}?", invite.username, describe_relay(relay)))?;
-        if !switch {
-            println!("Kept your relay. To switch later: {}", relay_command(relay));
-            return Ok(());
-        }
-    }
-    store.set_relay(Some(relay.clone()))?;
-    println!("Your relay is now {}.", describe_relay(relay));
-    tor_hint(store, relay)
+    save_inbox(store, &invite.username, inbox, ask_first)
 }
 
 /// Save a contact's inbox, asking before replacing a different one.
@@ -89,7 +82,7 @@ pub(super) fn save_inbox(store: &KeyStore, name: &str, inbox: &Relay, ask_first:
         }
     }
     if store.direct()?.is_none() {
-        println!("{name} chats without a relay, over Tor: you can write to them once you do too ('chatty direct on').");
+        println!("Next, make your own address, and send {name} your code: chatty direct on");
     }
     Ok(())
 }

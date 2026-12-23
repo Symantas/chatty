@@ -16,12 +16,15 @@ the anti-cheat drivers some games load, but as a small eBPF program that the
 kernel checks before it runs, so it cannot crash or slow down your computer.
 
 While it is on, the kernel refuses every other program, even one with
-administrator rights, that wants to attach a debugger to Chatty or open its
+administrator rights, that wants to debug or profile Chatty or open its
 memory, where your keys and messages are while you chat. An administrator who
-loads kernel code of their own, or uses the kernel's tracing tools (perf), can
-still get past it. Debuggers (gdb, strace) will not work on Chatty; everything
-else works as before. It reads no files, watches no other program and sends
-nothing anywhere.
+loads kernel code of their own, or uses kernel probes, can still get past it.
+It reads no files, watches no other program and sends nothing anywhere.
+
+What will no longer work: Chatty does not start under a debugger or profiler
+(gdb, strace, perf). And nobody can profile the whole computer in ways that
+follow or copy the stack of every program (perf record -a -g), as Chatty's
+would be among them. Everything else works as before.
 
 It needs administrator rights once, to load: Chatty asks for them with sudo,
 so you type your own password. Loading it changes no files, and it is gone at
@@ -144,7 +147,12 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
         println!("  tamper watchdog: checks the keys only on this system");
     }
     if crate::locked::guarded() {
-        println!("  your identity key, chat keys and contact list key: in guarded memory (guard pages, locked in RAM, unreadable between uses, tamper-checked)");
+        let swap_risk = crate::locked::swap_risk();
+        let in_ram = if swap_risk.is_none() { "locked in RAM, " } else { "" };
+        println!("  your identity key, chat keys and contact list key: in guarded memory (guard pages, {in_ram}unreadable between uses, tamper-checked)");
+        if let Some(risk) = swap_risk {
+            println!("    but {risk}");
+        }
         if let Some(extra) = crate::locked::extra_protection() {
             println!("  those keys, too: {extra}");
             if let Some(count) = crate::locked::extra_protection_limit() {
@@ -167,7 +175,7 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
     }
     if crate::hardware::supported() {
         println!("This computer:");
-        println!("  its devices: looked at only if you allow it ('chatty guard devices on')");
+        println!("  its devices: looked at while Chatty is open, unless you turned that off ('chatty guard devices off')");
         for safeguard in crate::hardware::safeguards() {
             match safeguard.on {
                 Some(true) => println!("  {}: on. It {}", safeguard.name, safeguard.why),
@@ -182,10 +190,11 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
             Ok(report) => {
                 println!("Refused by the kernel guard since it loaded: {}", report.denied_total);
                 for r in report.recent.iter().rev().take(10) {
-                    println!(
-                        "  {}s after boot: {} (pid {}) tried to {} on Chatty (pid {})",
-                        r.seconds, r.attacker, r.attacker_pid, r.what, r.target_pid
-                    );
+                    let target = match r.target_pid {
+                        0 => String::new(), // the whole computer
+                        pid => format!(" on Chatty (pid {pid})"),
+                    };
+                    println!("  {}s after boot: {} (pid {}) tried to {}{target}", r.seconds, r.attacker, r.attacker_pid, r.what);
                 }
             }
             Err(e) => println!("(cannot read the guard's record: {e})"),
@@ -291,7 +300,7 @@ pub(super) fn guard_lock(yes: bool, store: &KeyStore) -> Result<()> {
         #[cfg(not(windows))]
         {
             // The kernel guard knows Chatty by its file, so a new one needs it loaded again.
-            let guarded = matches!(guard::status(), guard::Status::Protected | guard::Status::NotThisBinary);
+            let guarded = guard::status().loaded();
             let mut args = if guarded { vec!["guard", "install", "--yes"] } else { vec!["guard", "lock", "--yes"] };
             if guarded && Path::new(BOOT_UNIT).exists() {
                 args.push("--boot");
@@ -323,7 +332,7 @@ pub(super) fn guard_unlock(yes: bool, as_administrator: bool, store: &KeyStore) 
     protect_before_administrator(store)?;
     let place = install::Place::here().ok_or_else(|| CliError::Message("this system does not say where your programs go".into()))?;
     refuse_root_in_your_folders(&place)?;
-    if Path::new(BOOT_UNIT).exists() || matches!(guard::status(), guard::Status::Protected | guard::Status::NotThisBinary) {
+    if Path::new(BOOT_UNIT).exists() || guard::status().loaded() {
         return fail("the kernel guard needs the locked program: run 'chatty guard remove' first");
     }
     if !yes && !confirm("Move Chatty back into your own folder? Malware running as you could then replace it.")? {

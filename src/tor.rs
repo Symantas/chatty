@@ -219,7 +219,7 @@ fn failure(status: u8) -> TorError {
         1 => "Tor could not make the connection",
         2 => "Tor's rules do not allow this connection",
         3 => "the network is unreachable",
-        4 => "the relay's computer is unreachable",
+        4 => "your friend's computer is unreachable",
         6 => "it took too long",
         7 | 8 => "this Tor does not support the request",
         0xf0 => "the onion service is not online (or the address is wrong)",
@@ -709,7 +709,7 @@ impl Said {
         }
         if line.contains("Bootstrapped 100%") {
             self.connected = true;
-            log(Level::Info, "Tor is connected: friends can reach your relay once the onion service is published (a minute or so)");
+            log(Level::Info, "Tor is connected: friends can reach you once your address is published (a minute or so)");
         } else if line.contains("[warn]") || line.contains("[err]") {
             log(Level::Debug, &format!("tor: {}", without_places(&line)));
         }

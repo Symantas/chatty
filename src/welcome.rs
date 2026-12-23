@@ -10,7 +10,7 @@
 //! both. It starts on the next step; where agreeing matters (do the numbers
 //! match?), it starts on "No", so Enter alone never agrees. Chatty asks here,
 //! once and in plain words, for what it does to this computer: installing
-//! itself, connecting through Tor, and looking at other programs and devices for spy tools.
+//! itself, and looking at other programs and devices for spy tools.
 //!
 //! The pages only ask and show: what they lead to (making keys, installing,
 //! adding a friend) is done by a [`Host`], in a thread of its own so the window
@@ -47,8 +47,6 @@ const REST: Duration = Duration::from_millis(50);
 pub struct Allowed {
     /// Install itself (None: it is installed already, so this is not asked).
     pub install: Option<bool>,
-    /// Reach friends directly through Tor, without a relay.
-    pub private: bool,
     /// Look at the other programs and the devices of this computer for spy tools.
     pub watch: bool,
 }
@@ -71,8 +69,12 @@ pub trait Host: Send + Sync + 'static {
     /// Make your keys (unless there are some), then do what is allowed.
     /// Called again to try again: what was done already is not done twice.
     /// `doing` hears what it is busy with.
-    fn make(&self, you: Option<(String, Zeroizing<String>)>, allowed: Allowed, doing: &dyn Fn(&str))
-        -> Result<(Me, Vec<Trouble>), Trouble>;
+    fn make(
+        &self,
+        you: Option<(String, Zeroizing<String>)>,
+        allowed: Allowed,
+        doing: &dyn Fn(&str),
+    ) -> Result<(Option<Me>, Vec<Trouble>), Trouble>;
     /// Whether this friend can be added; if not, why.
     fn check(&self, invite: &Invite) -> Result<(), Trouble>;
     /// Add a friend whose number you compared.
@@ -106,7 +108,7 @@ enum Page {
 /// What was asked of the host, and has come back.
 enum Told {
     Doing(String),
-    Made(Box<Result<(Me, Vec<Trouble>), Trouble>>),
+    Made(Box<Result<(Option<Me>, Vec<Trouble>), Trouble>>),
     Copied(bool),
     Added(Result<(), Trouble>),
     Unlocked(Result<(), Trouble>),
@@ -162,6 +164,8 @@ struct Pages {
     chosen: usize,
     /// The keys exist already: do not ask for a name.
     known: bool,
+    /// You chatted through a relay until now.
+    from_relay: bool,
     name: Vec<char>,
     cursor: usize,
     /// On the name's page: 0 the name, 1 the passphrase, 2 the passphrase again.
@@ -198,6 +202,7 @@ impl Pages {
             allowed,
             chosen: 0,
             known,
+            from_relay: false,
             name: Vec::new(),
             cursor: 0,
             field: 0,
@@ -272,7 +277,7 @@ impl Pages {
             Told::Doing(_) => {}
             Told::Made(made) => match *made {
                 Ok((me, troubles)) => {
-                    self.me = Some(me);
+                    self.me = me;
                     self.known = true;
                     self.troubles = troubles;
                     if self.troubles.is_empty() {
@@ -309,9 +314,9 @@ impl Pages {
     }
 
     fn after_making(&mut self) {
-        if !self.allowed.private || self.me.is_none() {
-            // Which relay to use is asked in words, by the chat command.
-            self.end = Some(End::Done);
+        if self.me.is_none() {
+            // Without an address on Tor there is no chat. The next start tries again.
+            self.end = Some(End::Left);
             return;
         }
         self.go(Page::Friend);
@@ -443,11 +448,6 @@ impl Pages {
             shown.push(("Install for me", whereto, install));
         }
         shown.push((
-            "Connect privately",
-            "Reaches your friends directly through Tor, which Chatty gets for you. No server sees who you talk to.",
-            self.allowed.private,
-        ));
-        shown.push((
             "Watch for spy tools",
             "Looks for programs and devices that could read Chatty, and closes if it finds one. Tells you of a new keyboard. Nothing leaves this computer.",
             self.allowed.watch,
@@ -460,7 +460,6 @@ impl Pages {
         let first = usize::from(self.allowed.install.is_none());
         match self.chosen + first {
             0 => self.allowed.install = self.allowed.install.map(|on| !on),
-            1 => self.allowed.private = !self.allowed.private,
             _ => self.allowed.watch = !self.allowed.watch,
         }
     }
@@ -743,7 +742,11 @@ impl Pages {
     }
 
     fn draw_allow(&self, s: &mut Sheet) {
-        s.title("Chatty", "Private chat for you and a few friends.");
+        if self.from_relay {
+            s.title("Chatty now needs no relay", "It connects you to friends directly, over Tor. Swap new codes once.");
+        } else {
+            s.title("Chatty", "Private chat with friends, over Tor. Chatty gets Tor for you.");
+        }
         let switches = self.switches();
         let count = switches.len();
         for (i, (name, what, on)) in switches.into_iter().enumerate() {
@@ -802,7 +805,8 @@ impl Pages {
         for trouble in &self.troubles {
             s.y = s.canvas.paragraph(s.x, s.y, s.width.min(60) as usize, trouble, ink(BONE)) + 1;
         }
-        let after = s.buttons(&["Try again", "Go on without it"], 0, self.chosen);
+        let without = if self.me.is_some() { "Go on without it" } else { "Close Chatty" };
+        let after = s.buttons(&["Try again", without], 0, self.chosen);
         s.hint(after, "← →  Enter");
     }
 
@@ -1007,8 +1011,9 @@ pub fn fits() -> bool {
 
 /// The first run. `known`: the keys exist, so only what is missing is asked.
 /// `suggested` is a name to start from.
-pub fn first_run(host: Arc<dyn Host>, allowed: Allowed, suggested: Option<String>, known: bool) -> std::io::Result<End> {
+pub fn first_run(host: Arc<dyn Host>, allowed: Allowed, suggested: Option<String>, known: bool, from_relay: bool) -> std::io::Result<End> {
     let mut pages = Pages::new(host, Page::Allow, known, allowed);
+    pages.from_relay = from_relay;
     pages.name = suggested.unwrap_or_default().chars().collect();
     pages.cursor = pages.name.len();
     show(pages)
@@ -1016,7 +1021,7 @@ pub fn first_run(host: Arc<dyn Host>, allowed: Allowed, suggested: Option<String
 
 /// Ask for the passphrase until it opens your keys, or you leave.
 pub fn unlock(host: Arc<dyn Host>) -> std::io::Result<End> {
-    show(Pages::new(host, Page::Unlock, true, Allowed { install: None, private: false, watch: false }))
+    show(Pages::new(host, Page::Unlock, true, Allowed { install: None, watch: false }))
 }
 
 fn show(mut pages: Pages) -> std::io::Result<End> {

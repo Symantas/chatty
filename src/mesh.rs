@@ -520,7 +520,7 @@ impl Coordinator {
 
     /// Your inbox does not take you back.
     async fn end(&mut self, events: &mut mpsc::UnboundedReceiver<Event>) {
-        self.config.listener.on_notice("your inbox stopped: relay-free chat has ended");
+        self.config.listener.on_notice("your inbox stopped: the chat has ended");
         self.shutdown(events).await;
     }
 
@@ -554,8 +554,19 @@ impl Coordinator {
     fn on_returned(&mut self, client: Client) {
         self.returning = None;
         self.returned = Instant::now();
-        self.routes.lock().unwrap().local = client;
+        let present: Vec<String> = {
+            let mut routes = self.routes.lock().unwrap();
+            routes.local = client.clone();
+            routes.present.iter().cloned().collect()
+        };
         self.config.listener.on_notice("connected to your inbox again: the chat goes on");
+        // The sessions ended with the old login, but the friends there still use
+        // theirs, and what they write next could not be read: new ones now.
+        tokio::spawn(async move {
+            for name in present {
+                let _ = client.start_session(&name).await; // gone, or no longer a contact
+            }
+        });
     }
 
     /// Your contacts' inboxes that can be theirs. The store refuses the others,
@@ -603,11 +614,13 @@ impl Coordinator {
         }
     }
 
+    /// Close a link that Chatty, not you, has no more use for: you are told of
+    /// messages it leaves unconfirmed.
     fn retire(&mut self, client: Client, after: Duration) {
         self.retiring.push(client.clone());
         self.retire_timers.spawn(async move {
             tokio::time::sleep(after).await;
-            client.close().await;
+            client.close_and_report().await;
         });
     }
 
@@ -846,7 +859,7 @@ mod tests {
         }
         login().close().await;
         tokio::time::timeout(Duration::from_secs(10), mesh.closed()).await.expect("ended");
-        assert!(notices.0.lock().unwrap().iter().any(|n| n.contains("relay-free chat has ended")));
+        assert!(notices.0.lock().unwrap().iter().any(|n| n.contains("the chat has ended")));
         assert!(mesh.linked().is_empty());
         mesh.close().await; // returns at once
     }

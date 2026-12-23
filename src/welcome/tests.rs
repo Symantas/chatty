@@ -8,6 +8,8 @@ use std::sync::Mutex;
 struct Stub {
     made: Mutex<Vec<(Option<(String, String)>, Allowed)>>,
     troubles: Mutex<Vec<Vec<Trouble>>>,
+    /// Tor gave no address.
+    no_address: bool,
     added: Mutex<Vec<String>>,
     copied: Mutex<Vec<String>>,
     /// What AltGr typed in the last passphrase.
@@ -27,11 +29,17 @@ impl Host for Stub {
             Ok(typed.to_lowercase())
         }
     }
-    fn make(&self, you: Option<(String, Zeroizing<String>)>, allowed: Allowed, _: &dyn Fn(&str)) -> Result<(Me, Vec<Trouble>), Trouble> {
+    fn make(
+        &self,
+        you: Option<(String, Zeroizing<String>)>,
+        allowed: Allowed,
+        _: &dyn Fn(&str),
+    ) -> Result<(Option<Me>, Vec<Trouble>), Trouble> {
         self.made.lock().unwrap().push((you.map(|(n, p)| (n, p.to_string())), allowed));
         let me = friend("alice");
         let mut troubles = self.troubles.lock().unwrap();
-        Ok((Me { key: me.key, code: me.encode() }, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
+        let me = (!self.no_address).then(|| Me { key: me.key, code: me.encode() });
+        Ok((me, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
     }
     fn check(&self, invite: &Invite) -> Result<(), Trouble> {
         if invite.username == "alice" {
@@ -58,7 +66,7 @@ impl Host for Stub {
     }
 }
 
-const ALLOWED: Allowed = Allowed { install: Some(true), private: true, watch: false };
+const ALLOWED: Allowed = Allowed { install: Some(true), watch: false };
 
 fn pages(page: Page) -> (Pages, Arc<Stub>) {
     let host = Arc::new(Stub::default());
@@ -94,7 +102,7 @@ fn shown(pages: &mut Pages, width: u16, height: u16) -> String {
 fn from_opening_chatty_to_chatting() {
     let (mut p, host) = pages(Page::Allow);
     let text = shown(&mut p, 80, 24);
-    assert!(text.contains("Install for me") && text.contains("Connect privately") && text.contains("Watch for spy tools"), "{text}");
+    assert!(text.contains("Install for me") && text.contains("Watch for spy tools"), "{text}");
     press(&mut p, KeyCode::Enter);
     type_in(&mut p, "Alice");
     press(&mut p, KeyCode::Enter);
@@ -151,12 +159,12 @@ fn permissions_are_as_you_switch_them() {
     press(&mut p, KeyCode::Down);
     press(&mut p, KeyCode::Down); // around to the first
     press(&mut p, KeyCode::Char(' '));
-    assert_eq!((p.page, p.allowed), (Page::Allow, Allowed { install: Some(false), private: true, watch: true }));
+    assert_eq!((p.page, p.allowed), (Page::Allow, Allowed { install: Some(false), watch: true }));
     // Installed already: not asked, and the rows still switch what they say.
-    p.allowed = Allowed { install: None, private: true, watch: false };
+    p.allowed = Allowed { install: None, watch: false };
     p.chosen = 0;
     press(&mut p, KeyCode::Char(' '));
-    assert_eq!(p.allowed, Allowed { install: None, private: false, watch: false });
+    assert_eq!(p.allowed, Allowed { install: None, watch: true });
     assert!(!shown(&mut p, 80, 24).contains("Install for me"));
 }
 
@@ -197,6 +205,21 @@ fn what_did_not_work_can_be_tried_again_or_left() {
 }
 
 #[test]
+fn without_an_address_there_is_no_chat() {
+    let host = Arc::new(Stub { no_address: true, ..Stub::default() });
+    host.troubles.lock().unwrap().push(vec!["Tor is not installed.".to_owned()]);
+    let mut p = Pages::new(host, Page::Allow, true, ALLOWED);
+    p.motion.still = true;
+    p.from_relay = true;
+    assert!(shown(&mut p, 80, 24).contains("Swap new codes once"));
+    press(&mut p, KeyCode::Enter);
+    assert!(shown(&mut p, 80, 24).contains("Close Chatty"));
+    press(&mut p, KeyCode::Right);
+    press(&mut p, KeyCode::Enter);
+    assert_eq!(p.end, Some(End::Left));
+}
+
+#[test]
 fn unlocking_says_what_is_wrong_and_lets_you_try_again() {
     let (mut p, _) = pages(Page::Unlock);
     type_in(&mut p, "wrong one");
@@ -229,7 +252,7 @@ fn every_page_fits_the_smallest_window_and_others() {
             p.friend = Some(bob.clone());
             p.field = 2;
             if page == Page::Making {
-                p.troubles = vec!["Your private address could not be made: Tor is not installed.".into()];
+                p.troubles = vec!["Your address on Tor could not be made: Tor is not installed.".into()];
             }
             let text = shown(&mut p, width, height);
             let buttons = text
@@ -262,7 +285,7 @@ fn draw_the_pages() {
             p.secret.push_str("twelve chars");
             p.copied = Some(true);
             if page == Page::Making {
-                p.busy = Some("Making your private address, through Tor".into());
+                p.busy = Some("Making your address on Tor".into());
             }
             let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
             p.render(&mut buf, &gallery, Ability { depth: Depth::Full, braille: true });

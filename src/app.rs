@@ -87,9 +87,9 @@ pub trait ChatList: Send + Sync {
     fn open(&self, conversation: Option<Conversation>);
     /// Commands, contacts and groups, for Tab.
     fn completions(&self) -> (Vec<String>, Vec<String>, Vec<String>);
-    /// Who asks to join your relay (when it runs in this chat).
+    /// Who asks to chat with you.
     fn requests(&self) -> Vec<String>;
-    /// Whether a contact is online, where that is known (relay-free mode).
+    /// Whether a contact is online, where that is known.
     fn online(&self, name: &str) -> Option<bool>;
     /// The key of a contact, or (None) yours: their rings are drawn from it.
     fn key(&self, name: Option<&str>) -> Option<PublicIdentity>;
@@ -507,7 +507,7 @@ impl State {
         let mut choices: Vec<(String, Action)> = chats
             .requests()
             .into_iter()
-            .map(|name| (format!("Let {name} in (asks to join your relay)"), Action::Run(format!("/accept {name}"))))
+            .map(|name| (format!("Let {name} in (wants to chat with you)"), Action::Run(format!("/accept {name}"))))
             .collect();
         if !self.list.is_empty() {
             let talk = self.list.iter().map(|c| (label(Some(c)), Action::Select(Some(c.clone())))).collect();
@@ -521,7 +521,7 @@ impl State {
         }
         choices.push((
             "Add a friend (paste their invite code)".into(),
-            Action::Fill("/add ".into(), "paste your friend's invite code (chatty1.... or chatty2....) here, then press Enter".into()),
+            Action::Fill("/add ".into(), "paste your friend's invite code (chatty2....) here, then press Enter".into()),
         ));
         choices.push(("Copy my invite code, to send to a friend".into(), Action::CopyInvite));
         choices.push(("Show my invite code and safety number".into(), Action::Run("/invite".into())));
@@ -1990,9 +1990,7 @@ mod tests {
             Line::new(vec![(Style::Time, format!("[{time}] ")), (style, name.into()), (Style::Plain, format!(": {text}"))])
                 .in_chat("bob".into(), style == Style::Sender)
         };
-        app.show(notice(
-            "chatting without a relay, over Tor, as alice. Tor can take a few minutes to connect you with friends who are online",
-        ));
+        app.show(notice("chatting over Tor as alice. Tor can take a few minutes to connect you with friends who are online"));
         chats.open(Some(Conversation::Direct("bob".into())));
         app.show(said(Style::Sender, "bob", "20:14", "pizza at 8?"));
         app.show(said(Style::Own, "you", "20:15", "yes! the usual place"));

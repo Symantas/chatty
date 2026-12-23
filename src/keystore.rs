@@ -54,7 +54,7 @@ const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups",
 /// Missing from files written by older versions: no version means 0, no relay
 /// means none, no tor means off, no inboxes none, no direct means relay-free
 /// mode is off, no watch means that Chatty may look for spy tools, no devices
-/// that it may not look at devices. A version of Chatty that does not know a field refuses the
+/// that it may look at devices too if it may look for those. A version of Chatty that does not know a field refuses the
 /// file, so an older Chatty never connects without Tor, or through a relay, by
 /// mistake.
 const NEWER_FIELDS: [&str; 7] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices"];
@@ -277,8 +277,8 @@ struct State {
     /// You let Chatty look at the other programs on this computer for spy
     /// tools (see `integrity`). In the file only as `false`.
     watch: bool,
-    /// You let Chatty look at this computer's devices (see `hardware`). In the
-    /// file only as `true`: nobody was asked before.
+    /// You let Chatty look at this computer's devices (see `hardware`). Not in
+    /// the file when it is off along with `watch`; versions up to 0.4 can read it only as `true`.
     devices: bool,
     /// Incremented by every save.
     version: u64,
@@ -301,7 +301,7 @@ impl State {
             inboxes: BTreeMap::new(),
             direct: None,
             watch: true,
-            devices: false,
+            devices: true,
             version: 0,
             left_out: Vec::new(),
         }
@@ -328,8 +328,8 @@ impl State {
         if !self.watch {
             fields.push(("watch", Value::Bool(false)));
         }
-        if self.devices {
-            fields.push(("devices", Value::Bool(true)));
+        if self.devices || self.watch {
+            fields.push(("devices", Value::Bool(self.devices)));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -404,8 +404,8 @@ impl State {
             Some(_) => return err("store.json is corrupt: invalid watch setting"),
         };
         let devices = match data.get("devices") {
-            None => false,
-            Some(Value::Bool(true)) => true, // written only when on
+            None => watch, // from before it was on by default, or both are off
+            Some(Value::Bool(devices)) => *devices,
             Some(_) => return err("store.json is corrupt: invalid devices setting"),
         };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
@@ -1599,7 +1599,7 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 6] {
         ("your name", store.username.clone()),
         ("your relay", or_none(&store.relay)),
         ("reaching relays only through Tor", store.tor.map_or("off".into(), |tor| format!("on ({})", tor.socks))),
-        ("relay-free mode", store.direct.as_ref().map_or("off".into(), |own| format!("on, your inbox is {}", relay_text(own)))),
+        ("your address on Tor", store.direct.as_ref().map_or("none".into(), relay_text)),
         ("looking for spy tools", on(store.watch)),
         ("looking at devices", on(store.devices)),
     ]
@@ -2786,16 +2786,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn looking_at_devices_is_off_until_allowed_and_signed() {
+    fn looking_at_devices_is_on_until_turned_off_and_signed() {
         let (_d, anchor, store) = setup();
-        assert!(!store.devices().unwrap() && !inner(&store).0.iter().any(|(k, _)| k == "devices"));
-        store.set_devices(true).unwrap();
-        assert!(reopen(&store, &anchor).devices().unwrap());
+        assert!(store.devices().unwrap() && reopen(&store, &anchor).devices().unwrap());
         store.set_devices(false).unwrap();
-        assert!(!reopen(&store, &anchor).devices().unwrap() && !inner(&store).0.iter().any(|(k, _)| k == "devices"));
+        assert!(!reopen(&store, &anchor).devices().unwrap());
+        // off along with the spy tools, it stays off when those are looked for again
+        store.set_watch(false).unwrap();
+        assert!(!inner(&store).0.iter().any(|(k, _)| k == "devices"));
+        store.set_watch(true).unwrap();
+        assert!(!reopen(&store, &anchor).devices().unwrap());
         // nobody else can switch it on
-        edit_store(&store, |members| members.push(("devices".into(), Value::Bool(true))));
+        edit_store(&store, |members| members.iter_mut().filter(|(k, _)| k == "devices").for_each(|(_, v)| *v = Value::Bool(true)));
         assert!(reopen_fails(&store, &anchor));
+    }
+
+    #[test]
+    fn a_list_from_before_devices_were_looked_at_by_default_follows_the_choice_about_programs() {
+        let mut old = State::new("alice", key());
+        for watch in [true, false] {
+            (old.watch, old.devices) = (watch, false);
+            let Value::Object(mut fields) = old.payload() else { panic!("not an object") };
+            fields.retain(|(k, _)| k != "devices");
+            assert_eq!(State::parse(&Value::Object(fields)).unwrap().devices, watch);
+        }
     }
 
     #[test]
@@ -2846,7 +2860,12 @@ pub(crate) mod tests {
         ]);
         let state = State::parse(&good).unwrap();
         assert_eq!(state.inboxes.get("bob"), Some(&inbox()));
-        assert_eq!(state.payload(), Value::object(good.as_object().unwrap().iter().cloned().chain([("version".into(), Value::int(0))])));
+        assert_eq!(
+            state.payload(),
+            Value::object(
+                good.as_object().unwrap().iter().cloned().chain([("devices".into(), Value::Bool(true)), ("version".into(), Value::int(0))])
+            )
+        );
         let not_inbox = Relay::new("relay.example.org", 7878, Some([7; 32])).unwrap().to_value();
         for bad in [
             ("inboxes", Value::object::<[(&str, Value); 0], &str>([])),

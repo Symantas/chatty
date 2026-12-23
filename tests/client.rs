@@ -460,7 +460,7 @@ fn withheld_messages_are_detected() {
         }
         assert_eq!(bob_inbox.next_text().await, "meet at 8");
         assert_eq!(bob_inbox.next_text().await, "see you");
-        assert!(bob_inbox.has_notice(&["1 message", "missing", "the relay lost or withheld them, or alice never sent them"]));
+        assert!(bob_inbox.has_notice(&["1 message", "missing", "they were lost or held back on the way, or alice never sent them"]));
         net.close().await;
     });
 }
@@ -2133,7 +2133,7 @@ fn a_relay_that_pinged_and_then_fell_silent_is_given_up() {
         sleep(Duration::from_millis(200)).await;
         assert!(!relay.client.is_closed() && relay.recorder.notices().is_empty(), "{:?}", relay.recorder.notices());
         assert!(wait_long_for(|| relay.client.is_closed()).await, "silence was not noticed");
-        assert!(relay.recorder.has_notice(&["disconnected", "fell silent"]), "{:?}", relay.recorder.notices());
+        assert!(relay.recorder.has_notice(&["disconnected", "nothing came any more"]), "{:?}", relay.recorder.notices());
     });
 }
 
