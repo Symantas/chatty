@@ -1,0 +1,247 @@
+//! Asking at the terminal: questions, and passphrases that nobody sees.
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+
+use crossterm::event::KeyEvent;
+use zeroize::Zeroizing;
+
+use crate::hardening::harden_process;
+use crate::keystore::{KeyStore, KeyStoreError};
+use crate::window;
+
+use super::*;
+
+pub const MIN_PASSPHRASE: usize = 8;
+#[allow(deprecated)] // fixed on Windows since Rust 1.85, which this needs
+pub fn user_home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn default_home() -> PathBuf {
+    match std::env::var_os("CHATTY_HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => user_home().join(".chatty"),
+    }
+}
+
+/// A person at a terminal, who can answer questions as they come.
+pub(super) fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+pub(super) fn read_stdin_line() -> Option<String> {
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(['\n', '\r']).to_owned()),
+    }
+}
+
+pub(super) fn ask(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    match read_stdin_line() {
+        Some(answer) => Ok(answer.trim().to_owned()),
+        None => fail("stopped: no answer"),
+    }
+}
+
+pub(super) fn confirm(question: &str) -> Result<bool> {
+    if std::io::stdin().is_terminal() && !window::quiet() {
+        return Err(CliError::Interrupted);
+    }
+    Ok(["y", "yes"].contains(&ask(&format!("{question} [y/N] "))?.to_lowercase().as_str()))
+}
+
+pub(super) fn confirm_default_yes(question: &str) -> bool {
+    match ask(&format!("{question} [Y/n] ")) {
+        Ok(answer) => ["", "y", "yes"].contains(&answer.to_lowercase().as_str()),
+        Err(_) => {
+            println!(); // input ended
+            false
+        }
+    }
+}
+
+/// The longest passphrase accepted, in bytes. Its buffer is this big from the
+/// start and never grows: a `String` that grows moves its text to a bigger
+/// allocation and frees the old one *without* wiping it, which would leave
+/// pieces of the passphrase in freed memory.
+pub const MAX_SECRET_BYTES: usize = 1024;
+
+/// Where a passphrase is typed into.
+pub fn empty_secret() -> Zeroizing<String> {
+    Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES))
+}
+
+/// Add `text` to a secret without reallocating it; false (and nothing added) if it does not fit.
+pub fn push_secret(secret: &mut String, text: &str) -> bool {
+    debug_assert!(secret.capacity() >= MAX_SECRET_BYTES);
+    if secret.len() + text.len() > MAX_SECRET_BYTES {
+        return false;
+    }
+    secret.push_str(text);
+    true
+}
+
+/// A passphrase read from `input`, one line, at most [`MAX_SECRET_BYTES`]: for scripts.
+pub fn read_secret_line<R: BufRead>(input: &mut R) -> Result<Zeroizing<String>> {
+    // +2 for the line ending; the buffer is never reallocated, so never left unwiped.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES + 2));
+    let read = <&mut R as std::io::Read>::take(input, MAX_SECRET_BYTES as u64 + 2).read_until(b'\n', &mut bytes);
+    match read {
+        Ok(0) | Err(_) => return fail("stopped: no passphrase"),
+        Ok(_) => {}
+    }
+    let cut_off = bytes.last() != Some(&b'\n') && bytes.len() == MAX_SECRET_BYTES + 2;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if cut_off || bytes.len() > MAX_SECRET_BYTES {
+        return fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
+    }
+    let mut secret = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES + 2));
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => secret.push_str(text),
+        Err(_) => return fail("the passphrase is not valid UTF-8 text"),
+    }
+    Ok(secret)
+}
+
+/// A passphrase as it was typed.
+#[derive(Default)]
+pub struct Typed {
+    pub text: Zeroizing<String>,
+    /// The characters in it that AltGr typed.
+    pub alt_gr: Zeroizing<String>,
+}
+
+impl Typed {
+    /// Remember what AltGr typed (once each; the buffer never grows, as with [`push_secret`]).
+    pub fn heard(alt_gr: &mut String, key: &KeyEvent) {
+        if let Some(c) = window::alt_gr(key).filter(|c| !alt_gr.contains(*c)) {
+            push_secret(alt_gr, c.encode_utf8(&mut [0; 4]));
+        }
+    }
+
+    /// As Chatty up to 0.3 heard it, and so saved it: on Windows it missed what
+    /// AltGr types (@ on many keyboards, digits on some). None if it missed nothing.
+    fn before(&self) -> Option<Zeroizing<String>> {
+        let mut before = Zeroizing::new(String::with_capacity(self.text.len()));
+        before.extend(self.text.chars().filter(|c| !self.alt_gr.contains(*c)));
+        (before.len() < self.text.len()).then_some(before)
+    }
+
+    /// Open `store` with it, by `open`. If it was saved with characters missing, it is saved in full first.
+    pub(super) fn open<T>(
+        &self,
+        store: &KeyStore,
+        open: impl Fn(&[u8]) -> std::result::Result<T, KeyStoreError>,
+    ) -> std::result::Result<T, KeyStoreError> {
+        let text = self.text.as_bytes();
+        open(text).or_else(|wrong| match self.before() {
+            Some(before) if store.reseal(before.as_bytes(), text).is_ok() => open(text),
+            _ => Err(wrong),
+        })
+    }
+}
+
+/// Read a passphrase without showing it, at a terminal; from standard input otherwise (scripts).
+pub(super) fn read_secret(prompt: &str) -> Result<Typed> {
+    if !std::io::stdin().is_terminal() {
+        eprint!("{prompt}");
+        let secret = read_secret_line(&mut std::io::stdin().lock());
+        if secret.is_ok() {
+            eprintln!();
+        }
+        return secret.map(|text| Typed { text, ..Typed::default() });
+    }
+    use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    // The terminal stops showing what you type before you are asked, not just after.
+    crossterm::terminal::enable_raw_mode()?;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut secret = empty_secret();
+    let mut alt_gr = empty_secret();
+    let too_long = || fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
+    let result = loop {
+        let event = read();
+        if let Ok(Event::Key(key)) = &event {
+            Typed::heard(&mut alt_gr, key);
+        }
+        match event {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break Err(CliError::Interrupted),
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) && secret.is_empty() => {
+                    break fail("stopped: no passphrase")
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => secret.clear(),
+                KeyCode::Char(c) if window::alt_gr(&key).is_some() || !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if !push_secret(&mut secret, c.encode_utf8(&mut [0; 4])) {
+                        break too_long();
+                    }
+                }
+                KeyCode::Backspace => {
+                    secret.pop();
+                }
+                _ => {}
+            },
+            Ok(Event::Paste(text)) => {
+                let text = Zeroizing::new(text); // the pasted copy is wiped too
+                if !push_secret(&mut secret, &text) {
+                    break too_long();
+                }
+            }
+            Ok(_) => {}
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = crossterm::terminal::disable_raw_mode();
+    eprintln!();
+    result.map(|()| Typed { text: secret, alt_gr })
+}
+
+/// Code loaded into Chatty as it started (LD_PRELOAD and the like) could read
+/// the passphrase as it is typed and the keys once unlocked. Say so and ask,
+/// once per run, before unlocking anything.
+pub(super) fn check_startup_risks() -> Result<()> {
+    ask_about(crate::integrity::startup_risks(), "Unlock your keys anyway?", "stopped: your keys stay locked")
+}
+
+pub(super) fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Result<()> {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if risks.is_empty() || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    eprintln!("Warning: code from outside Chatty was loaded into it as it started. It could read your passphrase and keys:");
+    for risk in &risks {
+        eprintln!("  - {risk}");
+    }
+    eprintln!("If you did not set this up yourself, something on this computer may be spying on programs.");
+    if confirm(question)? {
+        Ok(())
+    } else {
+        fail(stopped)
+    }
+}
+
+/// Every command that handles secrets starts here, so harden the process first.
+pub(super) fn ask_passphrase(confirm_it: bool) -> Result<Typed> {
+    harden_process();
+    check_startup_risks()?;
+    let passphrase = read_secret("Passphrase: ")?;
+    if confirm_it {
+        if passphrase.text.chars().count() < MIN_PASSPHRASE {
+            return fail(format!("use a passphrase of at least {MIN_PASSPHRASE} characters"));
+        }
+        if *read_secret("Repeat passphrase: ")?.text != *passphrase.text {
+            return fail("passphrases do not match");
+        }
+    }
+    Ok(passphrase)
+}
