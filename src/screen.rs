@@ -168,6 +168,14 @@ pub fn notice(text: &str) -> Line {
     Line::new(vec![(style, format!("* {text}"))])
 }
 
+/// What to forget at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Clear {
+    /// One chat (see `chat_key`; None: Home).
+    Chat(Option<String>),
+    All,
+}
+
 /// Where the chat is shown and typed.
 pub trait Screen: Send + Sync {
     /// Show one line (in colour, where the screen can).
@@ -180,6 +188,16 @@ pub trait Screen: Send + Sync {
     /// the answers shows it with them). Told directly, not guessed from the
     /// last notice: a notice from the network can arrive in between.
     fn asking(&self, _question: &str) {}
+
+    /// Hide the chats until your passphrase is typed; false if this screen can't.
+    fn lock(&self) -> bool {
+        false
+    }
+
+    /// Forget what was said; false if this screen can't: what is printed stays printed.
+    fn clear(&self, _what: Clear) -> bool {
+        false
+    }
 
     /// The relay hung up: the notice saying so has been shown. A screen that
     /// would hide it when it closes waits here until you have read it.

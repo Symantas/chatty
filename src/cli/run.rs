@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::app::ChatApp;
+use crate::app::{ChatApp, Check};
 use crate::client::Options;
 use crate::crypto::{Identity, PublicIdentity};
 use crate::files::{FileInbox, InboxLimits, SentLately};
@@ -88,6 +88,28 @@ pub(super) fn open_screen(simple: bool, title: &str) -> (Arc<dyn Screen>, Option
     (Arc::new(PlainScreen::default()), None)
 }
 
+/// What a locked window asks: whether a passphrase opens the keys of who is chatting, `me`,
+/// and nobody else's that were put in their place. `store` gives a store of its own for it:
+/// the one in use is left alone.
+pub(super) fn opens_for(store: impl Fn() -> Arc<KeyStore> + Send + Sync + 'static, me: PublicIdentity) -> Check {
+    Arc::new(move |typed| {
+        let store = store();
+        let identity = typed.open(&store, |passphrase| store.unlock(passphrase)).map_err(|e| e.to_string())?;
+        if *identity.public() != me {
+            return Err("The keys on this computer are not the ones this chat runs with any more.".into());
+        }
+        Ok(())
+    })
+}
+
+/// Lock the window when the watchdog finds a spy tool that leaves Chatty alone, instead of closing
+/// Chatty. Until the tool is closed no passphrase opens it: keys are not unlocked next to one.
+fn lock_for_tools(app: Arc<ChatApp>) -> crate::integrity::OnLock {
+    crate::integrity::on_lock(move |findings| {
+        app.lock(&format!("{}. Close it, then type your passphrase.", crate::protocol::printable(&findings.to_string(), 300)))
+    })
+}
+
 /// What your inbox tells `told`: who it turned away, and its log.
 pub(super) fn watch_inbox(told: &Arc<InboxNotices>, me: &str, own_key: PublicIdentity) -> (OnRefused, Log) {
     let (knocks, logged, own_name) = (told.clone(), told.clone(), me.to_owned());
@@ -112,10 +134,16 @@ impl mesh::Inboxes for LiveInboxes {
 /// Chat: run your inbox behind Tor, and link up with each friend online.
 pub(super) async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, max_file_size: u64, simple: bool) -> Result<()> {
     let (screen, app) = open_screen(simple, &format!("Chatty · {} · over Tor", store.username()?));
+    if let Some(app) = &app {
+        let home = store.home.clone();
+        app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *identity.public()));
+    }
+    let mut locks = None; // for as long as there is a window
     // The window is there at once, and says what it waits for; the other screens say it in words.
     let doing: Box<dyn Fn(&str) + Send + Sync> = match app.clone() {
         Some(app) => {
             app.start();
+            locks = Some(lock_for_tools(app.clone()));
             Box::new(move |what| app.set_connection(what))
         }
         None => Box::new(|what| println!("{what}...")),
@@ -124,6 +152,7 @@ pub(super) async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<
     if result.is_err() {
         screen.close().await; // before saying why
     }
+    drop(locks);
     result
 }
 

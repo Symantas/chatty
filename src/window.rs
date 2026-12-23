@@ -7,11 +7,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::Terminal;
@@ -45,6 +45,7 @@ pub struct Window {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     mouse: bool,
     fresh: bool,
+    forget: bool,
 }
 
 impl Window {
@@ -56,13 +57,14 @@ impl Window {
             let terminal = ratatui::try_init()?;
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+                let _ = execute!(stdout(), DisableMouseCapture, DisableFocusChange, DisableBracketedPaste);
                 hook(info);
             }));
             terminal
         };
-        let _ = execute!(stdout(), EnableBracketedPaste);
-        let mut window = Window { terminal, mouse: false, fresh: true };
+        // Many terminals say when you go to another window, and when you are back.
+        let _ = execute!(stdout(), EnableBracketedPaste, EnableFocusChange);
+        let mut window = Window { terminal, mouse: false, fresh: true, forget: false };
         window.mouse(true);
         Ok(window)
     }
@@ -75,12 +77,23 @@ impl Window {
         }
     }
 
+    /// With the next frame, what was drawn before it goes from the screen and from memory:
+    /// the terminal's buffers are freed, which wipes them (see `alloc`).
+    pub fn forget(&mut self) {
+        self.forget = true;
+    }
+
     /// Draw a frame; the terminal shows it all at once, if it can.
     pub fn draw(&mut self, render: impl FnOnce(&mut Buffer)) -> std::io::Result<()> {
         let _ = execute!(stdout(), BeginSynchronizedUpdate);
         let mut result = Ok(());
+        if std::mem::take(&mut self.forget) {
+            // (Not `Terminal::clear`, which asks the terminal where the cursor is and waits.)
+            result = Terminal::new(CrosstermBackend::new(stdout())).map(|terminal| self.terminal = terminal);
+            result = result.and_then(|()| execute!(stdout(), Clear(ClearType::All)));
+        }
         if std::mem::take(&mut self.fresh) {
-            result = self.terminal.clear(); // whatever was there before must not show through
+            result = result.and_then(|()| self.terminal.clear()); // whatever was there before must not show through
         }
         let result = result.and_then(|()| self.terminal.draw(|frame| render(frame.buffer_mut())).map(|_| ()));
         let _ = execute!(stdout(), EndSynchronizedUpdate);
@@ -90,7 +103,7 @@ impl Window {
     /// Close it. `keep`: another window follows at once, so what is shown stays until then.
     pub fn close(mut self, keep: bool) {
         self.mouse(false);
-        let _ = execute!(stdout(), DisableBracketedPaste);
+        let _ = execute!(stdout(), DisableFocusChange, DisableBracketedPaste);
         KEPT.store(keep, Ordering::SeqCst);
         if !keep {
             ratatui::restore();

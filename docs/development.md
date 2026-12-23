@@ -74,6 +74,8 @@ installers refuse.
 | `src/cli/protect.rs` | the offer to lock Chatty and load the kernel guard, at the first start |
 | `src/cli/administrator.rs` | `chatty guard`, and all that asks for administrator rights |
 | `src/app.rs`, `src/screen.rs` | the chat window, the simple screens |
+| `src/app/private.rs` | covering and locking the chat window, forgetting what was read |
+| `src/clipboard.rs` | copying invite codes, and taking them off the clipboard again |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
 | `src/lockdown.rs`, `build.rs` | the program where only an administrator can change it; how Windows loads its DLLs |
 | `src/words.rs`, `src/words.txt` | random names and passphrases, and how strong a passphrase is |

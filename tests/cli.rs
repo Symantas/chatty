@@ -136,7 +136,12 @@ struct Terminal {
 #[cfg(target_os = "linux")]
 impl Terminal {
     fn start(home: &Path, args: &str) -> Terminal {
-        let command = format!("'{}' --home '{}' {args}", env!("CARGO_BIN_EXE_chatty"), home.display());
+        Self::start_with(home, args, "", |_| {})
+    }
+
+    /// `first` is run in the terminal before Chatty.
+    fn start_with(home: &Path, args: &str, first: &str, configure: impl FnOnce(&mut Command)) -> Terminal {
+        let command = format!("{first}'{}' --home '{}' {args}", env!("CARGO_BIN_EXE_chatty"), home.display());
         let mut script = Command::new("script");
         script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
         // Asked already whether to move Chatty where only an administrator can change it.
@@ -144,6 +149,7 @@ impl Terminal {
         std::fs::create_dir_all(data.join("chatty")).unwrap();
         std::fs::write(data.join("chatty/protection-asked"), "").unwrap();
         script.env("XDG_DATA_HOME", &data).env("CHATTY_TOR", data.join("no-tor"));
+        configure(&mut script);
         let mut child = script.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (sender, shown) = channel();
         let mut stream = child.stdout.take().unwrap();
@@ -649,6 +655,85 @@ fn two_friends_chat_over_tor() {
     // Relays are gone, and the commands for them say so before they ask anything.
     let gone = run(&alice, &["serve"], "");
     assert!(!gone.status.success() && text(&gone).contains("no relays any more"), "{}", text(&gone));
+}
+
+/// The window at a real terminal: covered while you are elsewhere, locked, opened again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_window_covers_and_locks_the_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network.clone());
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    let mut codes = vec![];
+    for (home, name, passphrase) in [(&alice, "alice", ALICE_PW), (&bob, "bob", BOB_PW)] {
+        set_up(home, name, passphrase);
+        let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
+        on.type_line(passphrase);
+        codes.push(on.expect("chatty2."));
+        assert!(on.finish().success());
+    }
+    for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
+        assert!(run(home, &["add", "--yes", code], &format!("{passphrase}\n")).status.success());
+    }
+
+    let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
+    b.type_line(BOB_PW);
+    b.expect("chatting over Tor");
+    let mut a = Terminal::start_with(&alice, "chat", "stty cols 90 rows 24; ", |command| {
+        command
+            .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
+            .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
+            .env("CHATTY_TEST_TOR", &network)
+            .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
+            .env("CHATTY_STILL", "1")
+            .env("TERM", "xterm-256color")
+            .env_remove("CHATTY_COVER");
+    });
+    // Each window first asks where the cursor is, which a real terminal answers.
+    a.expect("\x1b[6n");
+    a.type_keys("\x1b[1;1R");
+    a.expect("Welcome back");
+    a.seen.clear();
+    a.type_keys(ALICE_PW);
+    std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
+    a.type_keys("\r");
+    a.expect("\x1b[6n");
+    a.type_keys("\x1b[1;1R");
+    b.expect("alice is online");
+    b.type_line("pizza");
+    a.expect("pizza");
+    a.seen.clear();
+    a.type_keys("\x1b[O"); // the terminal: another window is in front
+    a.expect("covered");
+    b.type_line("ravioli");
+    a.expect("message");
+    assert!(!a.text().contains("ravioli") && !a.text().contains("pizza"), "{}", a.text());
+    a.type_keys("\x1b[I");
+    a.expect("ravioli");
+    a.type_keys("x");
+    a.expect("x");
+    a.seen.clear();
+    a.type_keys("\x0c"); // Ctrl-L
+    a.expect("locked");
+    b.type_line("lasagne");
+    a.expect("message");
+    a.type_keys("not it");
+    std::thread::sleep(Duration::from_millis(300));
+    a.type_keys("\r");
+    a.expect("Caps");
+    a.type_keys(ALICE_PW);
+    std::thread::sleep(Duration::from_millis(300));
+    a.type_keys("\r");
+    a.expect("lasagne");
+    assert!(!a.text().contains("pizza") && !a.text().contains("ravioli"), "what was read is gone: {}", a.text());
+    a.type_keys("\x11"); // Ctrl-Q
+    assert!(a.finish().contains("\x1b[?1004l"), "the terminal is told to stop reporting");
+    b.type_line("/quit");
+    assert!(b.finish().success());
 }
 
 /// Tampering ends Chatty without its usual clean-up. The Tor it started must end

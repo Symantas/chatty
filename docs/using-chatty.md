@@ -20,17 +20,46 @@ accident never agrees to anything.
 | Ctrl-N / Ctrl-P (or Alt-Down / Alt-Up) | next / previous chat, any time |
 | Tab | complete a command, name or file |
 | Page Up / Page Down | scroll back and forward |
-| Up / Down, while typing | earlier input |
+| Up / Down, while typing | what you sent in this chat before |
 | F1 | the menu, with help in it |
+| Ctrl-L | lock the window |
 | Ctrl-Q | quit |
 
 The mouse works too: click a chat, a button or a choice in the menu, turn
 the wheel to read back, and right-click to paste. To select text, hold
 Shift while you drag.
 
-Chatty keeps no history. Messages exist only on screen and are gone when
-you quit. Whatever a friend sends is shown as plain text: it can't add
+What you have half typed stays with its chat: open another one, and its own
+draft is there instead.
+
+Chatty keeps no history on disk. Messages are only in its window, and go an hour
+after you read them, when the window locks, and when you quit. Whatever a friend sends is shown as plain text: it can't add
 colours, move the cursor or mess with your terminal.
+
+## When you leave the window
+
+- **Covered.** While another window is in front, Chatty hides your chats and
+  says only how many new messages there are. Come back, and they are there
+  again. Not every terminal tells Chatty that you left: in tmux, turn on
+  `focus-events`.
+- **Locked.** After 10 minutes without a key or click, or at once with Ctrl-L,
+  Chatty asks for your passphrase. Friends can still reach you meanwhile. The
+  messages you had read are gone after that. Those you haven't read wait for
+  you, and so does what you had half typed.
+- **Cleared.** A message goes an hour after you read it: after it was on the
+  screen, and you did something. `/clear` forgets a chat at once, and
+  `/clear all` every chat. Your friends keep their own copies. Security warnings
+  stay in Home until you clear it.
+
+An invite code you copy from Chatty leaves the clipboard after 5 minutes, if
+Chatty still runs and you copied nothing else. On Windows it stays out of the
+clipboard's history and off your other devices. On Linux, Chatty asks for that
+where `wl-copy` can pass it on.
+
+The simple view (`--simple`) and plain output can't do any of this, except for
+the clipboard: what they print stays in your terminal.
+
+You can change the times, or turn each of these off: see [Settings](#settings).
 
 ## Commands in the chat
 
@@ -42,6 +71,8 @@ If you'd rather type than use the menu:
 | `/msg bob hi` | send one message without switching |
 | `/send photo.jpg`, `/send bob photo.jpg` | send a photo, without its hidden details |
 | `/send! report.pdf`, `/send! bob report.pdf` | send any other file, as it is |
+| `/clear`, `/clear all` | forget the messages of this chat, or of all, in this window |
+| `/lock` | hide the chats until you type your passphrase |
 | `/invite` | your invite code and safety number |
 | `/add chatty2....` | add a friend from their invite code |
 | `/accept bob` | let in a friend who tried to connect |
@@ -134,6 +165,9 @@ environment variables change how Chatty runs:
 |---|---|
 | `CHATTY_HOME` | the folder with your keys and contacts, instead of `~/.chatty` (or `--home` for one command) |
 | `CHATTY_STILL=1` | nothing moves on the screen |
+| `CHATTY_COVER=0` | your chats stay visible while another window is in front |
+| `CHATTY_LOCK_AFTER=30` | lock after 30 minutes without a key or click, instead of 10 (`0`: only when you lock it) |
+| `CHATTY_CLEAR_AFTER=15` | messages go 15 minutes after you read them, instead of 60 (`0`: only when it locks or you quit) |
 | `NO_COLOR=1` | no colours |
 | `CHATTY_NO_KEYRING=1` | don't use the [keyring](installing.md#the-keyring) |
 | `CHATTY_TOR` | the `tor` program Chatty starts, instead of its own or the one on your PATH |
