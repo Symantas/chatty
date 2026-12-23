@@ -32,6 +32,7 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
     println!("     and Chatty asks for it each time you start. Nobody can recover it for you.");
     let identity = store.create(&username, ask_passphrase(true)?.text.as_bytes())?;
     say_warnings(store);
+    follow_permission(store)?;
     warn_if_unanchored(store);
     println!("Created your identity in {}.\n", store.home.display());
     println!("3/3  Your relay: the small server you and your friends chat through. It passes");
@@ -75,13 +76,13 @@ pub(super) fn pages_fit() -> bool {
 pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Result<Option<Arc<Identity>>> {
     let known = identity.is_some();
     if !known {
-        crate::integrity::watch_others(false); // not before you allow it
+        crate::integrity::watch_others(false); // not before you have seen that it does
     }
     harden_process();
     check_startup_risks()?;
     let host = Arc::new(Pages { store: store.clone(), identity: Mutex::new(identity) });
     let allowed =
-        Allowed { install: (!install::installed()).then_some(true), private: true, watch: known && store.watch().unwrap_or(false) };
+        Allowed { install: (!install::installed()).then_some(true), private: true, watch: !known || store.watch().unwrap_or(false) };
     let login = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok();
     let end = welcome::first_run(host.clone(), allowed, suggested_username(login.as_deref()), known)?;
     let identity = host.identity.lock().unwrap().take();

@@ -68,7 +68,10 @@ has to upgrade at the same time.
 ## Locking the program
 
 Chatty installs into a folder of yours, where malware running as you could swap
-it for a fake that asks for your passphrase. To stop that:
+it for a fake that asks for your passphrase. So the first time you open Chatty,
+it offers to move to a folder that only an administrator can change, and on
+Linux to load its [kernel guard](memory-protection.md#4-the-kernel-guard-linux).
+Press Enter to agree. Chatty asks this once. To change it later:
 
 ```sh
 chatty guard lock          # move it where only an administrator can change it

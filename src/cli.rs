@@ -6,6 +6,7 @@ mod args;
 mod ask;
 mod contacts;
 mod onion;
+mod protect;
 mod relay;
 mod run;
 mod setup;
@@ -27,6 +28,7 @@ pub use args::*;
 pub use ask::*;
 use contacts::*;
 use onion::*;
+use protect::*;
 pub use relay::*;
 pub use run::*;
 pub use setup::*;
@@ -88,6 +90,9 @@ pub fn main(argv: Vec<String>) -> i32 {
     let store = Arc::new(KeyStore::new(cli.home.clone().unwrap_or_else(default_home)));
     let opened = cli.command.is_none();
     let command = cli.command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
+    if matches!(command, Command::Setup | Command::Chat(_)) {
+        offer_protection();
+    }
     let result = match &command {
         Command::Setup => cmd_setup(&store),
         Command::Invite => cmd_invite(&store),

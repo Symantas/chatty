@@ -167,7 +167,7 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
     }
     if crate::hardware::supported() {
         println!("This computer:");
-        println!("  its devices: looked at only if you allow it ('chatty guard devices on')");
+        println!("  its devices: looked at while Chatty is open, unless you turned that off ('chatty guard devices off')");
         for safeguard in crate::hardware::safeguards() {
             match safeguard.on {
                 Some(true) => println!("  {}: on. It {}", safeguard.name, safeguard.why),
