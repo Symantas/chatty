@@ -133,6 +133,9 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
             } else if cfg!(windows) {
                 println!("  other programs holding a handle to Chatty with memory access: stop Chatty");
             }
+            if let Some(what) = crate::integrity::not_inspected() {
+                println!("  not looked into: {what}");
+            }
         } else {
             println!("  other programs on this computer: not looked at ('chatty guard watch on' allows it)");
         }

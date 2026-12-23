@@ -94,12 +94,24 @@ until then, and a file put there by someone else does no more than that.
 **Programs.** Chatty stops if it finds:
 
 - **a known memory tool running,** even one that leaves Chatty alone: Cheat
-  Engine, x64dbg, WinDbg, IDA, Frida, GDB, strace and others (`KNOWN_TOOLS` in
-  `integrity/tools.rs`). Add your own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
+  Engine, x64dbg, WinDbg, IDA, Frida, GDB, strace, perf, ProcDump, AVML and
+  others (`KNOWN_TOOLS` in `integrity/tools.rs`). Add your own with
+  `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
 - **a program of yours that holds Chatty's memory open:** `/proc/<pid>/mem` on
   Linux, a handle with access to memory on Windows. On Windows, programs that
   already had one when Chatty started, like the one that started it, are
   allowed.
+
+On Linux, Chatty tells a real tool from a program that only has its name. It
+counts as real if it runs from the system's folders and only an administrator
+can change it there, or if you added it yourself. For open memory, Chatty
+compares the open file itself, not its path. Kernel modules that copy all
+memory (LiME, fmem) count too.
+
+Chatty can't look into programs of other users or of the system. `chatty guard`
+says how many there are. A program can also read memory without opening a file
+(`process_vm_readv`), which leaves nothing to find: layer 1 refuses that to your
+other programs, and the kernel guard to root.
 
 **Devices.** A card in a PCI Express or Thunderbolt slot can read all of your
 computer's memory without any program, and a gadget can pose as a keyboard.

@@ -74,6 +74,9 @@ pub enum Finding {
     SecretModified,
     /// A known memory editor, debugger or injector is running on this computer.
     Interference(String),
+    /// A program only goes by the name of such a tool, which any program can.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ToolName(String),
     /// Another process holds something that reads or writes Chatty's memory.
     ForeignAccess(String),
     /// A device that can read all of this computer's memory (see `hardware`).
@@ -89,6 +92,9 @@ impl fmt::Display for Finding {
             Finding::SecretModified => f.write_str("a key in Chatty's protected memory was changed"),
             Finding::Interference(what) => {
                 write!(f, "{what} is running on this computer: a tool that reads or changes other programs' memory")
+            }
+            Finding::ToolName(what) => {
+                write!(f, "a program on this computer goes by the name of a tool that reads or changes other programs' memory: {what}")
             }
             Finding::ForeignAccess(what) | Finding::Hardware(what) => f.write_str(what),
         }
@@ -273,6 +279,15 @@ pub fn watching() -> bool {
     lock(&WATCH).is_some()
 }
 
+/// Which other programs could not be looked into, as a sentence without its
+/// full stop. None if there are none.
+pub fn not_inspected() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return linux::not_inspected();
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// How many executable regions the watchdog checks.
 pub fn code_regions() -> usize {
     lock(&WATCH).as_ref().map_or(0, |w| w.code.len())
@@ -295,7 +310,7 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
         debuggers().into_iter().map(Finding::Debugger).for_each(&mut *report);
     }
     if others {
-        tools::running().into_iter().map(Finding::Interference).for_each(&mut *report);
+        tools::running().into_iter().for_each(&mut *report);
     }
     if let Some(watch) = lock(&WATCH).as_ref() {
         #[cfg(target_os = "linux")]

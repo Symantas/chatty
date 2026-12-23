@@ -263,7 +263,7 @@ mod windows_only {
 #[cfg(target_os = "linux")]
 mod linux_only {
     use super::*;
-    use crate::integrity::linux::{foreign, is_our_memory, parse_maps, tracer_pid};
+    use crate::integrity::linux::{foreign, parse_maps, tracer_pid};
     use std::io::{BufRead, Write};
 
     fn found_now() -> Vec<Finding> {
@@ -567,8 +567,6 @@ mod linux_only {
         let status = child.wait().unwrap();
         drop(memory);
         assert_eq!(status.code(), Some(TAMPER_EXIT));
-        assert!(is_our_memory("/proc/42/mem", 42) && is_our_memory("/proc/42/task/43/mem", 42));
-        assert!(!is_our_memory("/proc/421/mem", 42) && !is_our_memory("/proc/42/maps", 42));
     }
 
     #[test]
