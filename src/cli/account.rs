@@ -22,6 +22,9 @@ pub(super) fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
     say_warnings(store);
     let identity = identity?;
     follow_permission(store)?;
+    for notice in crate::integrity::take_notices() {
+        eprintln!("warning: {notice}");
+    }
     if !quiet {
         warn_if_unanchored(store);
     } else if !store.rollback_protected() {
@@ -68,7 +71,7 @@ pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
     let devices = store.devices()?;
     crate::hardware::watch(devices);
     if (watch || devices) && crate::integrity::watching() {
-        crate::integrity::check_and_stop();
+        crate::integrity::check_and_respond();
     }
     Ok(())
 }

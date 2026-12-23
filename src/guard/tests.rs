@@ -353,7 +353,12 @@ mod linux {
             }
             println!("victim: {:?}", guard::status());
             for _ in std::io::stdin().lines() {
-                println!("victim: {:?}", guard::status()); // asked again, until the test lets go
+                let status = guard::status(); // asked again, until the test lets go
+                if status == guard::Status::Watched {
+                    let found = crate::integrity::check_now().expect_err("the watchdog does not mind");
+                    assert!(found.all().contains(&crate::integrity::Finding::WatchedFromStart), "{found}");
+                }
+                println!("victim: {status:?}");
             }
             return;
         }
