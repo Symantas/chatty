@@ -66,7 +66,8 @@ pub(super) fn offer_protection() {
     println!("  can't swap it for a fake that asks for your passphrase.");
     if missing == Missing::Guard {
         println!("- Its kernel guard loads now and at every start of this computer: no other program,");
-        println!("  even an administrator's, can then debug Chatty or open its memory.");
+        println!("  even an administrator's, can then debug Chatty or open its memory. Tools that profile");
+        println!("  every program at once (perf record -a -g) will no longer work.");
     }
     println!("\nYour system asks for your password now, and again for each new version of Chatty.");
     println!("Chatty never sees that password. 'chatty guard' shows what is on.\n");

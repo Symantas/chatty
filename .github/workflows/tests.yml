@@ -1,7 +1,8 @@
 # The whole test suite on Linux and Windows, with the newest stable Rust and the
 # oldest Chatty supports; lints and formatting; and a real install with each
 # installer: install.bat on Windows, install.sh on Linux, from source, from a
-# release archive and by download; and the kernel guard in a virtual machine.
+# release archive and by download, and what they refuse; and the kernel guard in
+# a virtual machine.
 # (release.yml builds the ready-made programs.)
 name: tests
 
@@ -110,9 +111,9 @@ jobs:
       - name: install.bat from source, twice (the second time upgrades), started from two folders
         shell: cmd
         run: |
-          call install.bat /quiet /source || exit /b 1
+          call install.bat /quiet /source /admin || exit /b 1
           cd /d "%RUNNER_TEMP%"
-          call "%GITHUB_WORKSPACE%\install.bat" /quiet /source || exit /b 1
+          call "%GITHUB_WORKSPACE%\install.bat" /quiet /source /admin || exit /b 1
       - name: The chatty.exe built from another folder does not need Microsoft's C++ runtime either
         shell: pwsh
         run: |
@@ -131,7 +132,7 @@ jobs:
           $archive = Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc'
           New-Item -ItemType Directory -Path $archive | Out-Null
           Copy-Item -Path install.bat, install.ps1, (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') -Destination $archive
-          & (Join-Path $archive 'install.bat') /quiet
+          & (Join-Path $archive 'install.bat') /quiet /admin
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: A new terminal finds chatty (on the user PATH, once)
         shell: pwsh
@@ -183,7 +184,7 @@ jobs:
           for ($try = 1; ; $try++) { # Windows can hold a program for a moment after it ends
             try { Set-Content -Path $locked -Value 'old' -ErrorAction Stop; break } catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
           }
-          & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet
+          & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet /admin
           Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
           Check 'and upgrades the locked one' ((& $locked guard) -match 'Program file: locked')
           & $locked guard lock --undo --yes
@@ -196,7 +197,7 @@ jobs:
           New-Item -ItemType Directory -Path $source | Out-Null
           Copy-Item -Recurse -Path src, build.rs, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
-          & (Join-Path $source 'install.bat') /quiet /source
+          & (Join-Path $source 'install.bat') /quiet /source /admin
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe') --help
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -208,15 +209,18 @@ jobs:
           New-Item -ItemType Directory -Path $gh | Out-Null
           Set-Content -Path (Join-Path $gh 'gh.cmd') -Value '@if "%1 %2"=="auth token" (exit 0) else (exit 1)'
           $env:Path = "$gh;$env:Path"
-          $output = & ./install.bat /quiet
+          $output = & ./install.bat /quiet /admin /older # (the latest release may be older than the source)
           $output
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if (-not ($output -match 'its checksum matches')) { throw 'the release was not downloaded' }
+      - name: install.ps1 refuses damaged downloads and older versions
+        shell: powershell # the one that comes with Windows, as with install.bat
+        run: .github/test-installers.ps1
       - name: install.ps1 does not say that it installed Chatty when something failed on the way
         shell: pwsh
         run: |
           # In place of Get-FileHash, an error. (An alias, as Windows PowerShell brings its own function back.)
-          $command = "function Broken { [int]::Parse('x') }; Set-Alias Get-FileHash Broken; & ./install.ps1 -NoSetup; exit `$LASTEXITCODE"
+          $command = "function Broken { [int]::Parse('x') }; Set-Alias Get-FileHash Broken; & ./install.ps1 -NoSetup -AllowAdmin; exit `$LASTEXITCODE"
           $output = powershell -NoProfile -ExecutionPolicy Bypass -Command $command
           $output
           if ($LASTEXITCODE -ne 1 -or $output -match 'installed chatty|Done') { throw 'it says that it installed Chatty' }
@@ -230,6 +234,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false  # nothing here pushes: keep the token out of .git/config
+      - name: install.sh refuses damaged downloads and older versions
+        run: .github/test-installers.sh
+      - name: The scripts of the installers and releases, checked with shellcheck
+        run: shellcheck --severity=warning install.sh .github/*.sh
       - name: install.sh from source, twice (the second time upgrades)
         run: sh install.sh --source && sh install.sh --source
       - name: chatty runs
@@ -287,5 +295,6 @@ jobs:
           mkdir "$RUNNER_TEMP/gh"
           printf '#!/bin/sh\n[ "$1 $2" = "auth token" ]\n' > "$RUNNER_TEMP/gh/gh"
           chmod +x "$RUNNER_TEMP/gh/gh"
-          PATH=$RUNNER_TEMP/gh:$PATH sh install.sh | grep "its checksum matches"
+          PATH=$RUNNER_TEMP/gh:$PATH sh install.sh --allow-older >"$RUNNER_TEMP/said" # (the latest release may be older than the source)
+          grep "its checksum matches" "$RUNNER_TEMP/said"
           ~/.local/bin/chatty --version

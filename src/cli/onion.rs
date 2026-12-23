@@ -24,7 +24,10 @@ pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result
         }
         (DirectAction::On, on) => {
             match on {
-                Some(_) => println!("You have your address already."),
+                Some(_) => {
+                    offer_tor()?;
+                    println!("You have your address already.");
+                }
                 None => go_direct(store)?,
             }
             without_inbox(store).iter().for_each(|text| println!("{text}"));
@@ -34,17 +37,25 @@ pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result
     Ok(())
 }
 
-/// Get Tor, if there is none, and make your inbox.
-pub(super) fn go_direct(store: &KeyStore) -> Result<()> {
-    if tor_bundle::find().is_none()
+/// Offer to get Tor, if there is none here that Chatty can use.
+pub(super) fn offer_tor() -> Result<()> {
+    let chosen = std::env::var_os("CHATTY_TOR").is_some(); // that one is used, whatever is here
+    if !chosen
+        && tor_bundle::find().is_none()
         && interactive()
         && confirm_default_yes(
-            "Chatty reaches your friends through Tor, which is not here yet. Get it from torproject.org, for Chatty only?",
+            "Chatty reaches your friends through Tor, and has none, or an old one. Get it from torproject.org, for Chatty only?",
         )
     {
         println!("Getting Tor...");
         tor_bundle::get(&|_| {}).map_err(CliError::Message)?;
     }
+    Ok(())
+}
+
+/// Get Tor, if there is none, and make your inbox.
+pub(super) fn go_direct(store: &KeyStore) -> Result<()> {
+    offer_tor()?;
     println!("Making your address, a Tor onion service (Tor runs for a moment)...");
     make_inbox(store)?;
     println!("Nobody in between sees who you write to or when, or learns where you are. Friends reach you while your chat is open.");
