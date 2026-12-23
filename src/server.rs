@@ -31,6 +31,9 @@
 //!   sender (as if the recipient were offline); a client whose socket stops
 //!   taking data altogether is disconnected instead of blocking everyone else
 //!   or filling the relay's memory.
+//! * The log names nobody, at any level: no usernames, no addresses, no
+//!   networks and no Tor circuits. Whoever gets hold of it learns what happened
+//!   to the relay, not who uses it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -336,21 +339,20 @@ impl ClientHandle {
         let Ok(bytes) = frame(message) else { return false };
         let size = bytes.len();
         if !reserve(&self.queued, size, self.max_queue_bytes) {
-            (self.log)(Level::Debug, &format!("{} is behind on its messages: bouncing one", self.username));
+            (self.log)(Level::Debug, "a client is behind on its messages: bouncing one");
             return false;
         }
         if let Some(sender) = sender {
             if !self.reserve_for(sender, size) {
                 self.queued.fetch_sub(size, Ordering::SeqCst);
-                // The sender is not named: the log never pairs who writes to whom.
-                (self.log)(Level::Debug, &format!("a sender has filled its share of {}'s queue: bouncing", self.username));
+                (self.log)(Level::Debug, "a sender has filled its share of a client's queue: bouncing");
                 return false;
             }
         }
         if !reserve(&self.total, size, self.max_total) {
             // The relay is full: this message bounces (the sender is told), the client stays.
             self.release(size, sender, false);
-            (self.log)(Level::Debug, &format!("relay memory full: not delivering to {}", self.username));
+            (self.log)(Level::Debug, "relay memory full: bouncing a message");
             return false;
         }
         if self.queue.send(Out::Frame(bytes, sender.map(str::to_owned))).is_err() {
@@ -475,7 +477,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 break;
             }
             Err(_) => {
-                (handle.log)(Level::Warning, &format!("dropping {}: not reading its messages", handle.username));
+                (handle.log)(Level::Warning, "dropping a client: not reading its messages");
                 handle.close_now();
                 break;
             }
@@ -497,7 +499,10 @@ async fn ping_loop(handle: &ClientHandle, every: Duration) {
 
 /// The network an address belongs to, for limits: one person can easily
 /// have many addresses in it (an IPv6 /64 is theirs alone; a /24 is close).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// It has no way to be shown, on purpose: it must not reach the log.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 enum Network {
     V4([u8; 3]),
     V6([u16; 4]),
@@ -517,16 +522,6 @@ impl Network {
                 let s = ip.segments();
                 Network::V6([s[0], s[1], s[2], s[3]])
             }
-        }
-    }
-}
-
-impl fmt::Display for Network {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Network::V4([a, b, c]) => write!(f, "{a}.{b}.{c}.0/24"),
-            Network::V6([a, b, c, d]) => write!(f, "{a:x}:{b:x}:{c:x}:{d:x}::/64"),
-            Network::Circuit(id) => write!(f, "Tor circuit {id}"),
         }
     }
 }
@@ -759,7 +754,7 @@ impl RelayServer {
             refusals: Mutex::new(Throttle::default()),
             idle: Notify::new(),
         });
-        (shared.log)(Level::Info, &format!("relay listening on {host}:{port}"));
+        (shared.log)(Level::Info, &format!("relay listening on port {port}"));
         let (shutdown, stopping) = watch::channel(false);
         tokio::spawn(housekeeping(shared.clone(), stopping.clone()));
         let accepting = tokio::spawn(accept_loop(listener, shared.clone(), stopping));
@@ -969,7 +964,7 @@ async fn recheck_members(shared: &Shared, suspects: &mut Vec<(String, PublicIden
         state.online.values().filter(|h| gone.iter().any(|(name, key)| *name == h.username && *key == h.identity)).cloned().collect()
     };
     for handle in kicked {
-        (shared.log)(Level::Info, &format!("{} is no longer a member: disconnecting", handle.username));
+        (shared.log)(Level::Info, "disconnecting someone who is no longer a member");
         handle.kick(REMOVED);
     }
 }
@@ -1028,7 +1023,7 @@ fn admit(shared: &Arc<Shared>, network: Network) -> Option<(PendingSlot, watch::
     let mut state = shared.state.lock().unwrap();
     if limits.max_pending == 0 || limits.max_pending_per_network == 0 || !state.allow_connect(network, Instant::now(), limits) {
         drop(state);
-        shared.refused(Level::Warning, &format!("refusing a connection from {network}: it connects too often"));
+        shared.refused(Level::Warning, "refusing a connection: its network connects too often");
         return None;
     }
     let evicted = state.make_room(network, limits);
@@ -1135,12 +1130,12 @@ async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<
     let mut writing = Some(tokio::spawn(write_loop(writer, queue_rx, handle.clone(), killed.clone())));
     if let Some(old) = old {
         // Same user reconnecting: the newest connection wins.
-        (shared.log)(Level::Debug, &format!("{username} reconnected; closing the old connection"));
+        (shared.log)(Level::Debug, "a client reconnected; closing the old connection");
         old.close_now();
     }
-    // Presence is logged only with --verbose: a default log kept for months
-    // (a journal, say) would otherwise be a record of when each friend was online.
-    (shared.log)(Level::Debug, &format!("{username} is online"));
+    // Presence is logged only with --verbose, and without the name: a log kept
+    // for months (a journal, say) must not be a record of when each friend was online.
+    (shared.log)(Level::Debug, "a client is online");
     if let Some(on_presence) = &shared.on_presence {
         on_presence(&username, true);
     }
@@ -1162,7 +1157,7 @@ async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<
                 user.offline_since = Some(Instant::now());
             }
             drop(state);
-            (shared.log)(Level::Debug, &format!("{username} is offline"));
+            (shared.log)(Level::Debug, "a client is offline");
             if let Some(on_presence) = &shared.on_presence {
                 on_presence(&username, false);
             }
@@ -1193,7 +1188,7 @@ fn register(shared: &Shared, username: &str, identity: PublicIdentity) -> Result
     if !user.logins.allow() {
         return Err(LoginRefused {
             reason: "logging in too often: wait a few seconds".into(),
-            log_as: Some(format!("{username} logs in too often")),
+            log_as: Some("someone logs in too often".into()),
         });
     }
     user.offline_since = None;
@@ -1236,15 +1231,16 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Err(Failure::Refused(LoginRefused::new("expected hello")));
     };
     if version != PROTOCOL_VERSION {
-        let reason = if version < PROTOCOL_VERSION {
-            "your Chatty is older than this relay's: upgrade it (run its installer again, see github.com/symantas/chatty)"
+        // The number is not logged: a stranger chooses it, and could write anything with it.
+        let (reason, log_as) = if version < PROTOCOL_VERSION {
+            (
+                "your Chatty is older than this relay's: upgrade it (run its installer again, see github.com/symantas/chatty)",
+                "a client's Chatty is older than this relay's",
+            )
         } else {
-            "this relay runs an older Chatty than yours: ask its host to upgrade"
+            ("this relay runs an older Chatty than yours: ask its host to upgrade", "a client's Chatty is newer than this relay's")
         };
-        return Err(Failure::Refused(LoginRefused {
-            reason: reason.into(),
-            log_as: Some(format!("{username} speaks protocol {version}, this relay {PROTOCOL_VERSION}")),
-        }));
+        return Err(Failure::Refused(LoginRefused { reason: reason.into(), log_as: Some(log_as.into()) }));
     }
     let Ok(identity) = PublicIdentity::from_raw(&identity) else {
         return Err(Failure::Refused(LoginRefused::new("invalid identity key")));
@@ -1274,7 +1270,7 @@ async fn check_membership(shared: &Shared, username: &str, identity: PublicIdent
         }
         return Err(LoginRefused {
             reason: "not a member of this relay: ask the relay's host to add you".into(),
-            log_as: Some(format!("{username} is not a member of this relay")),
+            log_as: Some("not a member of this relay".into()),
         });
     }
     let mut state = shared.state.lock().unwrap();
@@ -1397,7 +1393,6 @@ mod tests {
         ] {
             assert_eq!(parse_proxy_header(bad), None, "{}", String::from_utf8_lossy(bad));
         }
-        assert_eq!(Network::Circuit(7).to_string(), "Tor circuit 7");
     }
 
     #[test]
@@ -1419,8 +1414,6 @@ mod tests {
         assert_eq!(of("::ffff:192.0.2.9"), of("192.0.2.1")); // IPv4 seen through IPv6
         assert_eq!(of("2001:db8:1:2::1"), of("2001:db8:1:2:ffff::9"));
         assert_ne!(of("2001:db8:1:2::1"), of("2001:db8:1:3::1"));
-        assert_eq!(of("192.0.2.1").to_string(), "192.0.2.0/24");
-        assert_eq!(of("2001:db8:1:2::1").to_string(), "2001:db8:1:2::/64");
     }
 
     fn cipher() -> Message {

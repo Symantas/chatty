@@ -78,7 +78,7 @@ version.
    authenticated sender on every message, so it cannot be spoofed by other
    users. The connection uses TLS 1.3 (only: older versions are refused,
    both ways). A relay's own self-signed certificate (a server certificate,
-   not a certificate authority) is
+   not a certificate authority, naming no address) is
    **pinned** like an SSH host key: your Chatty knows its SHA-256
    fingerprint (from an invite code or `chatty relay`) and compares it right
    after the TLS handshake, before sending a single byte, so a machine that
@@ -363,9 +363,10 @@ before use.
   that a large transfer happens and roughly how large it is (to within
   252 KiB), though not the file's name, type or content.
   An honest relay does not *keep* this: its log never records who wrote to
-  whom, not even with `--verbose`, and records who comes online or goes
-  offline only with `--verbose`. A malicious relay can of course record
-  whatever it sees.
+  whom, and names nobody: no usernames, addresses or networks, not even with
+  `--verbose`, which adds that *someone* came online or went offline, why
+  connections ended, and warnings from an onion relay's Tor. A malicious
+  relay can of course record whatever it sees.
 - **What a friend sends you.** Chatty checks that a file comes from your
   friend and arrived exactly as sent, not that it is harmless: a friend
   whose computer is infected can send you malware. Chatty never opens it;
