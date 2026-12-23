@@ -1,18 +1,19 @@
 //! Chatty installs itself: a copy of the running program where your programs
 //! live, and an entry in the Start menu (Windows) or the applications menu
 //! (Linux). Only for you, in the same folders as `install.ps1` and `install.sh`
-//! use, so no administrator rights are needed. And the clipboard, for invite codes.
+//! use, so no administrator rights are needed.
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 
-use zeroize::Zeroizing;
+pub use crate::clipboard::{copy, paste};
 
 /// Programs Chatty starts on Windows flash no window of their own.
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Where an installed Chatty is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,75 +237,10 @@ pub fn install() -> Result<(), String> {
     Place::here().ok_or("this system does not say where your programs go")?.install(&program)
 }
 
+/// (Windows always says where it is; if ever not, this is where it nearly always is.)
 #[cfg(windows)]
 pub(crate) fn system32() -> PathBuf {
-    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32")
-}
-
-/// Put `text` on the clipboard with the system's own program for it; false if that did not work.
-pub fn copy(text: &str) -> bool {
-    #[cfg(windows)]
-    let programs = [(system32().join("clip.exe").into_os_string(), &[][..])];
-    #[cfg(not(windows))]
-    let programs: Vec<(OsString, &[&str])> = {
-        let has = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-        let mut programs: Vec<(OsString, &[&str])> = Vec::new();
-        if cfg!(target_os = "macos") {
-            programs.push(("pbcopy".into(), &[]));
-        }
-        if has("WAYLAND_DISPLAY") {
-            programs.push(("wl-copy".into(), &[]));
-        }
-        if has("DISPLAY") {
-            programs.push(("xclip".into(), &["-selection", "clipboard"]));
-            programs.push(("xsel".into(), &["--clipboard", "--input"]));
-        }
-        programs
-    };
-    programs.iter().any(|(program, args)| pipe(program, args, text).unwrap_or(false))
-}
-
-/// What text is on the clipboard, or nothing. (Pasting with the terminal's own keys does not come here.)
-pub fn paste() -> Zeroizing<String> {
-    #[cfg(windows)]
-    let programs = {
-        use std::os::windows::process::CommandExt;
-        let mut shell = Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
-        shell.creation_flags(CREATE_NO_WINDOW).args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; [Console]::Out.Write((Get-Clipboard -Raw))",
-        ]);
-        [shell]
-    };
-    #[cfg(not(windows))]
-    let programs = [("pbpaste", &[][..]), ("wl-paste", &["-n"]), ("xclip", &["-selection", "clipboard", "-o"]), ("xsel", &["-b", "-o"])]
-        .map(|(program, args)| {
-            let mut command = Command::new(program);
-            command.args(args);
-            command
-        });
-    for mut program in programs {
-        if let Ok(output) = program.stdin(Stdio::null()).stderr(Stdio::null()).output() {
-            let bytes = Zeroizing::new(output.stdout);
-            if output.status.success() {
-                return Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
-            }
-        }
-    }
-    Zeroizing::default()
-}
-
-fn pipe(program: &OsString, args: &[&str], text: &str) -> std::io::Result<bool> {
-    let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    let written = match child.stdin.take() {
-        Some(mut input) => input.write_all(text.as_bytes()),
-        None => Ok(()),
-    };
-    let status = child.wait()?;
-    written?;
-    Ok(status.success())
+    crate::winapi::system32().unwrap_or_else(|| r"C:\Windows\System32".into())
 }
 
 #[cfg(test)]

@@ -27,10 +27,14 @@
 //! program: see `hardware`.
 //!
 //! Each time, every check runs, and all they found is reported ([`Findings`]).
-//! On any of these, Chatty wipes the keys in guarded memory, says what it saw
-//! and exits with status 70 (`tamper`). To debug Chatty on purpose, set
+//! What Chatty does then depends on how much it proves ([`Strength`]): it stops
+//! (wipes the keys in guarded memory, says what it saw and exits with status
+//! 70), locks its screen, or tells you. To debug Chatty on purpose, set
 //! CHATTY_ALLOW_DEBUGGING=1: debugger and code checks are then skipped (a
 //! breakpoint changes code), the others stay.
+//!
+//! No keys are unlocked while the watchdog does not work ([`working`]), and if it
+//! stops looking later, a second thread (`heartbeat`) stops Chatty.
 //!
 //! Before keys are unlocked, `startup_risks` also names what may have injected
 //! code at start-up (LD_PRELOAD and friends), and the CLI asks before going on.
@@ -40,7 +44,7 @@
 //! cost and catches the clumsy and the automatic; the kernel guard stops the rest.
 //!
 //! The parts: `linux` and `windows` do the looking, `tools` knows the spy tools
-//! by name, and `respond` stops Chatty.
+//! by name, `respond` tells, locks or stops, and `heartbeat` watches the watchdog.
 
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -48,6 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+mod heartbeat;
 #[cfg(target_os = "linux")]
 mod linux;
 mod respond;
@@ -55,8 +60,12 @@ mod tools;
 #[cfg(windows)]
 mod windows;
 
-pub use respond::{before_stop, tamper, TAMPER_EXIT};
+pub use heartbeat::working;
+pub(crate) use respond::tell;
+pub use respond::{before_stop, on_lock, take_notices, tamper, OnLock, TAMPER_EXIT};
 pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
+#[cfg(windows)]
+pub(crate) use windows::asking_windows;
 
 /// Set to 1 to allow debugging Chatty.
 pub const ALLOW_DEBUGGING: &str = "CHATTY_ALLOW_DEBUGGING";
@@ -64,6 +73,18 @@ const INTERVAL: Duration = Duration::from_secs(2);
 /// How long the other checks may still take once one has found something. They
 /// need a fraction of it, unless whoever is tampering holds one of them up.
 const REPORT_WITHIN: Duration = Duration::from_millis(500);
+
+/// How much a finding proves, and so what Chatty does. The weakest comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strength {
+    /// It may well be yours: Chatty tells you, and goes on.
+    Notify,
+    /// Something here could spy, but nothing shows that it reaches Chatty: the
+    /// screen locks. Where none can, Chatty stops.
+    Lock,
+    /// Something reached Chatty, or can: it wipes its keys and stops.
+    Stop,
+}
 
 /// What the watchdog saw.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -74,10 +95,38 @@ pub enum Finding {
     SecretModified,
     /// A known memory editor, debugger or injector is running on this computer.
     Interference(String),
+    /// A program only goes by the name of such a tool, which any program can.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ToolName(String),
     /// Another process holds something that reads or writes Chatty's memory.
     ForeignAccess(String),
     /// A device that can read all of this computer's memory (see `hardware`).
     Hardware(String),
+    /// A device that was connected while Chatty is open, and that it goes on with.
+    NewDevice(String),
+    /// The kernel guard says that Chatty was being debugged or profiled when it looked.
+    WatchedFromStart,
+    /// The watchdog looked no more.
+    WatchdogStopped,
+}
+
+impl Finding {
+    /// docs/memory-protection.md says why each is what it is.
+    pub fn strength(&self) -> Strength {
+        match self {
+            Finding::Debugger(_)
+            | Finding::CodeModified(_)
+            | Finding::ForeignCode(_)
+            | Finding::SecretModified
+            | Finding::ForeignAccess(_)
+            | Finding::Hardware(_)
+            | Finding::WatchedFromStart
+            | Finding::WatchdogStopped => Strength::Stop,
+            Finding::Interference(_) => Strength::Lock,
+            // Any program can take any name: what it does counts.
+            Finding::ToolName(_) | Finding::NewDevice(_) => Strength::Notify,
+        }
+    }
 }
 
 impl fmt::Display for Finding {
@@ -90,7 +139,14 @@ impl fmt::Display for Finding {
             Finding::Interference(what) => {
                 write!(f, "{what} is running on this computer: a tool that reads or changes other programs' memory")
             }
-            Finding::ForeignAccess(what) | Finding::Hardware(what) => f.write_str(what),
+            Finding::ToolName(what) => {
+                write!(f, "a program on this computer goes by the name of a tool that reads or changes other programs' memory: {what}")
+            }
+            Finding::ForeignAccess(what) | Finding::Hardware(what) | Finding::NewDevice(what) => f.write_str(what),
+            Finding::WatchedFromStart => {
+                f.write_str("another program was already debugging or profiling Chatty when the kernel guard looked")
+            }
+            Finding::WatchdogStopped => f.write_str("the part of Chatty that watches for tampering was halted"),
         }
     }
 }
@@ -109,6 +165,16 @@ impl Findings {
 
     pub fn all(&self) -> &[Finding] {
         &self.0
+    }
+
+    /// That of the strongest.
+    pub fn strength(&self) -> Strength {
+        self.0.iter().map(Finding::strength).max().unwrap_or(Strength::Notify)
+    }
+
+    /// Those of at least this strength, if any.
+    fn at_least(&self, strength: Strength) -> Option<Findings> {
+        Findings::new(self.0.iter().filter(|finding| finding.strength() >= strength).cloned().collect())
     }
 }
 
@@ -193,7 +259,7 @@ struct Watch {
     /// Processes holding a handle to Chatty with memory access when the watch
     /// began: the program that started it, its console.
     #[cfg(windows)]
-    holders: std::collections::HashSet<u32>,
+    holders: std::collections::HashSet<windows::Holder>,
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
@@ -209,13 +275,16 @@ pub(crate) fn prepare() {
     }
 }
 
-/// Take the code baseline, check once, and start the watchdog.
+/// Take the code baseline, check once, and start the watchdog. If that cannot
+/// be done, [`working`] says why from then on, and no keys are unlocked.
 pub(crate) fn start() {
+    heartbeat::set(begin());
+}
+
+fn begin() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let watch = {
-        let Some(mem) = lock(&MEM).take() else {
-            return; // no /proc: nothing to watch with
-        };
+        let mem = lock(&MEM).take().ok_or("it cannot read Chatty's own memory (/proc/self/mem)")?;
         Watch { code: linux::baseline(&mem), mem }
     };
     #[cfg(windows)]
@@ -226,51 +295,81 @@ pub(crate) fn start() {
     };
     #[cfg(not(any(target_os = "linux", windows)))]
     let watch = Watch { code: Vec::new() };
+    if cfg!(any(target_os = "linux", windows)) && watch.code.is_empty() {
+        return Err("it cannot find Chatty's own code in memory".into());
+    }
     *lock(&WATCH) = Some(watch);
     respond::start_timers();
-    check_and_stop();
-    let _ = std::thread::Builder::new().name("chatty-watchdog".into()).spawn(|| loop {
+    check_and_respond();
+    heartbeat::beat();
+    let watchdog = std::thread::Builder::new().name("chatty-watchdog".into()).spawn(|| loop {
         std::thread::sleep(INTERVAL);
         crate::hardening::protect_threads(); // those started since
-        check_and_stop();
+        check_and_respond();
+        heartbeat::beat();
     });
+    watchdog.and_then(|_| heartbeat::watch()).map_err(|e| format!("the system refuses it a thread: {e}"))
 }
 
-/// Run every check once, and stop Chatty if any found something: also when
-/// a check is held up after that, unlike [`check_now`].
-pub fn check_and_stop() {
+/// Run every check once, and do what the findings call for: also when a check
+/// is held up after that, unlike [`check_now`].
+pub fn check_and_respond() {
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut waiting = false;
     inspect(&mut |finding| {
-        let mut all = lock(&seen);
-        all.push(finding);
-        if all.len() == 1 {
-            drop(all);
-            stop_soon(&seen);
+        let serious = finding.strength() > Strength::Notify;
+        lock(&seen).push(finding);
+        if serious && !waiting {
+            waiting = true;
+            respond_soon(&seen);
         }
     });
-    stop_for(&seen);
-}
-
-fn stop_for(seen: &Mutex<Vec<Finding>>) {
-    let all = lock(seen).clone();
-    if let Some(findings) = Findings::new(all) {
-        tamper(findings);
+    let found = lock(&seen).clone(); // not locked while responding: `respond_soon` may want it
+    if let Some(findings) = Findings::new(found) {
+        respond::respond(&findings);
     }
 }
 
-/// Stop Chatty for what is in `seen` by then, `REPORT_WITHIN` from now, should
-/// the checks not be done before: a debugger can halt a thread of Chatty's that
+/// Respond to what is in `seen` by then, `REPORT_WITHIN` from now, should the
+/// checks not be done before: a debugger can halt a thread of Chatty's that
 /// holds a lock they need, and must not keep Chatty from stopping that way.
-fn stop_soon(seen: &Arc<Mutex<Vec<Finding>>>) {
+/// What you are only told can wait until they are done.
+fn respond_soon(seen: &Arc<Mutex<Vec<Finding>>>) {
+    fn now(seen: &Mutex<Vec<Finding>>) {
+        let so_far = Findings::new(lock(seen).clone());
+        if let Some(serious) = so_far.and_then(|findings| findings.at_least(Strength::Lock)) {
+            respond::respond(&serious);
+        }
+    }
     let later = seen.clone();
-    if !respond::REPORT.run_after(REPORT_WITHIN, move || stop_for(&later)) {
-        stop_for(seen);
+    if !respond::REPORT.run_after(REPORT_WITHIN, move || now(&later)) {
+        now(seen);
     }
 }
 
-/// Whether the watchdog is running in this process.
+/// Whether the watchdog was started in this process, and runs.
 pub fn watching() -> bool {
-    lock(&WATCH).is_some()
+    heartbeat::started()
+}
+
+/// The known tools running now, if Chatty may look: no keys are unlocked next to them.
+pub(crate) fn tools_running() -> Option<Findings> {
+    if allow_debugging() || !watching_others() {
+        return None;
+    }
+    Findings::new(tools::running())?.at_least(Strength::Lock)
+}
+
+/// What the look at the other programs on this computer did not cover, as a
+/// sentence without its full stop. Only to be shown: some of the system's own
+/// programs can never be looked into.
+pub fn not_inspected() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return linux::not_inspected();
+    #[cfg(windows)]
+    return windows::not_inspected();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
 }
 
 /// How many executable regions the watchdog checks.
@@ -293,9 +392,12 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
     let others = !debugging && watching_others();
     if !debugging {
         debuggers().into_iter().map(Finding::Debugger).for_each(&mut *report);
+        if crate::guard::watched() {
+            report(Finding::WatchedFromStart);
+        }
     }
     if others {
-        tools::running().into_iter().map(Finding::Interference).for_each(&mut *report);
+        tools::running().into_iter().for_each(&mut *report);
     }
     if let Some(watch) = lock(&WATCH).as_ref() {
         #[cfg(target_os = "linux")]
@@ -318,9 +420,7 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
         report(Finding::SecretModified);
     }
     if !debugging {
-        if let Err(finding) = crate::hardware::check() {
-            report(finding);
-        }
+        crate::hardware::check().into_iter().for_each(report);
     }
 }
 

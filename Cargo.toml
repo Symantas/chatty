@@ -1,6 +1,6 @@
 [package]
 name = "chatty"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
 description = "End-to-end encrypted command-line messenger for a small circle of friends"
@@ -56,6 +56,8 @@ rustyline = { version = "15", default-features = false }
 unicode-width = "0.2"
 # The time of day where you are. Windows lacks the database of time zones: bring it there.
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+# How hard a new passphrase is to guess, judged offline.
+zxcvbn = { version = "3.1.2", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -78,6 +80,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ErrorReporting",

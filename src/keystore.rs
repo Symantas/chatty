@@ -3,7 +3,8 @@
 //! Layout of the Chatty home directory (`~/.chatty` by default, mode 0700):
 //!
 //! ```text
-//! identity.key   your Ed25519 private key, sealed with your passphrase (0600)
+//! identity.key   your Ed25519 private key, sealed with your passphrase and, if it
+//!                is tied to this computer, a secret in its keyring (0600)
 //! store.json     username, public key, contacts, groups and relay (0600),
 //!                SIGNED with your identity key
 //! store.lock     lets one Chatty process at a time change store.json
@@ -44,20 +45,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use zeroize::Zeroizing;
 
-use crate::crypto::{self, Identity, PublicIdentity, PRODUCTION_SCRYPT_LOG_N};
+use crate::crypto::{self, DeviceKey, Identity, KeyFile, PublicIdentity, Tie, PRODUCTION_SCRYPT_LOG_N};
 use crate::json::{self, Value};
 use crate::locked::Locked;
 use crate::protocol::{check_server_name, check_username};
+use crate::vault::{default_keeper, DeviceKeeper, NoKeeper, RecoveryCode};
 
 const STORE_DOMAIN: &[u8] = b"chatty/store/v1";
 const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups", "signature"];
 /// Missing from files written by older versions: no version means 0, no relay
 /// means none, no tor means off, no inboxes none, no direct means relay-free
 /// mode is off, no watch means that Chatty may look for spy tools, no devices
-/// that it may look at devices too if it may look for those. A version of Chatty that does not know a field refuses the
-/// file, so an older Chatty never connects without Tor, or through a relay, by
-/// mistake.
-const NEWER_FIELDS: [&str; 7] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices"];
+/// that it may look at devices too if it may look for those, no bridges that Tor
+/// is reached without them. A version of Chatty that does not know a field refuses the
+/// file, so an older Chatty never connects without Tor, through a relay, or
+/// without your bridges, by mistake.
+const NEWER_FIELDS: [&str; 8] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges"];
+/// The longest list of bridges, in bytes: far more than anyone has.
+pub const MAX_BRIDGES_TEXT: usize = 32 * 1024;
 const IDENTITY: &str = "identity.key";
 const STORE: &str = "store.json";
 const LOCK: &str = "store.lock";
@@ -280,6 +285,9 @@ struct State {
     /// You let Chatty look at this computer's devices (see `hardware`). Not in
     /// the file when it is off along with `watch`; versions up to 0.4 can read it only as `true`.
     devices: bool,
+    /// The bridges you set, a line each (see `bridges`, which checks them).
+    /// Left out of the file when not set.
+    bridges: Option<String>,
     /// Incremented by every save.
     version: u64,
     /// Contacts whose inbox in the file cannot be right (see
@@ -302,6 +310,7 @@ impl State {
             direct: None,
             watch: true,
             devices: true,
+            bridges: None,
             version: 0,
             left_out: Vec::new(),
         }
@@ -330,6 +339,9 @@ impl State {
         }
         if self.devices || self.watch {
             fields.push(("devices", Value::Bool(self.devices)));
+        }
+        if let Some(bridges) = &self.bridges {
+            fields.push(("bridges", Value::str(bridges)));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -408,6 +420,11 @@ impl State {
             Some(Value::Bool(devices)) => *devices,
             Some(_) => return err("store.json is corrupt: invalid devices setting"),
         };
+        let bridges = match data.get("bridges") {
+            None => None,
+            Some(Value::Str(text)) if plausible_bridges(text) => Some(text.clone()),
+            Some(_) => return err("store.json is corrupt: invalid bridges"),
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
         // Earlier versions saved any inbox. Refusing the whole file would take every contact away.
         let (inboxes, left_out) = plausible_inboxes(inboxes, direct.as_ref());
@@ -422,10 +439,17 @@ impl State {
             direct,
             watch,
             devices,
+            bridges,
             version,
             left_out,
         })
     }
+}
+
+/// Whether `text` can be a list of bridges: lines of plain ASCII, and not too
+/// long. What the lines say is for `bridges` to check.
+fn plausible_bridges(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_BRIDGES_TEXT && text.bytes().all(|b| b == b'\n' || (b' '..=b'~').contains(&b))
 }
 
 fn parse_key(value: &Value) -> Result<PublicIdentity, KeyStoreError> {
@@ -662,6 +686,8 @@ pub struct Snapshot {
     pub watch: bool,
     /// Chatty may look at this computer's devices.
     pub devices: bool,
+    /// The bridges Tor is reached through, a line each, if you set any.
+    pub bridges: Option<String>,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -679,6 +705,7 @@ impl Snapshot {
             direct: state.direct.clone(),
             watch: state.watch,
             devices: state.devices,
+            bridges: state.bridges.clone(),
             version: state.version,
         }
     }
@@ -725,6 +752,8 @@ pub struct KeyStore {
     pub home: PathBuf,
     anchor: OnceLock<Box<dyn RollbackAnchor>>,
     make_anchor: AnchorFactory,
+    /// Holds the secret that identity.key is tied to; looked for when first needed.
+    keeper: OnceLock<Box<dyn DeviceKeeper>>,
     unlocked: Mutex<Unlocked>,
     kdf_log_n: u8,
     cache: Mutex<Option<Cached>>,
@@ -754,10 +783,16 @@ impl KeyStore {
         Self::with_anchor_factory(home, Box::new(|home: &Path| default_anchor(home)))
     }
 
+    /// With this anchor and, unless [`KeyStore::with_keeper`] gives one, no keeper: never your keyring.
     pub fn with_anchor(home: impl Into<PathBuf>, anchor: Box<dyn RollbackAnchor>) -> KeyStore {
         let store = Self::with_anchor_factory(home, Box::new(|_: &Path| -> Box<dyn RollbackAnchor> { Box::new(NullAnchor) }));
         let _ = store.anchor.set(anchor);
-        store
+        store.with_keeper(Box::new(NoKeeper))
+    }
+
+    pub fn with_keeper(mut self, keeper: Box<dyn DeviceKeeper>) -> KeyStore {
+        self.keeper = OnceLock::from(keeper);
+        self
     }
 
     fn with_anchor_factory(home: impl Into<PathBuf>, make_anchor: AnchorFactory) -> KeyStore {
@@ -765,6 +800,7 @@ impl KeyStore {
             home: home.into(),
             anchor: OnceLock::new(),
             make_anchor,
+            keeper: OnceLock::new(),
             unlocked: Mutex::new(Unlocked::default()),
             kdf_log_n: PRODUCTION_SCRYPT_LOG_N,
             cache: Mutex::new(None),
@@ -782,6 +818,10 @@ impl KeyStore {
 
     fn anchor(&self) -> &dyn RollbackAnchor {
         self.anchor.get_or_init(|| (self.make_anchor)(&self.home)).as_ref()
+    }
+
+    fn keeper(&self) -> &dyn DeviceKeeper {
+        self.keeper.get_or_init(default_keeper).as_ref()
     }
 
     /// False when nothing outside `home` remembers the newest store.json.
@@ -857,12 +897,17 @@ impl KeyStore {
         Ok(())
     }
 
-    /// Make a new identity, and its store: see [`KeyStore::can_create`].
+    /// Make a new identity, and its store: see [`KeyStore::can_create`]. The passphrase alone opens it.
     pub fn create(&self, username: &str, passphrase: &[u8]) -> Result<Arc<Identity>, KeyStoreError> {
+        self.create_tied(username, passphrase, None)
+    }
+
+    /// As [`KeyStore::create`], but tied to this computer with `device`, from [`KeyStore::new_device`].
+    pub fn create_tied(&self, username: &str, passphrase: &[u8], device: Option<&DeviceKey>) -> Result<Arc<Identity>, KeyStoreError> {
         check_name(username, "username")?;
         self.can_create()?;
         let identity = Arc::new(Identity::generate());
-        let blob = identity.export_encrypted(passphrase, self.kdf_log_n).map_err(|e| KeyStoreError::refused(e.0))?;
+        let blob = self.seal_key(&identity, passphrase, device)?;
         make_private_dir(&self.home).map_err(|e| KeyStoreError::refused(format!("cannot create {}: {e}", self.home.display())))?;
         let _lock = self.lock(true)?;
         // Again, holding the lock: another Chatty may have created one meanwhile.
@@ -911,16 +956,164 @@ impl KeyStore {
     /// Seal your identity under `passphrase`, the whole of it, instead of `before`: how an
     /// older Chatty saved it, with characters missing.
     pub fn reseal(&self, before: &[u8], passphrase: &[u8]) -> Result<(), KeyStoreError> {
+        self.change_passphrase(before, passphrase)?;
+        self.warn("your passphrase was saved without the characters you type with AltGr, such as @. It is saved in full now".into());
+        Ok(())
+    }
+
+    /// Seal your identity under `passphrase` instead of `before`. A recovery code stays as it is.
+    pub fn change_passphrase(&self, before: &[u8], passphrase: &[u8]) -> Result<(), KeyStoreError> {
         crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
         self.check_home()?;
         let _lock = self.lock(true)?;
-        let blob = Identity::import_encrypted(&self.read(IDENTITY)?, before)
-            .and_then(|identity| identity.export_encrypted(passphrase, self.kdf_log_n))
-            .map_err(|e| KeyStoreError::refused(e.0));
-        crate::hardening::scrub_stack(); // as when it is opened
-        self.write(IDENTITY, &blob?)?;
-        self.warn("your passphrase was saved without the characters you type with AltGr, such as @. It is saved in full now".into());
+        let file = self.key_file()?;
+        let device = file.tie().map(|tie| self.device_key(tie)).transpose()?;
+        self.replace_key(&file, before, device.as_ref(), passphrase, device.as_ref())
+    }
+
+    // --- tied to this computer -----------------------------------------------------
+
+    /// Whether opening identity.key takes a secret of the computer it was made on.
+    pub fn is_tied(&self) -> Result<bool, KeyStoreError> {
+        Ok(self.key_file()?.tie().is_some())
+    }
+
+    /// Whether this computer has a keyring, to tie your key to.
+    pub fn can_tie(&self) -> bool {
+        self.keeper().available()
+    }
+
+    /// Make a secret for this computer, and the recovery code that brings it
+    /// back. The keyring has it once this returns, and gave it back: a code is
+    /// only ever shown for a secret that is safely kept. Nothing uses it before
+    /// [`KeyStore::tie`] or [`KeyStore::create_tied`].
+    pub fn new_device(&self) -> Result<(DeviceKey, RecoveryCode), KeyStoreError> {
+        crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
+        let code = RecoveryCode::generate();
+        let device = DeviceKey::generate(&code).map_err(|e| KeyStoreError::refused(e.0))?;
+        self.keep(&device)?;
+        Ok((device, code))
+    }
+
+    /// Forget a secret from [`KeyStore::new_device`] that was not used after all.
+    pub fn discard_device(&self, device: &DeviceKey) {
+        // The file counts, not the caller: without its secret it would need the recovery code.
+        let used = self.exists() && !self.key_file().is_ok_and(|file| file.tie().is_none_or(|tie| tie.name() != device.name()));
+        if !used {
+            let _ = self.keeper().forget(&device.name());
+        }
+    }
+
+    /// Tie your key to this computer with `device`, from [`KeyStore::new_device`]:
+    /// from now on it takes the passphrase and this computer's secret, or the
+    /// recovery code in place of the secret. One that was tied already gets the
+    /// new secret, and its old recovery code no longer works.
+    ///
+    /// At every moment either the old file and its secret are there, or the new ones.
+    pub fn tie(&self, passphrase: &[u8], device: &DeviceKey) -> Result<(), KeyStoreError> {
+        crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
+        self.check_home()?;
+        let _lock = self.lock(true)?;
+        let file = self.key_file()?;
+        let before = file.tie().map(|tie| self.device_key(tie)).transpose()?;
+        self.keep(device)?;
+        self.replace_key(&file, passphrase, before.as_ref(), passphrase, Some(device))?;
+        if let Some(before) = before.filter(|before| before.name() != device.name()) {
+            let _ = self.keeper().forget(&before.name()); // left behind, it opens nothing that is still here
+        }
         Ok(())
+    }
+
+    /// Open your key without this computer's secret, with the recovery code in
+    /// its place, and give the secret to this computer's keyring. The file stays as it is.
+    ///
+    /// `untie`: for a computer without a keyring. Then the file is changed, and
+    /// the passphrase alone opens it.
+    pub fn recover(&self, code: &RecoveryCode, passphrase: &[u8], untie: bool) -> Result<(), KeyStoreError> {
+        crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
+        self.check_home()?;
+        let _lock = self.lock(true)?;
+        let file = self.key_file()?;
+        let Some(tie) = file.tie() else { return err("your key is not tied to a computer: your passphrase alone opens it") };
+        let device = DeviceKey::recover(tie, code).map_err(|e| KeyStoreError::refused(e.0))?;
+        if untie {
+            return self.replace_key(&file, passphrase, Some(&device), passphrase, None);
+        }
+        self.open_key(&file, passphrase, Some(&device))?;
+        self.keep(&device)
+    }
+
+    /// Give `device`'s secret to the keyring, and see that it has it.
+    fn keep(&self, device: &DeviceKey) -> Result<(), KeyStoreError> {
+        let kept = |found: Option<crypto::DeviceSecret>| {
+            found.is_some_and(|secret| crypto::constant_time_eq(secret.as_slice(), device.secret().as_slice()))
+        };
+        // (one that is damaged is replaced too)
+        if self.keeper().get(&device.name()).is_ok_and(kept) {
+            return Ok(());
+        }
+        self.keeper().set(&device.name(), device.secret())?;
+        if !kept(self.keeper().get(&device.name())?) {
+            return err("your OS keyring did not keep what was saved in it");
+        }
+        Ok(())
+    }
+
+    /// What identity.key is tied to, with the secret from this computer's keyring.
+    fn device_key(&self, tie: &Tie) -> Result<DeviceKey, KeyStoreError> {
+        if !self.keeper().available() {
+            return err(
+                "your key is tied to the keyring of the computer it was made on, and no keyring was found here. On that computer, \
+                 open Chatty on its desktop (not over SSH, nor with CHATTY_NO_KEYRING set). Anywhere else, run 'chatty recover': it \
+                 takes your recovery code and your passphrase",
+            );
+        }
+        match self.keeper().get(&tie.name())? {
+            Some(secret) => Ok(DeviceKey::new(tie.clone(), secret)),
+            None => err("your key is tied to a computer, and this one's keyring does not have its secret: either the files came from \
+                 another computer, or the keyring was emptied. Run 'chatty recover': it takes your recovery code and your passphrase"),
+        }
+    }
+
+    fn key_file(&self) -> Result<KeyFile, KeyStoreError> {
+        KeyFile::parse(&self.read(IDENTITY)?)
+            .map_err(|_| KeyStoreError::refused(format!("{IDENTITY} is damaged, or a newer Chatty made it: restore it from a backup")))
+    }
+
+    fn open_key(&self, file: &KeyFile, passphrase: &[u8], device: Option<&DeviceKey>) -> Result<Identity, KeyStoreError> {
+        let identity = file.open(passphrase, device.map(DeviceKey::secret));
+        crate::hardening::scrub_stack(); // scrypt's and the decryption's leftovers
+        identity.map_err(|e| {
+            KeyStoreError::refused(format!(
+                "{e}. Is Caps Lock on, or your keyboard layout (language) not the one you chose the \
+                 passphrase with? It must be typed exactly as then; it cannot be recovered."
+            ))
+        })
+    }
+
+    fn seal_key(&self, identity: &Identity, passphrase: &[u8], device: Option<&DeviceKey>) -> Result<Vec<u8>, KeyStoreError> {
+        let blob = identity.export(passphrase, device, self.kdf_log_n);
+        crate::hardening::scrub_stack();
+        blob.map_err(|e| KeyStoreError::refused(e.0))
+    }
+
+    /// Write identity.key anew, sealed another way. The caller holds the lock.
+    /// The new file is opened once before it takes the old one's place.
+    fn replace_key(
+        &self,
+        file: &KeyFile,
+        before: &[u8],
+        old: Option<&DeviceKey>,
+        passphrase: &[u8],
+        new: Option<&DeviceKey>,
+    ) -> Result<(), KeyStoreError> {
+        let identity = self.open_key(file, before, old)?;
+        let blob = self.seal_key(&identity, passphrase, new)?;
+        let opens = KeyFile::parse(&blob).map_err(|e| KeyStoreError::refused(e.0)).and_then(|file| self.open_key(&file, passphrase, new));
+        if !opens.is_ok_and(|again| again.public() == identity.public()) {
+            return err("the new key file did not open, so the old one stays. Try again");
+        }
+        self.write(IDENTITY, &blob)
     }
 
     /// Trust the store.json on disk as the newest, e.g. a backup restored on
@@ -1031,15 +1224,9 @@ impl KeyStore {
     fn open(&self, passphrase: &[u8], check: impl FnOnce(&Self) -> Result<(), KeyStoreError>) -> Result<Arc<Identity>, KeyStoreError> {
         crate::hardening::refuse_debugger().map_err(KeyStoreError::refused)?;
         self.check_home()?;
-        let blob = self.read(IDENTITY)?;
-        let identity = Identity::import_encrypted(&blob, passphrase).map_err(|e| {
-            KeyStoreError::refused(format!(
-                "{e}. Is Caps Lock on, or your keyboard layout (language) not the one you chose the \
-                 passphrase with? It must be typed exactly as then; it cannot be recovered."
-            ))
-        });
-        crate::hardening::scrub_stack(); // scrypt's and the decryption's leftovers
-        let identity = Arc::new(identity?);
+        let file = self.key_file()?;
+        let device = file.tie().map(|tie| self.device_key(tie)).transpose()?;
+        let identity = Arc::new(self.open_key(&file, passphrase, device.as_ref())?);
         self.set_unlocked(Some(identity.clone()));
         if let Err(e) = check(self).and_then(|()| self.seal_if_plain()) {
             self.set_unlocked(None); // a failed unlock must leave nothing trusted
@@ -1264,6 +1451,23 @@ impl KeyStore {
         let _lock = self.lock(true)?;
         let mut state = self.load_locked()?;
         state.tor = tor;
+        self.save(state)
+    }
+
+    /// The bridges you set, a line each.
+    pub fn bridges(&self) -> Result<Option<String>, KeyStoreError> {
+        Ok(self.snapshot()?.bridges.clone())
+    }
+
+    /// Save the bridges to reach Tor through, a line each (plain ASCII), or with
+    /// None forget them. Only their size and characters are checked here.
+    pub fn set_bridges(&self, bridges: Option<&str>) -> Result<(), KeyStoreError> {
+        if bridges.is_some_and(|text| !plausible_bridges(text)) {
+            return err("these are no bridges: give lines of plain text, 32 KB at most");
+        }
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.bridges = bridges.map(str::to_owned);
         self.save(state)
     }
 
@@ -1592,7 +1796,7 @@ fn relay_text(relay: &Relay) -> String {
 }
 
 /// Every setting of the store, by name, in words.
-fn settings(store: &Snapshot) -> [(&'static str, String); 6] {
+fn settings(store: &Snapshot) -> [(&'static str, String); 7] {
     let or_none = |relay: &Option<Relay>| relay.as_ref().map_or("none".to_owned(), relay_text);
     let on = |on: bool| if on { "on" } else { "off" }.to_owned();
     [
@@ -1600,6 +1804,7 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 6] {
         ("your relay", or_none(&store.relay)),
         ("reaching relays only through Tor", store.tor.map_or("off".into(), |tor| format!("on ({})", tor.socks))),
         ("your address on Tor", store.direct.as_ref().map_or("none".into(), relay_text)),
+        ("your bridges", store.bridges.as_ref().map_or("none".into(), |lines| lines.trim_end().replace('\n', "; "))),
         ("looking for spy tools", on(store.watch)),
         ("looking at devices", on(store.devices)),
     ]
@@ -2098,6 +2303,7 @@ mod durable {
 pub(crate) mod tests {
     use super::*;
     use crate::crypto::SCRYPT_LOG_N_MIN;
+    use crate::vault::MemoryKeeper;
 
     pub fn store_at(home: &Path, anchor: &MemoryAnchor) -> KeyStore {
         KeyStore::with_anchor(home, Box::new(anchor.clone())).with_kdf_cost(SCRYPT_LOG_N_MIN)
@@ -3180,5 +3386,248 @@ pub(crate) mod tests {
         let (_d, anchor, store) = setup();
         fs::remove_file(store.home.join(STORE)).unwrap();
         assert!(store_at(&store.home, &anchor).unlock(b"secret passphrase").unwrap_err().0.contains("backup"));
+    }
+
+    #[test]
+    fn bridges_are_kept_signed_and_a_store_without_them_has_no_such_field() {
+        let (_d, anchor, store) = setup();
+        assert_eq!(store.bridges().unwrap(), None);
+        let (state, ..) = store.verified().unwrap();
+        assert!(state.payload().get("bridges").is_none(), "a Chatty that does not know the field can read it");
+        let lines = "snowflake\n192.0.2.1:443 AAAA";
+        store.set_bridges(Some(lines)).unwrap();
+        assert_eq!(reopen(&store, &anchor).bridges().unwrap().as_deref(), Some(lines));
+        for bad in ["", "caf\u{e9}", "a\0b", "a\rb", &"a".repeat(MAX_BRIDGES_TEXT + 1)] {
+            assert!(store.set_bridges(Some(bad)).is_err());
+        }
+        assert_eq!(store.bridges().unwrap().as_deref(), Some(lines), "a refused list changes nothing");
+        store.set_bridges(None).unwrap();
+        assert_eq!(reopen(&store, &anchor).bridges().unwrap(), None);
+    }
+
+    /// What Chatty 0.5.0 wrote for "alice", with the passphrase "made by 0.5.0".
+    const FROM_0_5_0: [(&str, &str); 2] = [
+        (
+            IDENTITY,
+            r#"{
+  "format": "chatty-identity-v1",
+  "kdf": "scrypt",
+  "n": 131072,
+  "salt": "yGKGpTj2KUdssH7/3buGpw==",
+  "nonce": "BnIMKL2Olvg9keM5",
+  "ciphertext": "G95RWcAK7ubJ39ZaQfNt3e4EB8TYcDsrcLVZkFkqi5Ctsl8LHqx0wNEsIuz5yx4f"
+}"#,
+        ),
+        (
+            STORE,
+            r#"{
+  "sealed": "+5hy0wQ/XvOMvo+2oNyaLkKBzVdvMOka3rMrx25+5QHha62btFHYv2Iir+mr2ENNYu0AllEPe1zN3pyd1xRVSPVM0mKscCHa0GhmknnlwQoCVIHelBRqZAIYTkeRSHv2qnG7irlSffXjmaYu6zbrhQaRwaSZlpFiMBqsIaRhG258XXIWKy5yI4F154YkJ7Zh4uKZVPAaj+pmXZdd9ybrf1yWp43X7nS5MxSw5RlEtN3frpJlukS5OfiB/0TYj/7g0w1G7OdTU47w85XAk8rQI/73Z0fKgxjWq4v3VcLabHgnv3Yi8BTnbvpdYvoCfgy/w1jkvTYHGcMz0Q9b2akhec6u726gFjvwAOp4xc9xMfiWEFhRkaISW1wsjQhF4o6zYNfH4ieCywTz/MqpS/TTKbjPrMaYoTHpYtriGLgesZnpOuzrFbqBEg0mXxeGlwiSYLr8srJUce2Q8FK9yJNctvpOJu1iVBaAX9AmOWri6kJG5vz4BlRBkJpvP70Wng==",
+  "version": 1
+}"#,
+        ),
+    ];
+
+    /// A store whose key can be tied to a (pretended) computer.
+    fn tieable(home: &Path, anchor: &MemoryAnchor, keeper: &MemoryKeeper) -> KeyStore {
+        store_at(home, anchor).with_keeper(Box::new(keeper.clone()))
+    }
+
+    const PASS: &[u8] = b"secret passphrase";
+
+    #[test]
+    fn a_home_from_0_5_0_opens_and_can_be_tied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (anchor, keeper) = (MemoryAnchor::default(), MemoryKeeper::default());
+        for (name, text) in FROM_0_5_0 {
+            write_private(&dir.path().join(name), text.as_bytes()).unwrap();
+        }
+        let store = tieable(dir.path(), &anchor, &keeper);
+        let own = *store.unlock(b"made by 0.5.0").unwrap().public();
+        assert_eq!(store.username().unwrap(), "alice");
+        assert!(!store.is_tied().unwrap());
+        assert_eq!(fs::read_to_string(dir.path().join(IDENTITY)).unwrap(), FROM_0_5_0[0].1, "opening it never changes it");
+        let (device, _) = store.new_device().unwrap();
+        store.tie(b"made by 0.5.0", &device).unwrap();
+        assert!(store.is_tied().unwrap());
+        assert_eq!(*tieable(dir.path(), &anchor, &keeper).unlock(b"made by 0.5.0").unwrap().public(), own);
+    }
+
+    #[test]
+    fn a_copy_of_a_tied_key_opens_elsewhere_only_with_the_recovery_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (anchor, keeper) = (MemoryAnchor::default(), MemoryKeeper::default());
+        let store = tieable(dir.path(), &anchor, &keeper);
+        let (device, code) = store.new_device().unwrap();
+        let own = *store.create_tied("alice", PASS, Some(&device)).unwrap().public();
+        assert_eq!(*tieable(dir.path(), &anchor, &keeper).unlock(PASS).unwrap().public(), own);
+
+        let without = store_at(dir.path(), &anchor);
+        assert!(without.unlock(PASS).unwrap_err().to_string().contains("no keyring was found here"));
+        let elsewhere = MemoryKeeper::default();
+        let copy = tieable(dir.path(), &anchor, &elsewhere);
+        assert!(copy.unlock(PASS).unwrap_err().to_string().contains("chatty recover"));
+        assert!(copy.recover(&RecoveryCode::generate(), PASS, false).is_err());
+        assert!(copy.recover(&code, b"wrong", false).unwrap_err().to_string().contains("Caps Lock"));
+        assert!(elsewhere.0.lock().unwrap().is_empty(), "nothing is kept before both are right");
+        copy.recover(&code, PASS, false).unwrap();
+        assert_eq!(*copy.unlock(PASS).unwrap().public(), own);
+
+        // A computer with no keyring: the passphrase alone, from then on.
+        without.recover(&code, PASS, true).unwrap();
+        assert!(!without.is_tied().unwrap());
+        assert_eq!(*without.unlock(PASS).unwrap().public(), own);
+        assert!(without.recover(&code, PASS, false).unwrap_err().to_string().contains("not tied"));
+    }
+
+    #[test]
+    fn a_damaged_secret_in_the_keyring_is_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (anchor, keeper) = (MemoryAnchor::default(), MemoryKeeper::default());
+        let store = tieable(dir.path(), &anchor, &keeper);
+        let (device, code) = store.new_device().unwrap();
+        store.create_tied("alice", PASS, Some(&device)).unwrap();
+        keeper.0.lock().unwrap().insert(device.name(), [0; 32]);
+        assert!(store.unlock(PASS).is_err());
+        store.recover(&code, PASS, false).unwrap();
+        store.unlock(PASS).unwrap();
+    }
+
+    #[test]
+    fn a_new_passphrase_replaces_the_old_and_the_recovery_code_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (anchor, keeper) = (MemoryAnchor::default(), MemoryKeeper::default());
+        let store = tieable(dir.path(), &anchor, &keeper);
+        store.create("alice", PASS).unwrap();
+        assert!(store.change_passphrase(b"wrong", b"next").is_err());
+        assert!(store.change_passphrase(PASS, b"").is_err());
+        store.change_passphrase(PASS, b"next").unwrap();
+        assert!(store.unlock(PASS).is_err());
+        store.unlock(b"next").unwrap();
+        let (device, code) = store.new_device().unwrap();
+        store.tie(b"next", &device).unwrap();
+        store.change_passphrase(b"next", PASS).unwrap();
+        assert!(store.unlock(b"next").is_err());
+        store.unlock(PASS).unwrap();
+        let copy = tieable(dir.path(), &anchor, &MemoryKeeper::default());
+        copy.recover(&code, PASS, false).unwrap();
+        copy.unlock(PASS).unwrap();
+    }
+
+    #[test]
+    fn a_new_recovery_code_ends_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (anchor, keeper) = (MemoryAnchor::default(), MemoryKeeper::default());
+        let store = tieable(dir.path(), &anchor, &keeper);
+        let (device, old) = store.new_device().unwrap();
+        store.create_tied("alice", PASS, Some(&device)).unwrap();
+        store.discard_device(&device);
+        store.unlock(PASS).expect("a secret in use is not discarded");
+        let (next, new) = store.new_device().unwrap();
+        store.tie(PASS, &next).unwrap();
+        assert_eq!(keeper.0.lock().unwrap().keys().cloned().collect::<Vec<_>>(), [next.name()]);
+        store.unlock(PASS).unwrap();
+        assert!(store.recover(&old, PASS, false).is_err());
+        store.recover(&new, PASS, false).unwrap();
+        // One that was made and not wanted leaves nothing behind.
+        let (unused, _) = store.new_device().unwrap();
+        store.discard_device(&unused);
+        assert_eq!(keeper.0.lock().unwrap().len(), 1);
+    }
+
+    /// A keyring that notes how everything looks before and after each change
+    /// to it: what a power cut there would leave.
+    struct Photographer {
+        keeper: MemoryKeeper,
+        home: PathBuf,
+        seen: Arc<Mutex<Vec<(Vec<u8>, HashMap<String, [u8; 32]>)>>>,
+    }
+
+    impl Photographer {
+        fn look(&self) {
+            let file = fs::read(self.home.join(IDENTITY)).unwrap();
+            self.seen.lock().unwrap().push((file, self.keeper.0.lock().unwrap().clone()));
+        }
+    }
+
+    impl DeviceKeeper for Photographer {
+        fn get(&self, name: &str) -> Result<Option<crypto::DeviceSecret>, KeyStoreError> {
+            self.keeper.get(name)
+        }
+        fn set(&self, name: &str, secret: &crypto::DeviceSecret) -> Result<(), KeyStoreError> {
+            self.look();
+            self.keeper.set(name, secret)?;
+            self.look();
+            Ok(())
+        }
+        fn forget(&self, name: &str) -> Result<(), KeyStoreError> {
+            self.look();
+            self.keeper.forget(name)?;
+            self.look();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_power_cut_at_any_step_leaves_a_key_that_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (anchor, keeper, seen) = (MemoryAnchor::default(), MemoryKeeper::default(), Arc::default());
+        store_at(dir.path(), &anchor).create("alice", PASS).unwrap();
+        let camera = Photographer { keeper: keeper.clone(), home: dir.path().into(), seen: Arc::clone(&seen) };
+        let store = store_at(dir.path(), &anchor).with_keeper(Box::new(camera));
+        for _ in 0..2 {
+            let (device, _) = store.new_device().unwrap();
+            store.tie(PASS, &device).unwrap();
+        }
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen.len(), 6, "two secrets made, one forgotten");
+        for (file, secrets) in seen {
+            let there = tempfile::tempdir().unwrap();
+            for name in [STORE, LAST] {
+                fs::copy(dir.path().join(name), there.path().join(name)).unwrap();
+            }
+            write_private(&there.path().join(IDENTITY), &file).unwrap();
+            // ... and one that was being written.
+            fs::write(there.path().join("identity.key.tmp"), &file[..file.len() / 2]).unwrap();
+            let keeper = MemoryKeeper(Arc::new(Mutex::new(secrets)));
+            let after = tieable(there.path(), &anchor, &keeper);
+            after.unlock(PASS).unwrap();
+            let (device, _) = after.new_device().unwrap();
+            after.tie(PASS, &device).unwrap(); // and it can be done again
+            after.unlock(PASS).unwrap();
+        }
+    }
+
+    /// A keyring that fails, or keeps nothing.
+    struct BadKeeper(bool);
+
+    impl DeviceKeeper for BadKeeper {
+        fn get(&self, _: &str) -> Result<Option<crypto::DeviceSecret>, KeyStoreError> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &crypto::DeviceSecret) -> Result<(), KeyStoreError> {
+            if self.0 {
+                Ok(())
+            } else {
+                Err(KeyStoreError::unavailable("locked"))
+            }
+        }
+        fn forget(&self, _: &str) -> Result<(), KeyStoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_keyring_that_does_not_keep_the_secret_ties_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = MemoryAnchor::default();
+        store_at(dir.path(), &anchor).create("alice", PASS).unwrap();
+        for forgets in [true, false] {
+            let store = store_at(dir.path(), &anchor).with_keeper(Box::new(BadKeeper(forgets)));
+            assert!(store.new_device().is_err());
+            let device = DeviceKey::generate(&RecoveryCode::generate()).unwrap();
+            assert!(store.tie(PASS, &device).is_err());
+            assert!(!store.is_tied().unwrap());
+            store.unlock(PASS).unwrap();
+        }
     }
 }

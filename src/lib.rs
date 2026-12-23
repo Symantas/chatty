@@ -12,6 +12,7 @@ pub mod chats;
 pub mod clean;
 pub mod cli;
 pub mod client;
+pub mod clipboard;
 pub mod crypto;
 pub mod download;
 pub mod files;
@@ -36,10 +37,12 @@ pub mod server;
 pub mod tls;
 pub mod tor;
 pub mod tor_bundle;
+pub mod vault;
 pub mod welcome;
 #[cfg(windows)]
 pub(crate) mod winapi;
 pub mod window;
+pub mod words;
 
 /// Every program built with this library (the `chatty` binary and the test
 /// programs) wipes the memory it frees: see `alloc`.

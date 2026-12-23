@@ -26,7 +26,8 @@
 //! IOMMU helps, which is why `chatty guard` shows whether it is on
 //! ([`safeguards`]). Nothing seen here is stored or leaves the computer.
 
-use crate::integrity::Finding;
+pub use crate::integrity::take_notices;
+use crate::integrity::{tell, Finding};
 use crate::protocol::printable;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -60,15 +61,11 @@ pub struct Device {
 /// Changing them is easy, so this only catches those nobody bothered to disguise.
 const MEMORY_READERS: &[((u16, u16), &str)] = &[((0x10ee, 0x0666), "a PCILeech memory-reading board")];
 
-/// Notices kept until the chat shows them; older ones than this are enough.
-const MAX_NOTICES: usize = 20;
-
 /// The most devices of each model seen at once since the watch began.
 type Seen = HashMap<(Kind, String), usize>;
 
 /// What was seen; None while Chatty may not look at devices.
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Allow the watchdog to look at this computer's devices, or stop it doing so.
 /// Needs your permission. Those there now are taken as yours.
@@ -92,26 +89,10 @@ pub fn watching() -> bool {
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-/// What there is to tell the user since the last call.
-pub fn take_notices() -> Vec<String> {
-    std::mem::take(&mut *NOTICES.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
-fn tell(notice: String) {
-    let mut notices = NOTICES.lock().unwrap_or_else(|e| e.into_inner());
-    if notices.len() < MAX_NOTICES {
-        notices.push(notice);
-    }
-}
-
-/// Look once, if allowed. An error is a reason to stop.
-pub(crate) fn check() -> Result<(), Finding> {
+/// Look once, if allowed.
+pub(crate) fn check() -> Vec<Finding> {
     let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(seen) = guard.as_mut() else { return Ok(()) };
-    let (finding, notices) = judge(&devices(), seen);
-    drop(guard);
-    notices.into_iter().for_each(tell);
-    finding.map_or(Ok(()), |what| Err(Finding::Hardware(what)))
+    guard.as_mut().map_or_else(Vec::new, |seen| judge(&devices(), seen))
 }
 
 fn count(devices: &[Device]) -> Seen {
@@ -122,45 +103,56 @@ fn count(devices: &[Device]) -> Seen {
     seen
 }
 
-/// What `now` means after `seen`, which it updates: a reason to stop, and what to tell.
-fn judge(now: &[Device], seen: &mut Seen) -> (Option<String>, Vec<String>) {
-    let reader = now.iter().find_map(|d| MEMORY_READERS.iter().find(|(id, _)| d.pci == Some(*id)));
-    if let Some((_, name)) = reader {
-        return (Some(format!("{name} is connected to this computer")), Vec::new());
+/// What `now` means after `seen`, which it updates.
+fn judge(now: &[Device], seen: &mut Seen) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let is_reader = |d: &Device, id: &(u16, u16)| d.pci.as_ref() == Some(id);
+    for (id, name) in MEMORY_READERS {
+        match now.iter().filter(|d| is_reader(d, id)).count() {
+            0 => {}
+            number => findings.push(Finding::Hardware(format!("{name} is connected to this computer{}", times(number)))),
+        }
     }
-    let (mut finding, mut notices) = (None, Vec::new());
+    let mut new = Vec::new();
     for ((kind, model), number) in count(now) {
         let before = seen.entry((kind, model.clone())).or_default();
-        if number <= *before {
+        // Of several of this model, the least confined counts: which one is new is not known.
+        let of_model = || now.iter().filter(|d| d.kind == kind && d.model == model);
+        if number <= *before || of_model().any(|d| MEMORY_READERS.iter().any(|(id, _)| is_reader(d, id))) {
             continue;
         }
+        let shown = format!("{}{}", printable(&model, 60), times(number - *before)); // a device chooses its own name
         *before = number;
-        let shown = printable(&model, 60); // a device chooses its own name
-        match kind {
-            Kind::Keyboard => notices.push(format!(
+        new.push(match kind {
+            Kind::Keyboard => Finding::NewDevice(format!(
                 "a new keyboard was connected: {shown}. If that was not you, unplug it: some gadgets pose as a keyboard to type commands"
             )),
+            Kind::Pci if of_model().any(|d| d.confined == Confined::No) => Finding::Hardware(format!(
+                "a new device was connected ({shown}), and this computer does not stop devices from reading all of its memory. \
+                 If you connected it yourself, just open Chatty again"
+            )),
             Kind::Pci => {
-                // Of several of this model, the least confined counts: which one is new is not known.
-                let of_model = || now.iter().filter(|d| d.kind == Kind::Pci && d.model == model);
-                if of_model().any(|d| d.confined == Confined::No) {
-                    finding = Some(format!(
-                        "a new device was connected ({shown}), and this computer does not stop devices from reading all of its memory. \
-                         If you connected it yourself, just open Chatty again"
-                    ));
+                let limit = if of_model().all(|d| d.confined == Confined::Yes) {
+                    "This computer keeps it out of Chatty's memory"
                 } else {
-                    let limit = if of_model().all(|d| d.confined == Confined::Yes) {
-                        "This computer keeps it out of Chatty's memory"
-                    } else {
-                        "It may be able to read this computer's memory"
-                    };
-                    notices.push(format!("a new device was connected: {shown}. {limit}. If that was not you, unplug it and close Chatty"));
-                }
+                    "It may be able to read this computer's memory"
+                };
+                Finding::NewDevice(format!("a new device was connected: {shown}. {limit}. If that was not you, unplug it and close Chatty"))
             }
-        }
+        });
     }
-    notices.sort();
-    (finding, notices)
+    new.sort_by_key(ToString::to_string);
+    findings.extend(new);
+    findings
+}
+
+/// Two of the same are told as two.
+fn times(number: usize) -> String {
+    if number > 1 {
+        format!(" ({number} of them)")
+    } else {
+        String::new()
+    }
 }
 
 /// A protection of this computer that Chatty relies on but cannot turn on.
@@ -433,6 +425,7 @@ pub fn supported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrity::Strength;
 
     fn pci(vendor: u16, device: u16, confined: Confined) -> Device {
         Device { kind: Kind::Pci, model: format!("PCI {vendor:04x}:{device:04x}"), pci: Some((vendor, device)), confined }
@@ -446,48 +439,65 @@ mod tests {
     fn what_was_there_or_comes_back_is_not_news() {
         let here = [pci(0x8086, 1, Confined::No), keyboard("mine")];
         let mut seen = count(&here);
-        assert_eq!(judge(&here, &mut seen), (None, vec![]));
-        assert_eq!(judge(&[], &mut seen), (None, vec![])); // unplugged
-        assert_eq!(judge(&here, &mut seen), (None, vec![])); // and back
+        assert_eq!(judge(&here, &mut seen), []);
+        assert_eq!(judge(&[], &mut seen), []); // unplugged
+        assert_eq!(judge(&here, &mut seen), []); // and back
     }
 
     #[test]
     fn a_new_keyboard_is_told_once_even_one_posing_as_yours() {
         let mut seen = count(&[keyboard("mine")]);
-        let (finding, notices) = judge(&[keyboard("mine"), keyboard("mine")], &mut seen);
-        assert!(finding.is_none() && notices.len() == 1 && notices[0].contains("new keyboard"), "{notices:?}");
-        assert_eq!(judge(&[keyboard("mine"), keyboard("mine")], &mut seen), (None, vec![]));
+        let found = judge(&[keyboard("mine"), keyboard("mine")], &mut seen);
+        assert!(matches!(&found[..], [Finding::NewDevice(text)] if text.contains("new keyboard")), "{found:?}");
+        assert_eq!(judge(&[keyboard("mine"), keyboard("mine")], &mut seen), []);
         // It chooses its own name: nothing in it reaches the terminal as a command.
-        let (_, notices) = judge(&[keyboard("x\x1b[2J\u{202e}y")], &mut seen);
-        assert!(!notices[0].contains(['\x1b', '\u{202e}']), "{notices:?}");
+        let found = judge(&[keyboard("x\x1b[2J\u{202e}y")], &mut seen);
+        assert!(!found[0].to_string().contains(['\x1b', '\u{202e}']), "{found:?}");
     }
 
     #[test]
     fn a_new_pci_device_stops_chatty_only_where_it_can_read_everything() {
         let old = pci(0x8086, 1, Confined::No);
-        let (finding, _) = judge(&[old.clone(), pci(0x8086, 2, Confined::No)], &mut count(std::slice::from_ref(&old)));
-        assert!(finding.unwrap().contains("8086:0002"));
+        let found = judge(&[old.clone(), pci(0x8086, 2, Confined::No)], &mut count(std::slice::from_ref(&old)));
+        assert!(matches!(&found[..], [Finding::Hardware(text)] if text.contains("8086:0002")), "{found:?}");
+        assert_eq!(found[0].strength(), Strength::Stop);
         for confined in [Confined::Yes, Confined::Unknown] {
-            let (finding, notices) = judge(&[old.clone(), pci(0x8086, 2, confined)], &mut count(std::slice::from_ref(&old)));
-            assert!(finding.is_none() && notices.len() == 1);
-            assert_eq!(notices[0].contains("keeps it out"), confined == Confined::Yes, "{notices:?}");
+            let found = judge(&[old.clone(), pci(0x8086, 2, confined)], &mut count(std::slice::from_ref(&old)));
+            let [Finding::NewDevice(text)] = &found[..] else { panic!("{found:?}") };
+            assert_eq!(text.contains("keeps it out"), confined == Confined::Yes, "{text}");
+            assert_eq!(found[0].strength(), Strength::Notify);
         }
     }
 
     #[test]
     fn a_known_memory_reader_stops_chatty_even_if_it_was_there_first() {
         let board = [pci(0x10ee, 0x0666, Confined::Yes)];
-        assert!(judge(&board, &mut count(&board)).0.unwrap().contains("PCILeech"));
+        let found = judge(&board, &mut count(&board));
+        assert!(matches!(&found[..], [Finding::Hardware(text)] if text.contains("PCILeech")), "{found:?}");
+    }
+
+    #[test]
+    fn devices_connected_at_once_are_all_told() {
+        let reader = pci(0x10ee, 0x0666, Confined::No);
+        let (one, other) = (pci(0x8086, 1, Confined::No), pci(0x8086, 2, Confined::No));
+        let found = judge(&[reader.clone(), reader, one.clone(), one, other, keyboard("k")], &mut Seen::new());
+        let said: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert_eq!(said.len(), 4, "{said:?}");
+        for part in
+            ["PCILeech memory-reading board is connected to this computer (2 of them)", "8086:0001 (2 of them)", "8086:0002", "keyboard"]
+        {
+            assert_eq!(said.iter().filter(|text| text.contains(part)).count(), 1, "{part}: {said:?}");
+        }
     }
 
     #[test]
     fn nothing_is_looked_at_until_allowed() {
         // The only test that turns the watch on: it is one per process.
         assert!(!watching());
-        assert_eq!(check(), Ok(()));
+        assert_eq!(check(), []);
         watch(true);
         assert!(watching());
-        assert_eq!(check(), Ok(())); // nothing was plugged in since
+        assert_eq!(check(), []); // nothing was plugged in since
         watch(false);
         assert!(!watching());
     }

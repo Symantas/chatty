@@ -9,6 +9,7 @@
 //! and the identity key lives in guarded memory (`locked`).
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
 /// Set to `1` to debug Chatty on purpose: unlocking under a debugger is then
@@ -72,21 +73,43 @@ fn debugger_allowed() -> bool {
     std::env::var_os(ALLOW_DEBUGGER).is_some_and(|v| v == "1")
 }
 
-/// Refuse to go on (to decrypt your identity) while another process traces
-/// this one, e.g. Chatty started under a debugger or `strace`, which would see
-/// the passphrase and keys. Linux only (elsewhere always Ok); `CHATTY_ALLOW_DEBUGGING=1`
-/// allows it.
+/// Whether this process may unlock keys only while its watchdog works.
+static WATCHDOG_NEEDED: AtomicBool = AtomicBool::new(false);
+
+/// From now on, [`refuse_debugger`] also refuses while the tamper watchdog does
+/// not work. The `chatty` command says so before anything else; a program that
+/// uses this library without [`harden_process`] has no watchdog.
+pub fn require_watchdog() {
+    WATCHDOG_NEEDED.store(true, Ordering::SeqCst);
+}
+
+/// Refuse to go on (to decrypt your identity) while something could read the
+/// passphrase and keys: another process that traces this one, e.g. Chatty
+/// started under a debugger or `strace` (Linux only), or a known memory tool that
+/// runs. Also while the watchdog does not work, after [`require_watchdog`].
+/// `CHATTY_ALLOW_DEBUGGING=1` allows it all.
 pub fn refuse_debugger() -> Result<(), String> {
     if debugger_allowed() {
         return Ok(());
     }
-    match tracer() {
-        Some(pid) => Err(format!(
+    if let Some(pid) = tracer() {
+        return Err(format!(
             "another program (process {pid}) is tracing Chatty and could read your keys; not unlocking. \
              To debug Chatty on purpose, set {ALLOW_DEBUGGER}=1"
-        )),
-        None => Ok(()),
+        ));
     }
+    if WATCHDOG_NEEDED.load(Ordering::SeqCst) {
+        crate::integrity::working().map_err(|why| {
+            format!(
+                "Chatty's watchdog, which notices programs that go for your keys, does not work: {why}. Your keys stay locked. \
+                 Close Chatty and open it again; if that does not help, restart the computer"
+            )
+        })?;
+        if let Some(tools) = crate::integrity::tools_running() {
+            return Err(format!("{tools}. Your keys stay locked until you close it"));
+        }
+    }
+    Ok(())
 }
 
 /// The process tracing this one, if any (Linux: `TracerPid` of each thread, as

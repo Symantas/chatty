@@ -24,6 +24,17 @@ pub fn describe_relay(relay: &Relay) -> String {
     }
 }
 
+/// How an address on Tor starts and ends: enough to compare it out loud, as
+/// nobody can make another address that has both.
+pub fn address_ends(address: &Relay) -> String {
+    let name = address.host.trim_end_matches(".onion");
+    let end = name.len().saturating_sub(8);
+    match (name.get(..8), name.get(end..)) {
+        (Some(first), Some(last)) if name.len() > 16 => format!("{first} … {last}"),
+        _ => address.to_string(),
+    }
+}
+
 /// Make a Tor onion service in `directory` (or find the one you had: its keys
 /// are kept), and a certificate for its address. Tor runs only for a moment.
 pub(super) fn make_onion(directory: &Path, port: u16) -> Result<Relay> {
@@ -42,6 +53,9 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
 /// Start a Tor of Chatty's own for the onion service `name`, whose keys are in
 /// `directory`, sending connections to `tor_port` and a way to reach others.
 pub(super) async fn run_onion_service(directory: &Path, name: &str, port: u16, tor_port: u16, log: Log) -> Result<tor::OnionService> {
+    if let Some(note) = crate::bridges::take_note() {
+        log(Level::Warning, &note);
+    }
     let owned = directory.to_owned();
     let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&owned, port, tor_port, true, log))
         .await

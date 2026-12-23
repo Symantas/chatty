@@ -151,38 +151,158 @@ fn pids() -> impl Iterator<Item = u32> {
     std::fs::read_dir("/proc").into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
 }
 
-/// Every process, with its names: the kernel's name for it (comm; the
-/// script's name for a script) and, where readable, its program file.
-pub fn processes() -> Vec<(u32, Vec<String>)> {
+/// Which file it is: device, inode, and who owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    device: (u32, u32),
+    inode: u64,
+    owner: u32,
+}
+
+/// Which file `path` leads to. It never asks a file system that another
+/// program or computer answers for (FUSE, NFS): one that keeps its answer to
+/// itself would hold up the watchdog for ever.
+#[allow(unsafe_code)]
+pub fn file_id(path: &str) -> Option<FileId> {
+    let path = std::ffi::CString::new(path).ok()?;
+    let wanted = libc::STATX_INO | libc::STATX_UID;
+    // SAFETY: all zeros is a valid value of this plain struct of numbers.
+    let mut found: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` ends in a zero byte, and `found` is writable and of the type the call fills in.
+    let failed = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), libc::AT_STATX_DONT_SYNC, wanted, &mut found) };
+    (failed == 0).then_some(FileId { device: (found.stx_dev_major, found.stx_dev_minor), inode: found.stx_ino, owner: found.stx_uid })
+}
+
+/// Where only an administrator installs programs.
+const SYSTEM_PROGRAMS: [&str; 9] = ["/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/nix/store/", "/gnu/store/"];
+
+/// Whether process `pid` really runs the installed program `path`, which is
+/// what its link says. The link alone proves nothing: in a namespace of its
+/// own, a program can put any file at any path. So this looks at what is there
+/// for Chatty, and whether that is the file the process runs.
+pub fn runs_installed(pid: u32, path: &str) -> bool {
+    // (Only paths there are looked up: elsewhere, whoever owns the folder could hold up the answer.)
+    SYSTEM_PROGRAMS.iter().any(|dir| path.starts_with(dir))
+        && file_id(path).is_some_and(|file| file.owner == 0 && file_id(&format!("/proc/{pid}/exe")) == Some(file))
+}
+
+/// One running program.
+pub struct Process {
+    pub pid: u32,
+    /// The kernel's name for it (comm): a script's is the script's, and any
+    /// program can choose its own. At most 15 bytes.
+    pub name: String,
+    /// The path of its program file, where Chatty may see it.
+    pub program: Option<String>,
+}
+
+pub fn processes() -> Vec<Process> {
     pids()
-        .map(|pid| {
-            let mut names = vec![name_of(pid)];
-            if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-                names.push(exe.to_string_lossy().trim_end_matches(" (deleted)").to_owned());
-            }
-            (pid, names)
+        .map(|pid| Process {
+            pid,
+            name: name_of(pid),
+            program: std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|exe| exe.to_string_lossy().into_owned()),
         })
         .collect()
 }
 
-/// Whether `target`, an open file's path, is this process's memory.
-pub fn is_our_memory(target: &str, own: u32) -> bool {
-    let Some(rest) = target.strip_prefix(&format!("/proc/{own}/")) else { return false };
-    rest == "mem" || rest.starts_with("task/") && rest.ends_with("/mem")
+/// The names of the kernel's modules, which only an administrator can load.
+pub fn modules() -> Vec<String> {
+    let text = std::fs::read_to_string("/proc/modules").unwrap_or_default();
+    text.lines().filter_map(|line| Some(line.split(' ').next()?.to_owned())).collect()
+}
+
+/// Every file that is this process's memory: /proc has one for the process
+/// and more for each of its threads.
+fn our_memory() -> Vec<FileId> {
+    let own = std::process::id();
+    let threads = std::fs::read_dir(format!("/proc/{own}/task")).into_iter().flatten();
+    threads
+        .filter_map(|thread| thread.ok()?.file_name().into_string().ok())
+        .flat_map(|thread| [format!("/proc/{own}/task/{thread}/mem"), format!("/proc/{thread}/mem")])
+        .chain([format!("/proc/{own}/mem")])
+        .filter_map(|path| file_id(&path))
+        .collect()
+}
+
+/// Whether the open file `fd` of process `pid` is one of `memory`. What the
+/// file is called is no evidence either way: a program can show any path for
+/// it, by what it mounts where.
+fn is_open_in(pid: u32, fd: &str, memory: &[FileId]) -> bool {
+    let link = format!("/proc/{pid}/fd/{fd}");
+    let Ok(name) = std::fs::read_link(&link) else { return false };
+    let name = name.to_string_lossy();
+    if !name.starts_with('/') {
+        return false; // a socket, a pipe: most of what is open
+    }
+    // Rule out the others without following the link: for a file on a network
+    // drive, that alone may wait for the network.
+    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap_or_default();
+    let possible = match inode_in(&info) {
+        Some(inode) => memory.iter().any(|m| m.inode == inode),
+        None => name.trim_end_matches(" (deleted)").ends_with("/mem"), // before Linux 5.14
+    };
+    possible && file_id(&link).is_some_and(|file| memory.iter().any(|m| (m.device, m.inode) == (file.device, file.inode)))
+}
+
+/// The inode in the text of a /proc fdinfo file.
+pub fn inode_in(fdinfo: &str) -> Option<u64> {
+    fdinfo.lines().find_map(|line| line.strip_prefix("ino:"))?.trim().parse().ok()
 }
 
 /// The processes other than this one with this one's memory open (opened before
 /// Chatty became undumpable, or by root). Only processes whose open files
-/// can be listed are seen: your own, or all of them as root.
+/// can be listed are seen: your own, or all of them as root (see `closed`).
+///
+/// Reading memory with process_vm_readv opens no file, so it can't be seen
+/// here. It is refused: to your other programs because Chatty is undumpable
+/// (`hardening`; Yama refuses most of them as well), and to root by the
+/// kernel guard only.
 pub fn memory_holders() -> Vec<String> {
     let own = std::process::id();
+    let memory = our_memory();
     let holds = |pid: u32| {
-        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-        fds.filter_map(Result::ok).find_map(|fd| {
-            let target = std::fs::read_link(fd.path()).ok()?;
-            is_our_memory(&target.to_string_lossy(), own)
-                .then(|| format!("{} (process {pid}) has Chatty's memory open, to read or change it", name_of(pid)))
-        })
+        let mut fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.filter_map(Result::ok);
+        fds.any(|fd| is_open_in(pid, &fd.file_name().to_string_lossy(), &memory))
+            .then(|| format!("{} (process {pid}) has Chatty's memory open, to read or change it", name_of(pid)))
     };
     pids().filter(|&pid| pid != own).filter_map(holds).collect()
 }
+
+/// Whether the text of a /proc stat file is that of a thread of the kernel's own.
+pub fn of_the_kernel(stat: &str) -> bool {
+    const PF_KTHREAD: u32 = 0x0020_0000;
+    // The name, in brackets, may hold anything, brackets and spaces too.
+    let flags = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').nth(6)?.parse::<u32>().ok());
+    flags.is_some_and(|flags| flags & PF_KTHREAD != 0)
+}
+
+/// How many programs run whose open files Chatty may not list, so that it
+/// can't tell whether they have its memory open.
+fn closed() -> usize {
+    let refused = |pid: &u32| {
+        std::fs::read_dir(format!("/proc/{pid}/fd")).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            && !of_the_kernel(&std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default())
+    };
+    pids().filter(refused).count()
+}
+
+/// What `memory_holders` could not look into, for people to read.
+pub fn not_inspected() -> Option<String> {
+    // Every system has a process 1: without it, /proc hides the programs of others (hidepid).
+    if !std::path::Path::new("/proc/1").exists() {
+        return Some("this system hides other users' programs, so Chatty can't look for spy tools among them".into());
+    }
+    if our_memory().is_empty() {
+        return Some("this system doesn't say which file Chatty's memory is, so Chatty can't tell who has it open".into());
+    }
+    let programs = match closed() {
+        0 => return None,
+        1 => "1 program".to_owned(),
+        n => format!("{n} programs"),
+    };
+    Some(format!("{programs} of the system, of other users or closed like Chatty: known by name only, not by what they have open"))
+}
+
+#[cfg(test)]
+mod tests;

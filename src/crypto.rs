@@ -37,6 +37,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::json::{self, Value};
 use crate::locked::Locked;
+use crate::vault::RecoveryCode;
 
 pub const KEY_SIZE: usize = 32;
 /// The ChaCha20-Poly1305 authentication tag on every ciphertext.
@@ -50,9 +51,19 @@ const SESSION_DOMAIN: &[u8] = b"chatty/session/v2";
 pub const PRODUCTION_SCRYPT_LOG_N: u8 = 17;
 pub const SCRYPT_LOG_N_MIN: u8 = 14;
 pub const SCRYPT_LOG_N_MAX: u8 = 18;
+/// A key file that the passphrase alone opens, as every version up to 0.5.0 wrote it.
 const KEYFILE_FORMAT: &str = "chatty-identity-v1";
 const KEYFILE_FIELDS: [&str; 6] = ["format", "kdf", "n", "salt", "nonce", "ciphertext"];
-/// The sizes `export_encrypted` writes; a key file with any other is refused.
+/// One that also needs a secret of the computer it is tied to (see `vault`).
+const TIED_FORMAT: &str = "chatty-identity-v2";
+/// Its fields besides [`KEYFILE_FIELDS`].
+const TIED_FIELDS: [&str; 2] = ["device", "recovery"];
+const TIED_DOMAIN: &[u8] = b"chatty/keyfile/tied/v2";
+const RECOVERY_DOMAIN: &[u8] = b"chatty/keyfile/recovery/v2";
+const DEVICE_ID: usize = 16;
+/// The nonce, then the sealed secret.
+const RECOVERY_SEALED: usize = KEYFILE_NONCE + KEY_SIZE + TAG_SIZE;
+/// The sizes a key file is written with; one with any other is refused.
 const KEYFILE_SALT: usize = 16;
 const KEYFILE_NONCE: usize = 12;
 const KEYFILE_SEALED: usize = 32 + TAG_SIZE;
@@ -221,69 +232,220 @@ impl Identity {
     /// and a noticeable fraction of a second, which makes brute-forcing a
     /// stolen key file far more expensive than with plain PBKDF2.
     pub fn export_encrypted(&self, passphrase: &[u8], log_n: u8) -> Result<Vec<u8>, CryptoError> {
+        self.export(passphrase, None, log_n)
+    }
+
+    /// Seal the private key under a passphrase, and under `device` if there is
+    /// one: then both are needed to open it, so a copy of the file cannot even
+    /// be guessed at without the device's secret.
+    pub fn export(&self, passphrase: &[u8], device: Option<&DeviceKey>, log_n: u8) -> Result<Vec<u8>, CryptoError> {
         if passphrase.is_empty() {
             return Err(CryptoError::new("a passphrase is required"));
         }
         if !(SCRYPT_LOG_N_MIN..=SCRYPT_LOG_N_MAX).contains(&log_n) {
             return Err(CryptoError::new("unsafe scrypt cost"));
         }
-        let salt: [u8; KEYFILE_SALT] = random_bytes();
-        let nonce: [u8; KEYFILE_NONCE] = random_bytes();
-        let n: u64 = 1 << log_n;
-        let key = passphrase_key(passphrase, &salt, log_n)?;
+        let mut file = KeyFile {
+            log_n,
+            salt: random_bytes(),
+            nonce: random_bytes(),
+            sealed: [0; KEYFILE_SEALED],
+            tie: device.map(|device| device.tie.clone()),
+        };
+        let key = file.key(passphrase, device.map(|device| &device.secret))?;
         let seed = Zeroizing::new(self.seed.with(|seed| *seed));
-        let header = keyfile_header(n);
         let sealed = ChaCha20Poly1305::new((&*key).into())
-            .encrypt((&nonce).into(), Payload { msg: seed.as_slice(), aad: &header })
+            .encrypt((&file.nonce).into(), Payload { msg: seed.as_slice(), aad: &file.header() })
             .map_err(|_| CryptoError::new("cannot seal the key"))?;
-        let file = Value::object([
-            ("format", Value::str(KEYFILE_FORMAT)),
-            ("kdf", Value::str("scrypt")),
-            ("n", Value::int(n)),
-            ("salt", Value::str(B64.encode(salt))),
-            ("nonce", Value::str(B64.encode(nonce))),
-            ("ciphertext", Value::str(B64.encode(sealed))),
-        ]);
-        Ok(json::dumps_pretty(&file).map_err(|e| CryptoError(e.0))?.into_bytes())
+        file.sealed = sealed.as_slice().try_into().map_err(|_| CryptoError::new("cannot seal the key"))?;
+        file.encode()
     }
 
+    /// Open a key file that needs only its passphrase.
     pub fn import_encrypted(blob: &[u8], passphrase: &[u8]) -> Result<Self, CryptoError> {
-        Self::try_import(blob, passphrase).map_err(|_| CryptoError::new("wrong passphrase or corrupted key file"))
+        KeyFile::parse(blob)?.open(passphrase, None)
+    }
+}
+
+// --- the key file ----------------------------------------------------------------------
+
+/// The random secret that a computer keeps for a key file tied to it.
+pub type DeviceSecret = Zeroizing<[u8; KEY_SIZE]>;
+
+/// What a key file says about the computer it is tied to. None of it is secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tie {
+    /// Names the secret where the computer keeps it: random, so it says nothing about you.
+    id: [u8; DEVICE_ID],
+    /// The secret, sealed under the recovery code.
+    recovery: [u8; RECOVERY_SEALED],
+}
+
+impl Tie {
+    pub fn name(&self) -> String {
+        hex::encode(self.id)
     }
 
-    fn try_import(blob: &[u8], passphrase: &[u8]) -> Result<Self, ()> {
-        let data = json::parse(blob).map_err(|_| ())?;
-        let members = data.as_object().ok_or(())?;
-        if members.len() != KEYFILE_FIELDS.len() || !members.iter().all(|(k, _)| KEYFILE_FIELDS.contains(&k.as_str())) {
-            return Err(());
-        }
-        if data.get("format").and_then(Value::as_str) != Some(KEYFILE_FORMAT) || data.get("kdf").and_then(Value::as_str) != Some("scrypt") {
-            return Err(());
+    /// The key from a recovery code: it has 128 random bits, so it needs no scrypt.
+    fn recovery_key(&self, code: &RecoveryCode) -> Zeroizing<[u8; KEY_SIZE]> {
+        let mut key = Zeroizing::new([0u8; KEY_SIZE]);
+        Hkdf::<Sha256>::new(Some(&self.id), code.secret()).expand(RECOVERY_DOMAIN, key.as_mut()).expect("32 bytes is a valid HKDF length");
+        key
+    }
+
+    fn recovery_header(&self) -> Vec<u8> {
+        [RECOVERY_DOMAIN, &self.id].concat()
+    }
+}
+
+/// A [`Tie`] together with its secret: what a key file is tied with.
+pub struct DeviceKey {
+    tie: Tie,
+    secret: DeviceSecret,
+}
+
+impl DeviceKey {
+    /// A new secret, which `code` brings back.
+    pub fn generate(code: &RecoveryCode) -> Result<DeviceKey, CryptoError> {
+        let mut secret = Zeroizing::new([0u8; KEY_SIZE]);
+        fill_random(secret.as_mut_slice());
+        let mut tie = Tie { id: random_bytes(), recovery: [0; RECOVERY_SEALED] };
+        let nonce: [u8; KEYFILE_NONCE] = random_bytes();
+        let sealed = ChaCha20Poly1305::new((&*tie.recovery_key(code)).into())
+            .encrypt((&nonce).into(), Payload { msg: secret.as_slice(), aad: &tie.recovery_header() })
+            .map_err(|_| CryptoError::new("cannot seal the device's secret"))?;
+        tie.recovery[..KEYFILE_NONCE].copy_from_slice(&nonce);
+        tie.recovery[KEYFILE_NONCE..].copy_from_slice(&sealed);
+        Ok(DeviceKey { tie, secret })
+    }
+
+    /// The secret as the computer kept it. A wrong one opens nothing.
+    pub fn new(tie: Tie, secret: DeviceSecret) -> DeviceKey {
+        DeviceKey { tie, secret }
+    }
+
+    /// The secret that `code` brings back, if it is the code of this `tie`.
+    pub fn recover(tie: &Tie, code: &RecoveryCode) -> Result<DeviceKey, CryptoError> {
+        let (nonce, sealed) = tie.recovery.split_first_chunk::<KEYFILE_NONCE>().expect("it is longer");
+        let opened = ChaCha20Poly1305::new((&*tie.recovery_key(code)).into())
+            .decrypt(nonce.into(), Payload { msg: sealed, aad: &tie.recovery_header() })
+            .map(Zeroizing::new)
+            .map_err(|_| CryptoError::new("this recovery code is not the one for this key file"))?;
+        let mut secret = Zeroizing::new([0u8; KEY_SIZE]);
+        secret.copy_from_slice(&opened);
+        Ok(DeviceKey { tie: tie.clone(), secret })
+    }
+
+    pub fn name(&self) -> String {
+        self.tie.name()
+    }
+
+    pub fn secret(&self) -> &DeviceSecret {
+        &self.secret
+    }
+}
+
+/// A key file, read but not opened.
+pub struct KeyFile {
+    log_n: u8,
+    salt: [u8; KEYFILE_SALT],
+    nonce: [u8; KEYFILE_NONCE],
+    sealed: [u8; KEYFILE_SEALED],
+    tie: Option<Tie>,
+}
+
+impl KeyFile {
+    pub fn parse(blob: &[u8]) -> Result<KeyFile, CryptoError> {
+        Self::try_parse(blob).ok_or_else(Self::refused)
+    }
+
+    /// The same words whatever was wrong, as for every failure here.
+    fn refused() -> CryptoError {
+        CryptoError::new("wrong passphrase or corrupted key file")
+    }
+
+    fn try_parse(blob: &[u8]) -> Option<KeyFile> {
+        let data = json::parse(blob).ok()?;
+        let tied = match data.get("format")?.as_str()? {
+            KEYFILE_FORMAT => false,
+            TIED_FORMAT => true,
+            _ => return None,
+        };
+        let members = data.as_object()?;
+        let known = |key: &str| KEYFILE_FIELDS.contains(&key) || (tied && TIED_FIELDS.contains(&key));
+        // (json refuses a key that is there twice)
+        let count = KEYFILE_FIELDS.len() + if tied { TIED_FIELDS.len() } else { 0 };
+        if members.len() != count || !members.iter().all(|(key, _)| known(key)) || data.get("kdf")?.as_str()? != "scrypt" {
+            return None;
         }
         // Bounded, so a crafted file can neither weaken nor exhaust memory.
-        let n = match data.get("n") {
-            Some(Value::Int(n)) => *n,
-            _ => return Err(()),
-        };
-        let log_n = (SCRYPT_LOG_N_MIN..=SCRYPT_LOG_N_MAX).find(|&l| 1i128 << l == n).ok_or(())?;
-        let field = |name: &str| -> Result<Vec<u8>, ()> { B64.decode(data.get(name).and_then(Value::as_str).ok_or(())?).map_err(|_| ()) };
-        let (salt, nonce, sealed) = (field("salt")?, field("nonce")?, field("ciphertext")?);
-        // Exactly what the writer makes: a short salt would weaken the file, and nothing else is ours.
-        if salt.len() != KEYFILE_SALT || sealed.len() != KEYFILE_SEALED {
-            return Err(());
+        let Some(Value::Int(n)) = data.get("n") else { return None };
+        let log_n = (SCRYPT_LOG_N_MIN..=SCRYPT_LOG_N_MAX).find(|&l| 1i128 << l == *n)?;
+        // Exactly the sizes the writer makes: a short salt would weaken the file, and nothing else is ours.
+        fn field<const N: usize>(data: &Value, name: &str) -> Option<[u8; N]> {
+            B64.decode(data.get(name)?.as_str()?).ok()?.try_into().ok()
         }
-        let nonce: [u8; KEYFILE_NONCE] = nonce.as_slice().try_into().map_err(|_| ())?;
-        let key = passphrase_key(passphrase, &salt, log_n).map_err(|_| ())?;
-        let header = keyfile_header(1 << log_n);
-        let seed = Zeroizing::new(
-            ChaCha20Poly1305::new((&*key).into()).decrypt((&nonce).into(), Payload { msg: &sealed, aad: &header }).map_err(|_| ())?,
-        );
-        if seed.len() != 32 {
-            return Err(());
+        let tie = if tied { Some(Tie { id: field(&data, "device")?, recovery: field(&data, "recovery")? }) } else { None };
+        Some(KeyFile { log_n, salt: field(&data, "salt")?, nonce: field(&data, "nonce")?, sealed: field(&data, "ciphertext")?, tie })
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, CryptoError> {
+        let bytes = |bytes: &[u8]| Value::str(B64.encode(bytes));
+        let mut fields = vec![
+            ("format", Value::str(if self.tie.is_some() { TIED_FORMAT } else { KEYFILE_FORMAT })),
+            ("kdf", Value::str("scrypt")),
+            ("n", Value::int(1u64 << self.log_n)),
+            ("salt", bytes(&self.salt)),
+            ("nonce", bytes(&self.nonce)),
+            ("ciphertext", bytes(&self.sealed)),
+        ];
+        if let Some(tie) = &self.tie {
+            fields.extend([("device", bytes(&tie.id)), ("recovery", bytes(&tie.recovery))]);
         }
+        Ok(json::dumps_pretty(&Value::object(fields)).map_err(|e| CryptoError(e.0))?.into_bytes())
+    }
+
+    /// The computer that this file is tied to. None: the passphrase alone opens it.
+    pub fn tie(&self) -> Option<&Tie> {
+        self.tie.as_ref()
+    }
+
+    /// `secret` is the one of [`KeyFile::tie`], if the file has one.
+    pub fn open(&self, passphrase: &[u8], secret: Option<&DeviceSecret>) -> Result<Identity, CryptoError> {
+        if self.tie.is_some() != secret.is_some() {
+            return Err(Self::refused());
+        }
+        let key = self.key(passphrase, secret).map_err(|_| Self::refused())?;
+        let seed = ChaCha20Poly1305::new((&*key).into())
+            .decrypt((&self.nonce).into(), Payload { msg: &self.sealed, aad: &self.header() })
+            .map(Zeroizing::new)
+            .map_err(|_| Self::refused())?;
         let mut exact = Zeroizing::new([0u8; 32]);
+        if seed.len() != exact.len() {
+            return Err(Self::refused());
+        }
         exact.copy_from_slice(&seed);
-        Self::from_seed(&exact).map_err(|_| ())
+        Identity::from_seed(&exact).map_err(|_| Self::refused())
+    }
+
+    /// What seals the private key: scrypt's key from the passphrase, mixed with the secret if there is one.
+    fn key(&self, passphrase: &[u8], secret: Option<&DeviceSecret>) -> Result<Zeroizing<[u8; KEY_SIZE]>, CryptoError> {
+        let from_passphrase = passphrase_key(passphrase, &self.salt, self.log_n)?;
+        let Some(secret) = secret else { return Ok(from_passphrase) };
+        let both = Zeroizing::new([from_passphrase.as_slice(), secret.as_slice()].concat());
+        let mut key = Zeroizing::new([0u8; KEY_SIZE]);
+        Hkdf::<Sha256>::new(None, &both).expand(TIED_DOMAIN, key.as_mut()).expect("32 bytes is a valid HKDF length");
+        Ok(key)
+    }
+
+    /// Authenticated along with the key, so the parameters cannot be swapped,
+    /// nor the part that the recovery code opens be damaged unnoticed.
+    fn header(&self) -> Vec<u8> {
+        let n = 1u64 << self.log_n;
+        match &self.tie {
+            None => format!("{KEYFILE_FORMAT}/scrypt/{n}").into_bytes(),
+            Some(tie) => [format!("{TIED_FORMAT}/scrypt/{n}/").as_bytes(), &tie.id, &tie.recovery].concat(),
+        }
     }
 }
 
@@ -301,11 +463,6 @@ fn passphrase_key(passphrase: &[u8], salt: &[u8], log_n: u8) -> Result<Zeroizing
     let mut key = Zeroizing::new([0u8; KEY_SIZE]);
     scrypt::scrypt(passphrase, salt, &params, key.as_mut()).map_err(|_| CryptoError::new("key derivation failed"))?;
     Ok(key)
-}
-
-/// Authenticated along with the key, so the parameters cannot be swapped.
-fn keyfile_header(n: u64) -> Vec<u8> {
-    format!("{KEYFILE_FORMAT}/scrypt/{n}").into_bytes()
 }
 
 // --- the handshake ------------------------------------------------------------------
@@ -979,7 +1136,7 @@ mod tests {
         let nonce = [3u8; KEYFILE_NONCE];
         let seed = Zeroizing::new(identity.seed.with(|seed| *seed));
         let sealed = ChaCha20Poly1305::new((&*key).into())
-            .encrypt((&nonce).into(), Payload { msg: seed.as_slice(), aad: &keyfile_header(n) })
+            .encrypt((&nonce).into(), Payload { msg: seed.as_slice(), aad: format!("{KEYFILE_FORMAT}/scrypt/{n}").as_bytes() })
             .unwrap();
         let file = Value::object([
             ("format", Value::str(KEYFILE_FORMAT)),
@@ -1238,5 +1395,83 @@ mod tests {
         let (counter, ct) = sa.encrypt(b"x", b"").unwrap();
         sb.decrypt(counter, &ct, b"").unwrap();
         assert!(sb.ahead.is_none());
+    }
+
+    /// Made by Chatty 0.5.0, for the passphrase "made by 0.5.0".
+    const FROM_0_5_0: &str = r#"{
+  "format": "chatty-identity-v1",
+  "kdf": "scrypt",
+  "n": 131072,
+  "salt": "yGKGpTj2KUdssH7/3buGpw==",
+  "nonce": "BnIMKL2Olvg9keM5",
+  "ciphertext": "G95RWcAK7ubJ39ZaQfNt3e4EB8TYcDsrcLVZkFkqi5Ctsl8LHqx0wNEsIuz5yx4f"
+}"#;
+    const KEY_FROM_0_5_0: &str = "85ab8acb04a05839163e84a20f30ce88557d69538a028a3f3816091579832b92";
+
+    #[test]
+    fn a_key_file_from_0_5_0_opens() {
+        let file = KeyFile::parse(FROM_0_5_0.as_bytes()).unwrap();
+        assert!(file.tie().is_none());
+        assert_eq!(file.open(b"made by 0.5.0", None).unwrap().public().hex(), KEY_FROM_0_5_0);
+    }
+
+    fn tied() -> (Identity, RecoveryCode, DeviceKey, Vec<u8>) {
+        let (identity, code) = (Identity::generate(), RecoveryCode::generate());
+        let device = DeviceKey::generate(&code).unwrap();
+        let blob = identity.export(b"pw", Some(&device), FAST).unwrap();
+        (identity, code, device, blob)
+    }
+
+    #[test]
+    fn a_tied_key_file_needs_both_the_passphrase_and_the_secret() {
+        let (identity, _, device, blob) = tied();
+        let file = KeyFile::parse(&blob).unwrap();
+        assert_eq!(file.tie().unwrap().name(), device.name());
+        assert_eq!(file.open(b"pw", Some(device.secret())).unwrap().public(), identity.public());
+        assert!(file.open(b"wrong", Some(device.secret())).is_err());
+        assert!(file.open(b"pw", None).is_err());
+        assert!(Identity::import_encrypted(&blob, b"pw").is_err());
+        let another = DeviceKey::generate(&RecoveryCode::generate()).unwrap();
+        assert!(file.open(b"pw", Some(another.secret())).is_err());
+        let untied = KeyFile::parse(&identity.export_encrypted(b"pw", FAST).unwrap()).unwrap();
+        assert!(untied.open(b"pw", Some(device.secret())).is_err(), "a secret that the file does not ask for");
+        let text = String::from_utf8(blob).unwrap();
+        assert!(!text.contains(&B64.encode(device.secret().as_slice())) && !text.contains(&hex::encode(device.secret().as_slice())));
+    }
+
+    #[test]
+    fn the_recovery_code_brings_the_secret_back_but_opens_nothing_alone() {
+        let (identity, code, device, blob) = tied();
+        let file = KeyFile::parse(&blob).unwrap();
+        let back = DeviceKey::recover(file.tie().unwrap(), &RecoveryCode::parse(&code.text()).unwrap()).unwrap();
+        assert_eq!(back.secret(), device.secret());
+        assert_eq!(file.open(b"pw", Some(back.secret())).unwrap().public(), identity.public());
+        assert!(file.open(b"", Some(back.secret())).is_err());
+        assert!(DeviceKey::recover(file.tie().unwrap(), &RecoveryCode::generate()).is_err());
+        // Another passphrase: the same code still brings the secret back.
+        let again = KeyFile::parse(&back_with(&identity, &back)).unwrap();
+        assert!(DeviceKey::recover(again.tie().unwrap(), &code).is_ok());
+    }
+
+    fn back_with(identity: &Identity, device: &DeviceKey) -> Vec<u8> {
+        identity.export(b"another", Some(device), FAST).unwrap()
+    }
+
+    #[test]
+    fn nothing_in_a_tied_key_file_can_be_changed_unnoticed() {
+        let (_, _, device, blob) = tied();
+        let opens = |blob: &[u8]| KeyFile::parse(blob).and_then(|file| file.open(b"pw", Some(device.secret()))).is_ok();
+        assert!(opens(&blob));
+        let data = json::parse(&blob).unwrap();
+        for field in ["salt", "nonce", "ciphertext", "device", "recovery"] {
+            let raw = B64.decode(data.get(field).unwrap().as_str().unwrap()).unwrap();
+            let mut flipped = raw.clone();
+            flipped[0] ^= 1;
+            for bad in [flipped.as_slice(), &raw[1..], &[raw.as_slice(), &[0]].concat()] {
+                assert!(!opens(&edit(&blob, field, Value::str(B64.encode(bad)))), "{field}");
+            }
+        }
+        assert!(!opens(&edit(&blob, "n", Value::int(1 << 15))));
+        assert!(!opens(&edit(&blob, "format", Value::str(KEYFILE_FORMAT))), "nor be passed off as an untied one");
     }
 }

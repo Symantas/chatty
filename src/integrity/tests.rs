@@ -127,7 +127,7 @@ fn known_tools_are_recognised_by_their_program_files() {
     assert_eq!(tool_named("other", &extra), None);
 }
 
-/// Stands in for a memory tool in `a_running_known_tool_stops_chatty`.
+/// Stands in for a memory tool in `with_a_tool_running`.
 #[test]
 fn stand_in_for_a_tool() {
     if std::env::var_os("CHATTY_STAND_IN").is_some() {
@@ -135,18 +135,15 @@ fn stand_in_for_a_tool() {
     }
 }
 
-#[test]
-fn a_running_known_tool_stops_chatty() {
-    if is_child() {
-        crate::hardening::harden_process();
-        wait_for_the_watchdog();
-    }
+/// Run test `name` again in a child process while a known tool runs.
+fn with_a_tool_running(name: &str) -> (Option<i32>, String) {
     // A copy of this program under a tool's name, idling. The name is unique
     // and listed only for the child (CHATTY_EXTRA_KNOWN_TOOLS), so no other
     // Chatty running now reacts to it.
+    static NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = tempfile::tempdir().unwrap();
-    let name = format!("cttool{}", std::process::id() % 100_000);
-    let tool = dir.path().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let tool_name = format!("cttool{}{}", std::process::id() % 100_000, NUMBER.fetch_add(1, Ordering::SeqCst));
+    let tool = dir.path().join(format!("{tool_name}{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(std::env::current_exe().unwrap(), &tool).unwrap();
     let start = || {
         Command::new(&tool)
@@ -167,16 +164,166 @@ fn a_running_known_tool_stops_chatty() {
         }
     };
     std::thread::sleep(Duration::from_millis(300));
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "integrity::tests::a_running_known_tool_stops_chatty", "--nocapture", "--test-threads=1"])
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("integrity::tests::{name}"), "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
-        .env(EXTRA_TOOLS, &name)
+        .env(EXTRA_TOOLS, &tool_name)
         .env_remove(ALLOW_DEBUGGING)
-        .status()
+        .output()
         .unwrap();
     let _ = stand_in.kill();
     let _ = stand_in.wait();
-    assert_eq!(status.code(), Some(TAMPER_EXIT));
+    (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+#[test]
+fn a_running_known_tool_stops_chatty_where_no_screen_can_lock() {
+    const NAME: &str = "a_running_known_tool_stops_chatty_where_no_screen_can_lock";
+    if is_child() {
+        crate::hardening::harden_process();
+        wait_for_the_watchdog();
+    }
+    let (code, said) = with_a_tool_running(NAME);
+    assert_eq!(code, Some(TAMPER_EXIT), "{said}");
+}
+
+#[test]
+fn a_running_known_tool_locks_the_screen_and_the_keys_stay_locked() {
+    const NAME: &str = "a_running_known_tool_locks_the_screen_and_the_keys_stay_locked";
+    if is_child() {
+        crate::hardening::require_watchdog();
+        let (tell, locked) = std::sync::mpsc::channel();
+        let hook = on_lock(move |findings| tell.send(findings.to_string()).is_ok());
+        crate::hardening::harden_process();
+        // At the first look, and again at the next: it is still there.
+        for _ in 0..2 {
+            let why = locked.recv_timeout(INTERVAL * 3).unwrap();
+            assert!(why.contains("cttool") && why.contains("is running on this computer"), "{why}");
+        }
+        let refused = crate::hardening::refuse_debugger().unwrap_err();
+        assert!(refused.contains("until you close it"), "{refused}");
+        eprintln!("locked, and went on");
+        drop(hook); // the chat window is gone: now it stops
+        wait_for_the_watchdog();
+    }
+    let (code, said) = with_a_tool_running(NAME);
+    assert!(said.contains("locked, and went on"), "{said}");
+    assert_eq!(code, Some(TAMPER_EXIT), "{said}");
+}
+
+#[test]
+fn each_finding_has_its_strength() {
+    let text = String::new;
+    for finding in [
+        Finding::Debugger(text()),
+        Finding::CodeModified(text()),
+        Finding::ForeignCode(text()),
+        Finding::SecretModified,
+        Finding::ForeignAccess(text()),
+        Finding::Hardware(text()),
+        Finding::WatchedFromStart,
+        Finding::WatchdogStopped,
+    ] {
+        assert_eq!(finding.strength(), Strength::Stop, "{finding:?}");
+    }
+    let (lock, notify) = (Finding::Interference(text()), Finding::NewDevice(text()));
+    assert_eq!((lock.strength(), notify.strength()), (Strength::Lock, Strength::Notify));
+    assert_eq!(Finding::ToolName(text()).strength(), Strength::Notify);
+    // The strongest counts, and what is weaker is left out of the reasons for it.
+    let both = Findings::new(vec![notify.clone(), lock.clone()]).unwrap();
+    assert_eq!(both.strength(), Strength::Lock);
+    assert_eq!(both.at_least(Strength::Lock), Some(lock.into()));
+    assert_eq!(Findings::from(notify).at_least(Strength::Lock), None);
+}
+
+#[test]
+fn a_weak_finding_is_told_and_chatty_goes_on() {
+    if is_child() {
+        let keyboard = Findings::from(Finding::NewDevice("a new keyboard\u{1b}[2J".into()));
+        respond::respond(&keyboard);
+        let told = take_notices();
+        assert!(told.len() == 1 && told[0].starts_with("a new keyboard") && !told[0].contains('\u{1b}'), "{told:?}");
+        assert!(take_notices().is_empty());
+        respond::respond(&keyboard); // another one of the same kind
+        assert_eq!(take_notices().len(), 1);
+        // A program is found again at each look, but told once.
+        for expected in [1, 0] {
+            respond::respond(&Finding::ToolName("GDB (gdb, process 1)".into()).into());
+            assert_eq!(take_notices().len(), expected);
+        }
+        return;
+    }
+    assert!(in_child("a_weak_finding_is_told_and_chatty_goes_on").success());
+}
+
+#[test]
+fn a_strong_finding_stops_chatty_even_where_the_screen_can_lock() {
+    if is_child() {
+        let _hook = on_lock(|_| {
+            eprintln!("asked to lock");
+            true
+        });
+        respond::respond(&Findings::new(vec![Finding::Interference("GDB".into()), Finding::Debugger("GDB".into())]).unwrap());
+        std::process::exit(1);
+    }
+    let (status, said) = in_child_heard("a_strong_finding_stops_chatty_even_where_the_screen_can_lock");
+    assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
+    assert!(said.contains("2 signs of tampering") && !said.contains("asked to lock"), "{said}");
+}
+
+#[test]
+fn a_screen_that_does_not_lock_stops_chatty() {
+    if is_child() {
+        let _hook = on_lock(|_| loop {
+            std::thread::park(); // it hangs
+        });
+        respond::respond(&Finding::Interference("GDB".into()).into());
+        std::process::exit(1);
+    }
+    let (status, said) = in_child_heard("a_screen_that_does_not_lock_stops_chatty");
+    assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
+}
+
+/// A store that opens with the passphrase "passphrase".
+fn a_store(dir: &std::path::Path) -> crate::keystore::KeyStore {
+    let store = crate::keystore::KeyStore::new(dir.join("home"));
+    store.create("me", b"passphrase").unwrap();
+    crate::keystore::KeyStore::new(dir.join("home"))
+}
+
+#[test]
+fn keys_stay_locked_without_a_watchdog() {
+    if is_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = a_store(dir.path());
+        assert!(store.unlock(b"passphrase").is_ok(), "a program that uses the library has no watchdog, and needs none");
+        crate::hardening::require_watchdog();
+        let refused = store.unlock(b"passphrase").map(drop).unwrap_err().to_string();
+        assert!(refused.contains("watchdog") && refused.contains("not started"), "{refused}");
+        crate::hardening::harden_process();
+        assert!(store.unlock(b"passphrase").is_ok());
+        return;
+    }
+    assert!(in_child("keys_stay_locked_without_a_watchdog").success());
+}
+
+/// The watchdog that halts is found by the second thread.
+#[test]
+fn a_watchdog_that_stops_looking_stops_chatty() {
+    if is_child() {
+        static BEATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::thread::spawn(|| heartbeat::listen(&BEATS, Duration::from_millis(20)));
+        for _ in 0..50 {
+            BEATS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("it was left alone while it looked");
+        std::thread::sleep(Duration::from_secs(20));
+        std::process::exit(1);
+    }
+    let (status, said) = in_child_heard("a_watchdog_that_stops_looking_stops_chatty");
+    assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
+    assert!(said.contains("it was left alone while it looked") && said.contains("was halted"), "{said}");
 }
 
 #[cfg(windows)]
@@ -224,7 +371,7 @@ mod windows_only {
         let found = windows::foreign_handles(&Default::default());
         let _ = helper.kill();
         let _ = helper.wait();
-        assert!(holders.contains_key(&helper.id()), "{holders:?}");
+        assert!(holders.found.contains_key(&helper.id()), "{holders:?}");
         let ours = format!("(process {}) holds a handle", helper.id());
         assert!(found.iter().any(|f| f.contains(&ours)), "{found:?}");
     }
@@ -263,7 +410,7 @@ mod windows_only {
 #[cfg(target_os = "linux")]
 mod linux_only {
     use super::*;
-    use crate::integrity::linux::{foreign, is_our_memory, parse_maps, tracer_pid};
+    use crate::integrity::linux::{foreign, parse_maps, tracer_pid};
     use std::io::{BufRead, Write};
 
     fn found_now() -> Vec<Finding> {
@@ -309,6 +456,79 @@ mod linux_only {
             wait_for_the_watchdog();
         }
         assert_eq!(in_child("linux_only::injected_code_stops_chatty").code(), Some(TAMPER_EXIT));
+    }
+
+    /// With no file to be had, /proc/self/mem can't be opened either.
+    #[test]
+    #[allow(unsafe_code)]
+    fn keys_stay_locked_if_the_watchdog_cannot_start() {
+        if is_child() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = a_store(dir.path());
+            crate::hardening::require_watchdog();
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: getrlimit writes into, and setrlimit reads, a limit of ours.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                let none = libc::rlimit { rlim_cur: 0, ..limit };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &none), 0);
+                crate::hardening::harden_process();
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            assert!(!watching());
+            let refused = store.unlock(b"passphrase").map(drop).unwrap_err().to_string();
+            assert!(refused.contains("/proc/self/mem") && refused.contains("Your keys stay locked"), "{refused}");
+            return;
+        }
+        assert!(in_child("linux_only::keys_stay_locked_if_the_watchdog_cannot_start").success());
+    }
+
+    /// Where a debugger may attach to a closed process (as root), it can halt the watchdog itself.
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_debugger_that_halts_the_watchdog_stops_chatty() {
+        const NAME: &str = "linux_only::a_debugger_that_halts_the_watchdog_stops_chatty";
+        if is_child() {
+            crate::hardening::harden_process();
+            println!("ready");
+            std::thread::sleep(Duration::from_secs(25));
+            std::process::exit(1);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("integrity::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env_remove(ALLOW_DEBUGGING)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.trim_end().ends_with("ready") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the child ended");
+        }
+        let watchdog = std::fs::read_dir(format!("/proc/{}/task", child.id())).unwrap().flatten().find_map(|thread| {
+            let name = std::fs::read_to_string(thread.path().join("comm")).ok()?;
+            (name.trim() == "chatty-watchdog").then(|| thread.file_name().to_str().unwrap().parse::<libc::pid_t>().unwrap())
+        });
+        let thread = watchdog.expect("no watchdog thread");
+        let mut status = 0;
+        // SAFETY: attaches to a thread of our own child, halts it, and waits for it to end.
+        unsafe {
+            if libc::ptrace(libc::PTRACE_SEIZE, thread, 0usize, 0usize) != 0 {
+                eprintln!("skipped: no ptrace on a closed process here");
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            assert_eq!(libc::ptrace(libc::PTRACE_INTERRUPT, thread, 0usize, 0usize), 0);
+            while libc::waitpid(thread, &mut status, libc::__WALL) == thread && libc::WIFSTOPPED(status) {}
+        }
+        let output = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(TAMPER_EXIT), "{said}");
+        assert!(said.contains("a debugger is attached to Chatty"), "{said}");
     }
 
     #[test]
@@ -567,8 +787,6 @@ mod linux_only {
         let status = child.wait().unwrap();
         drop(memory);
         assert_eq!(status.code(), Some(TAMPER_EXIT));
-        assert!(is_our_memory("/proc/42/mem", 42) && is_our_memory("/proc/42/task/43/mem", 42));
-        assert!(!is_our_memory("/proc/421/mem", 42) && !is_our_memory("/proc/42/maps", 42));
     }
 
     #[test]

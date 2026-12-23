@@ -18,10 +18,13 @@ pub(super) fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         return Err(not_set_up(store));
     }
     await_permission(store);
-    let identity = ask_passphrase(false)?.open(store, |passphrase| store.unlock(passphrase));
+    let identity = ask_passphrase()?.open(store, |passphrase| store.unlock(passphrase));
     say_warnings(store);
     let identity = identity?;
     follow_permission(store)?;
+    for notice in crate::integrity::take_notices() {
+        eprintln!("warning: {notice}");
+    }
     if !quiet {
         warn_if_unanchored(store);
     } else if !store.rollback_protected() {
@@ -65,10 +68,11 @@ pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
         crate::keystore::write_private(&note, b"Chatty may not look at other programs (chatty guard watch on changes it).\n")?;
     }
     crate::integrity::watch_others(watch);
+    crate::bridges::follow(store);
     let devices = store.devices()?;
     crate::hardware::watch(devices);
     if (watch || devices) && crate::integrity::watching() {
-        crate::integrity::check_and_stop();
+        crate::integrity::check_and_respond();
     }
     Ok(())
 }
@@ -83,7 +87,7 @@ pub(super) fn unanchored(store: &KeyStore) -> Option<String> {
     (!store.rollback_protected()).then(|| {
         format!(
             "warning: rollback protection is off (no OS keyring found). An old copy of store.json put back into {} \
-             would not be noticed. It turns on by itself where one runs (on Linux: GNOME Keyring or KWallet, as on most desktops).",
+             would not be noticed, and your passphrase alone protects your key. It turns on by itself where one runs (on Linux: GNOME Keyring or KWallet, as on most desktops).",
             store.home.display()
         )
     })
@@ -106,7 +110,7 @@ pub(super) fn cmd_reanchor(store: &Arc<KeyStore>) -> Result<()> {
     println!("You see what that changes, and are asked, before anything is done.");
     // Asked while the list is open but not trusted yet; a prompt that ends (Ctrl-C) is a no.
     let ended = Mutex::new(None);
-    let trusted = ask_passphrase(false)?.open(store, |passphrase| {
+    let trusted = ask_passphrase()?.open(store, |passphrase| {
         store.reanchor_if(passphrase, |restored| {
             println!("\n{restored}\n");
             println!("If you did not restore it, someone may have put back an old copy: say no.");

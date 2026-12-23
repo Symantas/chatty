@@ -143,6 +143,12 @@ pub fn status() -> Status {
     imp::status()
 }
 
+/// Whether the guard says that this process was already being debugged or
+/// profiled ([`Status::Watched`]). One system call, for the watchdog.
+pub(crate) fn watched() -> bool {
+    imp::watched()
+}
+
 /// Why this system cannot run the guard, or `None` if it can (as far as can
 /// be told without administrator rights).
 pub fn unsupported_reason() -> Option<String> {
@@ -242,6 +248,10 @@ mod imp {
             _ if unsupported_reason().is_some() => Status::Unsupported,
             _ => Status::Off,
         }
+    }
+
+    pub fn watched() -> bool {
+        prctl(CHATTY_QUERY) == libc::EBUSY
     }
 
     /// Whether a seccomp filter may answer this process's system calls, from its
@@ -634,6 +644,10 @@ mod imp {
 
     pub fn status() -> Status {
         Status::Unsupported
+    }
+
+    pub fn watched() -> bool {
+        false
     }
 
     pub fn unsupported_reason() -> Option<String> {

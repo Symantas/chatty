@@ -11,9 +11,16 @@ them, and what it can't stop. `chatty guard` shows what is on for you.
 | [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | if you allow it | notices programs and devices that can read other programs' memory | `integrity.rs`, `integrity/`, `hardware.rs` |
 | [4. The kernel guard](#4-the-kernel-guard-linux) | if you turn it on, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
 
-When layer 2 or 3 finds something that could take your keys, Chatty wipes them
-from memory, says what it saw (all of it, up to ten things), and exits with
-status 70.
+What Chatty does when layer 2 or 3 finds something depends on how much it proves:
+
+| Chatty | when it finds | why |
+|---|---|---|
+| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted | something reached Chatty, or can |
+| **locks its chat window** | a known memory tool that is running, but leaves Chatty alone | it may be there for something else, and Chatty is closed to it. If it does reach for Chatty, Chatty stops |
+| **tells you** | a new keyboard, or a new device that isn't known to reach Chatty's memory; on Linux, a program that only has the name of a memory tool | it is probably yours, or proves nothing |
+
+Where there is no window that can lock, as before you unlock your keys and in
+the simple screen, Chatty stops instead.
 
 ## 1. Closed to other programs
 
@@ -72,6 +79,11 @@ Before you type your passphrase, Chatty also names code that was loaded into it
 from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`), and asks whether
 to go on.
 
+**No watchdog, no keys.** Chatty doesn't unlock your keys if this watching could
+not start, or has stopped looking, and says why. While it's open, a second thread
+checks that the first still looks. If that was halted, Chatty stops: after about
+five seconds if a debugger did it, otherwise after half a minute.
+
 ## 3. Watching for spy tools and devices
 
 Chatty looks at other programs and at devices by default. A switch in the first
@@ -91,15 +103,31 @@ Chatty can't read that list before you type your passphrase. So if you turned
 the first one off, a file named `not-watching` next to the list keeps it off
 until then, and a file put there by someone else does no more than that.
 
-**Programs.** Chatty stops if it finds:
+**Programs.** Chatty looks for:
 
-- **a known memory tool running,** even one that leaves Chatty alone: Cheat
-  Engine, x64dbg, WinDbg, IDA, Frida, GDB, strace and others (`KNOWN_TOOLS` in
-  `integrity/tools.rs`). Add your own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
-- **a program of yours that holds Chatty's memory open:** `/proc/<pid>/mem` on
+- **a known memory tool running,** even one that leaves Chatty alone. The chat
+  window locks, or Chatty stops, and your keys can't be unlocked until you close
+  the tool: Cheat Engine, x64dbg, WinDbg, IDA, Frida, GDB, strace, perf,
+  ProcDump, AVML and others (`KNOWN_TOOLS` in `integrity/tools.rs`). Add your
+  own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
+- **a program of yours that holds Chatty's memory open.** Chatty stops: `/proc/<pid>/mem` on
   Linux, a handle with access to memory on Windows. On Windows, programs that
   already had one when Chatty started, like the one that started it, are
-  allowed.
+  allowed. `chatty guard` names programs that Chatty could not look into: Windows'
+  own, and those of an administrator.
+
+On Linux, Chatty tells a real tool from a program that only has its name. It
+counts as real if it runs from the system's folders and only an administrator
+can change it there, or if you added it yourself. Of one that only has the name
+Chatty tells you, once, and goes on: any program can take any name, and could
+otherwise close your chat. For open memory, Chatty compares the open file itself,
+not its path. Chatty also stops for kernel modules that copy all memory (LiME,
+fmem), as those can reach it.
+
+Chatty can't look into programs of other users or of the system. `chatty guard`
+says how many there are. A program can also read memory without opening a file
+(`process_vm_readv`), which leaves nothing to find: layer 1 refuses that to your
+other programs, and the kernel guard to root.
 
 **Devices.** A card in a PCI Express or Thunderbolt slot can read all of your
 computer's memory without any program, and a gadget can pose as a keyboard.
@@ -216,8 +244,14 @@ changed keys stay on.
 - **Its licence.** The kernel loads such programs only under a GPL-compatible
   licence, so `bpf/chatty_guard.bpf.c` and `bpf/check.c` are `GPL-2.0-only OR
   MIT`. The rest of Chatty is Apache-2.0.
-- **A known tool stops Chatty even when it leaves Chatty alone.** Only a warning
-  would let it read the keys between two checks.
+- **What a finding leads to** is decided in one place, `Finding::strength` in
+  `integrity.rs`, and done in one place, `respond` in `integrity/respond.rs`.
+  Whatever stops Chatty goes through `tamper` there.
+- **A known tool locks the window; Chatty 0.5 stopped for it.** It is known by a
+  name, which proves little, and stopping cut your chat off each time someone used a
+  debugger for something else. It can't read the keys between two checks unless it
+  gets past layer 1, and what it needs for that (attaching, a handle, open memory)
+  still stops Chatty. An administrator's tool may get past it unseen, as before.
 - **`aya` stays at 0.14** (it loads the guard). From 0.15 on it needs Rust 1.98,
   and Chatty supports 1.89.
 

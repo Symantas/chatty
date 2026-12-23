@@ -21,8 +21,9 @@
 //! all Chatty does, picked with the arrow keys, so there are no commands to
 //! remember (each choice runs a chat command, so it is checked exactly as typed
 //! ones are). A yes-or-no question offers its two answers the same way, "No"
-//! first. Each chat keeps its own lines, in memory only: like the rest of
-//! Chatty, nothing you read or write is saved to disk.
+//! first. Each chat keeps its own lines and what you have half written to it, in
+//! memory only: like the rest of Chatty, nothing you read or write is saved to
+//! disk. `private` covers and locks the window, and forgets what you have read.
 //!
 //! It is a `Screen`, so the chat itself (`cli::ChatShell`) is the same as on
 //! the simple screens: what you type is handed to it line by line, and what it
@@ -34,11 +35,14 @@
 //! formatting has colours. The mouse clicks and scrolls here; to select text,
 //! hold Shift while you drag, which leaves it to your terminal.
 
+mod private;
+
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -56,8 +60,11 @@ use crate::look::{
 };
 use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::rings::{cast, seal, seed, Gallery, Moving, Place, Scene, SEAL};
-use crate::screen::{chat_key, notice, BoxFuture, Line, Screen, Style, YES_OR_NO};
+use crate::screen::{chat_key, notice, BoxFuture, Clear, Line, Screen, Style, YES_OR_NO};
 use crate::window::{self, gather, Question, Window};
+use private::{Door, Habits, Kept};
+
+pub use private::Check;
 
 pub const HOME: &str = "Home";
 /// Per chat: the oldest go first (memory only, never on disk).
@@ -66,7 +73,7 @@ pub const KEEP_LINES: usize = 2000;
 pub const REFRESH: Duration = Duration::from_secs(3);
 
 const MENU_KEY: &str = "F1 menu";
-const KEYS: &str = "   ↑ ↓ friends   PgUp read back   Ctrl-Q quit";
+const KEYS: &str = "   ↑ ↓ friends   PgUp read back   Ctrl-L lock   Ctrl-Q quit";
 /// The longest line you can type or paste, in characters: well over what a
 /// message or an invite code can be (longer ones are refused when sent).
 pub const MAX_INPUT: usize = 64 * 1024;
@@ -132,6 +139,7 @@ enum Action {
     Open(Menu),
     /// Put your invite code on the clipboard.
     CopyInvite,
+    Lock,
     Quit,
 }
 
@@ -156,12 +164,13 @@ fn pick_contact(title: &str, contacts: &[Conversation], command: &str) -> Action
     Action::Open(Menu::new(title, contacts.iter().map(|c| (c.name().to_owned(), Action::Run(format!("{command} {}", c.name())))).collect()))
 }
 
-/// The line being typed.
+/// The line being typed in a chat, and those sent there before.
 #[derive(Default)]
 struct Input {
     text: Vec<char>,
     cursor: usize,
-    history: Vec<String>,
+    /// With when each was sent.
+    history: Vec<(Instant, String)>,
     /// Where the up arrow is in the history (len: the line being typed).
     browsing: Option<usize>,
 }
@@ -188,8 +197,9 @@ impl Input {
 
     fn take(&mut self) -> String {
         let value = self.value();
-        if !value.trim().is_empty() && self.history.last() != Some(&value) {
-            self.history.push(value.clone()); // memory only
+        if !value.trim().is_empty() {
+            self.history.pop_if(|(_, last)| *last == value);
+            self.history.push((Instant::now(), value.clone())); // memory only
         }
         self.set("");
         self.browsing = None;
@@ -203,8 +213,17 @@ impl Input {
         let at = self.browsing.unwrap_or(self.history.len()) as isize + step;
         let at = at.clamp(0, self.history.len() as isize) as usize;
         self.browsing = Some(at);
-        let text = self.history.get(at).cloned().unwrap_or_default();
+        let text = self.history.get(at).map(|(_, text)| text.clone()).unwrap_or_default();
         self.set(&text);
+    }
+
+    /// Forget what was sent at a time that `goes`; not what is being typed.
+    fn forget_history(&mut self, goes: impl Fn(Instant) -> bool) {
+        let before = self.history.len();
+        self.history.retain(|(at, _)| !goes(*at));
+        if self.history.len() < before {
+            self.browsing = None;
+        }
     }
 }
 
@@ -281,7 +300,7 @@ struct State {
     opened: Option<Option<Conversation>>,
     list: Vec<Conversation>,
     /// None: Home.
-    lines: HashMap<Option<String>, Vec<Line>>,
+    lines: HashMap<Option<String>, Vec<Kept>>,
     /// Chat key -> lines not seen, in the order they came.
     unread: Vec<(String, usize)>,
     /// Rows below the window, while you read back.
@@ -297,9 +316,14 @@ struct State {
     /// The question the next yes-or-no prompt asks (see `Screen::asking`).
     asking: Option<String>,
     asked: Question,
+    /// What you type, in the chat `input_of`, or your answer to a question.
     input: Input,
-    /// What was half typed when a question came up: back in the box after it.
-    aside: String,
+    input_of: Option<String>,
+    /// What is half typed in the other chats (and, while a question is asked, in all of them).
+    drafts: HashMap<Option<String>, Input>,
+    answering: bool,
+    habits: Habits,
+    door: Door,
     /// Tab's choices, while there is more than one.
     hint: String,
     page: usize,
@@ -331,12 +355,37 @@ impl State {
     }
 
     fn refresh(&mut self) {
-        if let Some(chats) = &self.chats {
-            self.list = chats.conversations();
+        let Some(chats) = &self.chats else { return };
+        self.list = chats.conversations();
+        if self.list.is_empty() && chats.key(None).is_none() {
+            return; // the store can't be read just now: that is not the same as nobody
         }
+        // Nothing is kept of someone you removed: another friend may take the name.
+        let open = self.open_key();
+        let known: Vec<Option<String>> = self.entries().iter().map(|entry| key_of(entry.as_ref())).chain([open]).collect();
+        self.lines.retain(|chat, _| known.contains(chat));
+        self.drafts.retain(|chat, _| known.contains(chat));
+        self.unread.retain(|(chat, _)| known.iter().flatten().any(|known| known == chat));
     }
 
-    fn add(&mut self, chat: Option<String>, line: Line) {
+    /// What is in the box belongs to the chat it was typed in. If another one is open now,
+    /// however that came, its own draft is there instead.
+    fn follow(&mut self) {
+        let open = self.open_key();
+        if open == self.input_of {
+            return;
+        }
+        let left = std::mem::replace(&mut self.input_of, open);
+        self.hint.clear();
+        if self.answering {
+            self.input = Input::default();
+            return;
+        }
+        let draft = self.drafts.remove(&self.input_of).unwrap_or_default();
+        self.drafts.insert(left, std::mem::replace(&mut self.input, draft));
+    }
+
+    fn add(&mut self, chat: Option<String>, line: Kept) {
         let open = self.open_key();
         let lines = self.lines.entry(chat.clone()).or_default();
         lines.push(line);
@@ -376,17 +425,17 @@ impl State {
             // notices go where you are looking...
             None => {
                 if here.is_some() {
-                    self.add(None, line.clone()); // ...and to Home, which keeps them all
+                    self.add(None, Kept::copy(line.clone())); // ...and to Home, which has them all
                 }
                 if line.is_warning() {
                     self.warning = text;
                 }
-                self.add(here, line);
+                self.add(here, Kept::new(line));
             }
-            Some(chat) if Some(&chat) == here.as_ref() => self.add(here, line),
+            Some(chat) if Some(&chat) == here.as_ref() => self.add(here, Kept::new(line)),
             Some(chat) => {
                 let incoming = line.incoming;
-                self.add(Some(chat.clone()), line);
+                self.add(Some(chat.clone()), Kept::new(line));
                 if incoming {
                     match self.unread.iter_mut().find(|(key, _)| *key == chat) {
                         Some((_, count)) => *count += 1,
@@ -400,19 +449,22 @@ impl State {
     /// The chat waits for a line, or for the answer to a question.
     fn wait_for(&mut self, prompt: String) {
         self.refresh();
+        self.follow();
         // The usual prompt follows the chat you open; a question stays as asked.
         self.question = self.chats.as_ref().is_none_or(|chats| prompt != chats.prompt());
         if prompt == YES_OR_NO {
             let menu = self.yes_or_no();
             self.set_menu(Some(menu));
             self.asked = Question::asked();
-            self.aside = self.input.value();
-            self.input.set("");
-        } else {
-            let aside = std::mem::take(&mut self.aside);
-            if self.input.text.is_empty() {
-                self.input.set(&aside);
+            let draft = std::mem::take(&mut self.input);
+            if !self.answering {
+                self.drafts.insert(self.input_of.clone(), draft);
             }
+            self.answering = true;
+        } else if std::mem::take(&mut self.answering) {
+            let draft = self.drafts.remove(&self.input_of).unwrap_or_default();
+            let ahead = std::mem::replace(&mut self.input, draft);
+            self.input.insert(&ahead.value()); // you went on typing after your answer
         }
         self.prompt = prompt;
     }
@@ -436,6 +488,7 @@ impl State {
         }
         self.opened = Some(conversation.clone());
         let _ = typed.send(Typed::Opened(conversation));
+        self.follow();
         if self.connection == "connected" {
             self.warning.clear(); // seen: it stays in its chat, and in Home
         }
@@ -445,6 +498,13 @@ impl State {
         if let (Some(shown), false) = (&self.shown, self.motion.still) {
             let area = Rect { x: self.typing_x(), width: self.room.0.max(0) as u16, ..shown.area };
             self.motion.page = Some(Melt::new(shown, area, true));
+        }
+    }
+
+    /// What is on the clipboard comes as if pasted in the terminal.
+    fn paste(&self) {
+        if let Some(events) = self.events.clone() {
+            std::thread::spawn(move || events.send(Event::Paste(crate::clipboard::paste().to_string())));
         }
     }
 
@@ -471,7 +531,7 @@ impl State {
         self.scrolled = (self.scrolled as isize + rows).clamp(0, all.saturating_sub(height) as isize) as usize;
     }
 
-    fn visible(&self) -> &[Line] {
+    fn visible(&self) -> &[Kept] {
         self.lines.get(&self.open_key()).map_or(&[][..], Vec::as_slice)
     }
 
@@ -548,6 +608,11 @@ impl State {
         }
         if !directs.is_empty() {
             choices.push(("Remove a contact...".into(), pick_contact("Remove which contact?", &directs, "/remove")));
+        }
+        choices.push((format!("Clear {}", label(self.current().as_ref())), Action::Run("/clear".into())));
+        choices.push(("Clear all chats".into(), Action::Run("/clear all".into())));
+        if self.door.check.is_some() {
+            choices.push(("Lock Chatty now (Ctrl-L)".into(), Action::Lock));
         }
         choices.push(("All commands (help)".into(), Action::Run("/help".into())));
         choices.push(("Quit Chatty".into(), Action::Quit));
@@ -668,7 +733,11 @@ impl ChatApp {
             asking: None,
             asked: Question::default(),
             input: Input::default(),
-            aside: String::new(),
+            input_of: None,
+            drafts: HashMap::new(),
+            answering: false,
+            habits: Habits::here(),
+            door: Door::default(),
             hint: String::new(),
             page: 10,
             ability: Ability::here(),
@@ -703,6 +772,20 @@ impl ChatApp {
     pub fn set_connection(&self, connection: &str) {
         self.state.lock().unwrap().connection = connection.to_owned();
         self.redraw.notify_one();
+    }
+
+    /// What opens the window again once it is locked. Without it, it never locks.
+    pub fn open_with(&self, check: Check) {
+        self.state.lock().unwrap().door.check = Some(check);
+    }
+
+    /// Hide the chats until your passphrase is typed, and forget what you have read. `why`
+    /// is shown, if it is not empty. Returns at once: false if it can't lock, true also if it
+    /// was locked already.
+    pub fn lock(&self, why: &str) -> bool {
+        let locked = self.running.lock().unwrap().is_some() && self.state.lock().unwrap().lock(why);
+        self.redraw.notify_one();
+        locked
     }
 
     /// Something the window shows has changed.
@@ -753,6 +836,16 @@ impl Screen for ChatApp {
     fn show(&self, line: Line) {
         self.state.lock().unwrap().show(line);
         self.redraw.notify_one();
+    }
+
+    fn lock(&self) -> bool {
+        ChatApp::lock(self, "")
+    }
+
+    fn clear(&self, what: Clear) -> bool {
+        self.state.lock().unwrap().clear(what);
+        self.redraw.notify_one();
+        true
     }
 
     fn asking(&self, question: &str) {
@@ -864,6 +957,9 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
             last = start;
             state.motion.step(dt.as_secs_f32())
         };
+        if std::mem::take(&mut state.lock().unwrap().door.forget) {
+            window.forget();
+        }
         if let Err(e) = window.draw(|buf| {
             let mut state = state.lock().unwrap();
             render(buf, &mut state);
@@ -887,15 +983,33 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
                             break;
                         }
                     }
-                    let mut state = state.lock().unwrap();
+                    // Where you are now, whatever else came with it.
+                    let left = together.iter().rfind(|event| matches!(event, Event::FocusLost | Event::FocusGained)).cloned();
+                    let mut now = state.lock().unwrap();
+                    now.hear(&together);
                     for event in gather(together) {
-                        handle(&mut state, event, &typed);
+                        handle(&mut now, event, &typed);
+                    }
+                    if left == Some(Event::FocusLost) {
+                        handle(&mut now, Event::FocusLost, &typed);
+                    }
+                    if let (Some(passphrase), Some(check)) = (now.door.trying.take(), now.door.check.clone()) {
+                        let (state, redraw) = (state.clone(), redraw.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let result = check(passphrase);
+                            state.lock().unwrap().tried(result);
+                            redraw.notify_one();
+                        });
                     }
                 }
                 None => break Ok(()),
             },
             _ = redraw.notified() => {}
-            _ = refresh.tick() => state.lock().unwrap().refresh(),
+            _ = refresh.tick() => {
+                let mut state = state.lock().unwrap();
+                state.refresh();
+                state.tidy(Instant::now(), SystemTime::now());
+            }
             _ = next, if again => changed = false,
         }
     };
@@ -906,6 +1020,10 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
 }
 
 fn handle(state: &mut State, event: Event, typed: &Typing) {
+    if state.at_the_door(&event, typed) {
+        return;
+    }
+    state.follow();
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Release => {}
         Event::Key(key) if !leaves(&key) && state.asked.too_soon() => {}
@@ -937,9 +1055,7 @@ fn handle_mouse(state: &mut State, mouse: MouseEvent, typed: &Typing) {
         MouseEventKind::ScrollDown => state.scroll(-WHEEL),
         // As terminals do, when they have the mouse to themselves.
         MouseEventKind::Down(MouseButton::Right) => {
-            if let Some(events) = state.events.clone() {
-                std::thread::spawn(move || events.send(Event::Paste(crate::install::paste().to_string())));
-            }
+            state.paste();
         }
         MouseEventKind::Down(MouseButton::Left) if state.asked.click_too_soon() => {}
         MouseEventKind::Down(MouseButton::Left) => match state.over {
@@ -976,10 +1092,13 @@ fn act(state: &mut State, action: Action, typed: &Typing) {
         Action::Select(conversation) => state.select(conversation, typed),
         Action::Open(menu) => state.set_menu(Some(menu)),
         Action::CopyInvite => match state.chats.as_ref().and_then(|chats| chats.invite()) {
-            Some(code) if crate::install::copy(&code) => state.show(notice("your invite code is copied: paste it to your friend")),
+            Some(code) if crate::clipboard::copy(&code) => {
+                state.show(notice("your invite code is copied: paste it to your friend in the next 5 minutes"));
+            }
             // no clipboard here: show it, to copy with the mouse
             _ => drop(typed.send(Typed::Line("/invite".into()))),
         },
+        Action::Lock => drop(state.lock("")),
         Action::Quit => {
             let _ = typed.send(Typed::Leave);
         }
@@ -1026,6 +1145,7 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &Typing) {
         KeyCode::Char('p') if control => state.move_chat(-1, typed),
         KeyCode::Down if alt => state.move_chat(1, typed),
         KeyCode::Up if alt => state.move_chat(-1, typed),
+        KeyCode::Char('l') if control => drop(state.lock("")),
         KeyCode::Char('q') if control => {
             let _ = typed.send(Typed::Leave);
         }
@@ -1168,14 +1288,14 @@ impl Said<'_> {
 }
 
 /// The last `height` rows of `lines`, `width` columns wide, of at most the last `count` lines.
-fn lay_out(lines: &[Line], width: i32, height: usize, count: usize) -> Vec<Shown> {
+fn lay_out<L: Borrow<Line>>(lines: &[L], width: i32, height: usize, count: usize) -> Vec<Shown> {
     let mut rows: Vec<Shown> = Vec::new(); // the last first
     for (n, (i, line)) in lines.iter().enumerate().rev().take(count).enumerate() {
         if rows.len() >= height {
             break;
         }
-        let said = Said::of(line);
-        let before = i.checked_sub(1).map(|i| Said::of(&lines[i]));
+        let said = Said::of(line.borrow());
+        let before = i.checked_sub(1).map(|i| Said::of(lines[i].borrow()));
         let own = said.by.is_some_and(|(_, _, own)| own);
         // Yours stand on the right, and leave some of the left free, so they are told apart at a glance.
         let most = if said.by.is_some() { (width * 9 / 10).max(10) } else { width };
@@ -1224,6 +1344,11 @@ fn cut(text: &str, width: usize) -> String {
 }
 
 fn render(buf: &mut Buffer, state: &mut State) {
+    if state.hidden() {
+        state.draw_door(buf);
+        return finish(buf, state.ability.depth);
+    }
+    state.follow();
     let entries = state.entries();
     let widest = entries.iter().map(|c| label(c.as_ref()).chars().count()).max().unwrap_or(4);
     let area = buf.area;
@@ -1403,6 +1528,11 @@ fn draw_messages(canvas: &mut Canvas, state: &mut State, at: &Places, current: O
             x = canvas.text(x, y, &span.content, style);
         }
     }
+    let drawn: Vec<usize> = rows.iter().map(|shown| shown.line).collect();
+    if let Some(lines) = state.lines.get_mut(&key_of(current)) {
+        let last = lines.len();
+        drawn.into_iter().for_each(|line| lines[last - 1 - line].drawn = true);
+    }
 }
 
 fn draw_typing(canvas: &mut Canvas, state: &mut State, at: &Places, current: Option<&Conversation>) {
@@ -1506,16 +1636,16 @@ fn draw_menu(canvas: &mut Canvas, state: &mut State, at: &Places) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::crypto::Identity;
     use crate::screen::Style;
 
-    struct Chats {
-        current: Mutex<Option<Conversation>>,
-        list: Vec<Conversation>,
-        online: Option<Vec<String>>,
-        keys: HashMap<Option<String>, PublicIdentity>,
+    pub(in crate::app) struct Chats {
+        pub current: Mutex<Option<Conversation>>,
+        pub list: Vec<Conversation>,
+        pub online: Option<Vec<String>>,
+        pub keys: HashMap<Option<String>, PublicIdentity>,
     }
 
     impl ChatList for Chats {
@@ -1551,7 +1681,7 @@ mod tests {
         }
     }
 
-    fn app() -> (ChatApp, Arc<Chats>) {
+    pub(in crate::app) fn app() -> (ChatApp, Arc<Chats>) {
         app_with(None)
     }
 
@@ -1580,15 +1710,15 @@ mod tests {
         (app, chats)
     }
 
-    fn incoming(sender: &str, text: &str) -> Line {
+    pub(in crate::app) fn incoming(sender: &str, text: &str) -> Line {
         Line::new(vec![(Style::Sender, sender.into()), (Style::Plain, format!(": {text}"))]).in_chat(sender.into(), true)
     }
 
-    fn key(code: KeyCode) -> Event {
+    pub(in crate::app) fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    fn ctrl(c: char) -> Event {
+    pub(in crate::app) fn ctrl(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
     }
 
@@ -1610,7 +1740,7 @@ mod tests {
         app.state.lock().unwrap().visible().last().unwrap().text()
     }
 
-    fn screen_text(state: &mut State) -> String {
+    pub(in crate::app) fn screen_text(state: &mut State) -> String {
         text_of(&drawn(state, 90, 16))
     }
 

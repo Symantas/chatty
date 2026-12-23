@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::iter::once;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 
 pub(crate) use windows_sys::Wdk::System::SystemInformation::{
@@ -15,7 +16,8 @@ pub(crate) use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GETIDLIST_FILTER_PRESENT, CR_BUFFER_SMALL, CR_SUCCESS,
 };
 pub(crate) use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+    CloseHandle, DuplicateHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
 };
 pub(crate) use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
@@ -41,11 +43,12 @@ pub(crate) use windows_sys::Win32::System::Memory::{
     MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS,
     PAGE_READONLY, PAGE_READWRITE,
 };
+pub(crate) use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 pub(crate) use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken, OpenThread, ProcessDynamicCodePolicy,
-    ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessMitigationPolicy, TerminateProcess,
-    PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
-    THREAD_QUERY_INFORMATION,
+    GetCurrentProcess, GetProcessId, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess, OpenProcessToken, OpenThread,
+    ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy,
+    SetProcessMitigationPolicy, TerminateProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_QUERY_INFORMATION,
 };
 
 /// A NUL-terminated UTF-16 string.
@@ -57,6 +60,25 @@ pub fn wide(text: &str) -> Vec<u16> {
 pub fn from_wide(buffer: &[u16]) -> String {
     let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..end])
+}
+
+/// A folder that Windows itself names, by one of its functions for that. Never
+/// asked of %SystemRoot%, which whoever starts Chatty can set.
+fn folder(ask: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: both functions passed in below write at most as many characters as the buffer is said to have.
+    let length = unsafe { ask(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (length != 0 && length < buffer.len()).then(|| PathBuf::from(from_wide(&buffer)))
+}
+
+/// Windows' folder of its own programs, `C:\Windows\System32`.
+pub fn system32() -> Option<PathBuf> {
+    folder(GetSystemDirectoryW)
+}
+
+/// Windows' own folder, `C:\Windows`.
+pub fn windows_folder() -> Option<PathBuf> {
+    folder(GetSystemWindowsDirectoryW)
 }
 
 /// A handle closed when dropped.

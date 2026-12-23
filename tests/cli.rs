@@ -13,8 +13,8 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-const ALICE_PW: &str = "hunter2hunter2";
-const BOB_PW: &str = "correcthorse";
+const ALICE_PW: &str = "a tall green lamp sings";
+const BOB_PW: &str = "four boats under moss";
 const WAIT: Duration = Duration::from_secs(30);
 
 fn chatty(home: &Path) -> Command {
@@ -124,6 +124,23 @@ impl Drop for Running {
     }
 }
 
+/// Copy a program to run it. Not by this process: a child that another test starts
+/// meanwhile would have the copy open for writing for a moment, and then it cannot run.
+#[cfg(unix)]
+fn copy_program(from: &str, to: &Path) {
+    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success());
+}
+
+/// A program at `path` that does nothing until it is killed: only its name counts.
+///
+/// It is a copy of the shell, waiting for a line that never comes. (Not of `sleep`: that is
+/// one program with many others on some systems, and does nothing under another name.)
+#[cfg(target_os = "linux")]
+fn idle_as(path: &Path) -> Child {
+    copy_program("/bin/sh", path);
+    Command::new(path).args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap()
+}
+
 /// The program at a terminal, which `script` (util-linux) makes for it.
 #[cfg(target_os = "linux")]
 struct Terminal {
@@ -136,7 +153,12 @@ struct Terminal {
 #[cfg(target_os = "linux")]
 impl Terminal {
     fn start(home: &Path, args: &str) -> Terminal {
-        let command = format!("'{}' --home '{}' {args}", env!("CARGO_BIN_EXE_chatty"), home.display());
+        Self::start_with(home, args, "", |_| {})
+    }
+
+    /// `first` is run in the terminal before Chatty.
+    fn start_with(home: &Path, args: &str, first: &str, configure: impl FnOnce(&mut Command)) -> Terminal {
+        let command = format!("{first}'{}' --home '{}' {args}", env!("CARGO_BIN_EXE_chatty"), home.display());
         let mut script = Command::new("script");
         script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
         // Asked already whether to move Chatty where only an administrator can change it.
@@ -144,6 +166,7 @@ impl Terminal {
         std::fs::create_dir_all(data.join("chatty")).unwrap();
         std::fs::write(data.join("chatty/protection-asked"), "").unwrap();
         script.env("XDG_DATA_HOME", &data).env("CHATTY_TOR", data.join("no-tor"));
+        configure(&mut script);
         let mut child = script.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (sender, shown) = channel();
         let mut stream = child.stdout.take().unwrap();
@@ -169,16 +192,18 @@ impl Terminal {
 
     /// Wait until it shows `text`.
     fn expect(&mut self, text: &str) {
+        let deadline = Instant::now() + WAIT; // (it may go on drawing without ever showing it)
         while !self.text().contains(text) {
-            let more = self.shown.recv_timeout(WAIT);
+            let more = self.shown.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             self.seen.extend(more.unwrap_or_else(|_| panic!("no {text:?} in {}", self.text())));
         }
     }
 
     /// Wait until the program ends; everything it showed.
     fn finish(mut self) -> String {
+        let deadline = Instant::now() + WAIT;
         loop {
-            match self.shown.recv_timeout(WAIT) {
+            match self.shown.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(more) => self.seen.extend(more),
                 Err(RecvTimeoutError::Disconnected) => return self.text(),
                 Err(RecvTimeoutError::Timeout) => panic!("it goes on: {}", self.text()),
@@ -229,7 +254,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
     let (new, old) = (dir.path().join("new"), dir.path().join("old"));
     let opens = |home: &Path, passphrase: &str| run(home, &["contacts"], &format!("{passphrase}\n")).status.success();
     let mut terminal = Terminal::start(&new, "setup");
-    terminal.expect("name");
+    terminal.expect("for another): ");
     terminal.type_keys("alice\r");
     terminal.expect("Passphrase: ");
     terminal.type_keys(TYPED);
@@ -320,7 +345,7 @@ fn an_invite_saves_the_inbox_and_one_with_a_relay_is_refused() {
     let added = run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n"));
     let said = text(&added);
     assert!(added.status.success(), "{said}");
-    assert!(said.contains("bob's address on Tor: 2gzyxa5") && said.contains("Saved bob's inbox"), "{said}");
+    assert!(said.contains("bob's address on Tor: 2gzyxa5") && said.contains("Saved bob's address"), "{said}");
     assert!(said.contains("chatty direct on"), "{said}");
     // one from before 0.5, with a relay
     let old = Invite::new("bob", bob_key, Some(Relay::new("relay.example.org", 7878, None).unwrap())).encode();
@@ -330,11 +355,17 @@ fn an_invite_saves_the_inbox_and_one_with_a_relay_is_refused() {
     // a different inbox for bob is not taken without asking
     let other = Invite::with_inbox("bob", bob_key, inbox(2)).encode();
     let kept = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
-    assert!(kept.status.success() && text(&kept).contains("Kept bob's inbox"), "{}", text(&kept));
+    assert!(kept.status.success() && text(&kept).contains("Kept the address you had for bob"), "{}", text(&kept));
+    // asked, only a yes takes it: anything else, or no answer, keeps the one you had
+    for (answer, taken) in [("n\n", false), ("\n", false), ("y\n", true)] {
+        let said = text(&run(&alice, &["add", &other], &format!("y\n{ALICE_PW}\n{answer}")));
+        assert!(said.contains("bob has a new address"), "{said}");
+        assert_eq!((said.contains("Kept the address"), said.contains("bob's address is now")), (!taken, taken), "{said}");
+    }
     // removing bob forgets it: added again, it is saved anew
     assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
     let again = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
-    assert!(text(&again).contains("Saved bob's inbox"), "{}", text(&again));
+    assert!(text(&again).contains("Saved bob's address"), "{}", text(&again));
 }
 
 #[test]
@@ -482,7 +513,7 @@ fn guard_asks_before_it_wants_administrator_rights_and_trusts_no_sudo_of_yours()
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Installed for one user, whose programs can all change it.
     let exe = dir.path().join("chatty");
-    std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &exe).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_chatty"), &exe);
     let remove = |answer: &[u8]| {
         let mut child = Command::new(&exe)
             .arg("--home")
@@ -645,6 +676,105 @@ fn two_friends_chat_over_tor() {
     assert!(!gone.status.success() && text(&gone).contains("no relays any more"), "{}", text(&gone));
 }
 
+/// The window at a real terminal: covered while you are elsewhere, locked, opened again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_window_covers_and_locks_the_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network.clone());
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    let mut codes = vec![];
+    for (home, name, passphrase) in [(&alice, "alice", ALICE_PW), (&bob, "bob", BOB_PW)] {
+        set_up(home, name, passphrase);
+        let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
+        on.type_line(passphrase);
+        codes.push(on.expect("chatty2."));
+        assert!(on.finish().success());
+    }
+    for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
+        assert!(run(home, &["add", "--yes", code], &format!("{passphrase}\n")).status.success());
+    }
+
+    let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
+    b.type_line(BOB_PW);
+    b.expect("chatting over Tor");
+    let tool = format!("ctwin{}", std::process::id() % 100_000);
+    let mut a = Terminal::start_with(&alice, "chat", "stty cols 90 rows 24; ", |command| {
+        command
+            .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
+            .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
+            .env("CHATTY_TEST_TOR", &network)
+            .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
+            .env("CHATTY_STILL", "1")
+            .env("CHATTY_EXTRA_KNOWN_TOOLS", &tool) // listed only for this Chatty
+            .env_remove("CHATTY_ALLOW_DEBUGGING")
+            .env("TERM", "xterm-256color")
+            .env_remove("CHATTY_COVER");
+    });
+    // Each window first asks where the cursor is, which a real terminal answers.
+    a.expect("\x1b[6n");
+    a.type_keys("\x1b[1;1R");
+    a.expect("Welcome back");
+    a.seen.clear();
+    a.type_keys(ALICE_PW);
+    std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
+    a.type_keys("\r");
+    a.expect("\x1b[6n");
+    a.type_keys("\x1b[1;1R");
+    b.expect("alice is online");
+    b.type_line("pizza");
+    a.expect("pizza");
+    a.seen.clear();
+    a.type_keys("\x1b[O"); // the terminal: another window is in front
+    a.expect("covered");
+    b.type_line("ravioli");
+    a.expect("message");
+    assert!(!a.text().contains("ravioli") && !a.text().contains("pizza"), "{}", a.text());
+    a.type_keys("\x1b[I");
+    a.expect("ravioli");
+    a.type_keys("x");
+    a.expect("x");
+    a.seen.clear();
+    a.type_keys("\x0c"); // Ctrl-L
+    a.expect("locked");
+    b.type_line("lasagne");
+    a.expect("message");
+    a.type_keys("not it");
+    std::thread::sleep(Duration::from_millis(300));
+    a.type_keys("\r");
+    a.expect("Caps");
+    a.type_keys(ALICE_PW);
+    std::thread::sleep(Duration::from_millis(300));
+    a.type_keys("\r");
+    a.expect("lasagne");
+    assert!(!a.text().contains("pizza") && !a.text().contains("ravioli"), "what was read is gone: {}", a.text());
+    // A spy tool that leaves Chatty alone: the window locks, and stays locked while it runs.
+    let program = dir.path().join(&tool);
+    a.seen.clear();
+    let mut running = idle_as(&program);
+    a.expect("locked");
+    let unlock = |a: &mut Terminal| {
+        a.type_keys(ALICE_PW);
+        std::thread::sleep(Duration::from_millis(300));
+        a.type_keys("\r");
+    };
+    unlock(&mut a);
+    a.expect("until");
+    running.kill().unwrap();
+    running.wait().unwrap();
+    unlock(&mut a);
+    b.type_line("gnocchi");
+    a.expect("gnocchi");
+    a.type_keys("\x11"); // Ctrl-Q
+    assert!(a.finish().contains("\x1b[?1004l"), "the terminal is told to stop reporting");
+    b.type_line("/quit");
+    assert!(b.finish().success());
+}
+
 /// Tampering ends Chatty without its usual clean-up. The Tor it started must end
 /// with it all the same, or your onion address would stay up without you.
 #[cfg(target_os = "linux")]
@@ -688,10 +818,7 @@ fn tor_ends_when_tampering_stops_chatty() {
         children = its_children();
     }
 
-    // Any program will do: only its name counts.
-    let tool = dir.path().join(&name);
-    std::fs::copy("/bin/sleep", &tool).unwrap();
-    let mut tool = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 30", tool.display())).spawn().unwrap();
+    let mut tool = idle_as(&dir.path().join(&name));
     // (Its input stays open: the end of it would end the chat.)
     let asked = Instant::now();
     let status = loop {
@@ -782,4 +909,217 @@ fn reanchor_shows_what_an_old_list_changes_before_it_asks() {
     }
     let said = text(&run(&alice, &["reanchor"], &format!("{ALICE_PW}\ny\n")));
     assert!(said.contains("store.json is trusted again. Contacts: bob"), "{said}");
+}
+
+#[test]
+fn setup_gives_no_real_name_and_takes_no_weak_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("alice");
+    let setup = |input: &str| {
+        let mut command = chatty(&home);
+        command
+            .arg("setup")
+            .env("USER", "jonas")
+            .env("USERNAME", "jonas")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let refused = setup("\npassword\npassword\n");
+    assert!(!refused.status.success() && text(&refused).contains("too easy to guess"), "{}", text(&refused));
+    assert!(!home.join("identity.key").exists());
+    let made = setup(&format!("?\n\n{ALICE_PW}\n{ALICE_PW}\n"));
+    assert!(made.status.success() && !text(&made).contains("jonas"), "{}", text(&made));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_asks_again_and_can_make_a_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::start(&dir.path().join("alice"), "setup");
+    terminal.expect("for another): ");
+    terminal.type_keys("\r");
+    terminal.expect("Passphrase: ");
+    terminal.seen.clear(); // the next question is the one to wait for
+    terminal.type_keys("hunter2hunter2\r");
+    terminal.expect("too easy to guess");
+    terminal.expect("Passphrase: ");
+    terminal.type_keys("\r"); // make one
+    terminal.expect("Write it down on paper.");
+    let shown = terminal.text();
+    let made = shown.split("Your random passphrase:").nth(1).unwrap().split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+    terminal.seen.clear();
+    terminal.type_keys("\r");
+    terminal.expect("\x1b[?1049l"); // back from the screen it was shown on
+    terminal.expect("Passphrase: ");
+    terminal.type_keys(&format!("{made}\r"));
+    terminal.expect("Repeat passphrase: ");
+    terminal.type_keys(&format!("{made}\r"));
+    terminal.expect("Created your identity");
+}
+
+#[test]
+fn a_changed_passphrase_is_the_only_one_that_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    set_up(dir.path(), "alice", ALICE_PW);
+    let new = "another long passphrase";
+    let wrong = run(dir.path(), &["passphrase"], &format!("wrong\n{new}\n{new}\n"));
+    assert!(!wrong.status.success());
+    let changed = run(dir.path(), &["passphrase"], &format!("{ALICE_PW}\n{new}\n{new}\n"));
+    assert!(changed.status.success() && text(&changed).contains("Your passphrase is changed"), "{}", text(&changed));
+    assert!(!run(dir.path(), &["contacts"], &format!("{ALICE_PW}\n")).status.success());
+    assert!(run(dir.path(), &["contacts"], &format!("{new}\n")).status.success());
+}
+
+#[test]
+fn a_key_that_is_not_tied_needs_no_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(text(&run(dir.path(), &["recover"], "")).contains("chatty setup"));
+    set_up(dir.path(), "alice", ALICE_PW);
+    let recover = run(dir.path(), &["recover"], "");
+    assert!(recover.status.success() && text(&recover).contains("nothing to recover"), "{}", text(&recover));
+    let code = run(dir.path(), &["recovery-code"], &format!("{ALICE_PW}\n"));
+    assert!(!code.status.success() && text(&code).contains("needs a terminal"), "{}", text(&code));
+}
+
+/// How often this computer was asked to send something and had no way to (Linux counts it):
+/// with no network but the loopback one, that is every connection and look-up that would leave it.
+#[cfg(target_os = "linux")]
+fn tried_to_leave() -> u64 {
+    let read = |file: &str| std::fs::read_to_string(file).unwrap_or_default(); // (there may be no IPv6)
+    let table = read("/proc/net/snmp");
+    let mut ip = table.lines().filter_map(|line| line.strip_prefix("Ip:")).map(str::split_whitespace);
+    let (names, counts) = (ip.next().unwrap(), ip.next().unwrap());
+    let v4 = names.zip(counts).find(|(name, _)| *name == "OutNoRoutes").unwrap().1.parse::<u64>().unwrap();
+    let v6 = read("/proc/net/snmp6").lines().find_map(|line| line.strip_prefix("Ip6OutNoRoutes")?.trim().parse().ok());
+    v4 + v6.unwrap_or(0)
+}
+
+/// Turn on the loopback network, which is off in a new network namespace.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn turn_on_loopback() {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // SAFETY: an ifreq is plain numbers, for which zeros are valid; the call reads it, and it outlives it.
+    let done = unsafe {
+        let mut request: libc::ifreq = std::mem::zeroed();
+        (request.ifr_name[0], request.ifr_name[1]) = (b'l' as libc::c_char, b'o' as libc::c_char);
+        request.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&socket), libc::SIOCSIFFLAGS as _, &request)
+    };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Set up, make an address, add a friend, chat, and leave: nothing of it may try to send
+/// anything past this computer, not even to look up a name. (Tor itself does, of course: a
+/// stand-in takes its place here.) Nor may a chat whose own Tor is an old one, which it
+/// would have to replace.
+///
+/// This test runs itself again where there is no network but the loopback one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_sends_nothing_past_this_computer_but_through_tor() {
+    const INSIDE: &str = "CHATTY_TEST_WITHOUT_NETWORK";
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os(INSIDE).is_none() {
+        let without_network = || {
+            let mut command = Command::new("unshare");
+            command.args(["--map-root-user", "--net", "--mount"]);
+            command
+        };
+        if !without_network().arg("true").output().is_ok_and(|output| output.status.success()) {
+            assert!(std::env::var_os("CI").is_none(), "CI has to run this test: allow unshare there");
+            eprintln!("skipped: this computer lets nobody make a network of their own (unshare)");
+            return;
+        }
+        // Names are looked up at a server that is not on this computer, whatever is set up here.
+        let (server, order) = (dir.path().join("resolv.conf"), dir.path().join("nsswitch.conf"));
+        std::fs::write(&server, "nameserver 192.0.2.53\n").unwrap();
+        std::fs::write(&order, "hosts: files dns\n").unwrap();
+        let script = r#"mount --bind "$1" /etc/resolv.conf && mount --bind "$2" /etc/nsswitch.conf && shift 2 && exec "$@""#;
+        let mut inside = without_network();
+        inside.args(["sh", "-c", script, "sh"]).args([&server, &order]).arg(std::env::current_exe().unwrap());
+        inside.args(["--exact", "--nocapture", "a_chat_sends_nothing_past_this_computer_but_through_tor"]).env(INSIDE, "1");
+        let output = inside.output().unwrap();
+        assert!(output.status.success() && text(&output).contains("nothing left this computer"), "{}", text(&output));
+        return;
+    }
+
+    turn_on_loopback();
+    // First, that it would be noticed.
+    let mut before = tried_to_leave();
+    let mut noticed = |what: &str| {
+        let now = tried_to_leave();
+        assert!(now > before, "{what} is not noticed");
+        before = now;
+    };
+    assert!(std::net::TcpStream::connect("192.0.2.1:443").is_err());
+    noticed("a connection");
+    assert!(std::net::ToSocketAddrs::to_socket_addrs("chatty-test.invalid:443").is_err());
+    noticed("a look-up");
+    let before = tried_to_leave();
+
+    two_friends_chat_over_tor();
+    assert_eq!(tried_to_leave(), before, "a chat went past Tor");
+
+    // With an old Tor of its own, and no other to get the new one through.
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network);
+    let (home, data, nowhere) = (dir.path().join("alice"), dir.path().join("data"), dir.path().join("nowhere"));
+    set_up(&home, "alice", ALICE_PW);
+    let mut on = Running::start(chatty_on_tor(&home, "alice", &tor, &["direct", "on"]));
+    on.type_line(ALICE_PW);
+    assert!(on.finish().success());
+    let old = data.join("chatty/tor/1.0/tor");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("tor"), "").unwrap();
+    let mut command = chatty(&home);
+    command.arg("chat").env_remove("CHATTY_TOR").env("XDG_DATA_HOME", &data).env("PATH", &nowhere);
+    let mut chat = Running::start(command);
+    chat.type_line(ALICE_PW);
+    chat.expect("Chatty's own Tor is an old version");
+    chat.expect("chatty direct on");
+    assert!(!chat.finish().success());
+    assert_eq!(tried_to_leave(), before, "Chatty went for a new Tor without asking");
+    println!("nothing left this computer");
+}
+
+/// Your bridges go from the file into the signed store, and a command changes them.
+#[cfg(unix)]
+#[test]
+fn bridges_are_kept_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    let bridges = |args: &[&str]| {
+        let mut command = chatty(&home);
+        let command = command.arg("bridges").args(args).env("CHATTY_HOME", &home).env_remove("CHATTY_BRIDGES");
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(format!("{ALICE_PW}\n").as_bytes()).unwrap();
+        text(&child.wait_with_output().unwrap())
+    };
+    let none = bridges(&[]);
+    assert!(none.contains("You have no bridges"), "{none}");
+    let line = "192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567";
+    std::fs::write(home.join("bridges.txt"), format!("# mine\r\nBridge {line}\r\n")).unwrap();
+    let taken = bridges(&[]);
+    assert!(taken.contains("signed store now") && taken.contains(line), "{taken}");
+    std::fs::remove_file(home.join("bridges.txt")).unwrap();
+    assert!(bridges(&[]).contains(line), "they stay without the file");
+    let other = dir.path().join("list");
+    std::fs::write(&other, "snowflake\n").unwrap();
+    let set = bridges(&["set", other.to_str().unwrap()]);
+    assert!(set.contains("only through these bridges (1)"), "{set}");
+    std::fs::write(&other, "nonsense").unwrap();
+    assert!(bridges(&["set", other.to_str().unwrap()]).contains("cannot use your bridges"));
+    let kept = bridges(&[]);
+    assert!(kept.contains("snowflake") && !kept.contains(line), "{kept}");
+    bridges(&["off"]);
+    assert!(bridges(&[]).contains("You have no bridges"));
 }

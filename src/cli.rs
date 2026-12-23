@@ -4,6 +4,7 @@ mod account;
 mod administrator;
 mod args;
 mod ask;
+mod bridges;
 mod contacts;
 mod inbox;
 mod onion;
@@ -13,12 +14,14 @@ mod setup;
 mod shell;
 #[cfg(test)]
 mod tests;
+mod vault;
 
 use std::sync::Arc;
 
 use clap::Parser;
 
 use crate::client::ClientError;
+use crate::hardening::harden_process;
 use crate::keystore::{KeyStore, KeyStoreError};
 use crate::window;
 
@@ -26,6 +29,7 @@ use account::*;
 use administrator::*;
 pub use args::*;
 pub use ask::*;
+use bridges::*;
 use contacts::*;
 pub use inbox::*;
 use onion::*;
@@ -33,6 +37,7 @@ use protect::*;
 use run::*;
 pub use setup::*;
 pub use shell::*;
+use vault::*;
 
 /// Why a command stopped: a user-facing error (printed without a trace), or Ctrl-C at a prompt.
 #[derive(Debug)]
@@ -68,8 +73,26 @@ error_from!(KeyStoreError, std::io::Error, ClientError, crate::invite::InviteErr
 
 type Result<T> = std::result::Result<T, CliError>;
 
+/// Close Chatty to other programs before it reads or asks anything, if `command`
+/// handles secrets: the sooner, the less another program can get ready. And say
+/// now, not after you typed your passphrase, if your keys cannot be unlocked.
+fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
+    match command {
+        // It hands over to a child process first, or has nothing to hide.
+        Command::Guard { .. } => return Ok(()),
+        // The pages ask first whether Chatty may look at other programs.
+        Command::Setup if !store.exists() && pages_fit() => crate::integrity::watch_others(false),
+        Command::Setup => {}
+        _ if !store.exists() => return Ok(()), // it only says that you are not set up
+        _ => await_permission(store),
+    }
+    harden_process();
+    crate::hardening::refuse_debugger().map_err(CliError::Message)
+}
+
 /// Run `chatty` with `argv` (without the program's name); returns the exit status.
 pub fn main(argv: Vec<String>) -> i32 {
+    crate::hardening::require_watchdog();
     let mut argv = argv;
     if matches!(argv.first().map(String::as_str), Some("help" | "/help")) {
         // how people ask, as in the chat: same as --help
@@ -95,18 +118,22 @@ pub fn main(argv: Vec<String>) -> i32 {
     if matches!(command, Command::Setup | Command::Chat(_)) {
         offer_protection();
     }
-    let result = match &command {
+    let result = protect_early(&command, &store).and_then(|()| match &command {
         Command::Setup => cmd_setup(&store),
         Command::Invite => cmd_invite(&store),
         Command::Add { yes, code } => cmd_add(code, *yes, &store),
         Command::RemoveContact { name } => cmd_remove_contact(name, &store),
         Command::Contacts => cmd_contacts(&store),
+        Command::Passphrase => cmd_passphrase(&store),
+        Command::RecoveryCode => cmd_recovery_code(&store),
+        Command::Recover => cmd_recover(&store),
         Command::Reanchor => cmd_reanchor(&store),
         Command::Group { action } => cmd_group(action, &store),
-        Command::Chat(args) => cmd_chat(args, &store, None),
+        Command::Chat(args) => offer_tie(&store).and_then(|identity| cmd_chat(args, &store, identity)),
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
+        Command::Bridges { action } => cmd_bridges(action.as_ref().unwrap_or(&BridgesAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
-    };
+    });
     window::release();
     match result {
         Ok(()) => 0,

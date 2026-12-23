@@ -14,7 +14,7 @@ use crate::files::{clean_name, file_saved, human_size, FilePart, OutgoingFile};
 use crate::invite::Invite;
 use crate::keystore::{KeyStore, KeyStoreError};
 use crate::mesh::Mesh;
-use crate::screen::{chat_key, notice, BoxFuture, Line, Screen, Style, YES_OR_NO};
+use crate::screen::{chat_key, notice, BoxFuture, Clear, Line, Screen, Style, YES_OR_NO};
 
 use super::*;
 
@@ -160,8 +160,23 @@ impl ChatState {
 }
 
 /// What Tab completes. Not /send!, which is only for those who mean it.
-pub(super) const COMMANDS: [&str; 13] =
-    ["/to", "/msg", "/send", "/invite", "/add", "/accept", "/verify", "/remove", "/newgroup", "/groupadd", "/contacts", "/help", "/quit"];
+pub(super) const COMMANDS: [&str; 15] = [
+    "/to",
+    "/msg",
+    "/send",
+    "/clear",
+    "/lock",
+    "/invite",
+    "/add",
+    "/accept",
+    "/verify",
+    "/remove",
+    "/newgroup",
+    "/groupadd",
+    "/contacts",
+    "/help",
+    "/quit",
+];
 
 impl ChatList for ChatState {
     fn prompt(&self) -> String {
@@ -223,6 +238,9 @@ pub const HELP: &str = "  Talking
                                or to <name>, without its place, camera and name
   /send! [<name>] <file>       send any file; what can't be cleaned goes as it is,
                                with all it says about you
+  /clear                       forget this chat's messages here; /clear all: every
+                               chat's. Your friends keep theirs
+  /lock                        hide the chats until you type your passphrase
   Friends
   /invite                      show your invite code, to send to friends
   /add <invite code>           add a friend from their invite code
@@ -382,6 +400,16 @@ impl ChatShell {
                 "/msg" => self.msg(rest).await.map(|()| true),
                 "/send" => self.send_file(rest, false).map(|()| true),
                 "/send!" => self.send_file(rest, true).map(|()| true),
+                "/clear" => {
+                    self.clear(rest);
+                    Ok(true)
+                }
+                "/lock" => {
+                    if !self.screen.lock() {
+                        self.say("only Chatty's full window can be locked: /quit is as good here");
+                    }
+                    Ok(true)
+                }
                 "/invite" => {
                     self.show_invite();
                     Ok(true)
@@ -432,6 +460,17 @@ impl ChatShell {
             parts.push((Style::Own, "you".into()));
             parts.push((Style::Plain, format!(": {text}")));
             self.out(Line::new(parts).in_chat(chat_key(conversation.name(), conversation.group().is_some()), false));
+        }
+    }
+
+    fn clear(&self, rest: &str) {
+        let what = match rest {
+            "" => Clear::Chat(self.current().map(|chat| chat_key(chat.name(), chat.group().is_some()))),
+            "all" => Clear::All,
+            _ => return self.say("usage: /clear, or /clear all"),
+        };
+        if !self.screen.clear(what) {
+            self.say("only Chatty's full window can be cleared: what is printed here stays in your terminal");
         }
     }
 
@@ -576,14 +615,17 @@ impl ChatShell {
     fn show_invite(&self) {
         let shown = (|| -> std::result::Result<_, KeyStoreError> {
             let key = self.store().public_key()?;
-            Ok((own_invite(self.store(), key)?.encode(), key.fingerprint()))
+            let invite = own_invite(self.store(), key)?;
+            let address = invite.inbox().map(address_ends).unwrap_or_default();
+            Ok((invite.encode(), key.fingerprint(), address))
         })();
         match shown {
             Err(e) => self.say(&format!("cannot use your contact list: {e}")),
-            Ok((code, fingerprint)) => {
+            Ok((code, fingerprint, address)) => {
                 self.say("your invite code (not secret; send it to friends, they add it with /add):");
                 self.out(code);
                 self.say(&format!("your safety number, to compare with theirs on a call or in person: {fingerprint}"));
+                self.say(&format!("compare too how your address on Tor starts and ends: {address}"));
             }
         }
     }
@@ -648,11 +690,13 @@ impl ChatShell {
             None => {
                 self.store().set_inbox(name, Some(inbox.clone()))?;
                 self.say(&format!("{name} can be reached over Tor: saved their address, {}", describe_relay(inbox)));
+                self.say(&format!("compare with {name} how it starts and ends: {}", address_ends(inbox)));
             }
             Some(current) if current != *inbox => self.say(&format!(
-                "{name} has a new address, {}; you keep the one you had. To take the new one, add their code again in a \
-                 terminal: chatty add <code>",
-                describe_relay(inbox)
+                "{name} has a new address, {}; you keep the one you had, {}. If {name} says on a call that the new one is right, \
+                 add their code again in a terminal: chatty add <code>",
+                describe_relay(inbox),
+                address_ends(&current)
             )),
             Some(_) => {}
         }
