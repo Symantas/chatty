@@ -57,7 +57,7 @@ which workflow made each file. Keep the two apart when you change
 | `src/server.rs`, `src/logging.rs` | the relay, and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, chatting without a relay |
-| `src/chats.rs`, `src/files.rs` | conversations, file transfer, safe file names |
+| `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
 | `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
 | `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |

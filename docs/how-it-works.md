@@ -106,7 +106,12 @@ version.
    are shown at most a few times a minute: strangers cannot flood your chat.
    A request never replaces a contact's key (`/accept bob` for a different
    key than bob's is refused).
-8. **Files** travel inside ordinary messages, in parts of 252 KiB, so they
+8. **Files.** `/send` sends only photos, and cleans them first. A photo (JPEG, PNG or WebP, told
+   by its content) is written anew with only the parts that make up the
+   picture, taken from a list of what may stay; of its metadata, only the
+   orientation is kept. Anything else is refused unless you insist
+   (`/send!`). The name sent is `photo` or `file` with the extension. The file
+   is opened once, so another one can't take its place. Files travel inside ordinary messages, in parts of 252 KiB, so they
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
    verified contacts are accepted, at most 3 at once from each, none larger
@@ -123,7 +128,7 @@ version.
    normalised), no runs of spaces (which could push `.exe` out of sight),
    not too long. Types that run something when opened (programs, scripts,
    shortcuts such as `.lnk`, `.url` or `.library-ms`, installers, disk
-   images, documents with macros, web pages and SVG pictures) get `_` appended, and names Windows acts
+   images, documents with macros, older Office documents, web pages and SVG pictures) get `_` appended, and names Windows acts
    on by themselves (`desktop.ini`) a `_` in front. A file is refused unless
    it fits on the disk with 1 GB to spare, counting what files already on
    their way will still take, and its space is set aside when it starts;
@@ -353,6 +358,9 @@ before use.
   connects from. With `chatty tor on` it sees a Tor exit instead (see
   "Tor" above), but still your username and everything else listed under
   "Metadata".
+- **What your files say about you**, beyond the hidden details of a photo.
+  What it shows stays, and so do traces and marks in the picture itself. Files
+  sent with `/send!` go out as they are, if they can't be cleaned.
 - **Metadata, unless you chat without a relay.** The relay knows who talks
   to whom, when, and how many messages. In relay-free mode only the friend
   you write to sees that; still visible are, to anyone with your invite

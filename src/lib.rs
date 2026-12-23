@@ -8,6 +8,7 @@
 pub mod alloc;
 pub mod app;
 pub mod chats;
+pub mod clean;
 pub mod cli;
 pub mod client;
 pub mod crypto;
