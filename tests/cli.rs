@@ -124,15 +124,21 @@ impl Drop for Running {
     }
 }
 
+/// Copy a program to run it. Not by this process: a child that another test starts
+/// meanwhile would have the copy open for writing for a moment, and then it cannot run.
+#[cfg(unix)]
+fn copy_program(from: &str, to: &Path) {
+    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success());
+}
+
 /// A program at `path` that does nothing until it is killed: only its name counts.
 ///
 /// It is a copy of the shell, waiting for a line that never comes. (Not of `sleep`: that is
 /// one program with many others on some systems, and does nothing under another name.)
 #[cfg(target_os = "linux")]
 fn idle_as(path: &Path) -> Child {
-    std::fs::copy("/bin/sh", path).unwrap();
-    let start = format!("exec '{}' -c 'read line'", path.display());
-    Command::new("/bin/sh").args(["-c", &start]).stdin(Stdio::piped()).spawn().unwrap()
+    copy_program("/bin/sh", path);
+    Command::new(path).args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap()
 }
 
 /// The program at a terminal, which `script` (util-linux) makes for it.
@@ -507,7 +513,7 @@ fn guard_asks_before_it_wants_administrator_rights_and_trusts_no_sudo_of_yours()
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Installed for one user, whose programs can all change it.
     let exe = dir.path().join("chatty");
-    std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &exe).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_chatty"), &exe);
     let remove = |answer: &[u8]| {
         let mut child = Command::new(&exe)
             .arg("--home")
