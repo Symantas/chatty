@@ -67,6 +67,8 @@ use private::{Door, Habits, Kept};
 pub use private::Check;
 
 pub const HOME: &str = "Home";
+/// The state of the connection while you appear offline (see [`ChatApp::set_connection`]).
+pub const HIDDEN: &str = "appear offline";
 /// Per chat: the oldest go first (memory only, never on disk).
 pub const KEEP_LINES: usize = 2000;
 /// How often the list of chats is read again (changes made in another terminal).
@@ -487,7 +489,7 @@ impl State {
         self.opened = Some(conversation.clone());
         let _ = typed.send(Typed::Opened(conversation));
         self.follow();
-        if self.connection == "connected" {
+        if self.connection != "disconnected" {
             self.warning.clear(); // seen: it stays in its chat, and in Home
         }
         self.scrolled = 0;
@@ -607,6 +609,11 @@ impl State {
         }
         choices.push((format!("Clear {}", label(self.current().as_ref())), Action::Run("/clear".into())));
         choices.push(("Clear all chats".into(), Action::Run("/clear all".into())));
+        if self.connection == HIDDEN {
+            choices.push(("Go online: friends see you, and can reach you".into(), Action::Run("/online".into())));
+        } else {
+            choices.push(("Appear offline, except to those you write to".into(), Action::Run("/offline".into())));
+        }
         if self.door.check.is_some() {
             choices.push(("Lock Chatty now (Ctrl-L)".into(), Action::Lock));
         }

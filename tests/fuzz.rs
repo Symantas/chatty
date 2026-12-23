@@ -16,8 +16,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chatty::bridges::Bridges;
 use chatty::chats::{open_body, seal_body, unpad, ChatBody};
-use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Stage};
+use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Step, KEM_CIPHERTEXT_SIZE, KEM_KEY_SIZE};
 use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
+use chatty::group_check::Item;
 use chatty::invite::Invite;
 use chatty::json;
 use chatty::keystore::{KeyringAnchor, Relay};
@@ -144,16 +145,28 @@ fn fuzz(name: &str, seed: u64, seeds: Vec<Vec<u8>>, mut target: impl FnMut(&[u8]
 fn messages() -> Vec<Vec<u8>> {
     let peer = || "bob".to_owned();
     [
-        Message::Hello { username: "alice".into(), identity: [1; 32], version: chatty::protocol::PROTOCOL_VERSION },
-        Message::Challenge { nonce: [2; 32], server: "relay.example.org".into() },
-        Message::Auth { signature: [3; 64] },
+        Message::Hello { nonce: [1; 32], proof: [8; 32] },
+        Message::OtherHello { version: 3 },
+        Message::Challenge { nonce: [2; 32], server: "relay.example.org".into(), signature: [7; 64] },
+        Message::Auth { username: "alice".into(), identity: [1; 32], signature: [3; 64] },
         Message::Welcome,
         Message::Ping,
         Message::Error { reason: "nope ünï 😀".into() },
         Message::Undeliverable { peer: peer() },
-        Message::Offer { peer: peer(), stage: Stage::Init, ephemeral: [4; 32], answers: None, signature: [5; 64] },
-        Message::Offer { peer: peer(), stage: Stage::Reply, ephemeral: [4; 32], answers: Some([7; 32]), signature: [5; 64] },
-        Message::Offer { peer: peer(), stage: Stage::Confirm, ephemeral: [4; 32], answers: Some([7; 32]), signature: [5; 64] },
+        Message::Offer {
+            peer: peer(),
+            step: Step::Init(Init { ephemeral: [4; 32], kem_key: Box::new([6; KEM_KEY_SIZE]), signature: [5; 64] }),
+        },
+        Message::Offer {
+            peer: peer(),
+            step: Step::Reply(Reply {
+                ephemeral: [4; 32],
+                kem_ciphertext: Box::new([6; KEM_CIPHERTEXT_SIZE]),
+                answers: [7; 32],
+                signature: [5; 64],
+            }),
+        },
+        Message::Offer { peer: peer(), step: Step::Confirm(Confirm { init: [4; 32], answers: [7; 32], signature: [5; 64] }) },
         Message::Cipher { peer: peer(), counter: u64::MAX, ciphertext: vec![6; 100] },
     ]
     .iter()
@@ -168,6 +181,7 @@ fn chat_bodies() -> Vec<Vec<u8>> {
     let mut bodies = vec![
         ChatBody::text("hello", None).unwrap(),
         ChatBody::text("to the group", Some("friends")).unwrap(),
+        ChatBody::check("friends", vec![Item { reference: [1; 16], sender: [2; 16], digest: [3; 32] }; 3]).unwrap(),
         ChatBody { acked: Some(5), prev_sent: Some(3), ..ChatBody::ack() },
     ];
     for part in OutgoingFile::open(&path, MAX_FILE_SIZE).unwrap().parts().unwrap() {
@@ -266,7 +280,7 @@ fn keyring_anchor_values() {
 }
 
 fn context(own: &str, peer: &str) -> Context {
-    Context { version: 3, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
+    Context { version: 4, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
 }
 
 /// A whole handshake: (alice's session, bob's session).
@@ -277,8 +291,8 @@ fn sessions(alice: &Identity, bob: &Identity) -> (Session, Session) {
     (at_alice, b.confirm(&confirm).unwrap())
 }
 
-fn offer(stage: Stage, ephemeral: [u8; 32], answers: Option<[u8; 32]>, signature: [u8; 64]) -> Vec<u8> {
-    Message::Offer { peer: "alice".into(), stage, ephemeral, answers, signature }.encode().unwrap()
+fn offer(step: Step) -> Vec<u8> {
+    Message::Offer { peer: "alice".into(), step }.encode().unwrap()
 }
 
 /// Mutated handshake messages, decoded as a client would: only the genuine
@@ -290,34 +304,54 @@ fn handshakes_refuse_forgeries() {
     let (mut b, reply) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
     let (_, confirm) = a.complete(&alice, &reply).unwrap();
     let (mut a, fresh_init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
-    let seeds = vec![
-        offer(Stage::Init, init.ephemeral, None, init.signature),
-        offer(Stage::Reply, reply.ephemeral, Some(reply.answers), reply.signature),
-        offer(Stage::Confirm, confirm.ephemeral, Some(confirm.answers), confirm.signature),
-    ];
+    let seeds = vec![offer(Step::Init(init.clone())), offer(Step::Reply(reply.clone())), offer(Step::Confirm(confirm.clone()))];
     fuzz("handshake messages", 0x5eed_000a, seeds, |input| {
-        let Ok(Message::Offer { stage, ephemeral, answers, signature, .. }) = Message::decode(input) else { return };
-        match (stage, answers) {
-            (Stage::Init, None) => {
-                let candidate = Init { ephemeral, signature };
+        let Ok(Message::Offer { step, .. }) = Message::decode(input) else { return };
+        match step {
+            Step::Init(candidate) => {
                 if Responder::respond(&bob, *alice.public(), context("bob", "alice"), &candidate).is_ok() {
                     assert!(candidate == init || candidate == fresh_init, "accepted a forged Init");
                 }
             }
-            (Stage::Reply, Some(answers)) => {
-                // Answers an older Init of alice's: at best stale, never accepted.
-                assert!(a.complete(&alice, &Reply { ephemeral, answers, signature }).is_err(), "accepted a forged Reply");
-            }
-            (Stage::Confirm, Some(answers)) => {
-                let candidate = Confirm { ephemeral, answers, signature };
+            // Answers an older Init of alice's: at best stale, never accepted.
+            Step::Reply(candidate) => assert!(a.complete(&alice, &candidate).is_err(), "accepted a forged Reply"),
+            Step::Confirm(candidate) => {
                 if b.confirm(&candidate).is_ok() {
                     assert_eq!(candidate, confirm, "accepted a forged Confirm");
                     let (again, _) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
                     b = again; // a fresh candidate, for the rest of the run
                 }
             }
-            _ => unreachable!("refused when decoded"),
         }
+    });
+}
+
+/// A signed handshake's keys and ciphertexts come from a contact, who may be malicious:
+/// anything at all that is signed properly may only be refused or answered.
+#[test]
+fn signed_handshake_messages_of_any_content() {
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let (_, init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
+    let (_, reply) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
+    let seed = |ephemeral: &[u8; 32], kem: &[u8]| [ephemeral.as_slice(), kem].concat();
+    let seeds = vec![seed(&init.ephemeral, init.kem_key.as_slice()), seed(&reply.ephemeral, reply.kem_ciphertext.as_slice())];
+    let mut tried = 0;
+    fuzz("signed handshake messages", 0x5eed_000c, seeds, |input| {
+        tried += 1;
+        if tried % 20 != 0 || input.len() < 32 {
+            return; // each one costs signatures and key exchanges
+        }
+        let mut padded = input.to_vec();
+        padded.resize(32 + KEM_KEY_SIZE, 0);
+        let ephemeral = padded[..32].try_into().unwrap();
+        let mut init = Init { ephemeral, kem_key: Box::new(padded[32..].try_into().unwrap()), signature: [0; 64] };
+        init.signature = alice.sign(&Step::Init(init.clone()).payload(&context("alice", "bob"), alice.public(), bob.public()));
+        let _ = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init);
+        let (mut a, honest) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
+        let kem_ciphertext = Box::new(padded[32..32 + KEM_CIPHERTEXT_SIZE].try_into().unwrap());
+        let mut reply = Reply { ephemeral, kem_ciphertext, answers: honest.hash(), signature: [0; 64] };
+        reply.signature = bob.sign(&Step::Reply(reply.clone()).payload(&context("bob", "alice"), bob.public(), alice.public()));
+        let _ = a.complete(&alice, &reply);
     });
 }
 

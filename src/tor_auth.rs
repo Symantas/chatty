@@ -86,26 +86,29 @@ const NOBODY: &str = "nobody.auth";
 /// The files Tor reads the keys from. Dropped, only [`NOBODY`]'s is left.
 #[derive(Debug)]
 pub struct Files {
-    authorized: PathBuf,
+    /// Who may find your service, if there is one.
+    authorized: Option<PathBuf>,
     /// Your friends' addresses, each with your secret, if you have one.
     pub own: Option<PathBuf>,
 }
 
 impl Files {
-    /// Write them for a Tor that is about to start: the service's keys are in `onion_dir`, and
-    /// Tor's own files in `data_dir`. Whatever keys were there before are gone, or it fails.
-    pub fn write(onion_dir: &Path, data_dir: &Path, access: &Access) -> io::Result<Files> {
-        let (authorized, own) = (onion_dir.join("authorized_clients"), data_dir.join("friends"));
-        for dir in [&authorized, &own] {
+    /// Write them for a Tor that is about to start: the service's keys are in `onion_dir` (None: it
+    /// has no service), and Tor's own files in `data_dir`. Whatever keys were there before are gone, or it fails.
+    pub fn write(onion_dir: Option<&Path>, data_dir: &Path, access: &Access) -> io::Result<Files> {
+        let (authorized, own) = (onion_dir.map(|dir| dir.join("authorized_clients")), data_dir.join("friends"));
+        for dir in authorized.iter().chain([&own]) {
             make_private_dir(dir)?;
             empty(dir)?;
         }
         let files = Files { authorized, own: access.secret.is_some().then_some(own) }; // (from here on, removed if this fails)
         let public = |key: &ClientKey| Zeroizing::new(format!("descriptor:x25519:{}", base32(key)));
-        // Nobody knows its secret: that is forgotten here.
-        write_new(&files.authorized.join(NOBODY), &public(&ClientSecret::new(|secret| *secret = random_bytes()).public()))?;
-        for (number, key) in access.friends.iter().enumerate() {
-            write_new(&files.authorized.join(format!("{number}.auth")), &public(key))?;
+        if let Some(authorized) = &files.authorized {
+            // Nobody knows its secret: that is forgotten here.
+            write_new(&authorized.join(NOBODY), &public(&ClientSecret::new(|secret| *secret = random_bytes()).public()))?;
+            for (number, key) in access.friends.iter().enumerate() {
+                write_new(&authorized.join(format!("{number}.auth")), &public(key))?;
+            }
         }
         if let (Some(secret), Some(own)) = (&access.secret, &files.own) {
             let secret = secret.0.with(|secret| Zeroizing::new(base32(secret)));
@@ -121,7 +124,7 @@ impl Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
-        for dir in [Some(&self.authorized), self.own.as_ref()].into_iter().flatten() {
+        for dir in self.authorized.iter().chain(&self.own) {
             for entry in fs::read_dir(dir).into_iter().flatten().flatten().filter(|entry| entry.file_name() != NOBODY) {
                 let _ = fs::remove_file(entry.path());
             }
@@ -221,7 +224,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (onion, data) = (dir.path().join("onion"), dir.path().join("tor"));
         let authorized = onion.join("authorized_clients");
-        drop(Files::write(&onion, &data, &Access::default()).unwrap());
+        drop(Files::write(Some(&onion), &data, &Access::default()).unwrap());
         assert_eq!(names(&authorized), [NOBODY]);
         let before = fs::read(authorized.join(NOBODY)).unwrap();
         assert!(before.starts_with(b"descriptor:x25519:") && before.len() == 18 + 52);
@@ -231,7 +234,7 @@ mod tests {
         let onions = ["a".repeat(56) + ".onion", "b".repeat(56) + ".onion"];
         let friends = [secret(1).public(), secret(2).public(), secret(3).public()].into();
         let access = Access { friends, inboxes: onions.clone().into(), secret: Some(secret(9)) };
-        let files = Files::write(&onion, &data, &access).unwrap();
+        let files = Files::write(Some(&onion), &data, &access).unwrap();
         assert_eq!(names(&authorized), ["0.auth", "1.auth", "2.auth", NOBODY]);
         let own = files.own.clone().unwrap();
         assert_eq!(names(&own), ["0.auth_private", "1.auth_private"]);
@@ -241,9 +244,16 @@ mod tests {
         assert_eq!((names(&authorized), names(&own)), (vec![NOBODY.to_owned()], vec![]));
         assert_ne!(fs::read(authorized.join(NOBODY)).unwrap(), before, "a new one each time");
 
+        // without a service, only what finds others
+        fs::remove_dir_all(&onion).unwrap();
+        let files = Files::write(None, &data, &access).unwrap();
+        assert!(!onion.exists() && names(&own).len() == 2);
+        drop(files);
+        assert!(names(&own).is_empty());
+
         // what cannot be removed stops it: it could be a friend you removed
-        fs::create_dir(authorized.join("odd.auth")).unwrap();
-        assert!(Files::write(&onion, &data, &access).is_err());
+        fs::create_dir_all(authorized.join("odd.auth")).unwrap();
+        assert!(Files::write(Some(&onion), &data, &access).is_err());
     }
 
     #[test]

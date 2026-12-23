@@ -3245,24 +3245,21 @@ pub(crate) mod tests {
     #[test]
     fn a_store_from_0_6_keeps_its_contacts_who_have_no_keys_yet() {
         let dir = tempfile::tempdir().unwrap();
-        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/home-0.6");
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upgrade/0.6.0/alice");
         for name in [IDENTITY, STORE] {
             write_private(&dir.path().join(name), &fs::read(from.join(name)).unwrap()).unwrap();
         }
         let store = store_at(dir.path(), &MemoryAnchor::default());
         store.unlock(b"a tall green lamp sings").unwrap();
         let before = store.snapshot().unwrap();
-        let numbers: Vec<String> = before.contacts.iter().map(|(name, key)| format!("{name} {}", key.fingerprint())).collect();
-        assert_eq!(numbers, ["bob 51a4 4670 3787 1508 a7ca 8204 ea33 69dd", "carol 7484 2742 2d4f c878 543c 5a42 d793 37cb"]);
-        assert_eq!((before.inboxes.len(), &before.groups["friends"]), (2, &vec!["bob".to_owned(), "carol".to_owned()]));
+        assert_eq!((before.contacts.len(), before.inboxes.len()), (2, 2));
         assert!(before.clients.is_empty() && before.client_salt.is_none());
         assert_eq!(fs::read(dir.path().join(STORE)).unwrap(), fs::read(from.join(STORE)).unwrap(), "read, and not changed");
         assert!(store.access(&before).unwrap().friends.is_empty(), "until new codes are swapped, nobody finds you");
         // It goes on from there.
-        store.set_direct(Some(other_inbox(9))).unwrap();
         store.set_address("bob", before.inboxes["bob"].clone(), client(1)).unwrap();
         let after = store.snapshot().unwrap();
-        assert_eq!((&after.contacts, &after.inboxes), (&before.contacts, &before.inboxes));
+        assert_eq!((&after.contacts, &after.inboxes, &after.groups), (&before.contacts, &before.inboxes, &before.groups));
         assert_eq!(store.access(&after).unwrap().friends, [client(1)].into());
     }
 

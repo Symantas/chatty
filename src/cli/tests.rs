@@ -649,6 +649,9 @@ fn live_contacts_follow_changes_made_elsewhere() {
     elsewhere.unlock(PW).unwrap();
     elsewhere.add_contact("bob", bob).unwrap();
     assert_eq!(live.get("bob"), Some(bob));
+    assert!(live.group("friends").is_empty());
+    elsewhere.create_group("friends", &["bob".into()]).unwrap();
+    assert_eq!(live.group("friends"), ["bob"]);
     elsewhere.remove_contact("bob").unwrap();
     assert_eq!(live.get("bob"), None);
 }
@@ -834,6 +837,19 @@ fn commands_for_relays_say_what_there_is_now() {
         &["--home"],
     ] {
         assert!(!gone(words), "{words:?}");
+    }
+}
+
+#[test]
+fn a_profile_does_not_take_the_username_of_another() {
+    use crate::welcome::Host;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(KeyStore::with_anchor(dir.path(), Box::new(NullAnchor)));
+    let mut pages = setup::Pages::new(store, None);
+    pages.taken = vec!["alice".into()];
+    assert_eq!(pages.name("Mallard"), Ok("mallard".into()));
+    for typed in ["alice", "Alice", " \u{e1}lice "] {
+        assert!(pages.name(typed).unwrap_err().contains("Another profile of yours is called alice"), "{typed}");
     }
 }
 

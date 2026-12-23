@@ -3,5 +3,6 @@
 *.ps1 text eol=crlf
 # The kernel guard, built by bpf/build.sh from bpf/chatty_guard.bpf.c.
 *.o binary
-# Files as an earlier Chatty wrote them, byte for byte.
-tests/data/** -text
+# What released versions wrote, byte for byte.
+tests/upgrade/** -text
+tests/upgrade/make.sh text eol=lf

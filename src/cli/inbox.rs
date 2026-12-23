@@ -80,6 +80,18 @@ pub(super) async fn run_onion_service(
     Ok(service)
 }
 
+/// The same Tor, but nobody can reach you through it: you appear offline.
+pub(super) async fn run_unpublished(directory: &Path, access: FindAccess, log: Log) -> Result<tor::OnionService> {
+    if let Some(note) = crate::bridges::take_note() {
+        log(Level::Warning, &note);
+    }
+    let owned = directory.to_owned();
+    tokio::task::spawn_blocking(move || tor::OnionService::unpublished(&owned, access, log))
+        .await
+        .map_err(|e| CliError::Message(e.to_string()))?
+        .map_err(CliError::Message)
+}
+
 /// The warnings of your inbox, while this chat is open.
 ///
 /// The same one is shown at most once a minute, and at most a few a minute:
