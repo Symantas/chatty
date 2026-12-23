@@ -24,6 +24,7 @@ accident never agrees to anything.
 | F1 | the menu, with help in it |
 | Ctrl-L | lock the window |
 | Ctrl-Q | quit |
+| Ctrl-X, then the word `erase` | [erase your keys](#erasing-chatty) from this computer, at once |
 
 The mouse works too: click a chat, a button or a choice in the menu, turn
 the wheel to read back, and right-click to paste. To select text, hold
@@ -133,16 +134,66 @@ To change the size limit, start the chat with `chatty chat
 | `chatty guard` | see how Chatty's memory is protected |
 | `chatty guard watch on`, `chatty guard watch off` | whether Chatty may look at other programs for spy tools |
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
+| `chatty guard erase on`, `chatty guard erase off` | whether Chatty erases your key [after it finds a debugger](#erasing-chatty) |
 | `chatty guard lock` | move Chatty's program where only an administrator can change it (`--undo` moves it back) |
 | `chatty guard install`, `chatty guard remove` | turn the kernel guard on or off (Linux) |
 | `chatty passphrase` | change your passphrase |
 | `chatty recovery-code` | [tie your key to this computer](installing.md#your-key-and-your-computer), or get a new recovery code |
 | `chatty recover` | open your key on a new computer, with your recovery code |
+| `chatty wipe` | [erase Chatty](#erasing-chatty) from this computer |
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 
 `chatty help COMMAND` shows a command's options. The connecting commands are
 explained in [Connecting to your friends](connecting.md), the guard in
 [How Chatty protects its memory](memory-protection.md).
+
+## Erasing Chatty
+
+`chatty wipe` erases your key, contacts, groups, settings and address on Tor from
+this computer. It shows what will go, and you type `erase` to agree. It needs no
+passphrase: whoever can start Chatty as you could delete the files anyway.
+
+- **Files you received** stay unless you say yes when it asks (or add
+  `--received`). A yes takes everything directly in the folders named after your
+  friends, also what you put there yourself. Anything else in `Downloads/chatty`
+  stays.
+- **The program** stays unless you say yes (or add `--program`). Your other
+  profiles stay unless you add `--all`.
+- **Files that aren't Chatty's** are never touched, wherever they are. Links
+  aren't followed. What stays in Chatty's folder is listed. A `bridges.txt` you
+  put there for Chatty does go.
+- **If it is cut short,** by a power cut for example, the next start of Chatty
+  finishes it before anything else.
+
+Close every other Chatty first. In a script, add `--yes`.
+
+**The panic key.** In the chat window, also while it is locked, press Ctrl-X and
+type `erase` within 10 seconds. There is no other question. Your key goes first,
+then the rest; received files, the program and other profiles stay. Any other key
+goes back to your chats, and pasting the word does nothing. The simple view has
+no panic key.
+
+**After a debugger.** With `chatty guard erase on`, Chatty also erases itself
+when it finds a debugger attached to it while your chats are open. It is off
+unless you turn it on. Chatty wipes its keys from memory at once, then counts
+down 60 seconds, in which Ctrl-C stops the erase. Nothing else sets it off, and
+certainly not a program that only has a spy tool's name. More in
+[How Chatty protects its memory](memory-protection.md#erasing-your-key-after-a-debugger).
+
+### What erasing can't do
+
+- **Reach copies elsewhere:** backups, snapshots, synced folders, and the spare
+  parts of an SSD, where even overwritten data can remain. That is why the key and
+  its secret in the keyring go first: without them, old copies of the rest can't
+  be opened. A copy of the key itself can still be opened with your passphrase
+  and, if it was [tied to this computer](installing.md#your-key-and-your-computer),
+  your recovery code or an old copy of the keyring. Destroy the code and such
+  copies too.
+- **Undo a theft.** A key that was copied before stays copied. Erasing helps
+  against what comes later: make a new identity, and tell your friends on another
+  channel.
+- **Hide that Chatty was here.** The system keeps records of its own, such as
+  which programs ran, and your friends have their copies of your messages.
 
 ## If the window doesn't suit you
 

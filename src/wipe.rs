@@ -444,8 +444,15 @@ impl Eraser<'_> {
                     .push(format!("{}: a program cannot delete itself here ({e}). Close Chatty, then delete it", place.program.display()));
             }
         }
+        self.report.notes.push(
+            if cfg!(windows) {
+                "the name of Chatty's program folder stays in your PATH setting, where it does nothing"
+            } else {
+                "if the installer added a line to your shell's startup file, that stays"
+            }
+            .into(),
+        );
         if cfg!(windows) {
-            self.report.notes.push("the name of Chatty's program folder stays in your PATH setting, where it does nothing".into());
             if let Some(bin) = place.program.parent() {
                 self.remove_folder(bin)?;
             }

@@ -102,6 +102,21 @@ with administrator rights can change anything.
 
 ## Uninstalling
 
+`chatty wipe --program` erases your identity, contacts and settings, and removes
+the program, after asking. Received files go only if you say yes. What erasing
+can't promise is in [Erasing Chatty](using-chatty.md#erasing-chatty). Three things
+need your help:
+
+- **A program you locked** (`chatty guard lock`) can only be removed by an
+  administrator. Then the program stays, and Chatty says so. Undo the lock first,
+  as below.
+- **On Windows** a running program can't delete itself. Chatty names the file
+  that is left: delete it once Chatty is closed.
+- **The entry in your PATH** (Windows), or the "Chatty" line in your shell's
+  startup file (Linux), stays. It does no harm.
+
+To remove the program by hand and keep your identity:
+
 - **If you locked Chatty,** run `chatty guard lock --undo` first (on Linux, after
   `chatty guard remove` if you turned on the kernel guard, which locks it too).
 - **Windows:** delete `%LOCALAPPDATA%\chatty`, remove it from your PATH, and
@@ -112,7 +127,8 @@ with administrator rights can change anything.
 
 This leaves your identity and contacts in `~/.chatty`
 (`%USERPROFILE%\.chatty` on Windows). Delete that folder too if you are done
-with them: nobody can bring them back.
+with them, or better, run `chatty wipe` before you remove the program: that also
+clears your keyring. Nobody can bring them back.
 
 ## Your files
 
@@ -133,6 +149,13 @@ copy of the list can't be swapped back in. A Linux machine without a keyring
 still works, without that protection, and Chatty reminds you each time. If
 the keyring is there but locked, Chatty refuses to open your contacts
 rather than skip the check. `CHATTY_NO_KEYRING=1` turns the keyring off.
+
+`chatty wipe` takes Chatty's entries out of the keyring again. If the keyring is
+locked then, your key file goes all the same, and the next start of Chatty tries
+the keyring once more. An entry may stay, and Chatty says so, if your contact list
+was last changed by 0.6.0 or older. Entries for a place your Chatty folder was moved
+from stay too. They hold a counter and a checksum, no secret, but may name your
+public key.
 
 ## Your key and your computer
 
