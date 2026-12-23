@@ -1,0 +1,156 @@
+use super::*;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+
+const CHILD: &str = "CHATTY_WINDOWS_CHILD";
+
+/// Test `name` in a process of its own.
+fn child(name: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &format!("integrity::windows::tests::{name}"), "--nocapture", "--test-threads=1"]);
+    command.env(CHILD, "1").env_remove(ALLOW_DEBUGGING);
+    command
+}
+
+fn is_child() -> bool {
+    std::env::var_os(CHILD).is_some()
+}
+
+/// Opens the process in CHATTY_HOLD with memory access, for the test below.
+#[test]
+fn hold_a_handle() {
+    let Ok(target) = std::env::var("CHATTY_HOLD") else { return };
+    // SAFETY: a plain open; the handle stays open until this process ends.
+    let handle = unsafe { OpenProcess(PROCESS_VM_READ, 0, target.parse().unwrap()) };
+    assert!(!handle.is_null());
+    println!("holding");
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn a_program_that_got_a_trusted_ones_number_is_not_trusted() {
+    if !is_child() {
+        // In a fresh process: other tests harden theirs, and then nobody can open it.
+        assert!(child("a_program_that_got_a_trusted_ones_number_is_not_trusted").status().unwrap().success());
+        return;
+    }
+    let mut helper = child("hold_a_handle").env("CHATTY_HOLD", std::process::id().to_string()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(helper.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.trim_end().ends_with("holding") {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the helper ended");
+    }
+    let known = holders();
+    let of_helper = known.iter().copied().find(|holder| holder.pid == helper.id());
+    let while_known = foreign_handles(&known);
+    // As if the helper had ended, and this were another program with its number.
+    let earlier = |h: &Holder| Holder { started: h.started - u64::from(h.pid == helper.id()), ..*h };
+    let after_reuse = foreign_handles(&known.iter().map(earlier).collect());
+    let _ = helper.kill();
+    let _ = helper.wait();
+    assert!(of_helper.is_some_and(|h| h.started > 0), "{known:?}");
+    let says = format!("(process {})", helper.id());
+    assert!(!while_known.iter().any(|f| f.contains(&says)), "{while_known:?}");
+    assert!(after_reuse.iter().any(|f| f.contains(&says)), "{after_reuse:?}");
+}
+
+#[test]
+fn what_could_not_be_looked_into_is_said() {
+    assert_eq!(memory_handle_holders().blind, None);
+    assert_eq!(unseen_programs(Vec::new()), None);
+    let one = unseen_programs(vec!["x\u{1b}[2J.exe".into()]).unwrap();
+    assert!(one.starts_with("1 program could not") && !one.contains('\u{1b}'), "{one}");
+    let names = ["svchost.exe", "b.exe", "svchost.exe", "A.exe", "c.exe", "d.exe", "e.exe"];
+    let many = unseen_programs(names.map(str::to_owned).to_vec()).unwrap();
+    assert!(many.starts_with("7 programs could not") && many.ends_with(": A.exe, b.exe, c.exe, d.exe, e.exe, ..."), "{many}");
+}
+
+#[test]
+fn only_folders_that_an_administrator_alone_can_change_are_windows_own() {
+    let own = |path| windows_own(path, r"c:\windows");
+    assert!(own(r"c:\windows\system32\shell32.dll"));
+    assert!(own(r"c:\windows\system32\spool\drivers\x64\3\printer.dll"));
+    assert!(own(r"c:\windows\syswow64\shell32.dll"));
+    assert!(own(r"c:\windows\winsxs\amd64_microsoft.windows.common-controls\comctl32.dll"));
+    for path in [
+        r"c:\windows\temp\x.dll",
+        r"c:\windows\tasks\x.dll",
+        r"c:\windows\system32\tasks\x.dll",
+        r"c:\windows\system32\spool\drivers\color\x.dll",
+        r"c:\windows\system32\..\temp\x.dll",
+        r"c:\windows\system32x\x.dll",
+        r"c:\windowsx\system32\x.dll",
+        r"c:\users\me\x.dll",
+    ] {
+        assert!(!own(path), "{path}");
+    }
+}
+
+/// Whoever starts Chatty sets its variables: none decides which folder is Windows' own.
+#[test]
+fn windows_folder_is_not_taken_from_a_variable() {
+    if is_child() {
+        assert_eq!(std::env::var("SystemRoot").unwrap(), r"C:\elsewhere");
+        let folder = windows_folder().unwrap();
+        assert!(folder.join("explorer.exe").is_file(), "{folder:?}");
+        assert_eq!(crate::install::system32(), system32().unwrap());
+        assert!(crate::install::system32().join("ntdll.dll").is_file());
+        return;
+    }
+    let status = child("windows_folder_is_not_taken_from_a_variable").env("SystemRoot", r"C:\elsewhere").status().unwrap();
+    assert!(status.success());
+}
+
+/// A DLL signed by Microsoft, from another folder than Windows' own.
+#[test]
+fn a_dll_from_elsewhere_is_foreign_unless_windows_is_asking() {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    if !is_child() {
+        assert!(child("a_dll_from_elsewhere_is_foreign_unless_windows_is_asking").status().unwrap().success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let load = |name: &str| {
+        let copy = dir.path().join(name);
+        std::fs::copy(system32().unwrap().join(name), &copy).unwrap();
+        // SAFETY: loads a copy of a small system DLL, and keeps it.
+        !unsafe { LoadLibraryW(wide(copy.to_str().unwrap()).as_ptr()) }.is_null()
+    };
+    let known = modules().into_iter().collect();
+    assert!(!only_microsoft_dlls());
+    {
+        // Windows does not check signatures yet: then asking excuses nothing.
+        let _asking = asking_windows();
+        assert!(load("version.dll"));
+        assert!(new_modules(&known).iter().any(|f| f.contains("version.dll")));
+    }
+    let known = modules().into_iter().collect();
+    let on = 1u32;
+    // SAFETY: the policy is a single DWORD of flags.
+    assert_ne!(unsafe { SetProcessMitigationPolicy(ProcessSignaturePolicy, (&on as *const u32).cast(), 4) }, 0);
+    assert!(only_microsoft_dlls());
+    let asking = asking_windows();
+    // Many of Windows' DLLs are signed in a catalog, not in their file. That counts only for some folders.
+    if !["msimg32.dll", "winmm.dll", "dbghelp.dll", "msvcp_win.dll", "ucrtbase.dll"].iter().any(|name| load(name)) {
+        eprintln!("skipped: no DLL loads from elsewhere");
+        return;
+    }
+    assert_eq!(new_modules(&known), [""; 0], "Windows is asking");
+    drop(asking);
+    assert_eq!(new_modules(&known), [""; 0], "it stays loaded");
+    if load("wintrust.dll") {
+        assert!(new_modules(&known).iter().any(|f| f.contains("wintrust.dll")), "nobody asks any more");
+    }
+}
+
+#[test]
+fn tools_that_copy_memory_are_known() {
+    for file in ["procdump64.exe", "PROCEXP64.exe", "Procmon64a.exe", "cdb.exe", "DumpIt.exe", "MRCv120.exe", "FTK Imager.exe"] {
+        assert!(known_tool(file).is_some(), "{file}");
+    }
+    // Programs of Windows that do everyday work, and can do this too: noticed by what they open.
+    for file in ["Taskmgr.exe", "rundll32.exe", "WerFault.exe"] {
+        assert_eq!(known_tool(file), None);
+    }
+}

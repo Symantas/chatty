@@ -224,7 +224,7 @@ mod windows_only {
         let found = windows::foreign_handles(&Default::default());
         let _ = helper.kill();
         let _ = helper.wait();
-        assert!(holders.contains_key(&helper.id()), "{holders:?}");
+        assert!(holders.found.contains_key(&helper.id()), "{holders:?}");
         let ours = format!("(process {}) holds a handle", helper.id());
         assert!(found.iter().any(|f| f.contains(&ours)), "{found:?}");
     }

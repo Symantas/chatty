@@ -57,6 +57,8 @@ mod windows;
 
 pub use respond::{before_stop, tamper, TAMPER_EXIT};
 pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
+#[cfg(windows)]
+pub(crate) use windows::asking_windows;
 
 /// Set to 1 to allow debugging Chatty.
 pub const ALLOW_DEBUGGING: &str = "CHATTY_ALLOW_DEBUGGING";
@@ -193,7 +195,7 @@ struct Watch {
     /// Processes holding a handle to Chatty with memory access when the watch
     /// began: the program that started it, its console.
     #[cfg(windows)]
-    holders: std::collections::HashSet<u32>,
+    holders: std::collections::HashSet<windows::Holder>,
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
@@ -271,6 +273,16 @@ fn stop_soon(seen: &Arc<Mutex<Vec<Finding>>>) {
 /// Whether the watchdog is running in this process.
 pub fn watching() -> bool {
     lock(&WATCH).is_some()
+}
+
+/// What the look at the other programs on this computer did not cover, as a
+/// sentence without its full stop. Only to be shown: some of the system's own
+/// programs can never be looked into.
+pub fn not_inspected() -> Option<String> {
+    #[cfg(windows)]
+    return windows::not_inspected();
+    #[cfg(not(windows))]
+    None
 }
 
 /// How many executable regions the watchdog checks.

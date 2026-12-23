@@ -236,9 +236,10 @@ pub fn install() -> Result<(), String> {
     Place::here().ok_or("this system does not say where your programs go")?.install(&program)
 }
 
+/// (Windows always says where it is; if ever not, this is where it nearly always is.)
 #[cfg(windows)]
 pub(crate) fn system32() -> PathBuf {
-    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32")
+    crate::winapi::system32().unwrap_or_else(|| r"C:\Windows\System32".into())
 }
 
 /// Put `text` on the clipboard with the system's own program for it; false if that did not work.

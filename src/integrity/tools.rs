@@ -16,7 +16,7 @@ pub const KNOWN_TOOLS: &[(&str, &[&str])] = &[
     ("x64dbg", &["x64dbg", "x32dbg", "x96dbg"]),
     ("OllyDbg", &["ollydbg"]),
     ("WinDbg", &["windbg", "windbgx", "dbgx.shell"]),
-    ("IDA", &["ida", "ida64", "idaq", "idaq64"]),
+    ("IDA", &["ida", "ida64", "idaq", "idaq64", "idat", "idat64"]),
     ("ReClass", &["reclass", "reclass.net", "reclassex", "reclassex64"]),
     ("System Informer (Process Hacker)", &["systeminformer", "processhacker"]),
     ("HxD", &["hxd", "hxd32", "hxd64"]),
@@ -33,6 +33,20 @@ pub const KNOWN_TOOLS: &[(&str, &[&str])] = &[
     ("PINCE", &["pince"]),
     ("radare2", &["radare2"]),
     ("edb", &["edb"]),
+    // Windows' own ways to copy a program's memory (Task Manager, rundll32 with comsvcs.dll) are
+    // not here: those programs do everyday work, and are noticed by the handle they open.
+    ("ProcDump", &["procdump", "procdump64", "procdump64a"]),
+    ("Process Explorer", &["procexp", "procexp64", "procexp64a"]),
+    ("Process Monitor", &["procmon", "procmon64", "procmon64a"]),
+    // On other systems these are names of everyday programs too.
+    #[cfg(windows)]
+    ("Debugging Tools for Windows", &["cdb", "ntsd", "kd", "ntkd"]),
+    ("WinPmem", &["winpmem", "winpmem_mini_x64", "winpmem_mini_x86"]),
+    ("DumpIt", &["dumpit"]),
+    ("Magnet RAM Capture", &["mrcv120"]),
+    ("Belkasoft RAM Capturer", &["ramcapture", "ramcapture32", "ramcapture64"]),
+    ("FTK Imager", &["ftk imager"]),
+    ("NanoDump", &["nanodump", "nanodump.x64", "nanodump.x86"]),
 ];
 
 /// Which known tool a program file named `name` is, if any.

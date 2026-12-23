@@ -190,6 +190,9 @@ jobs:
           & $locked guard lock --undo --yes
           Check 'undo' ($LASTEXITCODE -eq 0 -and -not (Test-Path $locked) -and (Test-Path $chatty))
           Check 'PATH leads back' ((UserPath) -contains $bin -and (UserPath) -notcontains (Split-Path $locked))
+      - name: chatty guard lock and --undo from a program without administrator rights
+        shell: pwsh
+        run: .github/test-administrator.ps1 -Chatty (Join-Path $env:LOCALAPPDATA 'chatty\bin\chatty.exe')
       - name: A folder name with spaces and Lithuanian letters (as in C:\Users\Šarūnas), for Chatty and its download
         shell: pwsh
         run: |
