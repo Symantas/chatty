@@ -22,6 +22,10 @@ Pass options with `sh -s --` when piping:
 `curl -fsSL .../install.sh | sh -s -- --source`. Other options are
 `--no-modify-path` and `--no-setup` (`install.bat /quiet` on Windows).
 
+They never replace Chatty with an older version, unless you add
+`--allow-older` (`install.bat /older`). Run them as yourself, not with `sudo`
+or in an administrator's window.
+
 ## Without an installer
 
 Download the archive for your computer from the

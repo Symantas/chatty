@@ -1,0 +1,77 @@
+# Build, test and pack Chatty for one platform: a part of release.yml, which says why
+# this may only read the repository.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      os: { type: string, required: true }
+      target: { type: string, required: true }
+    outputs:
+      sha256:
+        description: The SHA-256 of the archive
+        value: ${{ jobs.build.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CHATTY_NO_KEYRING: "1"
+  # Exactly this Rust makes the programs: raise it by hand, not whenever a new one is out.
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_PROFILE_RELEASE_STRIP: symbols # nothing in the programs needs them
+
+jobs:
+  build:
+    name: build (${{ inputs.target }})
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 40
+    outputs:
+      sha256: ${{ steps.sum.outputs.sha256 }}
+    steps:
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false # (the commit that triggered this: the one the release's tag will point at)
+      - name: Install Rust for ${{ inputs.target }}
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target ${{ inputs.target }}
+      - name: Install the musl C library (a static program that runs on every Linux)
+        if: contains(inputs.target, 'linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build (with exactly the dependencies in Cargo.lock)
+        shell: bash
+        run: cargo build --release --locked --target ${{ inputs.target }}
+      - name: Test the build
+        shell: bash
+        run: cargo test --release --locked --target ${{ inputs.target }}
+      - name: Pack (Linux)
+        if: runner.os != 'Windows'
+        run: |
+          name=chatty-${{ inputs.target }}
+          mkdir "$name"
+          cp target/${{ inputs.target }}/release/chatty install.sh README.md LICENSE "$name/"
+          python3 .github/notices.py ${{ inputs.target }} "$name/THIRD-PARTY-NOTICES.txt"
+          tar -czf "$name.tar.gz" "$name"
+      - name: Pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "chatty-${{ inputs.target }}"
+          New-Item -ItemType Directory -Path $name | Out-Null
+          Copy-Item -Path "target/${{ inputs.target }}/release/chatty.exe", install.bat, install.ps1, README.md, LICENSE -Destination $name
+          python .github/notices.py ${{ inputs.target }} "$name/THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+      - name: Report its SHA-256
+        id: sum
+        shell: bash
+        run: echo "sha256=$(sha256sum < chatty-${{ inputs.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }} | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # Pinned as above. (v7.0.2)
+      - name: Hand the archive to the job that publishes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chatty-${{ inputs.target }}
+          path: chatty-${{ inputs.target }}.*
+          if-no-files-found: error

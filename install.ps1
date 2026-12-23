@@ -9,10 +9,13 @@
 # release's SHA-256 checksums. Without one it stops and says so. With -Source,
 # it builds Chatty instead, from the source next to this file or the newest,
 # downloaded, which needs Rust. Then it puts chatty.exe on your PATH and, the
-# first time, starts Chatty's setup.
+# first time, starts Chatty's setup. It never replaces Chatty with an older
+# version unless you ask.
 #
 #   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
+#   install.ps1 -AllowOlder   replace Chatty even with an older version
+#   install.ps1 -AllowAdmin   install even from an administrator's window
 #
 # $env:CHATTY_VERSION = 'v0.3.0' installs that release instead of the latest.
 # For a private copy of the repository, log in with GitHub's gh command first
@@ -23,7 +26,10 @@
 # cargo, using exactly the dependency versions and checksums in Cargo.lock).
 # Nothing outside your user profile is touched; no administrator rights needed.
 # (Plain ASCII on purpose: Windows PowerShell 5.1 reads this file in the ANSI code page.)
-param([switch]$Source, [switch]$NoSetup)
+param([switch]$Source, [switch]$NoSetup, [switch]$AllowOlder, [switch]$AllowAdmin)
+
+# Piped into iex, this has the settings of your PowerShell: with SilentlyContinue, 'throw' would not stop it.
+$ErrorActionPreference = 'Continue'
 
 $Repo = if ($env:CHATTY_REPO) { $env:CHATTY_REPO } else { 'Symantas/chatty' }
 $Target = 'x86_64-pc-windows-msvc' # Windows on ARM runs it too
@@ -37,6 +43,17 @@ function Fail([string]$message) {
 }
 
 function Say([string]$message) { Write-Host "chatty: $message" }
+
+# Chatty is installed for one user, and needs no administrator rights.
+$admin = $false
+try {
+    $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+    $admin = $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch { }
+if ($admin -and -not $AllowAdmin) {
+    Fail ("this window has administrator rights, which Chatty does not need: run this again in an ordinary one. " +
+          "If all your windows have them, download install.ps1 and add -AllowAdmin (install.bat /admin)")
+}
 
 if ($Version -eq 'latest') { $ReleaseUrl = "https://github.com/$Repo/releases/latest/download" }
 elseif ($Version -match '^v[0-9]') { $ReleaseUrl = "https://github.com/$Repo/releases/download/$Version" }
@@ -61,6 +78,14 @@ function UseGh {
     if ($env:CHATTY_RELEASE_URL -or -not (Get-Command gh -ErrorAction SilentlyContinue)) { return $false }
     gh auth token *> $null
     return ($LASTEXITCODE -eq 0)
+}
+
+# The version that a chatty.exe says it is, such as 0.4.2 ($null if it does not say).
+function VersionOf([string]$program) {
+    $said = $null
+    try { $said = @(& $program --version 2>$null)[0] } catch { } # (all of it, so that the program has ended)
+    if ("$said" -match '^chatty ([0-9]+\.[0-9]+\.[0-9]+)\s*$') { return [version]$Matches[1] }
+    return $null
 }
 
 # The release's chatty.exe, into $new, checked against the release's SHA256SUMS.
@@ -168,6 +193,9 @@ function Build {
 }
 
 $finished = $false
+# Locked ('chatty guard lock'): the locked program is the one that starts.
+# (Not $env:ProgramFiles, which your other programs can change.)
+$locked = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Chatty\chatty.exe'
 try {
     if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
         Say "installing the ready-made Chatty from $here"
@@ -187,20 +215,27 @@ try {
     $runs = $false
     try { & $new --version *> $null; $runs = ($LASTEXITCODE -eq 0) } catch { }
     if (-not $runs) { Fail 'the program does not run on this computer' }
-    try {
-        Move-Item -Force -Path $new -Destination $command -ErrorAction Stop
-    } catch {
-        Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again."
+    $newVersion = VersionOf $new
+    foreach ($program in $command, $locked) {
+        if ($AllowOlder -or -not (Test-Path $program)) { continue }
+        $installed = VersionOf $program
+        if (-not $installed) { Say "the Chatty in $program does not say its version, so this may be an older one: $newVersion" }
+        if ($installed -and $newVersion -lt $installed) {
+            Fail "this is Chatty $newVersion, older than the $installed you have: not installed. If you do want the older one, add -AllowOlder (install.bat /older)"
+        }
     }
+    $moved = $false
+    for ($try = 1; -not $moved -and $try -le 10; $try++) { # Windows can hold a program for a moment after it ends
+        try { Move-Item -Force -Path $new -Destination $command -ErrorAction Stop; $moved = $true } catch { Start-Sleep -Milliseconds 300 }
+    }
+    if (-not $moved) { Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again." }
     $finished = $true
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
 # PowerShell shows an unexpected error, leaves the block above and goes on here.
 if (-not $finished) { Fail 'Chatty was not installed (see the error above)' }
-# Locked ('chatty guard lock'): the locked program is the one that starts, so upgrade it too.
-# (Not $env:ProgramFiles, which your other programs can change.)
-$locked = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Chatty\chatty.exe'
+# The locked program, if there is one, is the one that starts: upgrade it too.
 if (Test-Path $locked) {
     & $command guard lock --yes
     if ($LASTEXITCODE -eq 0) {
