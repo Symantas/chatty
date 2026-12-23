@@ -642,6 +642,7 @@ impl Setup {
             Socks::This(address) => address.to_string(),
         };
         command.args(["--SocksPort", &port, "--Log", "notice stdout"]);
+        command.arg("--+Log").arg(format!("[rend]info file {}", self.data_dir().join("trial.log").display()));
         // Told to read its settings again (as when the system's Tors all are), it would find
         // none, and go on without your bridges.
         command.args(["--__ReloadTorrcOnSIGHUP", "0"]);
