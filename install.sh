@@ -13,15 +13,17 @@
 # file, or the newest, downloaded; Rust is installed for you if it is missing
 # (in ~/.cargo, with rustup). Then it puts ~/.local/bin on your PATH and, the
 # first time, starts Chatty's setup. Nothing outside your home directory is
-# touched.
+# touched. It never replaces Chatty with an older version unless you ask.
 #
 #   --source           build from source
 #   --no-modify-path   leave your shell's startup file alone
 #   --no-setup         do not start Chatty afterwards
+#   --allow-older      replace Chatty even with an older version
 #
 # Environment: CHATTY_VERSION=v0.3.0 installs that release instead of the
 # latest. For a private copy of the repository, log in with GitHub's `gh`
 # command first (gh auth login): downloads then go through it.
+{ # Read to the end before anything runs: a download cut short does nothing.
 set -eu
 
 REPO=${CHATTY_REPO:-Symantas/chatty}
@@ -32,15 +34,19 @@ fail() {
 }
 say() { echo "chatty: $*"; }
 
-source_only= modify_path=yes setup=yes
+source_only='' modify_path=yes setup=yes allow_older=''
 for option in "$@"; do
     case "$option" in
         --source) source_only=yes ;;
         --no-modify-path) modify_path= ;;
         --no-setup) setup= ;;
-        *) fail "unknown option '$option' (the options are --source, --no-modify-path and --no-setup)" ;;
+        --allow-older) allow_older=yes ;;
+        *) fail "unknown option '$option' (the options are --source, --no-modify-path, --no-setup and --allow-older)" ;;
     esac
 done
+
+# Chatty is installed for one user, by that user.
+[ "$(id -u)" != 0 ] || [ "$(ls -ldn "$HOME/" | awk '{ print $3 }')" = 0 ] || fail "run this as yourself, without sudo: Chatty installs for one user, and $HOME is not root's"
 
 # Run from a file (an archive or the source), or piped into sh (then there is no folder of its own).
 case "$0" in
@@ -96,8 +102,19 @@ target() {
     esac
 }
 
-# The release's program for this computer, into $1, checked against the
-# release's SHA256SUMS. Fails (quietly) if it cannot be downloaded.
+# The version that the program $1 says it is, such as 0.4.2 (nothing if it does not say).
+version_of() { "$1" --version 2>/dev/null </dev/null | sed -n 's/^chatty \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p'; }
+
+older() { # whether version $1 is older than version $2
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 < y[i] + 0)
+        exit 1
+    }'
+}
+
+# The release's program for this computer, into $1, checked against the release's
+# SHA256SUMS. Fails (quietly) if it cannot be downloaded.
 download() {
     name=chatty-$(target)
     tag=$version
@@ -181,6 +198,14 @@ else
 fi
 chmod 755 "$new"
 "$new" --version >/dev/null 2>&1 || fail "the program does not run on this computer"
+installed=
+if [ -e "$bin/chatty" ]; then
+    installed=$(version_of "$bin/chatty")
+    [ -n "$installed" ] || say "the Chatty you have does not say its version, so this may be an older one: $("$new" --version)"
+fi
+if [ -n "$installed" ] && [ -z "$allow_older" ] && older "$(version_of "$new")" "$installed"; then
+    fail "this is Chatty $(version_of "$new"), older than the $installed you have: not installed. If you do want the older one, add --allow-older"
+fi
 
 # Replace the program in one step, never writing through an old link (Chatty
 # 0.1, in Python, put a link to its environment here).
@@ -242,3 +267,5 @@ if [ -n "$restart" ]; then
 else
     say "done. Start with: chatty"
 fi
+exit
+}

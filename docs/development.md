@@ -27,12 +27,16 @@ to compare it with the one in the repository.
 
 To release, bump `version` in `Cargo.toml` and merge to `main`.
 `release.yml` then builds and tests Linux (x86-64, ARM64) and Windows
-binaries, tags the version, and publishes them with their `SHA256SUMS`.
+binaries, tags the version, and publishes them with the installers and their
+`SHA256SUMS`.
 
 Building runs code of every dependency, so those jobs can't publish anything.
 A separate job does, and it runs none of that code. It also has GitHub attest
 which workflow made each file. Keep the two apart when you change
-`release.yml`.
+`release.yml`. The Rust version in `build.yml` is fixed: raise it by hand.
+
+`.github/test-installers.sh` and `test-installers.ps1` test what the
+installers refuse.
 
 ## Rules of the code
 
