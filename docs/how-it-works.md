@@ -377,13 +377,11 @@ before use.
   source you trust. `Cargo.lock` pins every dependency to an exact version
   and checksum, and every build uses `--locked`, so a package
   cannot be swapped on the way to you; that does not stop a malicious
-  release that was pinned on purpose. The list of checksums
-  of every release after 0.4.2 is signed with a key that is not on GitHub. The
-  installers check it and refuse older versions, so a compromised GitHub
-  account can't push a release to someone who upgrades with the installer
-  they have. It can still fool someone who installs for the first time; if
-  that worries you, build from source (`./install.sh --source`) from a commit
-  you checked. The jobs that build a release can't publish anything, so a dependency gone bad can't replace the
+  release that was pinned on purpose. A downloaded release is checked
+  against the release's own `SHA256SUMS`: that catches a damaged download,
+  not a compromised GitHub account; if that worries you, build from source
+  (`./install.sh --source`) from a commit you checked. The jobs that build a
+  release can't publish anything, so a dependency gone bad can't replace the
   files of other releases, and GitHub attests which workflow made each file
   ([how to check](installing.md#checking-a-download)). CI runs `cargo audit` against
   `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.

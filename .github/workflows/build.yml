@@ -69,7 +69,7 @@ jobs:
         shell: bash
         run: echo "sha256=$(sha256sum < chatty-${{ inputs.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }} | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # Pinned as above. (v7.0.2)
-      - name: Hand the archive to the job that makes the release
+      - name: Hand the archive to the job that publishes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: chatty-${{ inputs.target }}

@@ -5,14 +5,12 @@
 # or double-click install.bat in a release archive or the source code.
 #
 # It gets the ready-made chatty.exe: the one next to this file (in a release
-# archive), else the latest release, downloaded and checked: the list of its
-# SHA-256 checksums must be signed with Chatty's key, which is not on GitHub.
-# Without one it stops and says so. With -Source,
+# archive), else the latest release, downloaded and checked against the
+# release's SHA-256 checksums. Without one it stops and says so. With -Source,
 # it builds Chatty instead, from the source next to this file or the newest,
 # downloaded, which needs Rust. Then it puts chatty.exe on your PATH and, the
 # first time, starts Chatty's setup. It never replaces Chatty with an older
-# version unless you ask, and leaves a copy of itself in %LOCALAPPDATA%\chatty:
-# upgrade with that one, as it already has the key to check the next release with.
+# version unless you ask.
 #
 #   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
@@ -32,16 +30,6 @@ param([switch]$Source, [switch]$NoSetup, [switch]$AllowOlder, [switch]$AllowAdmi
 
 # Piped into iex, this has the settings of your PowerShell: with SilentlyContinue, 'throw' would not stop it.
 $ErrorActionPreference = 'Continue'
-
-# The public half of the key that signs releases (RSA, 4096 bits), the same as in
-# install.sh. The private half is kept offline: see "Checks and releases" in
-# docs/development.md. While this is empty, no signed release can be installed.
-$SigningKey = ''
-
-# The last release from before they were signed, known by the SHA-256 of its SHA256SUMS
-# (GitHub lets nobody change it any more). Remove it once a signed release is out.
-$Unsigned = 'v0.4.2'
-$UnsignedSums = 'd69427177c42db23565f458b846cf3580287d9b73286739a50a68edda14efa71'
 
 $Repo = if ($env:CHATTY_REPO) { $env:CHATTY_REPO } else { 'Symantas/chatty' }
 $Target = 'x86_64-pc-windows-msvc' # Windows on ARM runs it too
@@ -100,43 +88,8 @@ function VersionOf([string]$program) {
     return $null
 }
 
-# Whether $signature is that of $file by $SigningKey. Windows has no openssl, but .NET
-# checks such signatures. It wants the key's two numbers, which are always at these
-# places in an RSA key of 4096 bits written this way.
-function Signed([string]$file, [string]$signature) {
-    try {
-        $der = [Convert]::FromBase64String($SigningKey)
-        if ($der.Length -ne 550) { return $false }
-        $numbers = New-Object Security.Cryptography.RSAParameters
-        $numbers.Modulus = [byte[]]$der[33..544]
-        $numbers.Exponent = [byte[]]$der[547..549]
-        $rsa = [Security.Cryptography.RSA]::Create()
-        $rsa.ImportParameters($numbers)
-        return $rsa.VerifyData([IO.File]::ReadAllBytes($file), [IO.File]::ReadAllBytes($signature),
-            [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
-    } catch {
-        return $false
-    }
-}
-
-# Stops unless the SHA256SUMS in $sums is signed with Chatty's key. Returns the version it is
-# for, which is in its first line, so that an older list can't pass for the latest.
-function CheckSums([string]$sums) {
-    if ((Get-FileHash -Algorithm SHA256 -Path $sums).Hash -eq $UnsignedSums) { return $Unsigned }
-    if (-not $SigningKey) { Fail 'this installer is too old, or unfinished: it has no key to check that release with. Nothing was installed' }
-    if (-not (Test-Path "$sums.sig")) {
-        Fail "the release's signature could not be downloaded: not installed. Try again later; if it stays so, the release is not genuine"
-    }
-    if ((Signed $sums "$sums.sig") -ne $true) {
-        Fail ("the release is not signed with Chatty's key: not installed. Someone may have tampered with it. " +
-              "Please report it: https://github.com/$Repo/security/advisories/new")
-    }
-    if ((Get-Content $sums -TotalCount 1) -cmatch '^# Chatty (v[0-9]+\.[0-9]+\.[0-9]+)$') { return $Matches[1] }
-    Fail "the release's signed list does not say which version it is for: not installed"
-}
-
-# The release's chatty.exe, into $new, checked against the release's signed SHA256SUMS.
-# Returns which release it is, or $null if it cannot be downloaded.
+# The release's chatty.exe, into $new, checked against the release's SHA256SUMS.
+# Returns $false if it cannot be downloaded.
 function Download {
     $name = "chatty-$Target"
     $zip = Join-Path $work "$name.zip"
@@ -145,7 +98,7 @@ function Download {
     if (UseGh) {
         $tag = @()
         if ($Version -ne 'latest') { $tag = @($Version) }
-        gh release download @tag --repo $Repo --dir $work --pattern "$name.zip" --pattern SHA256SUMS --pattern SHA256SUMS.sig *> $null
+        gh release download @tag --repo $Repo --dir $work --pattern "$name.zip" --pattern SHA256SUMS *> $null
         $downloaded = ($LASTEXITCODE -eq 0)
     }
     if (-not $downloaded) {
@@ -153,15 +106,9 @@ function Download {
             Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/$name.zip" -OutFile $zip
             Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS" -OutFile $sums
         } catch {
-            return $null
+            return $false
         }
-        Remove-Item -Force "$sums.sig" -ErrorAction SilentlyContinue
-        # Without it, CheckSums stops.
-        try { Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS.sig" -OutFile "$sums.sig" } catch { }
     }
-    $release = CheckSums $sums
-    if (-not $release) { Fail 'the release could not be checked: not installed' }
-    if ($Version -ne 'latest' -and $Version -ne $release) { Fail "asked for $Version, but got ${release}: not installed" }
     $expected = $null
     foreach ($line in Get-Content $sums) {
         $fields = $line -split '\s+'
@@ -169,12 +116,11 @@ function Download {
     }
     $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash
     if (-not $expected -or $expected -ne $actual) { # -ne ignores case, as hex digits may differ in it
-        Fail "the download of $name.zip does not match its SHA-256 checksum: not installed. Try again later"
+        Fail "the download of $name.zip does not match its SHA-256 checksum: not installed. Try again later, or build from source with: install.bat /source"
     }
     Expand-Archive -Force -Path $zip -DestinationPath $work
     Copy-Item -Force -Path (Join-Path $work "$name\chatty.exe") -Destination $new -ErrorAction Stop
-    if ("v$(VersionOf $new)" -ne $release) { Fail "the program in release $release does not run on this computer, or is another version: not installed" }
-    return $release
+    return $true
 }
 
 # The source code: the one next to this file, or downloaded.
@@ -247,8 +193,6 @@ function Build {
 }
 
 $finished = $false
-$installer = $null # the one that came with the program
-$kept = Join-Path $data 'install.ps1'
 # Locked ('chatty guard lock'): the locked program is the one that starts.
 # (Not $env:ProgramFiles, which your other programs can change.)
 $locked = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Chatty\chatty.exe'
@@ -256,19 +200,17 @@ try {
     if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
         Say "installing the ready-made Chatty from $here"
         Copy-Item -Force -Path (Join-Path $here 'chatty.exe') -Destination $new
-        $installer = Join-Path $here 'install.ps1'
     } elseif ($Source) {
         Build
     } else {
         Say "downloading Chatty ($Version) ..."
         # Never build without being asked: that runs newer code than any release.
-        $release = Download
-        if (-not $release) {
+        if (-not (Download)) {
             Fail ("could not download Chatty: nothing was installed. Check your internet connection (or $ReleaseUrl), " +
-                  "then run this again.")
+                  "then run this again. To build Chatty from its newest source code instead, which needs Rust, " +
+                  "download the source code from https://github.com/$Repo and run: install.bat /source")
         }
-        Say "downloaded $release, and it is genuine"
-        $installer = Join-Path $work "chatty-$Target\install.ps1"
+        Say 'downloaded, and its checksum matches'
     }
     $runs = $false
     try { & $new --version *> $null; $runs = ($LASTEXITCODE -eq 0) } catch { }
@@ -287,11 +229,6 @@ try {
         try { Move-Item -Force -Path $new -Destination $command -ErrorAction Stop; $moved = $true } catch { Start-Sleep -Milliseconds 300 }
     }
     if (-not $moved) { Fail "could not put chatty.exe into $bin. If Chatty is running, close it and try again." }
-    # Keep the installer that came with it, if it can check the next release.
-    if ($installer -and (Test-Path $installer) -and (Select-String -Quiet -Pattern "^\`$SigningKey = '[^']" -Path $installer)) {
-        if ($installer -ne $kept) { Copy-Item -Force -Path $installer -Destination $kept }
-        Say "to upgrade later, run: powershell -ExecutionPolicy Bypass -File `"$kept`""
-    }
     $finished = $true
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

@@ -26,33 +26,16 @@ changing it.
 
 To release, bump `version` in `Cargo.toml` and merge to `main`.
 `release.yml` then builds and tests Linux (x86-64, ARM64) and Windows
-binaries, and leaves them, the installers and their `SHA256SUMS` in a draft
-release. Nobody can install it yet. On the computer that has the signing key,
-run
+binaries, tags the version, and publishes them with the installers and their
+`SHA256SUMS`.
 
-```sh
-.github/sign-release.sh v0.5.0 chatty-signing.key
-```
+Building runs code of every dependency, so those jobs can't publish anything.
+A separate job does, and it runs none of that code. It also has GitHub attest
+which workflow made each file. Keep the two apart when you change
+`release.yml`. The Rust version in `build.yml` is fixed: raise it by hand.
 
-It checks that GitHub built the files from a commit on `main`, asks you, signs
-`SHA256SUMS` and publishes the release, which tags the version. It needs
-`openssl` and [`gh`](https://cli.github.com), logged in. On Windows, run it in
-Git Bash. GitHub lets nobody change a release once it is out, so a release
-without its signature can't be repaired: always publish with this script.
-
-`.github/sign-release.sh new-key chatty-signing.key` makes such a key. Its
-public half goes into `install.sh` and `install.ps1`, and `release.yml` stops
-if it isn't the same in both. Keep the key off GitHub, with a copy in a second
-safe place. If it is lost, everyone has to install again from the README, with
-an installer that has a new key.
-
-Building runs code of every dependency, so those jobs can't write anything.
-A separate job makes the draft, and it runs none of that code. It also has
-GitHub attest which workflow made each file. Keep the two apart when you
-change `release.yml`. The Rust version in `build.yml` is fixed: raise it by hand.
-
-`.github/test-installers.sh` and `test-installers.ps1` test which releases the
-installers accept.
+`.github/test-installers.sh` and `test-installers.ps1` test what the
+installers refuse.
 
 ## Rules of the code
 

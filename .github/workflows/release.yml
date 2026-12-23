@@ -4,14 +4,12 @@
 # is made (its tag too). Pushing a tag such as v0.3.0 releases that tag, and
 # the workflow can also be run by hand on main or on a tag. Each platform's
 # archive is built and tested first. With all of them there, a draft release is
-# made that holds them, the installers and SHA256SUMS. This workflow never
-# publishes it: the installers accept only a list signed with a key that is not on
-# GitHub, so the maintainer runs sign-release.sh, which checks, signs and publishes
-# the draft. A version already released is skipped; a draft not published yet is
-# replaced.
+# made that holds them, the installers and SHA256SUMS, and only then is it
+# published: installers never see a release with a file or its checksum missing. A
+# version already released is skipped; a draft left by a failed run is replaced.
 #
 # Building and testing runs code of every dependency, so the jobs that do may
-# only read this repository. The job that may write releases runs none of that code,
+# only read this repository. The job that may publish runs none of that code,
 # and takes from each build only the file whose SHA-256 that build reported: a
 # dependency that turned bad can't replace the files of another platform or of a
 # release that is out. That job also has GitHub attest which workflow made the
@@ -20,7 +18,7 @@
 # Each archive holds the program, the installer, and the copyright notices of
 # everything built into the program (notices.py): unpack it and run install.sh
 # (Linux) or install.bat (Windows). The installers also download the latest
-# release themselves and check it against the signed SHA256SUMS.
+# release themselves and check it against SHA256SUMS.
 name: release
 
 on:
@@ -33,7 +31,7 @@ on:
 permissions:
   contents: read
 
-concurrency: # one at a time, so that an older commit's draft never replaces a newer one
+concurrency: # one at a time, so that two runs never work on the same release
   group: release
   cancel-in-progress: false
 
@@ -70,17 +68,14 @@ jobs:
             exit 0
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: Both installers must hold the same key to check releases with
+      - name: Report the SHA-256 of the installers
         id: installers
         if: steps.version.outputs.tag != ''
         run: |
-          key=$(sed -n 's/^SIGNING_KEY=//p' install.sh)
-          [ -n "$key" ] || { echo "install.sh has no signing key yet: see 'Checks and releases' in docs/development.md"; exit 1; }
-          grep -qF "\$SigningKey = '$key'" install.ps1 || { echo "install.ps1 has another signing key than install.sh"; exit 1; }
           echo "install_sh=$(sha256sum install.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "install_ps1=$(sha256sum install.ps1 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # Pinned as above. (v7.0.2)
-      - name: Hand the installers to the job that makes the release
+      - name: Hand the installers to the job that publishes
         if: steps.version.outputs.tag != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -109,12 +104,12 @@ jobs:
     uses: ./.github/workflows/build.yml
     with: { os: windows-2025, target: x86_64-pc-windows-msvc }
 
-  draft:
+  publish:
     needs: [check, linux_x86_64, linux_aarch64, windows_x86_64]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: write # the draft release
+      contents: write # the release and its tag
       id-token: write # to sign as this workflow
       attestations: write
     env:
@@ -154,9 +149,7 @@ jobs:
           mv from/linux_aarch64/chatty-aarch64-unknown-linux-musl.tar.gz from/windows_x86_64/chatty-x86_64-pc-windows-msvc.zip \
             from/linux_x86_64/chatty-x86_64-unknown-linux-musl.tar.gz from/installers/install.ps1 from/installers/install.sh files/
           cd files
-          # The first line is signed with the rest: it says which version the list is for.
           {
-            echo "# Chatty $TAG"
             echo "$LINUX_AARCH64  chatty-aarch64-unknown-linux-musl.tar.gz"
             echo "$WINDOWS_X86_64  chatty-x86_64-pc-windows-msvc.zip"
             echo "$LINUX_X86_64  chatty-x86_64-unknown-linux-musl.tar.gz"
@@ -164,14 +157,14 @@ jobs:
             echo "$INSTALL_SH  install.sh"
           } > SHA256SUMS
           cat SHA256SUMS
-          [ "$(sed 1d SHA256SUMS | grep -Ecx '[0-9a-f]{64}  [a-z0-9_.-]+')" = 5 ]
-          sed 1d SHA256SUMS | sha256sum --strict -c -
+          [ "$(grep -Ecx '[0-9a-f]{64}  [a-z0-9_.-]+' SHA256SUMS)" = 5 ]
+          sha256sum --strict -c SHA256SUMS
       # Pinned as above. (v4.2.2)
       - name: Have GitHub attest which workflow made the files
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: files/*
-      - name: Make the release as a draft, for the maintainer to sign and publish
+      - name: Make the release (and its tag) as a draft, then publish it
         working-directory: files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,12 +174,12 @@ jobs:
             echo "$TAG was released by another run: nothing to do"
             exit 0
           fi
-          # An older draft may point at older code, or hold archives for platforms
-          # no longer built: start again from this commit.
+          # A draft left by a run that failed may point at older code, or hold
+          # archives for platforms no longer built: start again from this commit.
           if [ "$draft" = true ]; then
             gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
           fi
           latest=https://github.com/$GITHUB_REPOSITORY/releases/latest/download
           gh release create "$TAG" chatty-* install.sh install.ps1 SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Chatty ${TAG#v}" --notes \
-              "Install with one command. Linux: curl -fsSL $latest/install.sh | sh -- Windows (PowerShell): irm $latest/install.ps1 | iex -- Or download the archive for your computer, unpack it, and run install.sh or install.bat in it. SHA256SUMS lists each file's checksum, and SHA256SUMS.sig is its signature. To upgrade, and to check a file yourself: https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/installing.md"
-          echo "Not published yet. On the computer with the key, run: .github/sign-release.sh $TAG <key file>" >> "$GITHUB_STEP_SUMMARY"
+              "Install or upgrade with one command. Linux: curl -fsSL $latest/install.sh | sh -- Windows (PowerShell): irm $latest/install.ps1 | iex -- Or download the archive for your computer, unpack it, and run install.sh or install.bat in it. SHA256SUMS lists each file's checksum. To check that a file was built here: gh attestation verify <file> -R $GITHUB_REPOSITORY"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

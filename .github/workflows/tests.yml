@@ -1,7 +1,8 @@
 # The whole test suite on Linux and Windows, with the newest stable Rust and the
 # oldest Chatty supports; lints and formatting; and a real install with each
 # installer: install.bat on Windows, install.sh on Linux, from source, from a
-# release archive and by download, and which releases they refuse; and the kernel guard in a virtual machine.
+# release archive and by download, and what they refuse; and the kernel guard in
+# a virtual machine.
 # (release.yml builds the ready-made programs.)
 name: tests
 
@@ -206,8 +207,8 @@ jobs:
           $output = & ./install.bat /quiet /admin /older # (the latest release may be older than the source)
           $output
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          if (-not ($output -match 'and it is genuine')) { throw 'the release was not downloaded' }
-      - name: install.ps1 accepts only signed releases, and no older ones
+          if (-not ($output -match 'its checksum matches')) { throw 'the release was not downloaded' }
+      - name: install.ps1 refuses damaged downloads and older versions
         shell: powershell # the one that comes with Windows, as with install.bat
         run: .github/test-installers.ps1
       - name: install.ps1 does not say that it installed Chatty when something failed on the way
@@ -228,7 +229,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false  # nothing here pushes: keep the token out of .git/config
-      - name: install.sh accepts only signed releases, and no older ones
+      - name: install.sh refuses damaged downloads and older versions
         run: .github/test-installers.sh
       - name: The scripts of the installers and releases, checked with shellcheck
         run: shellcheck --severity=warning install.sh .github/*.sh
@@ -290,5 +291,5 @@ jobs:
           printf '#!/bin/sh\n[ "$1 $2" = "auth token" ]\n' > "$RUNNER_TEMP/gh/gh"
           chmod +x "$RUNNER_TEMP/gh/gh"
           PATH=$RUNNER_TEMP/gh:$PATH sh install.sh --allow-older >"$RUNNER_TEMP/said" # (the latest release may be older than the source)
-          grep "and it is genuine" "$RUNNER_TEMP/said"
+          grep "its checksum matches" "$RUNNER_TEMP/said"
           ~/.local/bin/chatty --version

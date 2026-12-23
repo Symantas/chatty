@@ -1,8 +1,8 @@
 @echo off
 rem Install Chatty for you on Windows, or upgrade it: double-click this file,
 rem or run it in a terminal. It installs the ready-made chatty.exe (next to
-rem this file in a release archive, or the latest release, downloaded and its
-rem signature checked). With /source it builds Chatty from source instead, which needs Rust,
+rem this file in a release archive, or the latest release, downloaded and
+rem checked). With /source it builds Chatty from source instead, which needs Rust,
 rem from https://rustup.rs (with the Visual Studio C++ build tools it offers).
 rem
 rem   install.bat          waits for a key at the end, so the window stays open
