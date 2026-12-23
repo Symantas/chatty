@@ -688,10 +688,12 @@ fn tor_ends_when_tampering_stops_chatty() {
         children = its_children();
     }
 
-    // Any program will do: only its name counts.
+    // Any program will do that works under another name, and it must go on running. Not sleep: where
+    // it is one program with the other coreutils, it asks its name what to do. A shell waits for a line.
     let tool = dir.path().join(&name);
-    std::fs::copy("/bin/sleep", &tool).unwrap();
-    let mut tool = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 30", tool.display())).spawn().unwrap();
+    std::fs::copy("/bin/sh", &tool).unwrap();
+    let mut tool =
+        Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' -c 'read line'", tool.display())).stdin(Stdio::piped()).spawn().unwrap();
     // (Its input stays open: the end of it would end the chat.)
     let asked = Instant::now();
     let status = loop {
