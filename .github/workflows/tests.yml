@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false  # nothing here pushes: keep the token out of .git/config
       - name: Install Rust ${{ matrix.rust }}
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal && rustup default ${{ matrix.rust }}
-      - name: Install Tor (Linux), for the tests of onion relays (skipped where there is no tor)
+      - name: Install Tor (Linux), for the tests of onion services (skipped where there is no tor)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tor
       - name: Build (with exactly the dependencies in Cargo.lock)

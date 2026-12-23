@@ -74,13 +74,16 @@ to go on.
 
 ## 3. Watching for spy tools and devices
 
-Chatty looks at other programs and at devices only if you allow it. The first
-run asks, and these commands change it:
+Chatty looks at other programs and at devices by default. A switch in the first
+run turns both off, and so do these commands:
 
 ```sh
-chatty guard watch on      # other programs (or off)
-chatty guard devices on    # devices (or off)
+chatty guard watch off      # other programs (or on)
+chatty guard devices off    # devices (or on)
 ```
+
+Before 0.5, devices were looked at only if you turned that on. If you upgrade
+and let Chatty look at other programs, it now looks at devices too.
 
 What Chatty sees is not stored and never leaves your computer. Your choice is
 kept in your signed contact list, so another program can't change it there.
@@ -119,6 +122,10 @@ eBPF program that runs inside the kernel. While it's on, the kernel refuses
 every other process, root's included, that wants to debug or profile Chatty or
 open its memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`, `perf` and the
 like).
+
+It's on by default where your system can run it: Chatty offers it the first time
+you open it, together with [locking the program](installing.md#locking-the-program).
+It then loads at every start. You can also turn it on or off yourself:
 
 ```sh
 chatty guard install          # load it, until the next restart

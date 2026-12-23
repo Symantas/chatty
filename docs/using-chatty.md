@@ -6,7 +6,7 @@ friend, start with the [README](../README.md).
 ## The window
 
 Your chats are on the left: Home (your invite code and notices), then each
-contact and group, with unread counts. In relay-free mode, `●` marks friends
+contact and group, with unread counts. `●` marks friends
 who are online and `○` those who aren't.
 
 Press **Enter on an empty line** for a menu with everything Chatty can do
@@ -44,7 +44,7 @@ If you'd rather type than use the menu:
 | `/send! report.pdf`, `/send! bob report.pdf` | send any other file, as it is |
 | `/invite` | your invite code and safety number |
 | `/add chatty2....` | add a friend from their invite code |
-| `/accept bob` | let someone into your relay |
+| `/accept bob` | let in a friend who tried to connect |
 | `/verify bob` | show both safety numbers again |
 | `/remove bob` | forget a contact |
 | `/newgroup friends bob carol`, `/groupadd friends dave` | groups (each member creates the same group on their side) |
@@ -97,12 +97,7 @@ To change the size limit, start the chat with `chatty chat
 | `chatty add CODE` | add a friend from their invite code |
 | `chatty contacts`, `chatty remove-contact bob` | list or remove contacts |
 | `chatty group create friends bob carol`, `chatty group add friends dave` | groups |
-| `chatty direct` | chat without a relay (`direct on`, `direct off`) |
-| `chatty tor` | reach your relay only through Tor (`tor on`, `tor off`) |
-| `chatty host` | make this computer the relay (`--onion`: as a Tor onion service, with no IP address) |
-| `chatty serve` | run the relay on its own, without chatting |
-| `chatty relay` | show your relay; `chatty relay HOST --port N --fingerprint F` sets it |
-| `chatty chat HOST` | chat on another relay once |
+| `chatty direct` | your address on Tor; `direct on` makes it, and shows your invite code |
 | `chatty guard` | see how Chatty's memory is protected |
 | `chatty guard watch on`, `chatty guard watch off` | whether Chatty may look at other programs for spy tools |
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
@@ -124,12 +119,12 @@ explained in [Connecting to your friends](connecting.md), the guard in
 - **Colours:** the rings of light need a terminal with 24-bit colour (Windows
   Terminal, and most on Linux). Others get the same window in plainer colours.
 - **Small windows:** below 64 by 22, or without a terminal, the first run asks
-  three plain questions instead of showing its pages, and sets up a relay.
+  plain questions instead of showing its pages.
 
 ## Settings
 
-There is no settings file to edit. What you choose with `chatty direct`,
-`chatty tor` and `chatty guard` is kept in your signed contact list. These
+There is no settings file to edit. What you choose with `chatty guard`
+is kept in your signed contact list. These
 environment variables change how Chatty runs:
 
 | Variable | |

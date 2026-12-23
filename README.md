@@ -52,15 +52,16 @@ files, and how to remove it.
 
 ## Getting started
 
-Open Chatty. It asks for everything it needs once, on five pages:
+Open Chatty. First it offers to protect its own program: press Enter, and your
+system asks for your computer's password. Then it asks for everything else it
+needs, on five pages:
 
-1. **What Chatty may do.** Three switches: put Chatty in your Start menu (on
-   Linux, with your other programs), reach your friends directly through Tor
-   (Chatty gets Tor if you have none), and watch for programs and devices
+1. **What Chatty may do.** Two switches: put Chatty in your Start menu (on
+   Linux, with your other programs), and watch for programs and devices
    made to read other programs' memory. If it finds one, it wipes its keys
    and closes. What it sees never leaves your computer.
 2. **Your name and passphrase.** The passphrase locks your keys, and nobody
-   can recover it for you.
+   can recover it for you. Chatty then gets Tor, if you have none.
 3. **Swap codes.** Copy your code and send it to your friend, any way you
    like. It isn't secret. Paste theirs.
 4. **Compare numbers**, on a call or in person. Your friend reads the number
@@ -91,13 +92,14 @@ you quit.
 
 All keys, commands and settings are in [Using Chatty](docs/using-chatty.md).
 
-## With or without a relay
+## No servers
 
-By default there is no server: you and your friends connect straight to each
-other, over Tor. If you'd rather have it faster, one of you can run a *relay*
-for the group. It can't read your messages, but it sees who writes to whom.
-[Connecting to your friends](docs/connecting.md) compares the ways, and shows
-how to set each one up.
+You and your friends connect straight to each other, over Tor. Nobody in
+between sees who you write to, and nobody learns your IP address. That also
+works where Tor is blocked, [with a bridge](docs/connecting.md#where-tor-is-blocked-bridges).
+
+Chatty had relays before 0.5. If you used one,
+[everyone swaps new codes once](docs/connecting.md#if-you-used-a-relay-before).
 
 ## How it works
 
@@ -122,12 +124,12 @@ The full list, with the reasoning behind each item, is in
 
 **Chatty protects you from:**
 
-- anyone reading your messages in transit, including whoever runs a relay;
+- anyone reading your messages in transit, or seeing who you write to;
 - forged, changed, replayed or redirected messages;
 - someone swapping a friend's key, as long as you compared safety numbers;
-- strangers using your relay, or someone taking over its address;
+- strangers: only your contacts can connect to you;
 - malformed data, malicious file names and floods from strangers;
-- a relay that silently drops messages (you get a warning);
+- messages that get lost on the way (you get a warning);
 - someone with access to your files but not your passphrase, including a
   stolen laptop, as long as your passphrase is strong.
 
@@ -142,14 +144,10 @@ The full list, with the reasoning behind each item, is in
   photos, and what a photo shows stays.
 - **Skipping verification.** If you don't compare safety numbers, you're
   trusting whoever handed you the key.
-- **What a relay sees**, if you use one: who talks to whom and when, and your
-  IP address unless you [reach it over Tor](docs/connecting.md#hiding-your-ip-address-with-tor).
-  Whoever hosts it also gives their own address away with their invite code.
-- **A tampered relay address in an invite code.** Safety numbers cover the
-  key, not the relay. A fake relay could see who you talk to and drop
-  messages, but not read or forge them.
-- **A relay that drops everything.** You'll eventually see "not confirmed
-  delivered", but you can't tell that apart from a friend going offline.
+- **Being seen to use Tor.** Your network can see that, though not who you
+  chat with. Anyone with your invite code can tell when you're online.
+- **Someone who watches both ends.** They could match the times at which you
+  and your friend send and receive.
 
 ## Documentation
 
@@ -159,7 +157,7 @@ All pages are in [docs/](https://github.com/Symantas/chatty/tree/main/docs):
 |---|---|
 | [Installing](docs/installing.md) | options, building from source, file locations, uninstalling |
 | [Using Chatty](docs/using-chatty.md) | keys, commands, files, settings |
-| [Connecting to your friends](docs/connecting.md) | without a relay, running one, Tor |
+| [Connecting to your friends](docs/connecting.md) | over Tor, bridges, coming from a relay |
 | [How Chatty works](docs/how-it-works.md) | the protocol and the full threat model |
 | [How Chatty protects its memory](docs/memory-protection.md) | guarded keys, the watchdog, the kernel guard |
 | [Working on Chatty](docs/development.md) | tests, releases, what is in each file |
