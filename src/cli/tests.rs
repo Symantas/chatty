@@ -668,6 +668,9 @@ fn live_contacts_follow_changes_made_elsewhere() {
     elsewhere.unlock(PW).unwrap();
     elsewhere.add_contact("bob", bob).unwrap();
     assert_eq!(live.get("bob"), Some(bob));
+    assert!(live.group("friends").is_empty());
+    elsewhere.create_group("friends", &["bob".into()]).unwrap();
+    assert_eq!(live.group("friends"), ["bob"]);
     elsewhere.remove_contact("bob").unwrap();
     assert_eq!(live.get("bob"), None);
 }

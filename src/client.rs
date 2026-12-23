@@ -62,11 +62,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep_until, Instant};
 use tokio_rustls::TlsConnector;
 
-use crate::chats::{open_body, seal_body, ChatBody, Conversation, Kind};
+use crate::chats::{new_id, open_body, seal_body, ChatBody, Conversation, Kind, MessageId};
 use crate::crypto::{
     random_bytes, Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Step,
 };
 use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
+use crate::group_check::GroupCheck;
 use crate::protocol::{self, FrameReader, FrameWriter, Login, Message, ProtocolError};
 use crate::server::TokenBucket;
 use crate::tls;
@@ -123,6 +124,10 @@ pub trait Listener: Send + Sync {
 /// Your verified contacts, read anew at every use (they may change while the chat runs).
 pub trait Contacts: Send + Sync {
     fn get(&self, name: &str) -> Option<PublicIdentity>;
+    /// Who is in *your* group of this name; nobody if you have none.
+    fn group(&self, _name: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl Contacts for HashMap<String, PublicIdentity> {
@@ -244,6 +249,11 @@ pub struct Options {
     /// slow connection. The relay queues up to `server::MAX_QUEUE_BYTES` for
     /// each recipient.
     pub file_window: usize,
+    /// What arrived in groups is told to their other members (see `group_check`)
+    /// after half to one and a half times this long, at random, together with what came meanwhile.
+    pub check_delay: Duration,
+    /// A group message that a friend has, but that has not come here this long after they said so, is missing.
+    pub check_grace: Duration,
     /// For sending owed acks when closing.
     pub close_timeout: Duration,
     /// A relay that takes longer than this to accept a message has stopped
@@ -266,6 +276,8 @@ impl Default for Options {
             file_rate: 100.0,
             file_ack_rate: 50.0,
             file_window: 8,
+            check_delay: Duration::from_secs(5),
+            check_grace: Duration::from_secs(60),
             close_timeout: Duration::from_secs(1),
             write_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(180),
@@ -481,6 +493,22 @@ impl Client {
         options: Options,
         target: &Target,
     ) -> Result<Client, LoginError> {
+        let checks = Arc::new(GroupCheck::new(contacts.clone(), listener.clone(), options.check_grace));
+        Client::connect_with(username, identity, contacts, listener, inbox, options, target, checks).await
+    }
+
+    /// The same, for one of several connections that share what arrived in groups.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with(
+        username: &str,
+        identity: Arc<Identity>,
+        contacts: Arc<dyn Contacts>,
+        listener: Arc<dyn Listener>,
+        inbox: Option<FileInbox>,
+        options: Options,
+        target: &Target,
+        checks: Arc<GroupCheck>,
+    ) -> Result<Client, LoginError> {
         let (reader, writer, relay) = login(username, &identity, target).await?;
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (finished_tx, finished) = watch::channel(false);
@@ -517,7 +545,10 @@ impl Client {
             timers: BinaryHeap::new(),
             next_id: 0,
             parked: VecDeque::new(),
+            connection: checks.connection(),
+            checks,
         };
+        actor.schedule_checks();
         actor.schedule(options.ping_interval, Timer::Ping);
         let stop_reading = reading.abort_handle();
         let running = tokio::spawn(async move {
@@ -544,7 +575,12 @@ impl Client {
     }
 
     pub async fn send(&self, conversation: &Conversation, text: &str) -> Result<(), ClientError> {
-        let body = ChatBody::text(text, conversation.group()).map_err(|e| ClientError(format!("cannot send this text: {e}")))?;
+        self.send_as(conversation, text, new_id()).await
+    }
+
+    /// With this id, if it goes to a group: some of its members may be on other connections.
+    pub async fn send_as(&self, conversation: &Conversation, text: &str, id: MessageId) -> Result<(), ClientError> {
+        let body = ChatBody::text(text, conversation.group()).map_err(|e| ClientError(format!("cannot send this text: {e}")))?.with_id(id);
         let recipients = conversation.recipients();
         self.ask(|reply| Command::Send { recipients, body, reply }).await
     }
@@ -566,12 +602,23 @@ impl Client {
         &self,
         conversation: &Conversation,
         parts: impl Iterator<Item = Result<FilePart, FileError>>,
+        progress: impl FnMut(&FilePart),
+    ) -> Result<(), ClientError> {
+        self.send_file_as(conversation, parts, new_id(), progress).await
+    }
+
+    /// With this id, as [`send_as`](Self::send_as).
+    pub async fn send_file_as(
+        &self,
+        conversation: &Conversation,
+        parts: impl Iterator<Item = Result<FilePart, FileError>>,
+        id: MessageId,
         mut progress: impl FnMut(&FilePart),
     ) -> Result<(), ClientError> {
         let recipients = conversation.recipients();
         for part in parts {
             let part = part.map_err(|e| ClientError(e.0))?;
-            let body = ChatBody::file(part.clone(), conversation.group()).map_err(|e| ClientError(e.to_string()))?;
+            let body = ChatBody::file(part.clone(), conversation.group()).map_err(|e| ClientError(e.to_string()))?.with_id(id);
             self.file_part_turn(recipients.len()).await;
             let (index, recipients) = (part.index, recipients.clone());
             self.ask(|reply| Command::FilePart { recipients, body, index, reply }).await?;
@@ -869,6 +916,8 @@ struct Responding {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Timer {
     Ping,
+    /// Tell friends what arrived in groups, and the user what did not.
+    Checks,
     Ack {
         peer: String,
         link: u64,
@@ -949,6 +998,9 @@ struct Actor {
     next_id: u64,
     /// File parts waiting for room in a recipient's window, oldest first.
     parked: VecDeque<Parked>,
+    /// What arrived in groups, here and on your other connections, and this one's number there.
+    checks: Arc<GroupCheck>,
+    connection: u64,
 }
 
 /// When something was last allowed, per key: at most once per [`NOTICE_INTERVAL`].
@@ -977,6 +1029,8 @@ impl Drop for Actor {
             self.report_lost();
         }
         self.report_unsent("the connection takes no more messages");
+        self.links.clear();
+        self.tell_sessions();
     }
 }
 
@@ -1089,6 +1143,11 @@ impl Actor {
                 Timer::Ping => {
                     self.write(&Message::Ping).await.ok();
                     self.schedule(self.options.ping_interval, Timer::Ping);
+                }
+                Timer::Checks => {
+                    self.send_checks().await;
+                    self.checks.overdue(Instant::now());
+                    self.schedule_checks();
                 }
                 Timer::Ack { peer, link } => self.ack_timer_fired(&peer, link).await,
                 Timer::Confirm { peer, link, generation } => self.confirmation_overdue(&peer, link, generation).await,
@@ -1323,6 +1382,36 @@ impl Actor {
         self.renew(peer).await
     }
 
+    fn schedule_checks(&mut self) {
+        let part = 0.5 + f64::from(u16::from_le_bytes(random_bytes())) / 65536.0;
+        self.schedule(self.options.check_delay.mul_f64(part), Timer::Checks);
+    }
+
+    /// Tell each friend we have a session with what arrived in the groups we share: one
+    /// message each at a time. No session is started or renewed only for this.
+    async fn send_checks(&mut self) {
+        let due = |peer: &&String| self.ready(peer) && !self.is_queued(peer) && self.checks.waits_for(peer);
+        let peers: Vec<String> = self.links.keys().filter(due).cloned().collect();
+        for peer in peers {
+            if self.current_key(&peer).is_none() {
+                continue; // removed just now
+            }
+            if !self.queued.allow() {
+                return; // the others next time
+            }
+            let Some((group, items)) = self.checks.take(&peer, Instant::now()) else { continue };
+            if let Ok(body) = ChatBody::check(&group, items) {
+                let _ = self.transmit(&peer, body).await;
+            }
+        }
+    }
+
+    /// Whom we have a session with has changed.
+    fn tell_sessions(&self) {
+        let with = self.links.keys().filter(|peer| self.usable(peer)).cloned().collect();
+        self.checks.sessions(self.connection, with, Instant::now());
+    }
+
     /// Start the handshake that queued messages wait for. A spent session is
     /// not replaced while texts carried over wait for the peer (see
     /// `transmit`): then this is called again once the peer has shown it
@@ -1351,7 +1440,7 @@ impl Actor {
         // unconfirmed, so a routine re-key waits: at most until they run out
         // of time, when the re-key happens anyway.
         let rekey = link.due(&self.options) && !link.awaiting_peer();
-        if body.kind != Kind::Ack {
+        if !body.is_automatic() {
             link.unconfirmed.push_back((Some(counter), Instant::now()));
             self.watch_confirmations(peer);
         }
@@ -1378,6 +1467,7 @@ impl Actor {
         let link = Link::new(id, session, replaced, grace);
         let (stranded, waiting) = (link.stranded, !link.unconfirmed.is_empty());
         self.links.insert(peer.to_owned(), link);
+        self.tell_sessions();
         if stranded > 0 {
             self.report_unconfirmed(peer, stranded, &format!("the session was renewed before {peer} could confirm them"));
         }
@@ -1503,6 +1593,7 @@ impl Actor {
         if let Some(inbox) = self.inbox.as_mut() {
             inbox.discard(reason, Some(peer));
         }
+        self.tell_sessions();
         self.pending.remove(peer);
         self.responding.remove(peer);
         self.unanswered.remove(peer);
@@ -1666,6 +1757,9 @@ impl Actor {
                 let _ = self.renew(peer).await; // the peer is there, and may have been waited for
             }
         }
+        if let Some(key) = self.keys.get(peer) {
+            self.checks.received(peer, key, &body, Instant::now());
+        }
         match body.kind {
             Kind::Text => self.listener.on_message(peer, body.text.as_deref().unwrap_or_default(), body.group.as_deref()),
             Kind::File => {
@@ -1683,6 +1777,7 @@ impl Actor {
                     self.ack_files(peer).await;
                 }
             }
+            Kind::Check => self.checks.told(peer, body.group.as_deref().unwrap_or_default(), &body.checks, Instant::now()),
             Kind::Ack => {}
         }
     }
@@ -1719,10 +1814,10 @@ impl Actor {
                 link.pace(count, sent, ahead);
             }
         }
-        // Acks are not acked (no ping-pong), except an announcement that the
+        // Acks and checks are not acked (no ping-pong), except an announcement that the
         // peer may be waiting on to confirm messages of the sessions before: even
         // one of 0, when the previous one was replaced before anything was sent in it.
-        let owe = body.kind != Kind::Ack || body.prev_sent.is_some();
+        let owe = !body.is_automatic() || body.prev_sent.is_some();
         if started_over > 0 {
             self.watch_confirmations(peer);
             self.report_unconfirmed(peer, started_over, &format!("{peer} started over without the previous session"));

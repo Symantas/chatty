@@ -168,6 +168,25 @@ pub fn fast() -> Options {
     Options { ack_delay: Duration::from_millis(50), confirm_timeout: Duration::from_millis(500), ..Options::default() }
 }
 
+/// Contacts with one group.
+pub struct Friends {
+    pub keys: HashMap<String, PublicIdentity>,
+    pub group: (String, Vec<String>),
+}
+
+impl Contacts for Friends {
+    fn get(&self, name: &str) -> Option<PublicIdentity> {
+        self.keys.get(name).copied()
+    }
+    fn group(&self, name: &str) -> Vec<String> {
+        if name == self.group.0 {
+            self.group.1.clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Records every routed message as the relay sees it, and lets a test meddle with them.
 #[derive(Default)]
 pub struct Spy {
@@ -257,6 +276,14 @@ impl Network {
     pub async fn join(&mut self, name: &str, options: Options) -> (Client, Arc<Recorder>) {
         let contacts = self.everyone_but(name);
         self.join_with(name, options, contacts, None).await.unwrap()
+    }
+
+    /// Everyone else in the network is in this one's group "friends".
+    pub async fn join_group(&mut self, name: &str, options: Options) -> (Client, Arc<Recorder>) {
+        let keys: HashMap<String, PublicIdentity> =
+            self.identities.iter().filter(|(n, _)| *n != name).map(|(n, i)| (n.clone(), *i.public())).collect();
+        let group = ("friends".to_owned(), keys.keys().cloned().collect());
+        self.join_with(name, options, Arc::new(Friends { keys, group }), None).await.unwrap()
     }
 
     pub async fn join_with(

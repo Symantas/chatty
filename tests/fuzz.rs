@@ -16,6 +16,7 @@ use chatty::bridges::Bridges;
 use chatty::chats::{open_body, seal_body, unpad, ChatBody};
 use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Step, KEM_CIPHERTEXT_SIZE, KEM_KEY_SIZE};
 use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
+use chatty::group_check::Item;
 use chatty::invite::Invite;
 use chatty::json;
 use chatty::keystore::{KeyringAnchor, Relay};
@@ -178,6 +179,7 @@ fn chat_bodies() -> Vec<Vec<u8>> {
     let mut bodies = vec![
         ChatBody::text("hello", None).unwrap(),
         ChatBody::text("to the group", Some("friends")).unwrap(),
+        ChatBody::check("friends", vec![Item { reference: [1; 16], sender: [2; 16], digest: [3; 32] }; 3]).unwrap(),
         ChatBody { acked: Some(5), prev_sent: Some(3), ..ChatBody::ack() },
     ];
     for part in OutgoingFile::open(&path, MAX_FILE_SIZE).unwrap().parts().unwrap() {

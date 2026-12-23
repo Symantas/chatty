@@ -2251,3 +2251,112 @@ fn a_flood_of_forged_handshakes_gives_one_warning() {
         assert_eq!(warnings, 1, "{:?}", relay.recorder.notices());
     });
 }
+
+// --- groups: did everyone get the same? ---------------------------------------------
+
+/// Checks go out, and what is missing is told, in moments.
+fn soon() -> Options {
+    Options { check_delay: Duration::from_millis(100), check_grace: Duration::from_millis(600), ..fast() }
+}
+
+/// Alice as a modified Chatty may be: she sends what she likes to each friend.
+struct ModifiedAlice {
+    conn: Conn,
+    sessions: HashMap<&'static str, Session>,
+}
+
+impl ModifiedAlice {
+    /// Bob and carol are honest, know each other, and have a session with alice, for long enough to miss a message.
+    async fn with_bob_and_carol(net: &mut Network) -> ModifiedAlice {
+        let (bob, _) = net.join_group("bob", soon()).await;
+        let (_, carol_inbox) = net.join_group("carol", soon()).await;
+        bob.send(&direct("carol"), "hi").await.unwrap();
+        assert_eq!(carol_inbox.next_text().await, "hi");
+        let identity = net.identities["alice"].clone();
+        let mut conn = raw_login(net, "alice", &identity).await;
+        let mut sessions = HashMap::new();
+        for peer in ["bob", "carol"] {
+            let who = Between { name: "alice", peer, key: *net.identities[peer].public(), fake_relay: false };
+            sessions.insert(peer, raw_handshake(&mut conn.0, &mut conn.1, &identity, &who).await);
+        }
+        sleep(soon().check_grace + Duration::from_millis(200)).await;
+        ModifiedAlice { conn, sessions }
+    }
+
+    async fn send(&mut self, to: &'static str, body: &ChatBody) {
+        let session = self.sessions.get_mut(to).unwrap();
+        send_raw(&mut self.conn, session, "alice", to, &seal_body(body).unwrap()).await;
+    }
+}
+
+#[test]
+fn a_group_told_different_things_finds_out() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let mut alice = ModifiedAlice::with_bob_and_carol(&mut net).await;
+        let (bob, carol) = (net.listeners["bob"].clone(), net.listeners["carol"].clone());
+        let yes = ChatBody::text("yes", Some("friends")).unwrap();
+        alice.send("bob", &yes).await;
+        alice.send("carol", &yes).await;
+        assert_eq!((bob.next_text().await, carol.next_text().await), ("yes".into(), "yes".into()));
+        sleep(3 * soon().check_grace).await;
+        assert!(bob.notices().is_empty() && carol.notices().is_empty(), "{:?} {:?}", bob.notices(), carol.notices());
+
+        let maybe = ChatBody::text("maybe", Some("friends")).unwrap();
+        alice.send("bob", &maybe).await;
+        alice.send("carol", &ChatBody { text: Some("never".into()), ..maybe }).await;
+        bob.wait_for_notice(&["WARNING", "carol", "alice", "friends", "may be lying"]).await;
+        carol.wait_for_notice(&["WARNING", "bob", "alice", "friends", "may be lying"]).await;
+        net.close().await;
+    });
+}
+
+#[test]
+fn a_member_left_out_of_a_group_message_finds_out() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let mut alice = ModifiedAlice::with_bob_and_carol(&mut net).await;
+        let (bob, carol) = (net.listeners["bob"].clone(), net.listeners["carol"].clone());
+        alice.send("bob", &ChatBody::text("don't tell carol", Some("friends")).unwrap()).await;
+        carol.wait_for_notice(&["bob says alice sent a message to the group friends that did not reach you"]).await;
+        // It was not told what: neither in the notice, nor on the way.
+        assert!(!carol.has_notice(&["don't tell"]) && carol.no_messages());
+        // A direct message is nobody else's business.
+        let before = (bob.notices().len(), carol.notices().len(), net.spy.ciphers("bob").len());
+        alice.send("bob", &ChatBody::text("only for you", None).unwrap()).await;
+        assert_eq!((bob.next_text().await, bob.next_text().await), ("don't tell carol".into(), "only for you".into()));
+        sleep(3 * soon().check_grace).await;
+        assert_eq!((bob.notices().len(), carol.notices().len()), (before.0, before.1));
+        assert_eq!(net.spy.ciphers("bob").len(), before.2 + 1, "bob's ack to alice, and no check to carol");
+        net.close().await;
+    });
+}
+
+/// Checks are automatic: they are not acked, not missed, and not told as lost.
+#[test]
+fn checks_are_not_confirmed_or_missed() {
+    run(async {
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let options = Options { check_delay: Duration::from_millis(100), ..fast() };
+        for name in ["alice", "bob", "carol"] {
+            net.join_group(name, options).await;
+        }
+        let (alice, bob) = (net.clients["alice"].clone(), net.clients["bob"].clone());
+        bob.send(&direct("carol"), "hi").await.unwrap();
+        assert_eq!(net.listeners["carol"].next_text().await, "hi");
+        for n in 0..5 {
+            alice.send(&group("friends", &["bob", "carol"]), &n.to_string()).await.unwrap();
+            for name in ["bob", "carol"] {
+                assert_eq!(net.listeners[name].next_message().await, ("alice".into(), n.to_string(), Some("friends".into())));
+            }
+        }
+        sleep(Duration::from_millis(1500)).await; // several checks, and longer than anything may stay unconfirmed
+        let quiet = net.spy.routed.lock().unwrap().len();
+        sleep(Duration::from_millis(1000)).await;
+        assert_eq!(net.spy.routed.lock().unwrap().len(), quiet, "nothing answers a check");
+        for (name, listener) in &net.listeners {
+            assert!(listener.notices().is_empty(), "{name}: {:?}", listener.notices());
+        }
+        net.close().await;
+    });
+}

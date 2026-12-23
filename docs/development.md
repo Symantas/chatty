@@ -64,6 +64,7 @@ installers refuse.
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, linking up with friends |
 | `src/bridges.rs` | bridges, for where Tor is blocked |
+| `src/group_check.rs` | whether everyone in a group got the same message |
 | `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
 | `src/invite.rs`, `src/tls.rs`, `src/download.rs` | invite codes, certificates, downloads |
 | `src/cli.rs`, `src/cli/args.rs`, `src/cli/ask.rs` | the `chatty` command: where it starts, its options, questions and passphrases |
