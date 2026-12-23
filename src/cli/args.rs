@@ -62,6 +62,12 @@ pub(super) enum Command {
     RemoveContact { name: String },
     /// List contacts
     Contacts,
+    /// Change your passphrase
+    Passphrase,
+    /// Tie your key to this computer, with a recovery code for the day you need another one. Also replaces a code that someone may have seen
+    RecoveryCode,
+    /// Open your key on a new computer, with your recovery code and passphrase
+    Recover,
     /// Trust store.json after restoring it from a backup on purpose
     Reanchor,
     /// List groups, or create one or add to it

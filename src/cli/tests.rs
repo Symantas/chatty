@@ -407,7 +407,8 @@ fn add_saves_an_inbox_and_never_swaps_it_quietly() {
     sh.screen.reply("yes");
     sh.feed(&[&format!("/add {}", Invite::with_inbox("dave", dave, inbox(1)).encode())]);
     assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
-    assert!(sh.screen.last().contains("saved their address"));
+    let saved = sh.screen.texts().join("\n");
+    assert!(saved.contains("saved their address") && saved.contains("compare with dave"), "{saved}");
     sh.feed(&[&format!("/add {}", Invite::with_inbox("dave", dave, inbox(2)).encode())]);
     assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
     assert!(sh.screen.last().contains("you keep the one you had"), "{:?}", sh.screen.texts());
@@ -710,23 +711,21 @@ fn usernames_are_lowercased_and_checked() {
 }
 
 #[test]
-fn the_suggested_username_comes_from_the_login_name() {
-    for (login, suggested) in [
-        (Some("alice"), Some("alice")),
-        (Some("Bob Smith"), Some("bob_smith")),
-        (Some("Šarūnas"), Some("sarunas")),
-        (Some("Žygimantas Ąžuolas"), Some("zygimantas_azuolas")),
-        (Some("Jürgen Groß"), Some("jurgen_gros")),
-        (Some("s\u{30c}aru\u{304}nas"), Some("sarunas")), // decomposed accents
-        (Some("Иван"), None),
-        (Some("j.doe-2"), Some("j_doe_2")),
-        (Some("root"), None),
-        (Some("___"), None),
-        (None, None),
+fn a_name_as_typed_becomes_a_username() {
+    for (typed, name) in [
+        ("alice", Some("alice")),
+        ("Bob Smith", Some("bob_smith")),
+        ("Šarūnas", Some("sarunas")),
+        ("Žygimantas Ąžuolas", Some("zygimantas_azuolas")),
+        ("Jürgen Groß", Some("jurgen_gros")),
+        ("s\u{30c}aru\u{304}nas", Some("sarunas")), // decomposed accents
+        ("Иван", None),
+        ("j.doe-2", Some("j_doe_2")),
+        ("___", None),
     ] {
-        assert_eq!(suggested_username(login).as_deref(), suggested, "{login:?}");
+        assert_eq!(plain_username(typed).as_deref(), name, "{typed}");
     }
-    assert_eq!(suggested_username(Some(&"x".repeat(40))).unwrap().len(), 32);
+    assert_eq!(plain_username(&"x".repeat(40)).unwrap().len(), 32);
 }
 
 #[test]
@@ -772,9 +771,9 @@ fn typed_and_pasted_secrets_never_grow_their_buffer() {
 }
 
 #[test]
-fn a_login_name_becomes_a_username_letter_by_letter() {
-    for (login, name) in [("Dvořák", "dvorak"), ("Šarūnas", "sarunas"), ("Yücel", "yucel"), ("Ýmir", "ymir"), ("Ŵyn", "wyn")] {
-        assert_eq!(suggested_username(Some(login)).as_deref(), Some(name));
+fn a_typed_name_becomes_a_username_letter_by_letter() {
+    for (typed, name) in [("Dvořák", "dvorak"), ("Šarūnas", "sarunas"), ("Yücel", "yucel"), ("Ýmir", "ymir"), ("Ŵyn", "wyn")] {
+        assert_eq!(plain_username(typed).as_deref(), Some(name));
     }
 }
 
@@ -855,4 +854,49 @@ fn commands_for_relays_say_what_there_is_now() {
     ] {
         assert!(!gone(words), "{words:?}");
     }
+}
+
+#[test]
+fn the_first_run_s_pages_replace_an_address_only_if_it_is_the_one_you_were_shown() {
+    use crate::welcome::Host;
+    let dir = tempfile::tempdir().unwrap();
+    let store = alice(dir.path());
+    let pages = setup::Pages::new(store.clone(), None);
+    let bob = *Identity::generate().public();
+    let code = |byte| Invite::with_inbox("bob", bob, inbox(byte));
+    assert_eq!(pages.check(&code(1)), Ok(None));
+    pages.add(&code(1), None).unwrap();
+    assert_eq!(pages.check(&code(1)), Ok(None), "the same address is no news");
+    assert_eq!(pages.check(&code(2)), Ok(Some(inbox(1))));
+    for shown in [None, Some(inbox(3))] {
+        assert!(pages.add(&code(2), shown.as_ref()).unwrap_err().contains("changed in the meantime"));
+        assert_eq!(store.inbox("bob").unwrap(), Some(inbox(1)));
+    }
+    pages.add(&code(2), Some(&inbox(1))).unwrap();
+    assert_eq!(store.inbox("bob").unwrap(), Some(inbox(2)));
+}
+
+#[test]
+fn an_address_is_told_by_its_ends() {
+    assert_eq!(address_ends(&inbox(1)), "2gzyxa5i … len53wid");
+}
+
+#[test]
+fn the_pages_keep_a_secret_only_for_a_code_that_was_typed_back() {
+    use crate::vault::MemoryKeeper;
+    use crate::welcome::Host;
+    let dir = tempfile::tempdir().unwrap();
+    let keeper = MemoryKeeper::default();
+    let kept = || keeper.0.lock().unwrap().len();
+    let store = KeyStore::with_anchor(dir.path(), Box::new(NullAnchor)).with_keeper(Box::new(keeper.clone()));
+    let pages = Pages::new(Arc::new(store), None);
+    let code = pages.recovery().unwrap();
+    assert!(pages.written("abc").unwrap_err().starts_with("A recovery code has 32"));
+    assert!(pages.written(&code).is_ok());
+    let another = pages.recovery().unwrap();
+    assert!(pages.written(&code).unwrap_err().contains("another code") && pages.written(&another).is_ok());
+    assert_eq!(kept(), 1, "the first one is forgotten");
+    pages.without_recovery();
+    assert_eq!(kept(), 0);
+    assert!(Pages::new(store_at(dir.path()), None).recovery().is_none(), "no keyring");
 }

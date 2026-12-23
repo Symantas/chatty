@@ -8,11 +8,10 @@ use zeroize::Zeroizing;
 
 use crate::hardening::harden_process;
 use crate::keystore::{KeyStore, KeyStoreError};
-use crate::window;
+use crate::{window, words};
 
 use super::*;
 
-pub const MIN_PASSPHRASE: usize = 8;
 #[allow(deprecated)] // fixed on Windows since Rust 1.85, which this needs
 pub fn user_home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
@@ -231,17 +230,44 @@ pub(super) fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Re
 }
 
 /// Every command that handles secrets starts here, so harden the process first.
-pub(super) fn ask_passphrase(confirm_it: bool) -> Result<Typed> {
+pub(super) fn ask_passphrase() -> Result<Typed> {
     harden_process();
     check_startup_risks()?;
-    let passphrase = read_secret("Passphrase: ")?;
-    if confirm_it {
-        if passphrase.text.chars().count() < MIN_PASSPHRASE {
-            return fail(format!("use a passphrase of at least {MIN_PASSPHRASE} characters"));
-        }
-        if *read_secret("Repeat passphrase: ")?.text != *passphrase.text {
-            return fail("passphrases do not match");
-        }
+    read_secret("Passphrase: ")
+}
+
+/// A new passphrase for `name`, typed twice: one that is hard to guess. At a
+/// terminal you are asked until it is, and can have one made; a script fails.
+pub(super) fn ask_new_passphrase(name: &str) -> Result<Zeroizing<String>> {
+    let person = interactive();
+    if person {
+        println!("Use at least four words that don't belong together, or press Enter for random ones.");
     }
-    Ok(passphrase)
+    loop {
+        let passphrase = ask_passphrase()?.text;
+        if person && passphrase.is_empty() {
+            show_random_passphrase()?;
+            continue;
+        }
+        let wrong = match words::weakness(&passphrase, name) {
+            None if *read_secret("Repeat passphrase: ")?.text == *passphrase => return Ok(passphrase),
+            None => "Those two were not the same.".to_owned(),
+            Some(weakness) => weakness,
+        };
+        if !person {
+            return fail(wrong);
+        }
+        println!("{wrong} Try again.");
+    }
+}
+
+/// Show a random passphrase to write down, on a screen of its own: what stays
+/// in the terminal's history could be read there later.
+fn show_random_passphrase() -> Result<()> {
+    use crossterm::{cursor::MoveTo, execute, terminal};
+    execute!(std::io::stdout(), terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All), MoveTo(0, 0))?;
+    println!("Your random passphrase:\n\n    {}\n", *words::passphrase());
+    let done = ask("Write it down on paper. Then press Enter, and type it.");
+    execute!(std::io::stdout(), terminal::Clear(terminal::ClearType::All), terminal::LeaveAlternateScreen)?;
+    done.map(|_| ())
 }

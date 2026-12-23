@@ -1,8 +1,8 @@
 //! The first run, and every start: full-screen pages from opening Chatty to chatting.
 //!
 //! ```text
-//! What Chatty may do  ->  your name and passphrase  ->  swap codes with a
-//! friend  ->  compare numbers on a call  ->  the chat
+//! What Chatty may do  ->  your name and passphrase  ->  your recovery code  ->
+//! swap codes with a friend  ->  compare numbers and addresses on a call  ->  the chat
 //! ```
 //!
 //! Each page asks one thing. One thing on it is lit, and Enter does what it
@@ -26,14 +26,16 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use zeroize::Zeroizing;
 
-use crate::cli::{empty_secret, push_secret, Typed, MAX_SECRET_BYTES, MIN_PASSPHRASE};
+use crate::cli::{address_ends, empty_secret, push_secret, Typed, MAX_SECRET_BYTES};
 use crate::crypto::PublicIdentity;
 use crate::invite::Invite;
+use crate::keystore::Relay;
 use crate::look::{bold, color, columns, finish, ink, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME};
 use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::protocol::MAX_USERNAME;
 use crate::rings::{self, cast, Gallery, Moving, Scene, Seed};
 use crate::window::{self, gather, Question, Window};
+use crate::words;
 
 /// The smallest window the pages fit in.
 pub const SMALLEST: (u16, u16) = (64, 22);
@@ -66,6 +68,13 @@ pub type Trouble = String;
 pub trait Host: Send + Sync + 'static {
     /// Check a name as you typed it: the name as it will be, or what is wrong with it.
     fn name(&self, typed: &str) -> Result<String, String>;
+    /// Make ready to tie your new key to this computer: the recovery code to
+    /// write down. None: the passphrase alone will open the key.
+    fn recovery(&self) -> Option<Zeroizing<String>>;
+    /// Whether this is that code, typed from the paper; if not, what is wrong with it.
+    fn written(&self, typed: &str) -> Result<(), Trouble>;
+    /// You would rather have no recovery code, so the key is not tied either.
+    fn without_recovery(&self);
     /// Make your keys (unless there are some), then do what is allowed.
     /// Called again to try again: what was done already is not done twice.
     /// `doing` hears what it is busy with.
@@ -75,10 +84,12 @@ pub trait Host: Send + Sync + 'static {
         allowed: Allowed,
         doing: &dyn Fn(&str),
     ) -> Result<(Option<Me>, Vec<Trouble>), Trouble>;
-    /// Whether this friend can be added; if not, why.
-    fn check(&self, invite: &Invite) -> Result<(), Trouble>;
-    /// Add a friend whose number you compared.
-    fn add(&self, invite: &Invite) -> Result<(), Trouble>;
+    /// Whether this friend can be added; if not, why. For a friend you have, whose code has
+    /// another address than the one you saved: the one you saved.
+    fn check(&self, invite: &Invite) -> Result<Option<Relay>, Trouble>;
+    /// Add a friend whose number and address you compared. An address you had for
+    /// them is only replaced if it is `replacing`, the one you were shown.
+    fn add(&self, invite: &Invite, replacing: Option<&Relay>) -> Result<(), Trouble>;
     /// Put your code on the clipboard; false if that is not possible here.
     fn copy(&self, code: &str) -> bool;
     /// Open your keys.
@@ -98,9 +109,11 @@ pub enum End {
 enum Page {
     Allow,
     You,
+    Recovery,
     Making,
     Friend,
     Compare,
+    Address,
     Joined,
     Unlock,
 }
@@ -108,6 +121,7 @@ enum Page {
 /// What was asked of the host, and has come back.
 enum Told {
     Doing(String),
+    Recovery(Option<Zeroizing<String>>),
     Made(Box<Result<(Option<Me>, Vec<Trouble>), Trouble>>),
     Copied(bool),
     Added(Result<(), Trouble>),
@@ -172,6 +186,10 @@ struct Pages {
     field: usize,
     secret: Zeroizing<String>,
     again: Zeroizing<String>,
+    /// A random passphrase, if you asked for one.
+    offered: Option<Zeroizing<String>>,
+    /// Your recovery code, until you have typed it from the paper (that is field 1 of its page).
+    recovery: Option<Zeroizing<String>>,
     /// What AltGr typed on these pages (see [`Typed`]).
     alt_gr: Zeroizing<String>,
     /// What is wrong, or happened, in one sentence.
@@ -181,13 +199,15 @@ struct Pages {
     copied: Option<bool>,
     code: Vec<char>,
     friend: Option<Invite>,
+    /// The address you had for that friend, if their code has another.
+    replacing: Option<Relay>,
     busy: Option<String>,
     told: Option<Receiver<Told>>,
     motion: Motion,
     /// What can be clicked, as last drawn, and what the mouse is over.
     spots: Vec<(Rect, Spot)>,
     over: Option<Spot>,
-    /// Whether the numbers match: a yes means that you compared them.
+    /// Whether the numbers, or the addresses, match: a yes means that you compared them.
     asked: Question,
     /// The page as last drawn.
     shown: Option<Buffer>,
@@ -208,6 +228,8 @@ impl Pages {
             field: 0,
             secret: empty_secret(),
             again: empty_secret(),
+            offered: None,
+            recovery: None,
             alt_gr: empty_secret(),
             said: String::new(),
             me: None,
@@ -215,6 +237,7 @@ impl Pages {
             copied: None,
             code: Vec::new(),
             friend: None,
+            replacing: None,
             busy: None,
             told: None,
             motion: Motion::default(),
@@ -235,7 +258,7 @@ impl Pages {
     fn go(&mut self, page: Page) {
         (self.page, self.said) = (page, String::new());
         self.chosen = if page == Page::Allow { self.switches().len() } else { 0 };
-        self.asked = if page == Page::Compare { Question::asked() } else { Question::default() };
+        self.asked = if matches!(page, Page::Compare | Page::Address) { Question::asked() } else { Question::default() };
         // The lights of another page are not these.
         (self.motion.marker, self.motion.buttons, self.over) = (None, Vec::new(), None);
     }
@@ -275,6 +298,12 @@ impl Pages {
         (self.told, self.busy) = (None, None);
         match news {
             Told::Doing(_) => {}
+            Told::Recovery(Some(code)) => {
+                self.recovery = Some(code);
+                self.go(Page::Recovery);
+                self.field = 0;
+            }
+            Told::Recovery(None) => self.make(),
             Told::Made(made) => match *made {
                 Ok((me, troubles)) => {
                     self.me = me;
@@ -309,6 +338,7 @@ impl Pages {
         self.troubles.clear();
         let you = (!self.known).then(|| (self.name.iter().collect(), std::mem::replace(&mut self.secret, empty_secret())));
         self.again = empty_secret();
+        self.offered = None;
         let allowed = self.allowed;
         self.ask("Making your key", move |host, doing| Told::Made(Box::new(host.make(you, allowed, doing))));
     }
@@ -356,6 +386,7 @@ impl Pages {
                     self.said = format!("That is too long: at most {MAX_SECRET_BYTES} bytes.");
                 }
             }
+            Page::Recovery if self.field == 1 => text.chars().for_each(|c| self.type_recovery(c)),
             Page::Friend => {
                 self.chosen = 0;
                 self.code.extend(text.chars().filter(|c| !c.is_whitespace()).take(4096));
@@ -394,9 +425,11 @@ impl Pages {
         match self.page {
             Page::Allow => self.allow_key(key.code),
             Page::You => self.you_key(key.code, control),
+            Page::Recovery => self.recovery_key(key.code, control),
             Page::Making => self.making_key(key.code),
             Page::Friend => self.friend_key(key.code, control),
             Page::Compare => self.compare_key(key.code),
+            Page::Address => self.address_key(key.code),
             Page::Joined if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) => self.end = Some(End::Done),
             Page::Joined => {}
             Page::Unlock => self.unlock_key(key.code, control),
@@ -479,7 +512,10 @@ impl Pages {
     }
 
     fn you_key(&mut self, key: KeyCode, control: bool) {
+        // A click on the second button, which has a key of its own.
+        let another = std::mem::take(&mut self.chosen) == 1 && key == KeyCode::Enter;
         match key {
+            _ if self.field < 2 && (another || control && key == KeyCode::Char('r')) => self.make_one(),
             KeyCode::Enter | KeyCode::Tab | KeyCode::Down => self.next_field(key == KeyCode::Enter),
             KeyCode::Up | KeyCode::BackTab | KeyCode::Esc if self.field > 0 => self.back_a_field(),
             KeyCode::Esc => self.go(Page::Allow),
@@ -495,6 +531,18 @@ impl Pages {
             KeyCode::Char(c) if self.field == 0 && !control => self.type_name(c),
             _ => self.secret_key(key, control),
         }
+    }
+
+    /// Another random name, or a random passphrase to write down and type.
+    fn make_one(&mut self) {
+        if self.field == 0 {
+            self.name = words::username().chars().collect();
+            self.cursor = self.name.len();
+        } else {
+            self.secret.clear();
+            self.offered = Some(words::passphrase());
+        }
+        self.said.clear();
     }
 
     fn back_a_field(&mut self) {
@@ -536,13 +584,13 @@ impl Pages {
                     Err(why) => self.said = why,
                 }
             }
-            1 if self.secret.chars().count() < MIN_PASSPHRASE => {
-                self.said = format!("Use at least {MIN_PASSPHRASE} characters. A few words are easy to remember.");
-            }
-            1 => {
-                self.field = 2;
-                self.said.clear();
-            }
+            1 => match words::weakness(&self.secret, &self.name.iter().collect::<String>()) {
+                Some(weakness) => self.said = weakness,
+                None => {
+                    self.field = 2;
+                    self.said.clear();
+                }
+            },
             _ if !enter => {}
             _ if *self.again != *self.secret => {
                 self.secret.clear();
@@ -550,7 +598,60 @@ impl Pages {
                 self.field = 1;
                 self.said = "Those two were not the same. Choose it again.".into();
             }
-            _ => self.make(),
+            _ => {
+                self.again = empty_secret();
+                self.offered = None;
+                self.go(Page::Making);
+                self.ask("Asking your keyring", |host, _| Told::Recovery(host.recovery()));
+            }
+        }
+    }
+
+    fn recovery_key(&mut self, key: KeyCode, control: bool) {
+        if self.choose(key, 2) {
+            return;
+        }
+        match (self.field, key) {
+            (0, KeyCode::Enter) if self.chosen == 0 => self.recovery_field(1),
+            (0, KeyCode::Enter) => {
+                self.host.without_recovery();
+                self.recovery = None;
+                self.make();
+            }
+            (0, _) => {}
+            (_, KeyCode::Esc) => self.recovery_field(0),
+            (_, KeyCode::Enter) if self.chosen == 1 => self.recovery_field(0),
+            (_, KeyCode::Enter) => {
+                let typed = Zeroizing::new(self.code.iter().collect::<String>());
+                match self.host.written(&typed) {
+                    Ok(()) => {
+                        (self.recovery, self.code) = (None, Vec::new());
+                        self.make();
+                    }
+                    Err(why) => self.said = why,
+                }
+            }
+            (_, KeyCode::Char('u')) if control => self.code.clear(),
+            (_, KeyCode::Backspace) => {
+                self.code.pop();
+                self.said.clear();
+            }
+            (_, KeyCode::Char(c)) if !control => self.type_recovery(c),
+            _ => {}
+        }
+    }
+
+    /// 0: the code is shown. 1: it is gone, and typed from the paper.
+    fn recovery_field(&mut self, field: usize) {
+        (self.field, self.chosen, self.code) = (field, 0, Vec::new());
+        self.said.clear();
+    }
+
+    fn type_recovery(&mut self, c: char) {
+        if self.code.len() < 64 && !c.is_control() {
+            self.code.push(c);
+            self.chosen = 0;
+            self.said.clear();
         }
     }
 
@@ -603,9 +704,9 @@ impl Pages {
     fn try_code(&mut self) {
         let typed: String = self.code.iter().collect();
         let read = Invite::decode(&typed).map_err(|_| "That is not a whole code. Copy all of it: it starts with \"chatty\".".to_owned());
-        match read.and_then(|invite| self.host.check(&invite).map(|()| invite)) {
-            Ok(invite) => {
-                self.friend = Some(invite);
+        match read.and_then(|invite| self.host.check(&invite).map(|replacing| (invite, replacing))) {
+            Ok((invite, replacing)) => {
+                (self.friend, self.replacing) = (Some(invite), replacing);
                 self.code.clear();
                 self.go(Page::Compare);
             }
@@ -614,6 +715,24 @@ impl Pages {
     }
 
     fn compare_key(&mut self, key: KeyCode) {
+        let Some(friend) = &self.friend else { return };
+        let name = friend.username.clone();
+        if self.choose(key, 2) {
+            return;
+        }
+        match key {
+            KeyCode::Enter if self.chosen == 1 => self.go(Page::Address),
+            KeyCode::Enter => {
+                self.leave_friend(format!(
+                    "{name} was not added: the number did not match. Ask them to send their code again, another way."
+                ));
+            }
+            KeyCode::Esc => self.leave_friend(String::new()),
+            _ => {}
+        }
+    }
+
+    fn address_key(&mut self, key: KeyCode) {
         if self.busy.as_ref().is_some_and(|b| !b.is_empty()) {
             return;
         }
@@ -623,20 +742,28 @@ impl Pages {
         }
         match key {
             KeyCode::Enter if self.chosen == 1 => {
-                self.ask("Adding your friend", move |host, _| Told::Added(host.add(&friend)));
+                let replacing = self.replacing.clone();
+                self.ask("Adding your friend", move |host, _| Told::Added(host.add(&friend, replacing.as_ref())));
+            }
+            KeyCode::Enter if self.replacing.is_some() => {
+                self.leave_friend(format!("You keep the address you had for {}.", friend.username));
             }
             KeyCode::Enter => {
-                self.go(Page::Friend);
-                self.said =
-                    format!("{} was not added: the number did not match. Ask them to send their code again, another way.", friend.username);
-                self.friend = None;
+                self.leave_friend(format!(
+                    "{} was not added: the address did not match. Ask them to send their code again, another way.",
+                    friend.username
+                ));
             }
-            KeyCode::Esc => {
-                self.friend = None;
-                self.go(Page::Friend);
-            }
+            KeyCode::Esc => self.leave_friend(String::new()),
             _ => {}
         }
+    }
+
+    /// Back to where codes are swapped, without adding the friend.
+    fn leave_friend(&mut self, said: String) {
+        (self.friend, self.replacing) = (None, None);
+        self.go(Page::Friend);
+        self.said = said;
     }
 
     fn unlock_key(&mut self, key: KeyCode, control: bool) {
@@ -663,6 +790,7 @@ impl Pages {
             Page::Allow => 0.24,
             Page::You if self.field == 0 => 0.30,
             Page::You => 0.34 + 0.02 * self.secret.chars().count().min(12) as f32,
+            Page::Recovery => 0.60,
             Page::Making if self.me.is_none() => 0.60,
             Page::Unlock if self.busy.is_some() => 1.1,
             Page::Unlock => 0.24 + 0.02 * self.secret.chars().count().min(12) as f32,
@@ -671,8 +799,8 @@ impl Pages {
     }
 
     /// What decides how the page looks as a whole: when it changes, the old page melts into the new.
-    fn shape(&self) -> (Page, usize, usize, bool) {
-        (self.page, self.field, self.troubles.len(), self.said.is_empty())
+    fn shape(&self) -> (Page, usize, usize, bool, bool) {
+        (self.page, self.field, self.troubles.len(), self.said.is_empty(), self.offered.is_some())
     }
 
     fn scene(&self) -> Scene {
@@ -681,7 +809,7 @@ impl Pages {
         let mine = self.me.as_ref().map_or(NOBODY, |me| rings::seed(&me.key));
         match (self.page, &self.friend) {
             (Page::Joined, Some(friend)) => Scene::Linked(mine, rings::seed(&friend.key)),
-            (Page::Compare, Some(friend)) => Scene::Apart(mine, rings::seed(&friend.key)),
+            (Page::Compare | Page::Address, Some(friend)) => Scene::Apart(mine, rings::seed(&friend.key)),
             // Someone still to come.
             (Page::Friend, _) => Scene::Apart(mine, NOBODY.map(|b| b.rotate_left(3) ^ 0x35)),
             _ => Scene::One(mine),
@@ -721,9 +849,11 @@ impl Pages {
         match self.page {
             Page::Allow => self.draw_allow(&mut sheet),
             Page::You => self.draw_you(&mut sheet),
+            Page::Recovery => self.draw_recovery(&mut sheet),
             Page::Making => self.draw_making(&mut sheet),
             Page::Friend => self.draw_friend(&mut sheet),
             Page::Compare => self.draw_compare(&mut sheet),
+            Page::Address => self.draw_address(&mut sheet),
             Page::Joined => self.draw_joined(&mut sheet),
             Page::Unlock => self.draw_unlock(&mut sheet),
         }
@@ -773,7 +903,7 @@ impl Pages {
     }
 
     fn draw_you(&self, s: &mut Sheet) {
-        s.title("What should friends call you?", "This is the name they will see.");
+        s.title("What should friends call you?", "Friends see it. It need not be your real name.");
         s.y += 1;
         s.spot(s.x, s.y - 1, s.width.min(46), 3, Spot::Field(0));
         let name = if self.field == 0 { Some(self.cursor) } else { None };
@@ -782,14 +912,48 @@ impl Pages {
         if self.field > 0 {
             s.canvas.text(s.x, s.y, if self.field == 1 { "Choose a passphrase" } else { "Type it once more" }, bold(BONE));
             let gap = if s.roomy { 2 } else { 1 };
-            s.canvas.text(s.x, s.y + gap, "You type it each time you open Chatty. It can't be reset.", ink(ASH));
+            s.canvas.text(s.x, s.y + gap, "It locks your keys. You type it at each start. No reset.", ink(ASH));
             s.y += if s.roomy { 5 } else { 3 };
             s.secret(if self.field == 1 { &self.secret } else { &self.again });
             s.y += 2;
         }
         s.say(&self.said);
-        let after = s.buttons(&["Continue"], 0, 0);
-        s.hint(after, "Enter");
+        if let (1, Some(offered)) = (self.field, &self.offered) {
+            s.canvas.text(s.x, s.y, "Write this down on paper, then type it above:", ink(ASH));
+            s.y = s.canvas.paragraph(s.x, s.y + 1, s.width.min(60) as usize, offered, bold(LIME));
+        }
+        let after = match self.field {
+            0 => s.buttons(&["Continue", "Another name"], 0, 0),
+            1 => s.buttons(&["Continue", "Make one for me"], 0, 0),
+            _ => s.buttons(&["Continue"], 0, 0),
+        };
+        s.hint(after, if self.field < 2 { "or Ctrl-R" } else { "Enter" });
+    }
+
+    fn draw_recovery(&self, s: &mut Sheet) {
+        let width = s.width.min(60) as usize;
+        if self.field == 0 {
+            s.title("Write down your recovery code", "On paper, kept away from this computer.");
+            let code = self.recovery.as_deref().map_or("", String::as_str);
+            for half in [code.get(..19), code.get(20..)].into_iter().flatten() {
+                s.canvas.text(s.x, s.y, half, bold(LIME));
+                s.y += if s.roomy { 2 } else { 1 };
+            }
+            s.y += 1;
+            let text = "Your key is tied to this computer: a stolen copy of it can't be opened elsewhere. For a new computer you \
+                        need a copy of your Chatty folder, this code and your passphrase. The code is shown only now.";
+            s.y = s.canvas.paragraph(s.x, s.y, width, text, ink(ASH));
+            let after = s.buttons(&["I wrote it down", "Go without"], 0, self.chosen);
+            s.hint(after, "← →  Enter");
+            return;
+        }
+        s.title("Type your recovery code", "From the paper, to be sure it is right.");
+        s.y += 1;
+        s.typing(&self.code, Some(self.code.len()));
+        s.y += 3;
+        s.say(&self.said);
+        let after = s.buttons(&["Continue", "Show it again"], 0, self.chosen);
+        s.hint(after, "← →  Enter");
     }
 
     fn draw_making(&self, s: &mut Sheet) {
@@ -860,6 +1024,50 @@ impl Pages {
             s.canvas.text(s.x, s.y, "If someone is in the middle, the numbers won't match.", ink(ASH));
         }
         let after = s.buttons(&["No", "Yes, it matches"], 0, self.chosen);
+        s.hint(after, "← →  Enter");
+    }
+
+    /// The safety number doesn't cover the address in a code: it is compared by itself.
+    fn draw_address(&self, s: &mut Sheet) {
+        let (Some(me), Some(friend)) = (&self.me, &self.friend) else { return };
+        let (name, Some(address)) = (&friend.username, friend.inbox()) else { return };
+        let width = s.width.min(60) as usize;
+        let gap = if s.roomy { 3 } else { 2 };
+        let line = |s: &mut Sheet, label: &str, what: &str, style| {
+            s.canvas.text(s.x, s.y, label, ink(ASH));
+            s.canvas.text(s.x, s.y + 1, what, style);
+            s.y += 1 + gap;
+        };
+        let answers = match &self.replacing {
+            Some(before) => {
+                s.title(&format!("{name} has a new address"), &format!("Ask {name} on the call if this is right."));
+                // The same address with another certificate would look the same.
+                let certificate = |address: &Relay| match &address.fingerprint {
+                    Some(fingerprint) if before.host == friend.inbox().map_or("", |new| &new.host) => {
+                        format!("{}, certificate {}", address_ends(address), hex::encode(&fingerprint[..4]))
+                    }
+                    _ => address_ends(address),
+                };
+                line(s, "How it starts and ends, in this code:", &certificate(address), bold(BONE));
+                line(s, "The one you had:", &certificate(before), ink(BONE));
+                let text = format!(
+                    "If {name} has not set up Chatty again, someone may have changed the code on its way to you. Keep the old one then."
+                );
+                s.y = s.canvas.paragraph(s.x, s.y, width, &text, ink(ASH));
+                ["Keep the old one", "Use the new one"]
+            }
+            None => {
+                s.title(&format!("Is this {name}'s address?"), &format!("{name} reads you how it starts and ends."));
+                line(s, &format!("{name}'s address on Tor:"), &address_ends(address), bold(BONE));
+                if let Some(own) = Invite::decode(&me.code).ok().as_ref().and_then(Invite::inbox) {
+                    line(s, &format!("Then read yours to {name}:"), &address_ends(own), ink(LIME));
+                }
+                let text = format!("Is {name} past this page? Then the command \"chatty direct\" shows it to them.");
+                s.y = s.canvas.paragraph(s.x, s.y, width, &text, ink(ASH));
+                ["No", "Yes, it matches"]
+            }
+        };
+        let after = s.buttons(&answers, 0, self.chosen);
         s.hint(after, "← →  Enter");
     }
 
@@ -1010,11 +1218,11 @@ pub fn fits() -> bool {
 }
 
 /// The first run. `known`: the keys exist, so only what is missing is asked.
-/// `suggested` is a name to start from.
-pub fn first_run(host: Arc<dyn Host>, allowed: Allowed, suggested: Option<String>, known: bool, from_relay: bool) -> std::io::Result<End> {
+/// It starts from a random name.
+pub fn first_run(host: Arc<dyn Host>, allowed: Allowed, known: bool, from_relay: bool) -> std::io::Result<End> {
     let mut pages = Pages::new(host, Page::Allow, known, allowed);
     pages.from_relay = from_relay;
-    pages.name = suggested.unwrap_or_default().chars().collect();
+    pages.name = words::username().chars().collect();
     pages.cursor = pages.name.len();
     show(pages)
 }
