@@ -1,3 +1,20 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+
+use crate::chats::Conversation;
+use crate::client::{ClientError, Contacts, Listener, LoginError, LoginFailure};
+use crate::crypto::{Identity, PublicIdentity};
+use crate::files::{FilePart, OutgoingFile, MAX_FILE_SIZE};
+use crate::hosting::Address;
+use crate::invite::Invite;
+use crate::keystore::{KeyStore, Relay};
+use crate::logging::{Level, Log};
+use crate::screen::{chat_key, BoxFuture, Line, Screen, Style};
+
 use super::*;
 use crate::crypto::SCRYPT_LOG_N_MIN;
 use crate::keystore::NullAnchor;
@@ -838,6 +855,7 @@ fn a_sudo_that_others_can_change_is_passed_over() {
 #[test]
 #[cfg(unix)]
 fn root_runs_only_the_program_that_was_agreed_to() {
+    use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let ran = dir.path().join("ran");
     let folder = dir.path().join("bin");
