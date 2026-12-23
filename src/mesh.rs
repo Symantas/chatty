@@ -22,6 +22,10 @@
 //! times, by the side that dialed it. Your own login to your inbox is renewed
 //! at once when it drops; only if that keeps failing does the chat end.
 //!
+//! You can also *appear offline* ([`Mesh::start_hidden`], [`Mesh::appear`]): your
+//! inbox runs, but its onion service is not published, and nobody is dialed until
+//! you write to them. They see you from then on, as over any link.
+//!
 //! Where a message to a friend goes:
 //!
 //! 1. through your own inbox, if they are there: they logged in to it with
@@ -214,6 +218,14 @@ struct Routes {
     present: HashSet<String>,
     /// The links you dialed, by friend.
     dialed: HashMap<String, Dialed>,
+    /// You appear offline: nobody is dialed until you write to them.
+    hidden: bool,
+}
+
+impl Routes {
+    fn is_linked(&self, name: &str) -> bool {
+        self.present.contains(name) || self.dialed.contains_key(name)
+    }
 }
 
 struct Dialed {
@@ -244,13 +256,36 @@ enum Event {
         waits: Vec<Duration>,
         result: Result<Client, LoginError>,
     },
+    /// Appear online or offline from now on, dialing through this Tor if it is another one.
+    Appear {
+        online: bool,
+        proxy: Option<SocketAddr>,
+        done: oneshot::Sender<()>,
+    },
+    /// You write to a friend while you appear offline: dial them. `done` goes
+    /// away once there is a link, or none can be made.
+    Reach {
+        name: String,
+        done: oneshot::Sender<()>,
+    },
     Close(Option<oneshot::Sender<()>>),
 }
 
 impl Mesh {
     /// Log in to your own inbox, then dial each contact's. Fails only if your
     /// own inbox does not take you (it then stops).
-    pub async fn start(config: MeshConfig, mut inbox: Inbox) -> Result<Mesh, LoginError> {
+    pub async fn start(config: MeshConfig, inbox: Inbox) -> Result<Mesh, LoginError> {
+        Self::start_as(config, inbox, false).await
+    }
+
+    /// As [`start`](Self::start), but you appear offline: nobody is dialed until
+    /// you write to them. The inbox must not be published either: that is for
+    /// whoever runs Tor (see [`tor::OnionService::unpublished`]).
+    pub async fn start_hidden(config: MeshConfig, inbox: Inbox) -> Result<Mesh, LoginError> {
+        Self::start_as(config, inbox, true).await
+    }
+
+    async fn start_as(config: MeshConfig, mut inbox: Inbox, hidden: bool) -> Result<Mesh, LoginError> {
         let Some(pin) = config.own.fingerprint else {
             inbox.server.stop().await;
             return Err(LoginError { message: "your inbox has no certificate".into(), kind: LoginFailure::Other });
@@ -266,7 +301,7 @@ impl Mesh {
         let (events, receiver) = mpsc::unbounded_channel();
         let (linked_tx, linked) = watch::channel(BTreeSet::new());
         let (stopped_tx, stopped) = watch::channel(false);
-        let routes = Arc::new(Mutex::new(Routes { local, present: HashSet::new(), dialed: HashMap::new() }));
+        let routes = Arc::new(Mutex::new(Routes { local, present: HashSet::new(), dialed: HashMap::new(), hidden }));
         let listener = config.listener.clone();
         let coordinator = Coordinator {
             config,
@@ -278,6 +313,7 @@ impl Mesh {
             routes: routes.clone(),
             events: events.clone(),
             dialing: HashSet::new(),
+            wanted: HashMap::new(),
             tried: HashMap::new(),
             told: HashSet::new(),
             short_links: HashMap::new(),
@@ -307,6 +343,45 @@ impl Mesh {
     /// with dialed you).
     pub fn dialed(&self) -> BTreeSet<String> {
         self.inner.routes.lock().unwrap().dialed.keys().cloned().collect()
+    }
+
+    /// Whether you appear offline.
+    pub fn is_hidden(&self) -> bool {
+        self.inner.routes.lock().unwrap().hidden
+    }
+
+    /// Appear online (each friend is dialed, as at the start) or offline (every
+    /// link you dialed is closed, and nobody is dialed until you write to them),
+    /// reaching others through the Tor at `proxy` from now on, if given.
+    ///
+    /// The links that friends made to your inbox end with the Tor that published it.
+    pub async fn appear(&self, online: bool, proxy: Option<SocketAddr>) {
+        let (done, wait) = oneshot::channel();
+        if self.inner.events.send(Event::Appear { online, proxy, done }).is_ok() {
+            let _ = wait.await;
+        }
+    }
+
+    /// Who in `conversation` is dialed first when you write there, as you appear offline.
+    pub fn to_dial(&self, conversation: &Conversation) -> Vec<String> {
+        let routes = self.inner.routes.lock().unwrap();
+        if !routes.hidden {
+            return vec![];
+        }
+        conversation.recipients().into_iter().filter(|name| !routes.is_linked(name)).collect()
+    }
+
+    /// Dial those, all at once, and wait until each has a link or cannot be reached.
+    async fn reach(&self, conversation: &Conversation) {
+        let mut waiting = Vec::new();
+        for name in self.to_dial(conversation) {
+            let (done, wait) = oneshot::channel();
+            let _ = self.inner.events.send(Event::Reach { name, done });
+            waiting.push(wait);
+        }
+        for wait in waiting {
+            let _ = wait.await; // always an error: `done` is only ever dropped
+        }
     }
 
     /// Where a message to `name` goes (see the module's documentation). The
@@ -348,6 +423,7 @@ impl Mesh {
     /// error means nobody was sent it; who alone was not is said in a notice.
     pub async fn send(&self, conversation: &Conversation, text: &str) -> Result<(), ClientError> {
         self.at_home().await;
+        self.reach(conversation).await;
         let (mut failed, mut sent) = (Vec::new(), false);
         for (client, part) in self.split(conversation) {
             match client.send(&part, text).await {
@@ -373,6 +449,7 @@ impl Mesh {
         progress: Box<dyn FnMut(&FilePart) + Send>,
     ) -> Result<(), ClientError> {
         self.at_home().await;
+        self.reach(conversation).await;
         let mut sending = JoinSet::new();
         let mut progress = Some(progress);
         for (client, part) in self.split(conversation) {
@@ -464,6 +541,8 @@ struct Coordinator {
     routes: Arc<Mutex<Routes>>,
     events: mpsc::UnboundedSender<Event>,
     dialing: HashSet<String>,
+    /// Friends you write to while you appear offline: those messages wait for the dial.
+    wanted: HashMap<String, Vec<oneshot::Sender<()>>>,
     /// The address last dialed for each friend: a new one starts the dialing
     /// (see [`Timing::first`]), then only a link that drops does.
     tried: HashMap<String, Relay>,
@@ -498,6 +577,11 @@ impl Coordinator {
                             }
                         }
                     },
+                    Event::Appear { online, proxy, done } => {
+                        self.on_appear(online, proxy);
+                        let _ = done.send(());
+                    }
+                    Event::Reach { name, done } => self.on_reach(name, done),
                     Event::Close(done) => {
                         self.shutdown(&mut events).await;
                         if let Some(done) = done {
@@ -585,8 +669,45 @@ impl Coordinator {
     }
 
     fn is_linked(&self, name: &str) -> bool {
-        let routes = self.routes.lock().unwrap();
-        routes.present.contains(name) || routes.dialed.contains_key(name)
+        self.routes.lock().unwrap().is_linked(name)
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.routes.lock().unwrap().hidden
+    }
+
+    fn on_appear(&mut self, online: bool, proxy: Option<SocketAddr>) {
+        if let Some(proxy) = proxy {
+            self.config.proxy = proxy;
+        }
+        self.wanted.clear();
+        self.tried.clear(); // online: everyone is dialed afresh, at the next check
+        let dialed = {
+            let mut routes = self.routes.lock().unwrap();
+            routes.hidden = !online;
+            if online {
+                HashMap::new()
+            } else {
+                std::mem::take(&mut routes.dialed)
+            }
+        };
+        for link in dialed.into_values() {
+            self.retire(link.client, Duration::ZERO);
+        }
+    }
+
+    fn on_reach(&mut self, name: String, done: oneshot::Sender<()>) {
+        if self.is_linked(&name) {
+            return;
+        }
+        if !self.dialing.contains(&name) {
+            let inbox = self.inboxes().remove(&name).filter(|_| self.config.contacts.get(&name).is_some());
+            let Some(inbox) = inbox else { return };
+            self.dial(name.clone(), inbox, vec![]);
+        }
+        if self.dialing.contains(&name) {
+            self.wanted.entry(name).or_default().push(done);
+        }
     }
 
     fn on_presence(&mut self, name: &str) {
@@ -647,6 +768,9 @@ impl Coordinator {
                 self.retire(dialed.client, Duration::ZERO);
             }
         }
+        if self.is_hidden() {
+            return;
+        }
         for (name, inbox) in inboxes {
             let new_address = self.tried.get(&name) != Some(&inbox);
             if new_address && self.config.contacts.get(&name).is_some() && !self.is_linked(&name) && !self.dialing.contains(&name) {
@@ -676,6 +800,15 @@ impl Coordinator {
 
     fn on_dialed(&mut self, name: String, inbox: Relay, waits: Vec<Duration>, result: Result<Client, LoginError>) {
         self.dialing.remove(&name);
+        // (whoever waits for this dial goes on when this is dropped: at the end, with the link in place)
+        let waiting = self.wanted.remove(&name);
+        if waiting.is_none() && self.is_hidden() {
+            // Dialed before you went offline.
+            if let Ok(client) = result {
+                self.retire(client, Duration::ZERO);
+            }
+            return;
+        }
         let client = match result {
             Ok(client) => client,
             Err(error) => {
@@ -743,8 +876,9 @@ impl Coordinator {
     }
 
     /// Dial again after the first of `waits`; the rest are for if that fails too.
+    /// Not while you appear offline: your next message to them does.
     fn schedule_redial(&mut self, name: String, mut waits: Vec<Duration>) {
-        if waits.is_empty() {
+        if waits.is_empty() || self.is_hidden() {
             return;
         }
         let wait = waits.remove(0);
@@ -756,7 +890,7 @@ impl Coordinator {
     }
 
     fn on_redial(&mut self, name: String, waits: Vec<Duration>) {
-        if self.is_linked(&name) || self.dialing.contains(&name) {
+        if self.is_hidden() || self.is_linked(&name) || self.dialing.contains(&name) {
             return;
         }
         match self.inboxes().remove(&name).filter(|_| self.config.contacts.get(&name).is_some()) {

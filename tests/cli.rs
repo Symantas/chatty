@@ -603,8 +603,17 @@ fn a_real_tor_makes_the_same_address_each_time() {
     chat.expect("chatting over Tor as alice");
     chat.type_line("/invite");
     assert_eq!(chat.expect("chatty2."), code);
+    // The same Tor without the address, and with it again.
+    chat.type_line("/offline");
+    chat.expect("you appear offline");
+    chat.type_line("/online");
+    chat.expect("you are online");
     chat.type_line("/quit");
     assert!(chat.finish().success());
+    let mut hidden = start("chat --offline");
+    hidden.expect("you appear offline");
+    hidden.type_line("/quit");
+    assert!(hidden.finish().success());
 }
 
 /// `chatty` with a stand-in `tor` program, whose onion address is `name`'s.
