@@ -30,6 +30,7 @@ pub mod logging;
 pub mod look;
 pub mod mesh;
 pub mod motion;
+pub mod profiles;
 pub mod protocol;
 pub mod rings;
 pub mod screen;

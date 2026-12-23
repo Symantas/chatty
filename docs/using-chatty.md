@@ -74,6 +74,7 @@ If you'd rather type than use the menu:
 | `/send! report.pdf`, `/send! bob report.pdf` | send any other file, as it is |
 | `/clear`, `/clear all` | forget the messages of this chat, or of all, in this window |
 | `/lock` | hide the chats until you type your passphrase |
+| `/offline`, `/online` | [appear offline](#appearing-offline), and show yourself again |
 | `/invite` | your invite code and safety number |
 | `/add chatty2....` | add a friend from their invite code |
 | `/accept bob` | let in a friend who tried to connect |
@@ -109,7 +110,8 @@ Your friend never sees the file's name on your computer: it arrives as
 yours, inside.
 
 Files from friends are saved to `Downloads/chatty/<friend>/` in your home
-folder (or `~/.chatty/received` if you have no Downloads folder). Chatty
+folder (or `~/.chatty/received` if you have no Downloads folder). A
+[profile](#separate-profiles) keeps them in `~/.chatty/profiles/<name>/received`. Chatty
 never opens or runs them, and never overwrites anything: a second
 `photo.jpg` becomes `photo (1).jpg`. The usual kinds of files that run
 something when opened, such as programs, installers, web pages and older Office
@@ -120,6 +122,56 @@ attachments.
 To change the size limit, start the chat with `chatty chat
 --max-file-size 4000` (in MB). Both of you need the same setting.
 
+## Appearing offline
+
+`/offline` in the chat (it is in the menu too), or `chatty chat --offline` from
+the start, takes your address off Tor. Nobody can reach you, not even with your
+invite code, and Chatty contacts nobody.
+
+When you write to someone, Chatty connects to them first, which can take a
+minute. **They then see that you are online**, and can answer, until you leave,
+or type `/offline` again. In a group, that goes for every member. A friend who
+also appears offline can't be reached.
+
+`/online` shows you to everybody again. Switching either way restarts Tor, so
+files on their way are cut off.
+
+Friends who saw you online see you go. Start with `--offline` if nobody is to
+know that you were there.
+
+## Separate profiles
+
+A profile is a second you: another name, key, passphrase, contacts and address
+on Tor. Use one for each circle of people that should not learn of the others.
+
+```sh
+chatty profile create work    # make it (the name is for you: friends never see it)
+chatty --profile work         # open it
+chatty profile                # list them
+```
+
+Without `--profile` you get the default one, which you have already. When you
+make another, Chatty asks for the passphrase of each one you have, to be sure
+that the new username is not taken there, and to use the same
+[bridges](connecting.md#where-tor-is-blocked-bridges).
+
+Chatty keeps them apart: each has its own Tor, with its own way into the
+network, its own certificate and its own folder for files. A copied profile,
+with the same key or address, does not start. The rest is up to you:
+
+- **Don't be online with both at once.** Whoever has both invite codes can see
+  them come and go together. Chatty asks before it does that.
+  [Appearing offline](#appearing-offline) with one of them is fine. Using one right after the
+  other, day after day, shows a pattern too.
+- **Don't give both codes to one person**, or to people who compare what they
+  know. Your way of writing, the same photo or the same hours can also tell.
+- **The clipboard is shared.** Look at a code before you send it: it could be the
+  other profile's.
+- **On this computer they are not hidden.** The names of your profiles are the
+  names of folders, other programs can see them while Tor runs, and with a keyring
+  they are in it as well. Usernames and contacts are encrypted. Pick profile names
+  that say nothing.
+
 ## Commands in the terminal
 
 | Command | |
@@ -129,6 +181,9 @@ To change the size limit, start the chat with `chatty chat
 | `chatty add CODE` | add a friend from their invite code |
 | `chatty contacts`, `chatty remove-contact bob` | list or remove contacts |
 | `chatty group create friends bob carol`, `chatty group add friends dave` | groups |
+| `chatty chat --offline` | chat, but [appear offline](#appearing-offline) |
+| `chatty profile` | list your [profiles](#separate-profiles); `profile create work` makes one |
+| `chatty --profile work` | open that profile; every command takes `--profile` |
 | `chatty direct` | your address on Tor; `direct on` makes it, and shows your invite code |
 | `chatty bridges` | the [bridges](connecting.md#where-tor-is-blocked-bridges) Chatty reaches Tor through; `set FILE` and `off` change them |
 | `chatty guard` | see how Chatty's memory is protected |
@@ -165,7 +220,8 @@ passphrase: whoever can start Chatty as you could delete the files anyway.
 - **If it is cut short,** by a power cut for example, the next start of Chatty
   finishes it before anything else.
 
-Close every other Chatty first. In a script, add `--yes`.
+While a Chatty is open in the same folder, `chatty wipe` erases nothing and says
+so: close that one first. In a script, add `--yes`.
 
 **The panic key.** In the chat window, also while it is locked, press Ctrl-X and
 type `erase` within 10 seconds. There is no other question. Your key goes first,

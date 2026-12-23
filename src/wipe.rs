@@ -16,13 +16,14 @@
 //! stays, and is named. A new file of Chatty's has to be added here too.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::install::Place;
 use crate::json::{self, Value};
 use crate::keystore::{is_there, no_follow, read_private, sync_parent, write_private, KeyStore};
+use crate::profiles::{self, profile_homes};
 
 /// In your Chatty folder from the first moment of an erase to the last.
 pub const MARKER: &str = "wipe.pending";
@@ -177,8 +178,7 @@ pub fn pending(home: &Path) -> Result<Option<PathBuf>, String> {
     if Marker::read(home)?.is_some() {
         return Ok(Some(home.to_path_buf()));
     }
-    let main = home.parent().filter(|folder| folder.file_name().is_some_and(|name| name == PROFILES)).and_then(Path::parent);
-    let Some(main) = main else { return Ok(None) };
+    let main = profiles::base(home);
     Ok(Marker::read(main)?.filter(|marker| marker.choices.all).map(|_| main.to_path_buf()))
 }
 
@@ -215,10 +215,73 @@ pub fn received_in(folder: &Path) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// The homes of your other profiles in `home`.
-pub fn profile_homes(home: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let folder = home.join(PROFILES);
-    Ok(names(&folder).into_iter().map(|name| folder.join(name)).filter(|home| is_folder(home)).collect())
+/// In a home that a Chatty has open: locked, by each that uses it together with the others, by an
+/// erase alone.
+const IN_USE: &str = "open.lock";
+
+/// A home is in use for as long as this lives, so that nobody starts to erase it; or nobody else
+/// uses it, so that it can be erased. (A Chatty that went on would write its files again.)
+pub struct InUse(File);
+
+impl InUse {
+    /// None: it is being erased.
+    pub fn share(home: &Path) -> std::io::Result<Option<InUse>> {
+        Self::lock(home, File::try_lock_shared)
+    }
+
+    /// None: a Chatty has it open.
+    pub fn alone(home: &Path) -> std::io::Result<Option<InUse>> {
+        Self::lock(home, File::try_lock)
+    }
+
+    fn lock(home: &Path, how: impl Fn(&File) -> Result<(), TryLockError>) -> std::io::Result<Option<InUse>> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        no_follow(&mut options);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(home.join(IN_USE))?;
+        match how(&file) {
+            Ok(()) => Ok(Some(InUse(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let _ = self.0.unlock(); // Windows does it only "eventually" for a closed file
+    }
+}
+
+/// The homes that an erase of `home` takes: with `all`, those of your other profiles too.
+pub fn homes(home: &Path, all: bool) -> std::io::Result<Vec<PathBuf>> {
+    let mut homes = vec![home.to_path_buf()];
+    if all {
+        homes.extend(profile_homes(home)?);
+    }
+    Ok(homes)
+}
+
+/// Keep every Chatty out of what [`finish`] finishes in `home`. Err: which home one has open.
+pub fn alone_to_finish(home: &Path) -> Result<Vec<InUse>, String> {
+    let all = Marker::read(home)?.is_some_and(|marker| marker.choices.all);
+    alone(&homes(home, all).map_err(|e| format!("cannot look for your profiles: {e}"))?)
+}
+
+/// Keep every Chatty out of `homes`. Err: which one has one open.
+pub fn alone(homes: &[PathBuf]) -> Result<Vec<InUse>, String> {
+    let mut held = Vec::new();
+    for home in homes.iter().filter(|home| anything_in(home)) {
+        match InUse::alone(home) {
+            Ok(Some(lock)) => held.push(lock),
+            Ok(None) => return Err(format!("Chatty is open in {}. Close it first, then run this again", home.display())),
+            // A folder in which nothing can be locked must not keep your key from being erased.
+            Err(_) => {}
+        }
+    }
+    Ok(held)
 }
 
 struct Eraser<'a> {
@@ -289,8 +352,8 @@ impl Eraser<'_> {
         self.remove(&home.join(MARKER), false)?;
         self.sync(home);
         self.remove_folder(home)?;
-        if let Some(profiles) = home.parent().filter(|folder| folder.file_name().is_some_and(|name| name == PROFILES)) {
-            self.remove_folder(profiles)?;
+        if profiles::is_profile(home) {
+            self.remove_folder(&profiles::base(home).join(PROFILES))?;
         }
         Ok(())
     }
@@ -569,7 +632,7 @@ fn is_bridges_file(name: &str) -> bool {
 
 /// In your Chatty folder, apart from the key.
 fn is_home_file(name: &str) -> bool {
-    const FILES: [&str; 5] = ["store.json", "store.last", "store.lock", "not-watching", "tie-asked"];
+    const FILES: [&str; 7] = ["store.json", "store.last", "store.lock", IN_USE, "online.lock", "not-watching", "tie-asked"];
     // What an earlier setup left: store.json.old1
     let old = |name: &str| name.rsplit_once(".old").is_some_and(|(of, n)| ["store.json", "store.last"].contains(&of) && is_number(n));
     FILES.contains(&name.strip_suffix(".tmp").unwrap_or(name)) || old(name) || is_bridges_file(name)
@@ -640,6 +703,7 @@ mod tests {
             for name in ["bob/photo.jpg", "bob/.chatty-a1B2c3.part", "carol/list.txt"] {
                 put(&this.received().join(name), "from a friend");
             }
+            put(&this.profile().join("received/bob/work.pdf"), "from a friend");
             for name in PROGRAM {
                 put(&this.root().join(name), "program");
             }
@@ -663,6 +727,13 @@ mod tests {
         }
         fn profile(&self) -> PathBuf {
             self.home().join("profiles").join("work")
+        }
+        fn received_of(&self, home: &Path) -> PathBuf {
+            if home == self.home() {
+                self.received()
+            } else {
+                home.join("received")
+            }
         }
         fn received(&self) -> PathBuf {
             self.root().join("Downloads").join("chatty")
@@ -719,7 +790,7 @@ mod tests {
                 used.get() <= steps
             };
             let store = |home: &Path| self.store(home);
-            let received = |_: &Path| self.received();
+            let received = |home: &Path| self.received_of(home);
             let place = Place { program: self.root().join("bin/chatty"), entry: self.root().join("menu/chatty.desktop") };
             let installed = Some(Installed { place, data: self.root().join("data"), locked: None });
             let result = work(&Tools { store: &store, received: &received, installed, power: &power });
@@ -767,6 +838,8 @@ mod tests {
         "store.json",
         "store.last",
         "store.lock",
+        "open.lock",
+        "online.lock",
         "store.json.old1",
         "store.last.old2",
         "store.json.tmp",
@@ -822,7 +895,9 @@ mod tests {
     #[test]
     fn a_home_with_only_chattys_files_goes_too() {
         let here = Computer::new();
-        let (report, _) = here.with_power(usize::MAX, |tools| start(&here.profile(), Choices::default(), tools).unwrap());
+        let (report, _) = here.with_power(usize::MAX, |tools| {
+            start(&here.profile(), Choices { received: vec!["bob".into()], ..Choices::default() }, tools).unwrap()
+        });
         assert!(report.unfinished.is_empty() && !here.profile().exists(), "{report}");
         assert!(here.home().join(KEY).exists(), "the others stay");
         assert_eq!(here.keeper.0.lock().unwrap().len(), 1, "and their secrets");
@@ -877,7 +952,7 @@ mod tests {
             };
             assert_eq!(home, here.home());
             if here.profile().exists() {
-                assert_eq!(pending(&here.profile()).unwrap().is_some(), true, "a profile opened first is not used either, {when}");
+                assert!(pending(&here.profile()).unwrap().is_some(), "a profile opened first is not used either, {when}");
             }
             // Finishing it is cut short too, a little further each time.
             let mut power = 1 + cut % 3;
@@ -935,7 +1010,7 @@ mod tests {
         let here = Computer::new();
         let locked = Locked(here.keeper.clone(), std::sync::Arc::new(true.into()));
         let store = |home: &Path| KeyStore::with_anchor(home, Box::new(NullAnchor)).with_keeper(Box::new(locked.clone()));
-        let received = |_: &Path| here.received();
+        let received = |home: &Path| here.received_of(home);
         let tools = Tools { store: &store, received: &received, installed: None, power: &|| true };
         let report = start(&here.profile(), Choices::default(), &tools).unwrap();
         assert!(report.unfinished.iter().any(|line| line.contains("the keyring is locked")), "{report}");
@@ -946,14 +1021,32 @@ mod tests {
         locked.1.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(finish(&here.profile(), &tools).unwrap().unwrap().unfinished.is_empty());
         assert_eq!(here.keeper.0.lock().unwrap().len(), 1, "only the other profile's");
-        assert!(!here.profile().exists());
+        assert_eq!(names(&here.profile()), ["received"], "which nobody asked for");
+    }
+
+    #[test]
+    fn a_home_that_a_chatty_has_open_is_not_erased() {
+        let here = Computer::new();
+        let homes = homes(&here.home(), true).unwrap();
+        assert_eq!(homes, [here.home(), here.profile()]);
+        let open = InUse::share(&here.profile()).unwrap().unwrap();
+        let again = InUse::share(&here.profile()).unwrap().unwrap(); // two can have it open
+        assert!(alone(&homes).err().unwrap().contains("work"));
+        drop(open);
+        assert!(alone(&homes).is_err());
+        drop(again);
+        let held = alone(&homes).unwrap();
+        assert!(held.len() == 2 && InUse::share(&here.home()).unwrap().is_none(), "none opens it meanwhile");
+        // The files of the locks go with the others.
+        assert!(here.with_power(usize::MAX, |tools| start(&here.home(), everything(), tools).unwrap()).0.unfinished.is_empty());
+        assert_eq!(here.files(), here.names_of_foreign());
     }
 
     #[test]
     fn a_locked_program_stays_and_says_how_to_remove_it() {
         let here = Computer::new();
         let store = |home: &Path| here.store(home);
-        let received = |_: &Path| here.received();
+        let received = |home: &Path| here.received_of(home);
         let place = Place { program: here.root().join("bin/chatty"), entry: here.root().join("menu/chatty.desktop") };
         let installed = Some(Installed { place, data: here.root().join("data"), locked: Some("/usr/local/bin/chatty".into()) });
         let tools = Tools { store: &store, received: &received, installed, power: &|| true };

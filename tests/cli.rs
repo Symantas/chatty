@@ -603,8 +603,17 @@ fn a_real_tor_makes_the_same_address_each_time() {
     chat.expect("chatting over Tor as alice");
     chat.type_line("/invite");
     assert_eq!(chat.expect("chatty2."), code);
+    // The same Tor without the address, and with it again.
+    chat.type_line("/offline");
+    chat.expect("you appear offline");
+    chat.type_line("/online");
+    chat.expect("you are online");
     chat.type_line("/quit");
     assert!(chat.finish().success());
+    let mut hidden = start("chat --offline");
+    hidden.expect("you appear offline");
+    hidden.type_line("/quit");
+    assert!(hidden.finish().success());
 }
 
 /// `chatty` with a stand-in `tor` program, whose onion address is `name`'s.
@@ -880,6 +889,10 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
     };
 
     let (mut chat, pid) = open();
+    // Nobody pulls the files from under an open chat.
+    let refused = run(&home, &["wipe", "--yes"], "");
+    assert!(!refused.status.success() && text(&refused).contains("Chatty is open in"), "{}", text(&refused));
+    assert!(home.join("identity.key").exists() && !home.join("wipe.pending").exists());
     // SAFETY: attaches to the program this test started, without halting it; no memory is involved.
     let attached = unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0usize, 0usize) } == 0;
     if attached {

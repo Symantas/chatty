@@ -16,9 +16,11 @@ use crate::hardening::harden_process;
 use crate::keystore::{KeyStore, Relay};
 use crate::logging::Log;
 use crate::mesh::{self, Mesh, MeshConfig};
+use crate::profiles::{self, Open};
 use crate::screen::{notice, PlainScreen, Screen, SimpleScreen};
 use crate::server::{OnRefused, RelayConfig};
 use crate::tls::{certificate_fingerprint, ensure_certificate, server_config};
+use crate::tor::OnionService;
 use crate::tor_bundle;
 
 use super::*;
@@ -28,7 +30,11 @@ use super::*;
 const GOODBYE: Duration = Duration::from_secs(2);
 
 /// Where received files are saved: a folder of Chatty's own in your Downloads, if you have one.
+/// A profile but the default one keeps them in its own folder: together they would show its friends beside yours.
 pub(super) fn downloads_folder(home: &Path) -> PathBuf {
+    if profiles::is_profile(home) {
+        return home.join("received");
+    }
     let downloads = user_home().join("Downloads");
     if downloads.is_dir() {
         downloads.join("chatty")
@@ -50,11 +56,12 @@ pub(super) fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<
     };
     if !set_up_now && full_screen && store.direct()?.is_none() {
         // the first run was left before its end, or you come from a relay: go on from there
-        return match first_run(store, Some(identity))? {
+        return match first_run(store, Some(identity), vec![])? {
             Some(identity) => cmd_chat(args, store, Some(identity)),
             None => Ok(()),
         };
     }
+    let open = if args.offline { None } else { Some(go_online_beside(store)?) };
     let own = match store.direct()? {
         Some(own) => own,
         None => {
@@ -69,7 +76,7 @@ pub(super) fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<
             store.direct()?.expect("just made")
         }
     };
-    runtime()?.block_on(chat_direct(own, store.clone(), identity, args.max_file_size * (1 << 20), args.simple))
+    runtime()?.block_on(chat_direct(own, store.clone(), identity, args, open))
 }
 
 /// The app for a person at a terminal (or the simple screen, if asked for);
@@ -132,8 +139,17 @@ impl mesh::Inboxes for LiveInboxes {
 }
 
 /// Chat: run your inbox behind Tor, and link up with each friend online.
-pub(super) async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<Identity>, max_file_size: u64, simple: bool) -> Result<()> {
-    let (screen, app) = open_screen(simple, &format!("Chatty · {} · over Tor", store.username()?));
+/// `open` tells your other profiles that you are online. None: you appear offline.
+pub(super) async fn chat_direct(
+    own: Relay,
+    store: Arc<KeyStore>,
+    identity: Arc<Identity>,
+    args: &ChatArgs,
+    open: Option<Open>,
+) -> Result<()> {
+    // (also if setup has only just made this home)
+    let _in_use = crate::wipe::InUse::share(&store.home).ok().flatten();
+    let (screen, app) = open_screen(args.simple, &format!("Chatty · {} · over Tor", store.username()?));
     if let Some(app) = &app {
         let home = store.home.clone();
         app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *identity.public()));
@@ -149,7 +165,7 @@ pub(super) async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<
         }
         None => Box::new(|what| println!("{what}...")),
     };
-    let result = chat_direct_on(&screen, app, own, store, identity, max_file_size, &*doing).await;
+    let result = chat_direct_on(&screen, app, own, store, identity, args.max_file_size * (1 << 20), open, &*doing).await;
     if result.is_err() {
         screen.close().await; // before saying why
     }
@@ -157,6 +173,7 @@ pub(super) async fn chat_direct(own: Relay, store: Arc<KeyStore>, identity: Arc<
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn chat_direct_on(
     screen: &Arc<dyn Screen>,
     app: Option<Arc<ChatApp>>,
@@ -164,6 +181,7 @@ pub(super) async fn chat_direct_on(
     store: Arc<KeyStore>,
     identity: Arc<Identity>,
     max_file_size: u64,
+    open: Option<Open>,
     doing: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<()> {
     let me = store.username()?;
@@ -189,7 +207,12 @@ pub(super) async fn chat_direct_on(
     config.members = Some(Arc::new(LiveMembers { store: store.clone(), log: log.clone() }));
     config.on_refused = Some(knocked);
     let mut inbox = mesh::Inbox::start(config, &me, 0).await.map_err(|e| CliError::Message(e.to_string()))?;
-    let service = match run_onion_service(&directory, &own.host, own.port, inbox.tor_port(), log).await {
+    let tor_port = inbox.tor_port();
+    let started = match &open {
+        Some(_) => run_onion_service(&directory, &own.host, own.port, tor_port, log.clone()).await,
+        None => run_unpublished(&directory, log.clone()).await,
+    };
+    let service = match started {
         Ok(service) => service,
         Err(e) => {
             inbox.stop().await;
@@ -211,26 +234,130 @@ pub(super) async fn chat_direct_on(
         }),
         options: Options::default(),
         timing: mesh::Timing::default(),
-        own,
+        own: own.clone(),
         proxy: service.socks.expect("asked for"),
     };
-    let mesh = Mesh::start(config, inbox).await.map_err(|e| CliError::Message(e.message))?;
+    let online = open.is_some();
+    let mesh = if online { Mesh::start(config, inbox).await } else { Mesh::start_hidden(config, inbox).await };
+    let mesh = mesh.map_err(|e| CliError::Message(e.message))?;
+    let agreed = online && company(&store)?.is_some(); // you were asked then
+    let presence = Arc::new(Presence {
+        store: store.clone(),
+        own,
+        tor_port,
+        log,
+        mesh: mesh.clone(),
+        app: app.clone(),
+        agreed,
+        running: tokio::sync::Mutex::new(Running { service: Some(service), open }),
+    });
     let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
     let mut hello = vec![
         format!("chatting over Tor as {me}. Tor can take a few minutes to connect you with friends who are online"),
-        "friends can reach you while this chat is open. When someone with your invite code connects, you are asked here to let them in"
-            .into(),
+        if online {
+            "friends can reach you while this chat is open. When someone with your invite code connects, you are asked here to let them in"
+        } else {
+            HIDDEN
+        }
+        .into(),
     ];
     if app.is_some() {
         hello.extend(unanchored(&store)); // the command line said it before, but not the pages
     }
-    let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, notices).await;
+    let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, notices, presence.clone()).await;
     watching.abort();
     if friends_here {
         tokio::time::sleep(GOODBYE).await;
     }
-    drop(service); // and its Tor
+    presence.running.lock().await.service = None; // and its Tor
     Ok(())
+}
+
+/// What appearing offline means, said each time you start to.
+const HIDDEN: &str = "you appear offline: nobody can reach you, and nobody is contacted until you write to them. \
+                      Those you write to see you, until you leave or type /offline again. /online shows you to all";
+
+/// The Tor of your chat, and whether your inbox is published: `/offline` and `/online` change it.
+struct Presence {
+    store: Arc<KeyStore>,
+    own: Relay,
+    /// Where your inbox takes connections from Tor.
+    tor_port: u16,
+    log: Log,
+    mesh: Mesh,
+    app: Option<Arc<ChatApp>>,
+    /// You know that another profile is online beside this one.
+    agreed: bool,
+    running: tokio::sync::Mutex<Running>,
+}
+
+struct Running {
+    /// None if it did not start.
+    service: Option<OnionService>,
+    /// None while you appear offline.
+    open: Option<Open>,
+}
+
+impl Presence {
+    /// Tor cannot be told to take back an onion service that it was started with: it ends, and with it
+    /// every connection to you, and one without the service takes its place.
+    async fn hide(&self) -> Result<String> {
+        let mut running = self.running.lock().await;
+        let (was_online, friends_here) = (!self.mesh.is_hidden(), !self.mesh.linked().is_empty());
+        self.mesh.appear(false, None).await;
+        if !was_online && running.service.is_some() {
+            return Ok("you still appear offline, and are not connected to anybody now".into());
+        }
+        if let Some(app) = &self.app {
+            app.set_connection(crate::app::HIDDEN);
+        }
+        if friends_here {
+            tokio::time::sleep(GOODBYE).await;
+        }
+        end(running.service.take()).await;
+        running.open = None;
+        let service = run_unpublished(&self.store.home.join(INBOX_DIR), self.log.clone()).await;
+        let service =
+            service.map_err(|e| CliError::Message(format!("you appear offline, but cannot reach anybody: {e}. Try again: /offline")))?;
+        self.mesh.appear(false, service.socks).await;
+        running.service = Some(service);
+        Ok(HIDDEN.into())
+    }
+
+    async fn show(&self) -> Result<String> {
+        let mut running = self.running.lock().await;
+        if !self.mesh.is_hidden() {
+            return Ok("you are online already. To appear offline: /offline".into());
+        }
+        if let Some(why) = company(&self.store)?.filter(|_| !self.agreed) {
+            return fail(format!("you still appear offline: {why}. Close it first"));
+        }
+        let open = Open::tell(&self.store.home)?;
+        end(running.service.take()).await;
+        let directory = self.store.home.join(INBOX_DIR);
+        let service = run_onion_service(&directory, &self.own.host, self.own.port, self.tor_port, self.log.clone()).await;
+        let service = service.map_err(|e| CliError::Message(format!("you still appear offline: {e}. Try again: /online")))?;
+        self.mesh.appear(true, service.socks).await;
+        *running = Running { service: Some(service), open: Some(open) };
+        if let Some(app) = &self.app {
+            app.set_connection("connected");
+        }
+        Ok("you are online: friends can reach you in a minute or so".into())
+    }
+}
+
+/// End a Tor, which waits for it.
+async fn end(service: Option<OnionService>) {
+    let _ = tokio::task::spawn_blocking(move || drop(service)).await;
+}
+
+impl Appear for Presence {
+    fn appear(&self, online: bool) -> crate::screen::BoxFuture<'_, String> {
+        Box::pin(async move {
+            let done = if online { self.show().await } else { self.hide().await };
+            done.unwrap_or_else(|e| e.to_string())
+        })
+    }
 }
 
 /// Follow who is online: the app marks them in its list; the other screens get a line.
@@ -253,6 +380,7 @@ pub(super) async fn tell_who_is_online(mut linked: watch::Receiver<BTreeSet<Stri
 }
 
 /// Chat until you leave. Whether a friend was online then.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn chat_until_done(
     screen: Arc<dyn Screen>,
     app: Option<Arc<ChatApp>>,
@@ -261,6 +389,7 @@ pub(super) async fn chat_until_done(
     max_file_size: u64,
     hello: Vec<String>,
     notices: Arc<InboxNotices>,
+    presence: Arc<dyn Appear>,
 ) -> bool {
     let state = Arc::new(ChatState {
         store: store.clone(),
@@ -268,10 +397,11 @@ pub(super) async fn chat_until_done(
         requests: Some(notices.requests.clone()),
         linked: Some(mesh.watch_linked()),
     });
-    let mut shell = ChatShell::new(Arc::new(mesh.clone()), state.clone(), screen.clone(), max_file_size).for_app(app.is_some());
+    let mut shell =
+        ChatShell::new(Arc::new(mesh.clone()), state.clone(), screen.clone(), max_file_size).for_app(app.is_some()).with_presence(presence);
     if let Some(app) = &app {
         app.attach(state);
-        app.set_connection("connected");
+        app.set_connection(if mesh.is_hidden() { crate::app::HIDDEN } else { "connected" });
         if let Some(risk) = crate::locked::swap_risk() {
             screen.show(notice(&format!("WARNING: {risk}"))); // said as Chatty started, but hidden by the pages since
         }

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::keystore::KeyStore;
-use crate::wipe::{self, Choices, Cut, Installed, Report, Tools};
+use crate::profiles;
+use crate::wipe::{self, Choices, Cut, InUse, Installed, Report, Tools};
 
 use super::*;
 
@@ -36,12 +37,26 @@ fn erase(home: &Path, choices: Choices) -> Report {
 
 /// Before anything else, at every start: finish an erase that a power cut (or a file that was
 /// in use) left half done. The exit status, if there was one: then nothing else is done.
-pub(super) fn finish_wipe(home: &Path, opened: bool) -> Option<i32> {
+/// Otherwise what tells an erase that this Chatty has `home` open; `wiping` is one itself.
+pub(super) fn finish_wipe(home: &Path, opened: bool, wiping: bool) -> std::result::Result<Option<InUse>, i32> {
+    let mut open = None;
+    if !wiping && home.join("identity.key").exists() {
+        open = match InUse::share(home) {
+            Ok(None) => {
+                eprintln!("error: Chatty is being erased from {}", home.display());
+                return Err(1);
+            }
+            shared => shared.ok().flatten(), // (nothing can be written there, perhaps: it still opens)
+        };
+    }
     let done = match wipe::pending(home) {
-        Ok(None) => return None,
+        Ok(None) => return Ok(open),
         Ok(Some(home)) => {
+            drop(open);
             eprintln!("Erasing Chatty was not finished. Finishing it now.");
-            with_tools(|tools| wipe::finish(&home, tools)).map(|report| report.unwrap_or_else(|Cut| Report::default()))
+            wipe::alone_to_finish(&home).and_then(|_alone| {
+                with_tools(|tools| wipe::finish(&home, tools)).map(|report| report.unwrap_or_else(|Cut| Report::default()))
+            })
         }
         Err(e) => Err(e),
     };
@@ -61,11 +76,11 @@ pub(super) fn finish_wipe(home: &Path, opened: bool) -> Option<i32> {
     if cfg!(windows) && opened && interactive() {
         let _ = ask("\nPress Enter to close."); // as in main: the window would be gone
     }
-    Some(status)
+    Err(status)
 }
 
 pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
-    let home = std::path::absolute(&store.home)?;
+    let mut home = std::path::absolute(&store.home)?;
     if let Some(pid) = args.wait_for {
         return wait_for(pid);
     }
@@ -78,11 +93,11 @@ pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
             return fail(format!("{} is another user's: nothing was erased", home.display()));
         }
     }
-    let profiles = wipe::profile_homes(&home)?;
-    let mut homes = vec![home.clone()];
+    let others = profiles::others(&home)?.len();
     if args.all {
-        homes.extend(profiles.iter().cloned());
+        home = profiles::base(&home).to_owned(); // all, whichever one you are in
     }
+    let homes = wipe::homes(&home, args.all)?;
     let mut received: Vec<(String, usize, PathBuf)> = Vec::new();
     for folder in homes.iter().map(|home| downloads_folder(home)) {
         if !received.iter().any(|(_, _, known)| *known == folder) {
@@ -97,6 +112,7 @@ pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
     if !args.yes && !interactive() {
         return fail("this erases your key for good, so it asks first, at a terminal. In a script: chatty wipe --yes");
     }
+    let _alone = wipe::alone(&homes).map_err(CliError::Message)?;
     let mut choices = Choices { all: args.all, received: Vec::new(), program: args.program };
     let mut with_files = args.received;
     if !args.yes {
@@ -104,10 +120,10 @@ pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
         homes.iter().for_each(|home| println!("  {}", home.display()));
         println!("\nNobody can bring them back without a copy from elsewhere: not with your passphrase, nor your recovery code.");
         println!("Your friends keep you in their lists; tell them if you come back as someone new.");
-        if !args.all && !profiles.is_empty() {
-            println!("Your {} other profiles stay: 'chatty wipe --all' erases them too.", profiles.len());
+        if !args.all && others > 0 {
+            println!("Your other profiles ({others}) stay: 'chatty wipe --all' erases them too.");
         }
-        println!("\n{NO_PROMISE}\n\nClose every other Chatty first.\n");
+        println!("\n{NO_PROMISE}\n");
         if !received.is_empty() {
             println!("Files your friends sent you:");
             for (friend, count, folder) in &received {

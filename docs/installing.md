@@ -99,6 +99,7 @@ with administrator rights can change anything.
 | source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
 | identity, contacts, your address | `%USERPROFILE%\.chatty` | `~/.chatty` |
 | files from friends | `Downloads\chatty` | `~/Downloads/chatty` |
+| [other profiles](using-chatty.md#separate-profiles), with their files | `%USERPROFILE%\.chatty\profiles` | `~/.chatty/profiles` |
 
 ## Uninstalling
 
@@ -126,9 +127,9 @@ To remove the program by hand and keep your identity:
   shell's startup file.
 
 This leaves your identity and contacts in `~/.chatty`
-(`%USERPROFILE%\.chatty` on Windows). Delete that folder too if you are done
-with them, or better, run `chatty wipe` before you remove the program: that also
-clears your keyring. Nobody can bring them back.
+(`%USERPROFILE%\.chatty` on Windows), other profiles included. Delete that folder
+too if you are done with them, or better, run `chatty wipe --all` before you remove
+the program: that also clears your keyring. Nobody can bring them back.
 
 ## Your files
 

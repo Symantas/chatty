@@ -38,6 +38,16 @@ which workflow made each file. Keep the two apart when you change
 `.github/test-installers.sh` and `test-installers.ps1` test what the
 installers refuse.
 
+## The formal model
+
+`formal/` holds models of the login and the handshake, which
+[ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/) proves against an
+attacker who controls everything in between. `formal/run.sh` proves them in a
+few minutes, and checks that versions weakened on purpose fail. CI runs it too.
+If you change what the login or the handshake sends, signs or derives keys
+from, change the model with it: nothing checks that the two agree.
+[formal/README.md](../formal/README.md) says what is proved, and what isn't.
+
 ## Rules of the code
 
 - **`unsafe` is off**, except where the code says `#[allow(unsafe_code)]`:
@@ -64,6 +74,7 @@ installers refuse.
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, linking up with friends |
 | `src/bridges.rs` | bridges, for where Tor is blocked |
+| `src/profiles.rs`, `src/cli/profiles.rs` | separate profiles: where they are, and that they share nothing |
 | `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
 | `src/invite.rs`, `src/tls.rs`, `src/download.rs` | invite codes, certificates, downloads |
 | `src/cli.rs`, `src/cli/args.rs`, `src/cli/ask.rs` | the `chatty` command: where it starts, its options, questions and passphrases |
@@ -88,7 +99,7 @@ installers refuse.
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
-(`server.rs`), friends linked over Tor (`mesh.rs`), Tor (`tor.rs`), damaged input
+(`server.rs`), friends linked over Tor (`mesh.rs`), appearing offline (`offline.rs`), separate profiles (`profiles.rs`), Tor (`tor.rs`), damaged input
 (`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
 own from torproject.org.

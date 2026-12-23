@@ -23,7 +23,9 @@ other's code.
   only your contacts get in. If someone else tries, Chatty tells you. If it's
   a friend, call them, compare safety numbers, and let them in with
   `/accept bob`.
-- The keys of your address stay in `~/.chatty/inbox/`.
+- To be reachable by nobody, [appear offline](using-chatty.md#appearing-offline).
+- The keys of your address stay in `~/.chatty/inbox/`. Each
+  [profile](using-chatty.md#separate-profiles) has an address, and a Tor, of its own.
 
 If Tor stops while you chat, Chatty starts it again by itself. It doesn't
 use a `tor` older than 0.4.9.14, which is no longer safe: `chatty direct on`
@@ -69,6 +71,10 @@ chatty bridges             # show them
 chatty bridges set FILE    # use the ones in this file instead
 chatty bridges off         # reach Tor without bridges
 ```
+
+A new [profile](using-chatty.md#separate-profiles) starts with the bridges of the
+one you had, if you give that one's passphrase as Chatty asks. After that, each has
+its own list: `chatty --profile work bridges`.
 
 The first time Chatty gets its own Tor there is none to get it through: whoever
 watches your network sees that you visit torproject.org. If that is a problem,
