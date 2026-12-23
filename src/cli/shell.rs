@@ -1,0 +1,892 @@
+//! What you type in the chat and what it shows, whatever the screen.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::watch;
+
+use crate::app::ChatList;
+use crate::chats::Conversation;
+use crate::client::{Client, ClientError, Contacts, Listener};
+use crate::crypto::PublicIdentity;
+use crate::files::{clean_name, file_saved, human_size, FilePart, OutgoingFile};
+use crate::invite::Invite;
+use crate::keystore::{KeyStore, KeyStoreError};
+use crate::mesh::Mesh;
+use crate::screen::{chat_key, notice, BoxFuture, Line, Screen, Style, YES_OR_NO};
+
+use super::*;
+
+/// The store's contacts, re-read on every access.
+///
+/// A chat can run for hours: removing or re-keying a compromised contact in
+/// another terminal must take effect in it at once, not after a restart.
+/// Fails closed: a store that cannot be trusted has no contacts. (One that only
+/// cannot be read just now has those it had, see [`KeyStore::snapshot`].)
+pub struct LiveContacts(pub Arc<KeyStore>);
+
+impl Contacts for LiveContacts {
+    fn get(&self, name: &str) -> Option<PublicIdentity> {
+        self.0.contact(name).ok().flatten()
+    }
+}
+
+pub struct TerminalListener {
+    screen: Arc<dyn Screen>,
+    store: Arc<KeyStore>,
+    pub(super) clock: fn() -> String,
+}
+
+impl TerminalListener {
+    pub fn new(screen: Arc<dyn Screen>, store: Arc<KeyStore>) -> TerminalListener {
+        TerminalListener { screen, store, clock }
+    }
+
+    /// The group label to show, and the chat the line goes to.
+    fn place(&self, sender: &str, group: Option<&str>) -> (Vec<(Style, String)>, String) {
+        let Some(group) = group else { return (vec![], chat_key(sender, false)) };
+        // The sender picks the label, so confirm it against *your* groups.
+        let members = self.store.group(group).ok().flatten().unwrap_or_default();
+        if members.iter().any(|m| m == sender) {
+            return (vec![(Style::Group, format!("[{group}] "))], chat_key(group, true));
+        }
+        // Not your group: it goes to the sender's own chat, with the label marked.
+        (vec![(Style::Warning, format!("[{group} (unconfirmed)] "))], chat_key(sender, false))
+    }
+
+    fn line(&self, sender: &str, group: Option<&str>, style: Style, text: String) -> Line {
+        let (place, chat) = self.place(sender, group);
+        let mut parts = vec![(Style::Time, format!("[{}] ", (self.clock)()))];
+        parts.extend(place);
+        parts.push((Style::Sender, sender.to_owned()));
+        parts.push((style, text));
+        Line::new(parts).in_chat(chat, true)
+    }
+}
+
+impl Listener for TerminalListener {
+    fn on_message(&self, sender: &str, text: &str, group: Option<&str>) {
+        self.screen.show(self.line(sender, group, Style::Plain, format!(": {text}")));
+    }
+
+    fn on_notice(&self, text: &str) {
+        self.screen.show(notice(text));
+    }
+
+    fn on_file(&self, sender: &str, name: &str, size: u64, path: &Path, group: Option<&str>) {
+        self.screen.show(self.line(sender, group, Style::File, format!(" {}", file_saved(name, size, path))));
+    }
+}
+
+/// What the chat shell needs from the client: sending (a stand-in in tests).
+pub trait Messenger: Send + Sync {
+    fn send<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>>;
+    fn send_file(
+        &self,
+        conversation: Conversation,
+        file: OutgoingFile,
+        progress: Box<dyn FnMut(&FilePart) + Send>,
+    ) -> BoxFuture<'static, std::result::Result<(), ClientError>>;
+}
+
+impl Messenger for Client {
+    fn send<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
+        Box::pin(Client::send(self, conversation, text))
+    }
+
+    fn send_file(
+        &self,
+        conversation: Conversation,
+        file: OutgoingFile,
+        progress: Box<dyn FnMut(&FilePart) + Send>,
+    ) -> BoxFuture<'static, std::result::Result<(), ClientError>> {
+        let client = self.clone();
+        Box::pin(async move {
+            let parts = file.parts().map_err(|e| ClientError(e.0))?;
+            client.send_file(&conversation, parts, progress).await
+        })
+    }
+}
+
+impl Messenger for Mesh {
+    fn send<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
+        Box::pin(Mesh::send(self, conversation, text))
+    }
+
+    fn send_file(
+        &self,
+        conversation: Conversation,
+        file: OutgoingFile,
+        progress: Box<dyn FnMut(&FilePart) + Send>,
+    ) -> BoxFuture<'static, std::result::Result<(), ClientError>> {
+        let mesh = self.clone();
+        Box::pin(async move { Mesh::send_file(&mesh, &conversation, &file, progress).await })
+    }
+}
+
+/// How this chat reaches your friends: through a relay, or straight to each one.
+#[derive(Clone)]
+pub(super) enum Connection {
+    Relay(Client),
+    Direct(Mesh),
+}
+
+impl Connection {
+    pub(super) fn messenger(&self) -> Arc<dyn Messenger> {
+        match self {
+            Connection::Relay(client) => Arc::new(client.clone()),
+            Connection::Direct(mesh) => Arc::new(mesh.clone()),
+        }
+    }
+
+    pub(super) async fn closed(&self) {
+        match self {
+            Connection::Relay(client) => client.closed().await,
+            Connection::Direct(mesh) => mesh.closed().await,
+        }
+    }
+
+    pub(super) async fn close(&self) {
+        match self {
+            Connection::Relay(client) => client.close().await,
+            Connection::Direct(mesh) => mesh.close().await,
+        }
+    }
+}
+
+/// What the chat shell shares with the app: who you talk to, and who knocks.
+pub struct ChatState {
+    pub store: Arc<KeyStore>,
+    pub current: Mutex<Option<Conversation>>,
+    /// The friends your relay turned away (when it runs in this chat), for /accept.
+    pub requests: Option<Arc<Mutex<Vec<(String, PublicIdentity)>>>>,
+    /// The friends you are linked with now, in relay-free mode (a relay does not say who is online).
+    pub linked: Option<watch::Receiver<BTreeSet<String>>>,
+}
+
+/// Who a typed name means.
+pub(super) enum Named {
+    Chat(Conversation),
+    Nobody,
+    /// A contact and a group: a message for one must not go to the other.
+    Both,
+}
+
+/// How to say which of the two you mean.
+pub(super) fn which(name: &str) -> String {
+    format!("you have a contact and a group called {name}: write @{name} for the contact, or [{name}] for the group")
+}
+
+impl ChatState {
+    /// The group, or the contact, called `name`.
+    fn find(&self, name: &str, group: bool) -> std::result::Result<Option<Conversation>, KeyStoreError> {
+        if group {
+            let members = self.store.group(name)?.filter(|members| !members.is_empty());
+            return Ok(members.and_then(|members| Conversation::group_chat(name, members).ok()));
+        }
+        Ok(self.store.contact(name)?.map(|_| Conversation::Direct(name.to_owned())))
+    }
+
+    /// Who `typed` means: a name, or @name for only a contact and [name] for only a group.
+    fn named(&self, typed: &str) -> std::result::Result<Named, KeyStoreError> {
+        let group = typed.strip_prefix('[').and_then(|name| name.strip_suffix(']'));
+        let (contact, group) = match (typed.strip_prefix('@'), group) {
+            (Some(name), _) => (self.find(name, false)?, None),
+            (_, Some(name)) => (None, self.find(name, true)?),
+            _ => (self.find(typed, false)?, self.find(typed, true)?),
+        };
+        Ok(match (contact, group) {
+            (Some(_), Some(_)) => Named::Both,
+            (Some(chat), None) | (None, Some(chat)) => Named::Chat(chat),
+            (None, None) => Named::Nobody,
+        })
+    }
+
+    fn set_current(&self, conversation: Option<Conversation>) {
+        *self.current.lock().unwrap() = conversation;
+    }
+}
+
+/// What Tab completes. Not /send!, which is only for those who mean it.
+pub(super) const COMMANDS: [&str; 13] =
+    ["/to", "/msg", "/send", "/invite", "/add", "/accept", "/verify", "/remove", "/newgroup", "/groupadd", "/contacts", "/help", "/quit"];
+
+impl ChatList for ChatState {
+    fn prompt(&self) -> String {
+        match &*self.current.lock().unwrap() {
+            None => "> ".into(),
+            Some(c) if c.group().is_some() => format!("to [{c}]> "),
+            Some(c) => format!("to {c}> "),
+        }
+    }
+
+    fn current(&self) -> Option<Conversation> {
+        self.current.lock().unwrap().clone()
+    }
+
+    /// Every chat there is: each contact, then each group. Empty if the store cannot be trusted.
+    fn conversations(&self) -> Vec<Conversation> {
+        let (Ok(contacts), Ok(groups)) = (self.store.contacts(), self.store.groups()) else { return vec![] };
+        contacts
+            .into_keys()
+            .map(Conversation::Direct)
+            .chain(groups.into_iter().filter_map(|(name, members)| Conversation::group_chat(&name, members).ok()))
+            .collect()
+    }
+
+    /// Talk to `conversation` from now on (None: nobody), as it is now in your store.
+    fn open(&self, conversation: Option<Conversation>) {
+        let conversation = conversation.and_then(|c| self.find(c.name(), c.group().is_some()).ok().flatten());
+        self.set_current(conversation);
+    }
+
+    fn completions(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let contacts = self.store.contacts().map(|c| c.into_keys().collect()).unwrap_or_default();
+        let groups = self.store.groups().map(|g| g.into_keys().collect()).unwrap_or_default();
+        (COMMANDS.iter().map(|c| c.to_string()).collect(), contacts, groups)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.as_ref().map(|r| r.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()).unwrap_or_default()
+    }
+
+    fn online(&self, name: &str) -> Option<bool> {
+        self.linked.as_ref().map(|linked| linked.borrow().contains(name))
+    }
+
+    fn key(&self, name: Option<&str>) -> Option<PublicIdentity> {
+        let snapshot = self.store.snapshot().ok()?;
+        name.map_or(Some(snapshot.public_key), |name| snapshot.member(name))
+    }
+
+    fn invite(&self) -> Option<String> {
+        Some(own_invite(&self.store, self.store.public_key().ok()?).ok()?.encode())
+    }
+}
+
+pub const HELP: &str = "  Talking
+  /to <contact|group>          talk to someone; then just type your messages
+  /msg <contact|group> <text>  send one message elsewhere, staying where you are
+  /send [<name>] <file>        send a JPEG, PNG or WebP photo, to the current chat
+                               or to <name>, without its place, camera and name
+  /send! [<name>] <file>       send any file; what can't be cleaned goes as it is,
+                               with all it says about you
+  Friends
+  /invite                      show your invite code, to send to friends
+  /add <invite code>           add a friend from their invite code
+  /accept [<name>]             let in a friend who asks to join your relay
+  /verify <contact>            show safety numbers to compare in person
+  /remove <contact>            forget a contact
+  /newgroup <name> <contacts>  make a group of contacts
+  /groupadd <group> <contact>  add a contact to a group
+  /contacts                    list contacts and groups
+  /help                        show this help
+  /quit                        leave";
+
+/// A path as typed, or as a terminal pastes a file dropped into it: maybe
+/// quoted, or with its spaces escaped, maybe starting with ~.
+pub fn typed_path(text: &str) -> PathBuf {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let text = if text.len() > 1 && bytes[0] == bytes[text.len() - 1] && (bytes[0] == b'\'' || bytes[0] == b'"') {
+        text[1..text.len() - 1].to_owned()
+    } else {
+        text.replace("\\ ", " ")
+    };
+    match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => {
+            PathBuf::from(format!("{}{rest}", user_home().display()))
+        }
+        _ => PathBuf::from(text),
+    }
+}
+
+/// Turns typed lines into actions. Kept apart from networking so it is testable.
+///
+/// `ask` says whether the screen can ask questions (yes or no) for the
+/// commands that need one, such as /add; without it they say how to do it in a
+/// terminal instead. `echo` shows what you send as a line of its own, for the
+/// app, where what you typed is not left on the screen.
+pub struct ChatShell {
+    client: Arc<dyn Messenger>,
+    pub state: Arc<ChatState>,
+    screen: Arc<dyn Screen>,
+    pub max_file_size: u64,
+    ask: bool,
+    echo: bool,
+    /// The app: Enter on an empty line opens a menu of all you can do.
+    menu: bool,
+    clock: fn() -> String,
+    /// Files being sent, in the background.
+    transfers: Vec<tokio::task::JoinHandle<()>>,
+    closing: watch::Sender<bool>,
+}
+
+impl ChatShell {
+    pub fn new(client: Arc<dyn Messenger>, state: Arc<ChatState>, screen: Arc<dyn Screen>, max_file_size: u64) -> ChatShell {
+        ChatShell {
+            client,
+            state,
+            screen,
+            max_file_size,
+            ask: true,
+            echo: false,
+            menu: false,
+            clock,
+            transfers: Vec::new(),
+            closing: watch::channel(false).0,
+        }
+    }
+
+    pub fn for_app(mut self, app: bool) -> ChatShell {
+        self.echo = app;
+        self.menu = app;
+        self
+    }
+
+    pub fn without_questions(mut self) -> ChatShell {
+        self.ask = false;
+        self
+    }
+
+    pub fn with_clock(mut self, clock: fn() -> String) -> ChatShell {
+        self.clock = clock;
+        self
+    }
+
+    fn out(&self, line: impl Into<Line>) {
+        self.screen.show(line.into());
+    }
+
+    fn say(&self, text: &str) {
+        self.screen.show(notice(text));
+    }
+
+    fn store(&self) -> &KeyStore {
+        &self.state.store
+    }
+
+    pub fn current(&self) -> Option<Conversation> {
+        self.state.current()
+    }
+
+    /// Who what you type goes to.
+    pub fn prompt(&self) -> String {
+        self.state.prompt()
+    }
+
+    /// Say who you can talk to; with a single contact, talk to them right away.
+    pub fn greet(&self) {
+        let (contacts, groups) = match (self.store().contacts(), self.store().groups()) {
+            (Ok(c), Ok(g)) => (c.into_keys().collect::<Vec<_>>(), g.into_keys().collect::<Vec<_>>()),
+            (Err(e), _) | (_, Err(e)) => return self.say(&format!("cannot use your contact list: {e}")),
+        };
+        if contacts.is_empty() && self.state.requests.is_some() {
+            self.say(&format!(
+                "no contacts yet. Send your invite code to friends: when they connect, you are asked here to let them in. {}",
+                self.more()
+            ));
+            return self.show_invite();
+        }
+        if contacts.is_empty() {
+            let how = if self.menu { "from the menu" } else { "with /add <code>" };
+            self.say(&format!("no contacts yet. Send your invite code to a friend, and add theirs here {how}. {}", self.more()));
+            return self.show_invite();
+        }
+        let listed: String = groups.iter().map(|g| format!(", [{g}]")).collect();
+        self.say(&format!("contacts: {}{listed}", contacts.join(", ")));
+        if contacts.len() == 1 {
+            self.state.set_current(Some(Conversation::Direct(contacts[0].clone())));
+            self.say(&format!("talking to {}: just type. {}", contacts[0], self.more()));
+        } else if self.menu {
+            self.say(&format!("pick who to talk to on the left (Ctrl-N/Ctrl-P), then just type. {}", self.more()));
+        } else {
+            self.say(&format!("pick who to talk to with /to <name>, then just type. {}", self.more()));
+        }
+    }
+
+    /// Where to find everything else.
+    fn more(&self) -> &'static str {
+        if self.menu {
+            "Press Enter on an empty line for the menu: everything else is there"
+        } else {
+            "/help for commands"
+        }
+    }
+
+    // --- talking -----------------------------------------------------------------
+
+    /// Process one line. Returns false when the user wants to quit.
+    pub async fn handle_line(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        if line.is_empty() {
+            return true;
+        }
+        if line.starts_with('/') {
+            let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let rest = rest.trim();
+            let result = match name.to_lowercase().as_str() {
+                "/to" => self.to(rest).map(|()| true),
+                "/msg" => self.msg(rest).await.map(|()| true),
+                "/send" => self.send_file(rest, false).map(|()| true),
+                "/send!" => self.send_file(rest, true).map(|()| true),
+                "/invite" => {
+                    self.show_invite();
+                    Ok(true)
+                }
+                "/add" => self.add(rest).await,
+                "/accept" => self.accept(rest).await,
+                "/verify" => self.verify(rest).map(|()| true),
+                "/remove" => self.remove(rest).await,
+                "/newgroup" => self.new_group(rest).map(|()| true),
+                "/groupadd" => self.group_add(rest).map(|()| true),
+                "/contacts" => self.contacts().map(|()| true),
+                "/help" => {
+                    if self.menu {
+                        self.out("  No need to remember these: press Enter on an empty line for the menu.");
+                    }
+                    self.out(HELP);
+                    Ok(true)
+                }
+                "/quit" => Ok(false),
+                _ => {
+                    self.say("unknown command; type /help");
+                    Ok(true)
+                }
+            };
+            return result.unwrap_or_else(|e| {
+                // Fail closed: commands read the store before acting, so
+                // nothing was sent or changed. The chat itself goes on.
+                self.say(&format!("cannot use your contact list: {e}"));
+                true
+            });
+        }
+        match self.current() {
+            None => self.say("choose who to talk to first: /to <contact|group>  (or use /msg)"),
+            Some(conversation) => self.send(&conversation, line).await,
+        }
+        true
+    }
+
+    async fn send(&self, conversation: &Conversation, text: &str) {
+        if let Err(e) = self.client.send(conversation, text).await {
+            return self.say(&format!("not sent: {e}"));
+        }
+        if self.echo {
+            let mut parts = vec![(Style::Time, format!("[{}] ", (self.clock)()))];
+            if conversation.group().is_some() {
+                parts.push((Style::Group, format!("[{conversation}] ")));
+            }
+            parts.push((Style::Own, "you".into()));
+            parts.push((Style::Plain, format!(": {text}")));
+            self.out(Line::new(parts).in_chat(chat_key(conversation.name(), conversation.group().is_some()), false));
+        }
+    }
+
+    fn to(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+        if rest.is_empty() {
+            self.say("usage: /to <contact|group>");
+            return Ok(());
+        }
+        match self.state.named(rest)? {
+            Named::Nobody => self.say(&format!("unknown contact or group '{rest}'")),
+            Named::Both => self.say(&which(rest)),
+            Named::Chat(conversation) => {
+                self.say(&format!("now talking to {conversation}"));
+                self.state.set_current(Some(conversation));
+            }
+        }
+        Ok(())
+    }
+
+    async fn msg(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+        let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
+        if name.is_empty() || text.trim().is_empty() {
+            self.say("usage: /msg <contact|group> <text>");
+            return Ok(());
+        }
+        match self.state.named(name)? {
+            Named::Nobody => self.say(&format!("unknown contact or group '{name}'")),
+            Named::Both => self.say(&format!("not sent: {}", which(name))),
+            Named::Chat(conversation) => self.send(&conversation, text.trim()).await,
+        }
+        Ok(())
+    }
+
+    /// A photo is cleaned first; any other file is sent only if you `insist`.
+    fn send_file(&mut self, rest: &str, insist: bool) -> std::result::Result<(), KeyStoreError> {
+        if rest.is_empty() {
+            let send = if insist { "/send!" } else { "/send" };
+            self.say(&format!("usage: {send} <file>, or {send} <contact|group> <file>"));
+            return Ok(());
+        }
+        let (name, path) = rest.split_once(' ').unwrap_or((rest, ""));
+        let named = if path.trim().is_empty() { Named::Nobody } else { self.state.named(name)? };
+        let (conversation, path) = match named {
+            Named::Chat(conversation) => (Some(conversation), path),
+            Named::Nobody => (self.current(), rest), // the whole line is the file
+            Named::Both => {
+                self.say(&format!("not sent: {}", which(name)));
+                return Ok(());
+            }
+        };
+        let Some(conversation) = conversation else {
+            self.say("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>");
+            return Ok(());
+        };
+        let outgoing = match OutgoingFile::for_sending(&typed_path(path), self.max_file_size, insist) {
+            Ok(outgoing) => outgoing,
+            Err(e) => {
+                self.say(&format!("not sent: {e}"));
+                return Ok(());
+            }
+        };
+        // You see your own name for it, your friend the one that says nothing.
+        let own_name = clean_name(&outgoing.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let how = if outgoing.cleaned { "cleaned" } else { "NOT cleaned" };
+        self.say(&format!(
+            "sending {own_name} ({}) to {conversation}, {how}, as {}; you can go on chatting",
+            human_size(outgoing.size),
+            outgoing.name
+        ));
+        let (client, screen, mut closing) = (self.client.clone(), self.screen.clone(), self.closing.subscribe());
+        self.transfers.retain(|t| !t.is_finished());
+        self.transfers.push(tokio::spawn(async move {
+            let (name, to) = (own_name, conversation.to_string());
+            let mut shown = 0; // percent
+            let (progress_screen, progress_name, progress_to) = (screen.clone(), name.clone(), to.clone());
+            let progress = Box::new(move |part: &FilePart| {
+                let percent = 100 * (part.index + 1) / part.count / 25 * 25;
+                if shown < percent && percent < 100 {
+                    shown = percent;
+                    progress_screen.show(notice(&format!("sending {progress_name} to {progress_to}: {percent}%")));
+                }
+            });
+            let sending = client.send_file(conversation, outgoing, progress);
+            let said = tokio::select! {
+                biased; // a transfer that is done was sent, even as the chat ends
+                result = sending => match result {
+                    Ok(()) => format!("sent {name} to {to}"),
+                    Err(e) => format!("stopped sending {name}: {e}"),
+                },
+                _ = closing.wait_for(|c| *c) => format!("stopped sending {name}: the chat ended"),
+            };
+            screen.show(notice(&said));
+        }));
+        Ok(())
+    }
+
+    /// Stop sending files.
+    pub async fn close(&mut self) {
+        let _ = self.closing.send(true);
+        for transfer in self.transfers.drain(..) {
+            let _ = transfer.await;
+        }
+    }
+
+    fn verify(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+        if rest.is_empty() {
+            self.say("usage: /verify <contact>");
+            return Ok(());
+        }
+        let (key, own) = (self.store().contact(rest)?, self.store().public_key()?);
+        let Some(key) = key else {
+            self.say(&format!("unknown contact '{rest}'"));
+            return Ok(());
+        };
+        self.out(format!("  {rest}'s safety number:  {}", key.fingerprint()));
+        self.out(format!("  your safety number:     {}", own.fingerprint()));
+        self.out("  Compare both with them in person or on a call. If they differ, stop using this contact.");
+        Ok(())
+    }
+
+    fn contacts(&self) -> std::result::Result<(), KeyStoreError> {
+        let (contacts, groups) = (self.store().contacts()?, self.store().groups()?);
+        if contacts.is_empty() {
+            self.say("no contacts yet: add a friend with /add <their invite code>");
+        }
+        for (name, key) in contacts {
+            let online = match self.state.online(&name) {
+                Some(true) => "  online",
+                Some(false) => "  offline",
+                None => "",
+            };
+            self.out(format!("  {name:<16} {}{online}", key.fingerprint()));
+        }
+        for (name, members) in groups {
+            self.out(format!("  [{name}] {}", members.join(", ")));
+        }
+        Ok(())
+    }
+
+    // --- friends -------------------------------------------------------------------
+
+    fn show_invite(&self) {
+        let shown = (|| -> std::result::Result<_, KeyStoreError> {
+            let key = self.store().public_key()?;
+            Ok((own_invite(self.store(), key)?.encode(), key.fingerprint()))
+        })();
+        match shown {
+            Err(e) => self.say(&format!("cannot use your contact list: {e}")),
+            Ok((code, fingerprint)) => {
+                self.say("your invite code (not secret; send it to friends, they add it with /add):");
+                self.out(code);
+                self.say(&format!("your safety number, to compare with theirs on a call or in person: {fingerprint}"));
+            }
+        }
+    }
+
+    /// Ask a yes/no question; None when you left the chat instead of answering.
+    async fn yes(&self, question: &str) -> Option<bool> {
+        self.screen.asking(question);
+        self.say(question);
+        let answer = self.screen.read_line(YES_OR_NO.into()).await?;
+        Some(["y", "yes"].contains(&answer.trim().to_lowercase().as_str()))
+    }
+
+    fn needs_terminal(&self, command: &str) -> bool {
+        if !self.ask {
+            self.say(&format!("this chat cannot ask you questions: use '{command}' in a terminal"));
+        }
+        !self.ask
+    }
+
+    /// Returns Ok(false) when you left the chat instead of answering.
+    async fn add(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
+        if rest.is_empty() {
+            self.say("usage: /add <invite code>   (the chatty1.... or chatty2.... line a friend sent you)");
+            return Ok(true);
+        }
+        let invite = match Invite::decode(rest) {
+            Ok(invite) => invite,
+            Err(e) => {
+                self.say(&format!("not added: {e}"));
+                return Ok(true);
+            }
+        };
+        if invite.username == self.store().username()? || invite.key == self.store().public_key()? {
+            self.say("not added: that is your own invite code. Send it to friends, and add theirs");
+            return Ok(true);
+        }
+        let known = self.store().contact(&invite.username)? == Some(invite.key);
+        match self.verify_and_add(&invite.username, invite.key, "chatty add <code>").await? {
+            Some(true) => {}
+            Some(false) => {
+                if known {
+                    self.note_inbox(&invite)?;
+                }
+                return Ok(true);
+            }
+            None => return Ok(false),
+        }
+        self.say("they need your invite code too, if they do not have it yet (/invite)");
+        if invite.inbox().is_some() {
+            self.note_inbox(&invite)?;
+            return Ok(true);
+        }
+        let current = self.store().relay()?;
+        match (invite.relay(), &current) {
+            (Some(relay), None) => {
+                self.store().set_relay(Some(relay.clone()))?;
+                self.say(&format!("your relay is now {}", describe_relay(relay)));
+            }
+            (Some(relay), Some(current)) if relay != current => self.say(&format!(
+                "{} uses another relay, {}; you stay on yours. To switch: {}",
+                invite.username,
+                describe_relay(relay),
+                relay_command(relay)
+            )),
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// Save the inbox in a contact's invite if they have none, else say it is
+    /// new (replacing one asks, which `chatty add` in a terminal does).
+    fn note_inbox(&self, invite: &Invite) -> std::result::Result<(), KeyStoreError> {
+        let (Some(inbox), name) = (invite.inbox(), &invite.username) else { return Ok(()) };
+        match self.store().inbox(name)? {
+            None => {
+                self.store().set_inbox(name, Some(inbox.clone()))?;
+                self.say(&format!("{name} chats without a relay, over Tor: saved their inbox, {}", describe_relay(inbox)));
+            }
+            Some(current) if current != *inbox => self.say(&format!(
+                "{name} has a new inbox, {}; you keep the one you had. To take the new one, add their code again in a \
+                 terminal: chatty add <code>",
+                describe_relay(inbox)
+            )),
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    async fn accept(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
+        let waiting: Vec<(String, PublicIdentity)> = self.state.requests.as_ref().map(|r| r.lock().unwrap().clone()).unwrap_or_default();
+        let mut rest = rest.to_owned();
+        if rest.is_empty() && waiting.len() == 1 {
+            rest = waiting[0].0.clone(); // the one friend waiting: no need to name them
+        }
+        if rest.is_empty() {
+            if self.state.requests.is_none() {
+                self.say("your relay does not run in this chat: add friends with /add <their invite code>");
+            } else if waiting.is_empty() {
+                self.say("nobody is asking to join your relay right now");
+            } else {
+                // strangers can knock too: only the latest are worth a look
+                let names: Vec<&str> = waiting.iter().rev().take(20).rev().map(|(n, _)| n.as_str()).collect();
+                let more = match waiting.len() - names.len() {
+                    0 => String::new(),
+                    n => format!(" (and {n} before them)"),
+                };
+                self.say(&format!("asking to join: {}{more}. Let one in with /accept <name>", names.join(", ")));
+            }
+            return Ok(true);
+        }
+        let Some((_, key)) = waiting.iter().find(|(name, _)| *name == rest) else {
+            self.say(&format!("'{rest}' is not asking to join your relay. They connect with your invite code, then you are asked here"));
+            return Ok(true);
+        };
+        let added = self.verify_and_add(&rest, *key, "chatty add <code>").await?;
+        if added == Some(true) {
+            if let Some(requests) = &self.state.requests {
+                requests.lock().unwrap().retain(|(name, _)| *name != rest);
+            }
+            if self.store().direct()?.is_some() && self.store().inbox(&rest)?.is_none() {
+                self.say(&format!(
+                    "{rest} gets in at their next try, in a few minutes at most. Ask for their invite code too, and add it with /add: \
+                     without it, only {rest} can start the connection"
+                ));
+            } else {
+                self.say(&format!("{rest} gets in at their next try, in a few seconds"));
+            }
+        }
+        Ok(added.is_some())
+    }
+
+    /// Compare safety numbers with `name`, then add them with `key`. Some(true)
+    /// if added, None if you left the chat instead of answering, else Some(false)
+    /// (and you are told why).
+    async fn verify_and_add(
+        &mut self,
+        name: &str,
+        key: PublicIdentity,
+        terminal_command: &str,
+    ) -> std::result::Result<Option<bool>, KeyStoreError> {
+        match self.store().contact(name)? {
+            Some(known) if known == key => {
+                self.say(&format!("{name} is a contact already. /to {name} to talk"));
+                return Ok(Some(false));
+            }
+            Some(_) => {
+                self.say(&format!(
+                    "not added: {name} is already stored with a DIFFERENT key. If you have verified the new one with them, \
+                     /remove {name} first, then add it"
+                ));
+                return Ok(Some(false));
+            }
+            None => {}
+        }
+        if self.needs_terminal(terminal_command) {
+            return Ok(Some(false));
+        }
+        let theirs = format!("{name}'s safety number:");
+        self.say(&format!("{theirs} {}", key.fingerprint()));
+        self.say(&format!(
+            "{:<width$} {}",
+            "your safety number:",
+            self.store().public_key()?.fingerprint(),
+            width = theirs.chars().count()
+        ));
+        self.say(&format!("Call {name} (or meet) and read both numbers aloud. If someone is posing as {name}, they will not match."));
+        match self.yes(&format!("Do they match what {name} reads to you? (yes/no)")).await {
+            None => return Ok(None),
+            Some(false) => {
+                self.say(&format!("{name} not added"));
+                return Ok(Some(false));
+            }
+            Some(true) => {}
+        }
+        if let Err(e) = self.store().add_contact(name, key) {
+            self.say(&format!("not added: {e}"));
+            return Ok(Some(false));
+        }
+        if self.current().is_none() {
+            // talking to nobody yet: talk to them (and say so there)
+            self.state.open(Some(Conversation::Direct(name.to_owned())));
+            self.say(&format!("added {name}"));
+            self.say(&format!("talking to {name}: just type"));
+        } else {
+            self.say(&format!("added {name}; talk to them with /to {name}"));
+        }
+        Ok(Some(true))
+    }
+
+    async fn remove(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
+        if rest.is_empty() {
+            self.say("usage: /remove <contact>");
+            return Ok(true);
+        }
+        if self.store().contact(rest)?.is_none() {
+            self.say(&format!("unknown contact '{rest}'"));
+            return Ok(true);
+        }
+        if self.needs_terminal(&format!("chatty remove-contact {rest}")) {
+            return Ok(true);
+        }
+        let question = format!(
+            "Remove {rest}? Nothing more is sent to or accepted from them, and they can no longer log in to a relay you run. (yes/no)"
+        );
+        match self.yes(&question).await {
+            None => return Ok(false),
+            Some(false) => {
+                self.say(&format!("kept {rest}"));
+                return Ok(true);
+            }
+            Some(true) => {}
+        }
+        self.store().remove_contact(rest)?;
+        if let Some(current) = self.current().filter(|c| c.recipients().iter().any(|r| r == rest)) {
+            self.state.open(current.group().is_some().then_some(current));
+        }
+        self.say(&format!("removed {rest}"));
+        Ok(true)
+    }
+
+    fn new_group(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+        let mut words = rest.split_whitespace();
+        let name = words.next().unwrap_or("");
+        let members: Vec<String> = words.map(str::to_owned).collect();
+        if members.is_empty() {
+            self.say("usage: /newgroup <name> <contact> [<contact>...]");
+            return Ok(());
+        }
+        if let Err(e) = self.store().create_group(name, &members) {
+            self.say(&format!("no group made: {e}"));
+            return Ok(());
+        }
+        self.say(&format!(
+            "made group {name}: {}. Each of them should make the same group, or your messages show as (unconfirmed) to them. /to {name} to talk",
+            members.join(", ")
+        ));
+        Ok(())
+    }
+
+    fn group_add(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+        let (name, member) = rest.split_once(' ').unwrap_or((rest, ""));
+        let member = member.trim();
+        if name.is_empty() || member.is_empty() {
+            self.say("usage: /groupadd <group> <contact>");
+            return Ok(());
+        }
+        if let Err(e) = self.store().add_group_member(name, member) {
+            self.say(&format!("not added: {e}"));
+            return Ok(());
+        }
+        if let Some(current) = self.current().filter(|c| c.group() == Some(name)) {
+            self.state.open(Some(current)); // send to the new member too
+        }
+        self.say(&format!("added {member} to {name}"));
+        Ok(())
+    }
+}
