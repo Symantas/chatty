@@ -59,6 +59,7 @@ installers refuse.
 | `src/crypto.rs` | identities, handshake, ratcheting sessions, the key file |
 | `src/protocol.rs`, `src/json.rs` | message types and strict JSON |
 | `src/keystore.rs` | contacts, groups and inboxes on disk, signed; rollback protection |
+| `src/vault.rs` | the secret in the keyring that ties your key to this computer; recovery codes |
 | `src/server.rs`, `src/logging.rs` | the server in an inbox (called a relay in the code), and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, linking up with friends |
@@ -67,13 +68,17 @@ installers refuse.
 | `src/invite.rs`, `src/tls.rs`, `src/download.rs` | invite codes, certificates, downloads |
 | `src/cli.rs`, `src/cli/args.rs`, `src/cli/ask.rs` | the `chatty` command: where it starts, its options, questions and passphrases |
 | `src/cli/setup.rs`, `src/cli/account.rs`, `src/cli/contacts.rs` | setting up, unlocking, contacts and invites |
+| `src/cli/vault.rs` | changing the passphrase, and recovery codes |
 | `src/cli/run.rs`, `src/cli/shell.rs` | a chat from connecting to leaving; what you type in it |
-| `src/cli/inbox.rs`, `src/cli/onion.rs` | your inbox while you chat; the `direct` command |
+| `src/cli/inbox.rs`, `src/cli/onion.rs`, `src/cli/bridges.rs` | your inbox while you chat; the `direct` and `bridges` commands |
 | `src/cli/protect.rs` | the offer to lock Chatty and load the kernel guard, at the first start |
 | `src/cli/administrator.rs` | `chatty guard`, and all that asks for administrator rights |
 | `src/app.rs`, `src/screen.rs` | the chat window, the simple screens |
+| `src/app/private.rs` | covering and locking the chat window, forgetting what was read |
+| `src/clipboard.rs` | copying invite codes, and taking them off the clipboard again |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
 | `src/lockdown.rs`, `build.rs` | the program where only an administrator can change it; how Windows loads its DLLs |
+| `src/words.rs`, `src/words.txt` | random names and passphrases, and how strong a passphrase is |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
@@ -81,7 +86,7 @@ installers refuse.
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
-clients against real and malicious relays (`client.rs`), an inbox's limits
+every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
 (`server.rs`), friends linked over Tor (`mesh.rs`), Tor (`tor.rs`), damaged input
 (`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's

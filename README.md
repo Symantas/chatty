@@ -60,13 +60,17 @@ needs, on five pages:
    Linux, with your other programs), and watch for programs and devices
    made to read other programs' memory. If it finds one, it wipes its keys
    and closes. What it sees never leaves your computer.
-2. **Your name and passphrase.** The passphrase locks your keys, and nobody
-   can recover it for you. Chatty then gets Tor, if you have none.
+2. **Your name and passphrase.** Chatty suggests a random name, so that friends
+   needn't see your real one. The passphrase locks your keys, and nobody can
+   recover it for you. Chatty refuses one that is easy to guess, and can make
+   one for you. It then gets Tor, if you have none.
+   You also get a recovery code to write down: [a new
+   computer](docs/installing.md#your-key-and-your-computer) needs it.
 3. **Swap codes.** Copy your code and send it to your friend, any way you
    like. It isn't secret. Paste theirs.
 4. **Compare numbers**, on a call or in person. Your friend reads the number
    on their screen, and you say whether yours shows the same; then the other
-   way round.
+   way round. Then do the same with how your addresses on Tor start and end.
 5. **Chat.** You can write to each other whenever both of you have Chatty
    open. The first time, it can take a few minutes until you see each other,
    because Tor has to connect.
@@ -87,8 +91,9 @@ Chatty removes its hidden details, such as where it was taken. It sends other
 kinds of files only with `/send!`, because it can't clean them. Files from
 friends are saved to `Downloads/chatty/<friend>/`, and Chatty never opens them.
 
-Chatty keeps no history: messages exist only on the screen, and are gone when
-you quit.
+Chatty keeps no history: messages exist only in its window, and are gone when
+you quit. It covers your chats while you are in another window, and locks after
+10 minutes, or at once with Ctrl-L.
 
 All keys, commands and settings are in [Using Chatty](docs/using-chatty.md).
 
