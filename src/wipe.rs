@@ -439,7 +439,8 @@ impl Eraser<'_> {
         if !choices.received.is_empty() {
             self.sweep(folder, crate::files::is_part_name)?;
         }
-        if is_there(folder) && !names(folder).is_empty() {
+        let empty = fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none());
+        if is_there(folder) && !empty {
             self.report.kept.push(format!("{} (files you received, and what else is there)", folder.display()));
         }
         Ok(())
@@ -528,6 +529,11 @@ impl Eraser<'_> {
     /// Remove the regular files in `folder` with a name that `is_own`, then the folder if it is empty.
     fn sweep(&mut self, folder: &Path, is_own: impl Fn(&str) -> bool) -> Step {
         if !is_folder(folder) {
+            return Ok(());
+        }
+        if let Err(e) = fs::read_dir(folder) {
+            // Not an empty one: what is in it cannot be seen.
+            self.report.unfinished.push(format!("{}: {e}", folder.display()));
             return Ok(());
         }
         for name in names(folder).into_iter().filter(|name| is_own(name)) {
@@ -1089,5 +1095,28 @@ mod tests {
             std::os::unix::fs::symlink(here.root().join("planted"), here.home().join(MARKER)).unwrap();
             assert!(pending(&here.home()).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let this = Computer::new();
+        let onion = this.home().join("inbox/onion");
+        let mode = |mode| fs::set_permissions(&onion, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        if fs::read_dir(&onion).is_ok() {
+            return; // root reads everything
+        }
+        let (report, _) = this.with_power(usize::MAX, |tools| start(&this.home(), Choices::default(), tools));
+        let report = report.unwrap();
+        mode(0o700);
+        assert!(report.unfinished.iter().any(|line| line.starts_with(&*onion.to_string_lossy())), "{report}");
+        assert!(!is_there(&this.home().join(KEY)), "the key goes all the same");
+        assert!(is_there(&this.home().join(MARKER)), "the next start tries again");
+        let (report, _) = this.with_power(usize::MAX, |tools| finish(&this.home(), tools));
+        assert_eq!(report.unwrap().unwrap().unfinished, Vec::<String>::new());
+        assert!(!is_there(&onion.join("hs_ed25519_secret_key")));
+        this.check_foreign("at the end");
     }
 }
