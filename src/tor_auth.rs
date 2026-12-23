@@ -82,6 +82,10 @@ pub fn nobody() -> FindAccess {
 
 /// The key of nobody: it stays, so that the service is never a public one.
 const NOBODY: &str = "nobody.auth";
+/// In the folder of the service's keys: who may find it. Tor gives this name.
+pub const AUTHORIZED: &str = "authorized_clients";
+/// In Tor's data folder: whose services you can find.
+pub const FRIENDS: &str = "friends";
 
 /// The files Tor reads the keys from. Dropped, only [`NOBODY`]'s is left.
 #[derive(Debug)]
@@ -96,7 +100,7 @@ impl Files {
     /// Write them for a Tor that is about to start: the service's keys are in `onion_dir` (None: it
     /// has no service), and Tor's own files in `data_dir`. Whatever keys were there before are gone, or it fails.
     pub fn write(onion_dir: Option<&Path>, data_dir: &Path, access: &Access) -> io::Result<Files> {
-        let (authorized, own) = (onion_dir.map(|dir| dir.join("authorized_clients")), data_dir.join("friends"));
+        let (authorized, own) = (onion_dir.map(|dir| dir.join(AUTHORIZED)), data_dir.join(FRIENDS));
         for dir in authorized.iter().chain([&own]) {
             make_private_dir(dir)?;
             empty(dir)?;
@@ -130,6 +134,20 @@ impl Drop for Files {
             }
         }
     }
+}
+
+/// Whether [`Files`] gives this name in [`AUTHORIZED`].
+pub fn is_authorized_file(name: &str) -> bool {
+    name == NOBODY || is_numbered(name, ".auth")
+}
+
+/// Whether [`Files`] gives this name in [`FRIENDS`]. Such a file holds your secret.
+pub fn is_friend_file(name: &str) -> bool {
+    is_numbered(name, ".auth_private")
+}
+
+fn is_numbered(name: &str, ending: &str) -> bool {
+    name.strip_suffix(ending).is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn empty(dir: &Path) -> io::Result<()> {
@@ -238,6 +256,9 @@ mod tests {
         assert_eq!(names(&authorized), ["0.auth", "1.auth", "2.auth", NOBODY]);
         let own = files.own.clone().unwrap();
         assert_eq!(names(&own), ["0.auth_private", "1.auth_private"]);
+        // (an erase knows them all, and only them)
+        assert!(names(&authorized).iter().all(|name| is_authorized_file(name)) && names(&own).iter().all(|name| is_friend_file(name)));
+        assert!(!["bob.auth", ".auth", "0.auth_private"].iter().any(|name| is_authorized_file(name)) && !is_friend_file("0.auth"));
         let line = fs::read_to_string(own.join("0.auth_private")).unwrap();
         assert_eq!(line, format!("{}:descriptor:x25519:{}", "a".repeat(56), base32(&[9; 32])));
         drop(files);

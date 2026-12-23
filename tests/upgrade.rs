@@ -119,7 +119,7 @@ fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
 }
 
-/// Every file in a home, but the lock that any look at it leaves.
+/// Every file in a home, but the empty locks that any look at it leaves.
 fn files(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut folders = vec![home.to_owned()];
@@ -128,7 +128,7 @@ fn files(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 folders.push(path);
-            } else if !path.ends_with("store.lock") {
+            } else if !path.ends_with("store.lock") && !path.ends_with("open.lock") {
                 found.insert(path.clone(), std::fs::read(&path).unwrap());
             }
         }

@@ -48,6 +48,7 @@ removed, can still ask Tor's network about it:
   friends are or how many (Tor hides the number, up to the next 16). A friend
   you remove while you chat is cut off at once, and what they knew of the way
   to your inbox stops working when Tor starts again, which takes a few seconds.
+  (Their Chatty may go on showing you as online for a minute or two.)
 
 To hide from them too, [appear offline](using-chatty.md#appearing-offline), or take a
 new address: quit Chatty, delete the folder `inbox` in your Chatty folder, run

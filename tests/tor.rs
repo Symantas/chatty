@@ -624,6 +624,7 @@ fn a_friend_who_comes_or_goes_starts_tor_again_and_quietly() {
     assert_eq!(pid(dir.path()), third, "started again only when something changed");
     assert_eq!(*loud.lock().unwrap(), Vec::<String>::new());
     assert_eq!(read("args").matches("--SocksPort 127.0.0.1:4242 ").count(), 2, "on the same port");
+    assert_eq!(*running.restarts.borrow(), 2, "who uses it is told");
     drop(running);
 }
 

@@ -148,7 +148,8 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    When contacts change, also in another terminal, Chatty starts Tor again within
    seconds. Telling it to read the keys again would not do: Tor would go on
    sealing with the same secret as before, which a friend you removed has,
-   and with the same ways in. After a new start both are new.
+   and with the same ways in. After a new start both are new. Chatty then dials
+   your other friends itself, as their Tors may look for you where you were.
    Someone else with your address can still fetch the descriptor, and
    open its outer layer. In there are only a throwaway key and a list of random-looking
    entries, filled up to a multiple of 16. So they learn that it exists, and

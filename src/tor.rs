@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use crate::bridges::Bridges;
 use crate::logging::{Level, Log};
@@ -306,6 +307,8 @@ pub struct OnionService {
     /// with the same Tor (relay-free mode needs no other). It stays the same
     /// for as long as this value lives.
     pub socks: Option<SocketAddr>,
+    /// Changes each time Tor has been started again: the connections through the last one are gone.
+    pub restarts: watch::Receiver<u32>,
 }
 
 /// The running `tor`, shared with the thread that keeps it running.
@@ -512,8 +515,9 @@ impl OnionService {
             }
         };
         let (address, socks) = (started.address.clone(), started.socks);
-        let mut service = OnionService { process: process.clone(), keeper: None, address, socks };
-        let keeper = std::thread::Builder::new().name("tor".into()).spawn(move || setup.keep_running(&process, started));
+        let (restarted, restarts) = watch::channel(0);
+        let mut service = OnionService { process: process.clone(), keeper: None, address, socks, restarts };
+        let keeper = std::thread::Builder::new().name("tor".into()).spawn(move || setup.keep_running(&process, started, &restarted));
         // (if it fails, dropping `service` ends Tor)
         service.keeper = Some(keeper.map_err(|e| format!("cannot watch over Tor: {e}"))?);
         Ok(service)
@@ -577,7 +581,7 @@ impl Drop for WayOut {
 
 impl Setup {
     /// Start Tor again whenever it dies, or others have access, until it is to end.
-    fn keep_running(&self, process: &Process, first: Started) {
+    fn keep_running(&self, process: &Process, first: Started, restarted: &watch::Sender<u32>) {
         let (address, bridged) = (first.address.clone(), first.bridged);
         let socks = first.socks.map_or(Socks::No, Socks::This);
         let (mut running, mut since, mut failures, mut told) = (Some(first), Instant::now(), 0, false);
@@ -612,6 +616,7 @@ impl Setup {
                     let who = if self.ports.is_some() { "friends can reach you" } else { "you can reach your friends" };
                     (self.log)(level, &format!("Tor runs again: {who} in a minute or so"));
                     (running, since, told) = (Some(started), Instant::now(), false);
+                    restarted.send_modify(|times| *times += 1);
                 }
                 Ok(_) => {
                     process.kill();

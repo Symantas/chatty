@@ -257,6 +257,38 @@ fn a_weak_finding_is_told_and_chatty_goes_on() {
 }
 
 #[test]
+fn nothing_but_a_debugger_is_a_reason_to_erase_and_only_if_you_chose_it() {
+    if is_child() {
+        let debugger = Findings::from(Finding::Debugger("process 1".into()));
+        assert_eq!(respond::to_erase(&debugger), None, "off until you turn it on");
+        let home = std::path::PathBuf::from("/no/such/home");
+        erase_on_debugger(Some(home.clone()));
+        let text = || "GDB (gdb, process 1)".to_owned();
+        let others = vec![
+            Finding::ToolName(text()),
+            Finding::Interference(text()),
+            Finding::ForeignAccess(text()),
+            Finding::CodeModified(text()),
+            Finding::ForeignCode(text()),
+            Finding::Hardware(text()),
+            Finding::NewDevice(text()),
+            Finding::SecretModified,
+            Finding::WatchedFromStart,
+            Finding::WatchdogStopped,
+        ];
+        for other in &others {
+            assert_eq!(respond::to_erase(&other.clone().into()), None, "{other}");
+        }
+        assert_eq!(respond::to_erase(&Findings::new(others).unwrap()), None, "nor all of them together");
+        assert_eq!(respond::to_erase(&debugger), Some(home));
+        erase_on_debugger(None);
+        assert_eq!(respond::to_erase(&debugger), None);
+        return;
+    }
+    assert!(in_child("nothing_but_a_debugger_is_a_reason_to_erase_and_only_if_you_chose_it").success());
+}
+
+#[test]
 fn a_strong_finding_stops_chatty_even_where_the_screen_can_lock() {
     if is_child() {
         let _hook = on_lock(|_| {

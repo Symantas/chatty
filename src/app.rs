@@ -62,9 +62,9 @@ use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::rings::{cast, seal, seed, Gallery, Moving, Place, Scene, SEAL};
 use crate::screen::{chat_key, notice, BoxFuture, Clear, Line, Screen, Style, YES_OR_NO};
 use crate::window::{self, gather, Question, Window};
-use private::{Door, Habits, Kept};
+use private::{Door, Habits, Kept, Panic};
 
-pub use private::Check;
+pub use private::{Check, Erase};
 
 pub const HOME: &str = "Home";
 /// The state of the connection while you appear offline (see [`ChatApp::set_connection`]).
@@ -140,6 +140,8 @@ enum Action {
     /// Put your invite code on the clipboard.
     CopyInvite,
     Lock,
+    /// Ask for the word that erases your keys.
+    Erase,
     Quit,
 }
 
@@ -324,6 +326,7 @@ struct State {
     answering: bool,
     habits: Habits,
     door: Door,
+    panic: Panic,
     /// Tab's choices, while there is more than one.
     hint: String,
     page: usize,
@@ -617,6 +620,9 @@ impl State {
         if self.door.check.is_some() {
             choices.push(("Lock Chatty now (Ctrl-L)".into(), Action::Lock));
         }
+        if self.panic.erase.is_some() {
+            choices.push(("Erase your keys from this computer (Ctrl-X)".into(), Action::Erase));
+        }
         choices.push(("All commands (help)".into(), Action::Run("/help".into())));
         choices.push(("Quit Chatty".into(), Action::Quit));
         self.set_menu(Some(Menu::new("Chatty", choices)));
@@ -739,6 +745,7 @@ impl ChatApp {
             answering: false,
             habits: Habits::here(),
             door: Door::default(),
+            panic: Panic::default(),
             hint: String::new(),
             page: 10,
             ability: Ability::here(),
@@ -778,6 +785,12 @@ impl ChatApp {
     /// What opens the window again once it is locked. Without it, it never locks.
     pub fn open_with(&self, check: Check) {
         self.state.lock().unwrap().door.check = Some(check);
+    }
+
+    /// What the panic key does: it returns what to say about it, and then Chatty ends. Without
+    /// it, there is no such key.
+    pub fn erase_with(&self, erase: Erase) {
+        self.state.lock().unwrap().panic.erase = Some(erase);
     }
 
     /// Hide the chats until your passphrase is typed, and forget what you have read. `why`
@@ -946,6 +959,7 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
     });
     let mut refresh = tokio::time::interval(REFRESH);
     let (mut last, mut moved, mut changed) = (Instant::now(), false, true);
+    let mut erasing = None;
     let result = loop {
         if leaving.load(Ordering::SeqCst) {
             break Ok(());
@@ -994,6 +1008,11 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
                     if left == Some(Event::FocusLost) {
                         handle(&mut now, Event::FocusLost, &typed);
                     }
+                    if let Some(erase) = now.panic.take_meant() {
+                        // At once: closing the window can wait.
+                        erasing = Some(std::thread::spawn(move || erase()));
+                        break Ok(());
+                    }
                     if let (Some(passphrase), Some(check)) = (now.door.trying.take(), now.door.check.clone()) {
                         let (state, redraw) = (state.clone(), redraw.clone());
                         tokio::task::spawn_blocking(move || {
@@ -1017,10 +1036,19 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
     stop.store(true, Ordering::SeqCst);
     let _ = tokio::task::spawn_blocking(move || reader.join()).await;
     window.close(false);
+    if let Some(erasing) = erasing {
+        let said = erasing.join().unwrap_or_default();
+        crate::locked::wipe_all();
+        eprintln!("{said}");
+        std::process::exit(0); // at once: what else runs here has nothing left to do
+    }
     result
 }
 
 fn handle(state: &mut State, event: Event, typed: &Typing) {
+    if state.panic.takes(&event, Instant::now()) {
+        return;
+    }
     if state.at_the_door(&event, typed) {
         return;
     }
@@ -1100,6 +1128,7 @@ fn act(state: &mut State, action: Action, typed: &Typing) {
             _ => drop(typed.send(Typed::Line("/invite".into()))),
         },
         Action::Lock => drop(state.lock("")),
+        Action::Erase => state.panic.ask(Instant::now()),
         Action::Quit => {
             let _ = typed.send(Typed::Leave);
         }
@@ -1345,6 +1374,10 @@ fn cut(text: &str, width: usize) -> String {
 }
 
 fn render(buf: &mut Buffer, state: &mut State) {
+    if state.panic.asks(Instant::now()) {
+        state.panic.draw(buf);
+        return finish(buf, state.ability.depth);
+    }
     if state.hidden() {
         state.draw_door(buf);
         return finish(buf, state.ability.depth);

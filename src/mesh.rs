@@ -263,6 +263,8 @@ enum Event {
         proxy: Option<SocketAddr>,
         done: oneshot::Sender<()>,
     },
+    /// Your Tor started again.
+    LookAgain,
     /// You write to a friend while you appear offline: dial them. `done` goes
     /// away once there is a link, or none can be made.
     Reach {
@@ -363,6 +365,14 @@ impl Mesh {
         if self.inner.events.send(Event::Appear { online, proxy, done }).is_ok() {
             let _ = wait.await;
         }
+    }
+
+    /// Dial each friend who has no link, as at the start: your Tor started again, and every link through it is gone.
+    ///
+    /// Friends dial you too, but theirs may still know your inbox as your last Tor published it, and
+    /// wait for an answer from there. Yours knows nothing old. (While you appear offline, nobody is dialed.)
+    pub fn look_again(&self) {
+        let _ = self.inner.events.send(Event::LookAgain);
     }
 
     /// Who in `conversation` is dialed first when you write there, as you appear offline.
@@ -593,6 +603,7 @@ impl Coordinator {
                         self.on_appear(online, proxy);
                         let _ = done.send(());
                     }
+                    Event::LookAgain => self.tried.clear(), // everyone is dialed afresh, at the next check
                     Event::Reach { name, done } => self.on_reach(name, done),
                     Event::Close(done) => {
                         self.shutdown(&mut events).await;

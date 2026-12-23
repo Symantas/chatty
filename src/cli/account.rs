@@ -69,6 +69,7 @@ pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
     }
     crate::integrity::watch_others(watch);
     crate::bridges::follow(store);
+    crate::integrity::erase_on_debugger(store.erase()?.then(|| store.home.clone()));
     let devices = store.devices()?;
     crate::hardware::watch(devices);
     if (watch || devices) && crate::integrity::watching() {

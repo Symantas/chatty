@@ -483,6 +483,30 @@ fn a_first_dial_that_fails_is_tried_again_until_the_friend_can_be_reached() {
 }
 
 #[test]
+fn after_your_tor_started_again_you_look_for_your_friends_yourself() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await; // her only try
+        bob.start(&tor).await; // so bob dialed alice, and would dial again
+        alice.linked_with(&["bob"]).await;
+        // Her Tor ends: his link with it, and what his Tor knows of her inbox leads nowhere now.
+        tor.withdraw(&alice.own.host);
+        tor.cut(&alice.own.host);
+        alice.linked_with(&[]).await;
+        assert!(alice.mesh().dialed().is_empty());
+        alice.mesh().look_again();
+        alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await;
+        assert_eq!(alice.mesh().dialed(), ["bob".to_owned()].into());
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
 fn a_friend_let_in_later_gets_in_without_starting_again() {
     run(async {
         let tor = FakeTor::start().await;
@@ -492,7 +516,7 @@ fn a_friend_let_in_later_gets_in_without_starting_again() {
         alice.start(&tor).await;
         bob.start(&tor).await;
         bob.recorder.wait_for_notice(&["alice's inbox did not let you in"]).await;
-        alice.book.keys.lock().unwrap().insert("bob".into(), bob.key()); // as /accept does: no inbox known
+        alice.book.keys.lock().unwrap().insert("bob".into(), bob.key()); // no inbox known
         alice.linked_with(&["bob"]).await;
         bob.linked_with(&["alice"]).await;
         assert!(alice.mesh().dialed().is_empty());

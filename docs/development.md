@@ -81,6 +81,7 @@ from, change the model with it: nothing checks that the two agree.
 | `src/cli.rs`, `src/cli/args.rs`, `src/cli/ask.rs` | the `chatty` command: where it starts, its options, questions and passphrases |
 | `src/cli/setup.rs`, `src/cli/account.rs`, `src/cli/contacts.rs` | setting up, unlocking, contacts and invites |
 | `src/cli/vault.rs` | changing the passphrase, and recovery codes |
+| `src/wipe.rs`, `src/cli/wipe.rs` | erasing Chatty so that a power cut can't leave it half done (a new file of Chatty's needs its name there); `chatty wipe`, the panic key, the countdown after a debugger |
 | `src/cli/run.rs`, `src/cli/shell.rs` | a chat from connecting to leaving; what you type in it |
 | `src/cli/inbox.rs`, `src/cli/onion.rs`, `src/cli/bridges.rs` | your inbox while you chat; the `direct` and `bridges` commands |
 | `src/cli/protect.rs` | the offer to lock Chatty and load the kernel guard, at the first start |

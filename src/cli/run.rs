@@ -135,10 +135,13 @@ pub(super) async fn chat_direct(
     args: &ChatArgs,
     open: Option<Open>,
 ) -> Result<()> {
+    // (also if setup has only just made this home)
+    let _in_use = crate::wipe::InUse::share(&store.home).ok().flatten();
     let (screen, app) = open_screen(args.simple, &format!("Chatty · {} · over Tor", store.username()?));
     if let Some(app) = &app {
         let home = store.home.clone();
         app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *identity.public()));
+        app.erase_with(Arc::new(panic_erase(store.home.clone())));
     }
     let mut locks = None; // for as long as there is a window
                           // The window is there at once, and says what it waits for; the other screens say it in words.
@@ -228,6 +231,7 @@ pub(super) async fn chat_direct_on(
     let online = open.is_some();
     let mesh = if online { Mesh::start(config, inbox).await } else { Mesh::start_hidden(config, inbox).await };
     let mesh = mesh.map_err(|e| CliError::Message(e.message))?;
+    look_again_with(&service, &mesh);
     let agreed = online && company(&store)?.is_some(); // you were asked then
     let presence = Arc::new(Presence {
         store: store.clone(),
@@ -302,6 +306,7 @@ impl Presence {
         let service = run_unpublished(&self.store.home.join(INBOX_DIR), live_access(self.store.clone()), self.log.clone()).await;
         let service =
             service.map_err(|e| CliError::Message(format!("you appear offline, but cannot reach anybody: {e}. Try again: /offline")))?;
+        look_again_with(&service, &self.mesh);
         self.mesh.appear(false, service.socks).await;
         running.service = Some(service);
         Ok(HIDDEN.into())
@@ -321,6 +326,7 @@ impl Presence {
         let access = live_access(self.store.clone());
         let service = run_onion_service(&directory, &self.own.host, self.own.port, self.tor_port, access, self.log.clone()).await;
         let service = service.map_err(|e| CliError::Message(format!("you still appear offline: {e}. Try again: /online")))?;
+        look_again_with(&service, &self.mesh);
         self.mesh.appear(true, service.socks).await;
         *running = Running { service: Some(service), open: Some(open) };
         if let Some(app) = &self.app {
@@ -328,6 +334,16 @@ impl Presence {
         }
         Ok("you are online: friends can reach you in a minute or so".into())
     }
+}
+
+/// Whenever this Tor starts again, for as long as it is kept, look for your friends again.
+fn look_again_with(service: &OnionService, mesh: &Mesh) {
+    let (mut restarts, mesh) = (service.restarts.clone(), mesh.clone());
+    tokio::spawn(async move {
+        while restarts.changed().await.is_ok() {
+            mesh.look_again();
+        }
+    });
 }
 
 /// End a Tor, which waits for it.
