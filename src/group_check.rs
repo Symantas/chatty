@@ -91,7 +91,7 @@ impl Item {
             sender: raw[16..32].try_into().expect("16 bytes"),
             digest: raw[32..].try_into().expect("32 bytes"),
         };
-        Ok(raw.chunks_exact(Item::SIZE).map(item).collect())
+        Ok(raw.as_chunks::<{ Item::SIZE }>().0.iter().map(|raw| item(raw)).collect())
     }
 }
 
