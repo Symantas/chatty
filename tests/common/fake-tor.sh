@@ -3,6 +3,7 @@
 # address is $CHATTY_TEST_ONION. It notes the address's port in the folder
 # $CHATTY_TEST_TOR, where the stand-in network (fake_tor.rs) finds it, and names
 # that network's SOCKS port, $CHATTY_TEST_SOCKS, as its own.
+[ "$1" != --version ] || { echo 'Tor version 0.4.9.18.'; exit; }
 socks=0
 while [ $# -gt 0 ]; do
     case "$1" in
