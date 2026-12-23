@@ -18,7 +18,7 @@ pub(super) fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         return Err(not_set_up(store));
     }
     await_permission(store);
-    let identity = ask_passphrase(false)?.open(store, |passphrase| store.unlock(passphrase));
+    let identity = ask_passphrase()?.open(store, |passphrase| store.unlock(passphrase));
     say_warnings(store);
     let identity = identity?;
     follow_permission(store)?;
@@ -106,7 +106,7 @@ pub(super) fn cmd_reanchor(store: &Arc<KeyStore>) -> Result<()> {
     println!("You see what that changes, and are asked, before anything is done.");
     // Asked while the list is open but not trusted yet; a prompt that ends (Ctrl-C) is a no.
     let ended = Mutex::new(None);
-    let trusted = ask_passphrase(false)?.open(store, |passphrase| {
+    let trusted = ask_passphrase()?.open(store, |passphrase| {
         store.reanchor_if(passphrase, |restored| {
             println!("\n{restored}\n");
             println!("If you did not restore it, someone may have put back an old copy: say no.");

@@ -11,6 +11,9 @@ struct Stub {
     /// Tor gave no address.
     no_address: bool,
     added: Mutex<Vec<String>>,
+    /// The address saved for the friend, if there is one.
+    saved: Option<Relay>,
+    replaced: Mutex<Vec<Option<Relay>>>,
     copied: Mutex<Vec<String>>,
     /// What AltGr typed in the last passphrase.
     alt_gr: Mutex<String>,
@@ -41,14 +44,15 @@ impl Host for Stub {
         let me = (!self.no_address).then(|| Me { key: me.key, code: me.encode() });
         Ok((me, if troubles.is_empty() { vec![] } else { troubles.remove(0) }))
     }
-    fn check(&self, invite: &Invite) -> Result<(), Trouble> {
+    fn check(&self, invite: &Invite) -> Result<Option<Relay>, Trouble> {
         if invite.username == "alice" {
             Err("That is your own code.".into())
         } else {
-            Ok(())
+            Ok(self.saved.clone())
         }
     }
-    fn add(&self, invite: &Invite) -> Result<(), Trouble> {
+    fn add(&self, invite: &Invite, replacing: Option<&Relay>) -> Result<(), Trouble> {
+        self.replaced.lock().unwrap().push(replacing.cloned());
         self.added.lock().unwrap().push(invite.username.clone());
         Ok(())
     }
@@ -127,6 +131,11 @@ fn from_opening_chatty_to_chatting() {
     p.asked.later();
     press(&mut p, KeyCode::Right);
     press(&mut p, KeyCode::Enter);
+    let text = shown(&mut p, 80, 24);
+    assert!(p.page == Page::Address && text.matches("2gzyxa5i … len53wid").count() == 2, "{text}");
+    p.asked.later();
+    press(&mut p, KeyCode::Right);
+    press(&mut p, KeyCode::Enter);
     assert_eq!((p.page, host.added.lock().unwrap().clone()), (Page::Joined, vec!["bob".to_owned()]));
     press(&mut p, KeyCode::Enter);
     assert_eq!(p.end, Some(End::Done));
@@ -177,8 +186,8 @@ fn a_passphrase_is_long_enough_and_typed_twice_the_same() {
     press(&mut p, KeyCode::Enter);
     type_in(&mut p, "short");
     press(&mut p, KeyCode::Enter);
-    assert!(p.field == 1 && p.said.contains("at least 8"));
-    type_in(&mut p, "er than");
+    assert!(p.field == 1 && p.said.contains("too easy to guess"));
+    type_in(&mut p, "er than most lamps");
     press(&mut p, KeyCode::Enter);
     type_in(&mut p, "something else");
     press(&mut p, KeyCode::Enter);
@@ -245,7 +254,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
 #[test]
 fn every_page_fits_the_smallest_window_and_others() {
     let bob = friend("a_name_as_long_as_names_can_be_32");
-    for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Joined, Page::Unlock] {
+    for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Address, Page::Joined, Page::Unlock] {
         for (width, height) in [SMALLEST, (80, 24), (120, 30), (200, 60)] {
             let (mut p, _) = pages(page);
             p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
@@ -257,7 +266,11 @@ fn every_page_fits_the_smallest_window_and_others() {
             let text = shown(&mut p, width, height);
             let buttons = text
                 .lines()
-                .filter(|l| ["Continue", "Try again", "Not now", "Yes, it matches", "Start chatting", "Open"].iter().any(|b| l.contains(b)))
+                .filter(|l| {
+                    ["Continue", "Try again", "Not now", "Yes, it matches", "Use the new one", "Start chatting", "Open"]
+                        .iter()
+                        .any(|b| l.contains(b))
+                })
                 .count();
             assert!(buttons >= 1, "{page:?} at {width}x{height}:\n{text}");
             if page == Page::Allow {
@@ -273,7 +286,7 @@ fn every_page_fits_the_smallest_window_and_others() {
 fn draw_the_pages() {
     let Some(folder) = std::env::var_os("CHATTY_DRAW") else { return };
     let gallery = Gallery::patient();
-    for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Joined, Page::Unlock] {
+    for page in [Page::Allow, Page::You, Page::Making, Page::Friend, Page::Compare, Page::Address, Page::Joined, Page::Unlock] {
         for (width, height) in [(120, 34), (120, 30), (80, 24)] {
             let (mut p, _) = pages(page);
             if !matches!(page, Page::Allow | Page::You) {
@@ -339,6 +352,11 @@ fn the_mouse_can_do_all_of_it() {
     assert_eq!(p.page, Page::Compare, "that click was meant for the page before");
     p.asked.later();
     click(&mut p, "Yes, it matches");
+    assert_eq!(p.page, Page::Address);
+    click(&mut p, "Yes, it matches");
+    assert_eq!(p.page, Page::Address, "that click was meant for the page before");
+    p.asked.later();
+    click(&mut p, "Yes, it matches");
     click(&mut p, "Start chatting");
     assert_eq!((p.end, host.added.lock().unwrap().len()), (Some(End::Done), 1));
 }
@@ -401,4 +419,59 @@ fn a_page_s_lights_glide_and_come_to_rest() {
         p.motion.step(0.016);
     }
     assert!(knob(&p) == 0.0 && !p.motion.step(0.016));
+}
+
+#[test]
+fn a_new_address_is_taken_only_if_you_say_so() {
+    let before = Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([9; 32])).unwrap();
+    for (keys, replaced) in [(&[KeyCode::Enter][..], false), (&[KeyCode::Esc], false), (&[KeyCode::Right, KeyCode::Enter], true)] {
+        let host = Arc::new(Stub { saved: Some(before.clone()), ..Stub::default() });
+        let mut p = Pages::new(host.clone(), Page::Friend, true, ALLOWED);
+        p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
+        p.motion.still = true;
+        p.paste(Zeroizing::new(friend("bob").encode()));
+        p.asked.later();
+        press(&mut p, KeyCode::Right);
+        press(&mut p, KeyCode::Enter);
+        // Both are shown, here with what differs: the certificate.
+        for (width, height) in [SMALLEST, (120, 30)] {
+            let text = shown(&mut p, width, height);
+            assert!(
+                text.contains("new address") && text.contains("certificate 07070707") && text.contains("certificate 09090909"),
+                "{text}"
+            );
+            assert!(text.split_whitespace().collect::<Vec<_>>().join(" ").contains("Keep the old one then."), "{text}");
+        }
+        p.asked.later();
+        keys.iter().for_each(|key| press(&mut p, *key));
+        assert_eq!(*host.replaced.lock().unwrap(), if replaced { vec![Some(before.clone())] } else { vec![] });
+        assert_eq!(p.page, if replaced { Page::Joined } else { Page::Friend });
+        assert!(replaced || (p.friend.is_none() && p.replacing.is_none()));
+    }
+}
+
+#[test]
+fn a_name_and_a_passphrase_can_be_made_for_you() {
+    let (mut p, host) = pages(Page::You);
+    let control_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    p.key(control_r);
+    let first: String = p.name.iter().collect();
+    click(&mut p, "Another name");
+    let name: String = p.name.iter().collect();
+    assert!(crate::protocol::valid_username(&name) && name != first && p.field == 0);
+    press(&mut p, KeyCode::Enter);
+    type_in(&mut p, "abc");
+    click(&mut p, "Make one for me");
+    let made = p.offered.as_ref().unwrap().to_string();
+    assert!(p.secret.is_empty() && shown(&mut p, 80, 24).contains(&made));
+    p.said = crate::words::weakness("abc", "").unwrap();
+    let text = shown(&mut p, SMALLEST.0, SMALLEST.1);
+    assert!(text.contains(made.split(' ').next_back().unwrap()) && text.contains("Continue"), "{text}");
+    type_in(&mut p, &made);
+    press(&mut p, KeyCode::Enter);
+    assert!(p.field == 2 && !shown(&mut p, 80, 24).contains(&made), "from paper, or from memory");
+    type_in(&mut p, &made);
+    press(&mut p, KeyCode::Enter);
+    assert!(p.offered.is_none());
+    assert_eq!(host.made.lock().unwrap()[0].0, Some((name, made)));
 }

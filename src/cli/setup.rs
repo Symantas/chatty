@@ -7,10 +7,10 @@ use zeroize::Zeroizing;
 use crate::crypto::Identity;
 use crate::hardening::harden_process;
 use crate::invite::Invite;
-use crate::keystore::{KeyStore, KeyStoreError};
+use crate::keystore::{KeyStore, KeyStoreError, Relay};
 use crate::protocol::{self, valid_username};
 use crate::welcome::{self, Allowed, End, Me, Trouble};
-use crate::{install, tor_bundle};
+use crate::{install, tor_bundle, words};
 
 use super::*;
 
@@ -26,11 +26,11 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
         };
     }
     println!("Welcome to Chatty! Two questions and you are ready.\n");
-    println!("1/2  Your username: the name your friends see.");
+    println!("1/2  Your username: friends see it, so it need not be your real name.");
     let username = ask_username()?;
-    println!("\n2/2  Your passphrase: at least 8 characters. It locks your keys on this computer,");
-    println!("     and Chatty asks for it each time you start. Nobody can recover it for you.");
-    let identity = store.create(&username, ask_passphrase(true)?.text.as_bytes())?;
+    println!("\n2/2  Your passphrase: it locks your keys on this computer, and Chatty asks for it");
+    println!("     each time you start. Nobody can recover it for you.");
+    let identity = store.create(&username, ask_new_passphrase(&username)?.as_bytes())?;
     say_warnings(store);
     follow_permission(store)?;
     warn_if_unanchored(store);
@@ -61,10 +61,9 @@ pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>) 
     }
     harden_process();
     check_startup_risks()?;
-    let host = Arc::new(Pages { store: store.clone(), identity: Mutex::new(identity) });
+    let host = Arc::new(Pages::new(store.clone(), identity));
     let allowed = Allowed { install: (!install::installed()).then_some(true), watch: !known || store.watch().unwrap_or(false) };
-    let login = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok();
-    let end = welcome::first_run(host.clone(), allowed, suggested_username(login.as_deref()), known, known && store.relay()?.is_some())?;
+    let end = welcome::first_run(host.clone(), allowed, known, known && store.relay()?.is_some())?;
     let identity = host.identity.lock().unwrap().take();
     Ok(identity.filter(|_| end == End::Done))
 }
@@ -76,6 +75,10 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    pub(super) fn new(store: Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Pages {
+        Pages { store, identity: Mutex::new(identity) }
+    }
+
     fn made(&self, you: Option<(String, Zeroizing<String>)>, allowed: Allowed, doing: &dyn Fn(&str)) -> Result<(Option<Me>, Vec<Trouble>)> {
         let store = &self.store;
         if let Some((name, passphrase)) = you {
@@ -131,7 +134,7 @@ impl Pages {
 
 impl welcome::Host for Pages {
     fn name(&self, typed: &str) -> std::result::Result<String, String> {
-        suggested_username(Some(typed)).ok_or_else(|| "Use letters a to z, digits and _.".into())
+        plain_username(typed).ok_or_else(|| "Use letters a to z, digits and _.".into())
     }
 
     fn make(
@@ -143,12 +146,16 @@ impl welcome::Host for Pages {
         self.made(you, allowed, doing).map_err(|e| format!("{e}."))
     }
 
-    fn check(&self, invite: &Invite) -> std::result::Result<(), Trouble> {
-        self.refusal(invite).map_err(|e| e.to_string())?.map_or(Ok(()), Err)
+    fn check(&self, invite: &Invite) -> std::result::Result<Option<Relay>, Trouble> {
+        self.refusal(invite).map_err(|e| e.to_string())?.map_or(Ok(()), Err)?;
+        let saved = self.store.inbox(&invite.username).map_err(|e| e.to_string())?;
+        Ok(saved.filter(|saved| Some(saved) != invite.inbox()))
     }
 
-    fn add(&self, invite: &Invite) -> std::result::Result<(), Trouble> {
-        welcome::Host::check(self, invite)?;
+    fn add(&self, invite: &Invite, replacing: Option<&Relay>) -> std::result::Result<(), Trouble> {
+        if welcome::Host::check(self, invite)?.as_ref() != replacing {
+            return Err(format!("{}'s address changed in the meantime. Paste their code again.", invite.username));
+        }
         self.store.add_contact(&invite.username, invite.key).map_err(|e| e.to_string())?;
         self.store.set_inbox(&invite.username, invite.inbox().cloned()).map_err(|e| e.to_string())
     }
@@ -169,7 +176,7 @@ pub(super) fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>
     await_permission(store);
     harden_process();
     check_startup_risks()?;
-    let host = Arc::new(Pages { store: store.clone(), identity: Mutex::new(None) });
+    let host = Arc::new(Pages::new(store.clone(), None));
     if welcome::unlock(host.clone())? == End::Left {
         return Ok(None);
     }
@@ -208,28 +215,26 @@ pub(super) fn ask_invite() -> Option<Invite> {
 }
 
 pub(super) fn ask_username() -> Result<String> {
-    let suggested = suggested_username(std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok().as_deref());
+    let mut suggested = words::username();
     loop {
-        let typed = match &suggested {
-            Some(name) => match ask(&format!("Pick a username (1-32 of a-z, 0-9, _), or press Enter for {name}: "))? {
-                typed if typed.is_empty() => name.clone(),
-                typed => typed,
-            },
-            None => ask("Pick a username (1-32 of a-z, 0-9, _): ")?,
-        };
-        match username_from(&typed) {
+        let typed = ask(&format!("Pick a username (1-32 of a-z, 0-9, _), or press Enter for {suggested} (? for another): "))?;
+        if typed == "?" {
+            suggested = words::username();
+            continue;
+        }
+        match username_from(if typed.is_empty() { &suggested } else { &typed }) {
             Ok(name) => return Ok(name),
             Err(e) => println!("{e}."),
         }
     }
 }
 
-/// A username made from your login name on this computer, if one can be:
-/// lowercase, accented Latin letters as their plain letter (š as s), anything
-/// else but a-z, 0-9 and _ as _. None for a name with nothing usable in it.
-/// Only a suggestion: you see it, and can type another.
-pub fn suggested_username(login: Option<&str>) -> Option<String> {
-    let name: String = login?
+/// A username made from a name as you typed it, if one can be: lowercase,
+/// accented Latin letters as their plain letter (š as s), anything else but
+/// a-z, 0-9 and _ as _. None for a name with nothing usable in it.
+/// You see it before it is used.
+pub fn plain_username(typed: &str) -> Option<String> {
+    let name: String = typed
         .chars()
         .flat_map(char::to_lowercase)
         .filter_map(plain_letter)
@@ -237,7 +242,7 @@ pub fn suggested_username(login: Option<&str>) -> Option<String> {
         .take(protocol::MAX_USERNAME)
         .collect();
     let name = name.trim_matches('_').to_owned();
-    (valid_username(&name) && name != "root").then_some(name)
+    valid_username(&name).then_some(name)
 }
 
 /// The plain letter of a common accented Latin letter; other characters as they are, except combining marks (dropped).

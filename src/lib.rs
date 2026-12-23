@@ -40,6 +40,7 @@ pub mod welcome;
 #[cfg(windows)]
 pub(crate) mod winapi;
 pub mod window;
+pub mod words;
 
 /// Every program built with this library (the `chatty` binary and the test
 /// programs) wipes the memory it frees: see `alloc`.
