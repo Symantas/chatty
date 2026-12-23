@@ -2,7 +2,7 @@
 # oldest Chatty supports; lints and formatting; and a real install with each
 # installer: install.bat on Windows, install.sh on Linux, from source, from a
 # release archive and by download, and what they refuse; and the kernel guard in
-# a virtual machine.
+# a virtual machine; and the proofs about the protocol.
 # (release.yml builds the ready-made programs.)
 name: tests
 
@@ -75,6 +75,26 @@ jobs:
         run: |
           program=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable')
           sudo .github/guard-in-vm.sh "$program" target/debug/chatty
+
+  formal:
+    # The models of the login and the handshake (formal/), proved with ProVerif built from its source.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false  # nothing here pushes: keep the token out of .git/config
+      - name: Build ProVerif 2.05 (the exact source, by its SHA-256)
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ocaml-nox ocaml-findlib m4
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o proverif.tar.gz https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
+          echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  proverif.tar.gz" | sha256sum --check
+          tar xzf proverif.tar.gz
+          cd proverif2.05 && ./build -nointeract
+      - name: Prove the models, and see the weakened ones fail
+        run: PROVERIF="$RUNNER_TEMP/proverif2.05/proverif" formal/run.sh
 
   lints:
     runs-on: ubuntu-latest
@@ -245,7 +265,7 @@ jobs:
       - name: install.sh refuses damaged downloads and older versions
         run: .github/test-installers.sh
       - name: The scripts of the installers and releases, checked with shellcheck
-        run: shellcheck --severity=warning install.sh .github/*.sh
+        run: shellcheck --severity=warning install.sh .github/*.sh formal/*.sh
       - name: install.sh from source, twice (the second time upgrades)
         run: sh install.sh --source && sh install.sh --source
       - name: chatty runs

@@ -62,6 +62,10 @@ source on a Mac.
 
 Run the installer again. Your identity, contacts and address stay.
 
+**From 0.6 to 0.7:** everyone has to upgrade and
+[swap new invite codes once](connecting.md#coming-from-06-or-older). Your contacts and
+safety numbers stay.
+
 **From 0.4 to 0.5:** Chatty has no relays any more. If you chatted through one,
 everyone has to upgrade and
 [swap new invite codes once](connecting.md#if-you-used-a-relay-before). If you
@@ -99,8 +103,24 @@ with administrator rights can change anything.
 | source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
 | identity, contacts, your address | `%USERPROFILE%\.chatty` | `~/.chatty` |
 | files from friends | `Downloads\chatty` | `~/Downloads/chatty` |
+| [other profiles](using-chatty.md#separate-profiles), with their files | `%USERPROFILE%\.chatty\profiles` | `~/.chatty/profiles` |
 
 ## Uninstalling
+
+`chatty wipe --program` erases your identity, contacts and settings, and removes
+the program, after asking. Received files go only if you say yes. What erasing
+can't promise is in [Erasing Chatty](using-chatty.md#erasing-chatty). Three things
+need your help:
+
+- **A program you locked** (`chatty guard lock`) can only be removed by an
+  administrator. Then the program stays, and Chatty says so. Undo the lock first,
+  as below.
+- **On Windows** a running program can't delete itself. Chatty names the file
+  that is left: delete it once Chatty is closed.
+- **The entry in your PATH** (Windows), or the "Chatty" line in your shell's
+  startup file (Linux), stays. It does no harm.
+
+To remove the program by hand and keep your identity:
 
 - **If you locked Chatty,** run `chatty guard lock --undo` first (on Linux, after
   `chatty guard remove` if you turned on the kernel guard, which locks it too).
@@ -111,8 +131,9 @@ with administrator rights can change anything.
   shell's startup file.
 
 This leaves your identity and contacts in `~/.chatty`
-(`%USERPROFILE%\.chatty` on Windows). Delete that folder too if you are done
-with them: nobody can bring them back.
+(`%USERPROFILE%\.chatty` on Windows), other profiles included. Delete that folder
+too if you are done with them, or better, run `chatty wipe --all` before you remove
+the program: that also clears your keyring. Nobody can bring them back.
 
 ## Your files
 
@@ -133,6 +154,13 @@ copy of the list can't be swapped back in. A Linux machine without a keyring
 still works, without that protection, and Chatty reminds you each time. If
 the keyring is there but locked, Chatty refuses to open your contacts
 rather than skip the check. `CHATTY_NO_KEYRING=1` turns the keyring off.
+
+`chatty wipe` takes Chatty's entries out of the keyring again. If the keyring is
+locked then, your key file goes all the same, and the next start of Chatty tries
+the keyring once more. An entry may stay, and Chatty says so, if your contact list
+was last changed by 0.6.0 or older. Entries for a place your Chatty folder was moved
+from stay too. They hold a counter and a checksum, no secret, but may name your
+public key.
 
 ## Your key and your computer
 

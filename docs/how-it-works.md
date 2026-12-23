@@ -25,11 +25,12 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    copy of `identity.key` gives nothing to guess against. The file also holds
    that secret sealed under your recovery code, which has 128 random bits: the
    code stands in for the computer, never for the passphrase.
-2. **Handshake.** For each conversation, both sides make a fresh *ephemeral*
-   X25519 key and **sign** it with their identity key, in three messages:
-   the initiator's key (*init*), the friend's key together with the
-   initiator's (*reply*), and the initiator signing both again
-   (*confirm*). Chatty checks every signature against the key you verified by
+2. **Handshake.** Each conversation starts with two key exchanges at once,
+   X25519 and ML-KEM-768, whose fresh *ephemeral* keys are **signed** with the
+   identity keys, in three messages: the initiator's X25519 and ML-KEM keys
+   (*init*); the friend's X25519 key and a secret only the initiator's ML-KEM
+   key opens, with a hash of the init (*reply*); and the initiator signing the
+   hashes of both (*confirm*). Chatty checks every signature against the key you verified by
    comparing safety numbers, so a man-in-the-middle cannot produce them.
    Each side starts using the new session only once the friend has signed
    *its own* fresh key: an old or delayed handshake message, replayed by a
@@ -42,9 +43,12 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    "Someone may be impersonating them" warning. If both of you start at
    once, the side whose identity key sorts lower stays the initiator and the
    other answers it.
-3. **Session keys.** X25519 gives both sides the same shared secret, and
-   HKDF-SHA256 turns it, with a hash of everything the handshake signed,
-   into one key per direction. The ephemeral keys are
+3. **Session keys.** Each exchange gives both sides the same shared secret, and
+   HKDF-SHA256 turns the two together, with a hash of all that was exchanged,
+   both names, both identity keys and the relay's name, into one key per
+   direction. Without either secret there are no keys: someone who records your
+   chats today must break X25519, as a quantum computer may one day, *and*
+   ML-KEM. The ephemeral keys are
    thrown away afterwards (**forward secrecy**): stealing your identity key
    later does not unlock old conversations. A session in use is **re-keyed**
    with a fresh handshake after 100 messages or 10 minutes (a routine
@@ -92,30 +96,66 @@ protocol trusts it with nothing, as when Chatty still had shared relays
 6. **Groups** send a separately encrypted copy to each member over the
    pairwise sessions. The group name travels *inside* the encryption, and
    there is no shared group key that could leak.
+   **Did everyone get the same?** Every copy of a group message (and of a file,
+   its last part) carries the same random ID. Within some seconds, those who got
+   it tell the other members of *their own* group of that name what they got:
+   SHA-256 digests, encrypted and padded like a message. If a friend got something else
+   under the same ID, you are warned, with both names: the sender or that
+   friend may be lying, and Chatty can't tell which, because nothing you write is
+   signed for others to see. If a friend has a message that hasn't reached you a minute
+   later, though you had a session with its sender all along, you get one
+   notice. Both are shown only if sender and friend are in your own group
+   of that name, and seldom for the same people. A check holds neither the ID nor the sender's
+   key, so a member who was left out can't work out the text from it; they
+   learn that someone wrote to the group, and who, if they know them.
 7. **Inbox.** Your inbox is on your own computer, on 127.0.0.1, behind an
    onion service of its own (keys in `~/.chatty/inbox/`), and carries messages
    only to and from you. A visitor who asks it for anyone else gets the same
-   answer as for a name nobody has. A friend logs in by signing a random
-   challenge together with the inbox's name, and only if that name is the
-   address they dialed, so one inbox cannot pass a login on to another. The
-   connection uses TLS 1.3 (only: older versions are refused, both ways)
-   inside Tor. The inbox's own self-signed certificate is **pinned** like an
+   answer as for a name nobody has. The
+   connection uses TLS 1.3 inside Tor, with the key exchange X25519MLKEM768:
+   anything older or weaker is refused, both ways. The inbox's own self-signed certificate is **pinned** like an
    SSH host key: Chatty knows its SHA-256 fingerprint from the invite code and
    compares it right after the TLS handshake, before sending a single byte.
+   **Logging in** then takes four steps, each tied to this TLS connection (by a
+   value that both ends derive from it, and that no other connection has):
+   1. the visitor says only that they know whose inbox they want: an HMAC under
+      a key made from the owner's identity key, which is in the invite code. A
+      visitor who gets that wrong is turned away and learns nothing;
+   2. the inbox signs that it is its owner's. If the signature isn't that
+      friend's, the visitor hangs up, having said nothing of who they are, and
+      you are warned;
+   3. the visitor gives their name and key, and signs both together with the
+      owner's key, the inbox's name (the address they dialed) and fresh random
+      numbers from both;
+   4. the inbox lets them in, or not.
+
+   So an inbox can't pass a login on to another, and a forged address in an
+   invite doesn't learn who came.
    The inbox admits only you and your verified contacts, read from your signed
    contact list at every login: a friend you add can log in at once, and a
    removed one is refused at their next login; one already connected is
    disconnected within about 20 seconds. While that list cannot be trusted
    (edited, rolled back), the inbox admits nobody and says why.
-   **Asking to chat.** The inbox turns a stranger away only after checking
-   their login signature, so it knows they hold the key they logged in with.
-   It keeps that name and key as a request, and `/accept` adds exactly that
-   key, once you have answered that the safety numbers match. This is the same
-   trust as an invite code sent by e-mail: the key is believed only because
-   the numbers matched on a call. Anyone with your code can knock, so only the
-   latest 20 requests are shown, and notices appear at most a few times a
-   minute: strangers cannot flood your chat. A request never replaces a
-   contact's key (`/accept bob` for a different key than bob's is refused).
+   **Only friends can find it.** Tor's network holds a *descriptor* of each
+   onion service, which says how to reach it. Yours is sealed, with Tor's own
+   client authorization, for one X25519 key of each friend whose code you
+   added; the public half is in their code. Your own such key belongs to this
+   Chatty home alone. Its secret half is derived from your identity key and a
+   random salt in `store.json`, so it is in no file. Tor takes a service without any such key for a
+   public one, so there is always one more, whose secret half nobody has; and if Tor
+   says that it did not take a key, Chatty ends it. Tor reads the
+   keys from files as it starts: they are there for that moment only.
+   When contacts change, also in another terminal, Chatty starts Tor again within
+   seconds. Telling it to read the keys again would not do: Tor would go on
+   sealing with the same secret as before, which a friend you removed has,
+   and with the same ways in. After a new start both are new. Chatty then dials
+   your other friends itself, as their Tors may look for you where you were.
+   Someone else with your address can still fetch the descriptor, and
+   open its outer layer. In there are only a throwaway key and a list of random-looking
+   entries, filled up to a multiple of 16. So they learn that it exists, and
+   when a new one appears: Tor uploads one at each start and every hour or two, and
+   the network keeps it for three hours
+   ([what that means](connecting.md#what-others-can-still-see)).
 8. **Files.** `/send` sends only photos, and cleans them first. A photo (JPEG, PNG or WebP, told
    by its content) is written anew with only the parts that make up the
    picture, taken from a list of what may stay; of its metadata, only the
@@ -153,17 +193,18 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    the relay (where a part that does not fit bounces back to its sender). At
    most 100 parts a second are sent, so a big file never runs into the
    relay's rate limit, and your messages keep flowing meanwhile.
-9. **Invite codes** are `chatty2.` plus, in base64, your username, public
-   key and inbox (a `.onion` address and its certificate's fingerprint), with
-   a checksum so a mistyped or truncated code is refused. They are public,
+9. **Invite codes** are `chatty3.` plus, in base64, your username, public
+   key, inbox (a `.onion` address and its certificate's fingerprint) and the
+   key your Tor finds friends with, all signed with your identity key. A
+   changed, mistyped or truncated code is refused. They are public,
    like a public key, and grant nothing: what makes the key trustworthy is
-   the safety number you compare. The inbox is not covered by the safety
-   number, so Chatty shows how it starts and ends, for you to compare too,
-   saves it with that contact, and asks before replacing a different one
+   the safety number you compare, and through the signature that vouches for
+   the rest too. Chatty saves the inbox with that contact, and asks before
+   replacing a different one, as the code may be an old one of theirs
    (`--yes` never does, and `/add` in the chat keeps the old one); removing the contact
-   forgets it. Codes from before 0.5 that start with `chatty1.` have a relay
-   in them, or nothing, and are refused with a note on what to do. So is a code
-   from a later version (`chatty3.` and on).
+   forgets it. Codes from before 0.7 (`chatty1.` and `chatty2.`) are not signed,
+   and are refused with a note on what to do. So is a code
+   from a later version (`chatty4.` and on).
 10. **Your contact list** (`store.json`) is signed with your identity key,
    then encrypted (XChaCha20-Poly1305) with a key derived from it, so the
    file shows nobody's name. Anyone who edits it without your passphrase,
@@ -267,9 +308,9 @@ All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
 [dalek](https://github.com/dalek-cryptography) crates for the end-to-end
 encryption, and [rustls](https://github.com/rustls/rustls) with
-[aws-lc-rs](https://github.com/aws/aws-lc-rs) for TLS, which prefers the
-post-quantum hybrid key exchange X25519MLKEM768 where both ends support
-it. Nothing is hand-rolled.
+[aws-lc-rs](https://github.com/aws/aws-lc-rs) for TLS and for ML-KEM.
+Nothing is hand-rolled. How the parts are put together is Chatty's own:
+the login and the handshake are also [proved in a model](../formal/README.md).
 
 **Why Rust.** Chatty 0.1 was written in Python; 0.2 is the same program
 rewritten in Rust, with the same files, invite codes and protocol. Rust
@@ -295,7 +336,8 @@ before use.
 
 **Chatty protects against:**
 
-- anyone reading messages in transit;
+- anyone reading messages in transit, and anyone who records them now to
+  decrypt them with a quantum computer later;
 - modified, forged, redirected or replayed messages, and replayed, delayed
   or moved handshakes: an old handshake message (even one from before a
   restart, or with a leaked ephemeral key) never starts a session, and one
@@ -304,8 +346,13 @@ before use.
 - strangers using your inbox (only you and your contacts may log in), or
   logging in as you, even a malicious inbox that forwards your login to
   another;
-- someone who takes over a friend's address: the certificate is pinned, and
-  every handshake is signed;
+- someone who takes over a friend's address, or puts another one into an invite
+  code: the certificate is pinned, every handshake is signed, and an
+  inbox must prove that it is your friend's before it learns who you are;
+- a stranger who found an inbox's address and wants to know whose it is;
+- a friend who sends the members of a group different things, or leaves some
+  out, when the others run an honest Chatty (see "Groups" above, and the known
+  gaps);
 - oversized or malformed data. Frames are capped at 512 KiB before any memory
   is allocated (4 KiB until a connection has logged in), every field is
   strictly validated, and control characters (terminal escape injection)
@@ -363,7 +410,11 @@ before use.
 **Chatty does not protect against:**
 
 - **Being seen to use Tor.** Your network sees that you do, unless you use
-  bridges, and anyone with your invite code can tell when you are online.
+  bridges.
+- **Showing roughly when you are online, to those who have your invite code.**
+  Strangers who got it and friends you removed can't connect to you, but can see that
+  your address is in use, and when that starts and, some hours late, ends
+  ([more, and what to do](connecting.md#what-others-can-still-see)).
 - **What your files say about you**, beyond the hidden details of a photo.
   What it shows stays, and so do traces and marks in the picture itself. Files
   sent with `/send!` go out as they are, if they can't be cleaned.
@@ -399,12 +450,6 @@ before use.
   handshakes as you.
 - **Skipped verification.** If you add a contact without comparing the safety
   number (or with `--yes`), you are trusting whoever handed you the key.
-- **A forged inbox in an invite.** The safety number covers the key in an
-  invite code, not the inbox in it. Someone who changes the code on its way
-  to you can keep you and your friend from reaching each other, or see that
-  you try to, but cannot read or forge messages. If in doubt, compare the
-  address that `chatty direct` shows your friend with the one Chatty showed
-  you when you added them.
 - **Denial of service by the relay.** A malicious relay can always drop
   messages. A gap in the middle is proven, but when it holds back
   everything from some point on, you only get "not confirmed delivered"
@@ -436,10 +481,17 @@ before use.
 
 These gaps are known, and a change to Chatty could close or narrow them:
 
-- **A group member can tell different members different things.** Each member
-  gets a copy of their own, and nothing ties the copies together, so nobody
-  notices. An ID over each group message, the same in every copy, would show
-  it.
+- **Identity keys are not quantum-safe.** They are Ed25519. Someone with a
+  quantum computer could one day forge signatures, and pose as your friend from
+  then on. What was written before stays secret.
+- **The group check can be dodged.** It works between members who are online together and
+  have a session with each other, and what waits to be told is lost when you
+  quit. A sender can use a different ID for each copy: then everyone gets a
+  notice that a message is missing, not a warning that two differ. They can
+  also hide a message among hundreds sent in seconds, or put off the notice
+  by sending the one they left out an endless file. And
+  a member who lies can make an honest sender look bad, which is why the
+  warning names both.
 - **An old contact list put back** is noticed only by this computer's keyring
   (see "Your contact list" above). Friends could notice too, if your Chatty
   told theirs, encrypted, which version of its list is the newest.
