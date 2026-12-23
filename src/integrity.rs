@@ -95,6 +95,9 @@ pub enum Finding {
     SecretModified,
     /// A known memory editor, debugger or injector is running on this computer.
     Interference(String),
+    /// A program only goes by the name of such a tool, which any program can.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ToolName(String),
     /// Another process holds something that reads or writes Chatty's memory.
     ForeignAccess(String),
     /// A device that can read all of this computer's memory (see `hardware`).
@@ -120,7 +123,8 @@ impl Finding {
             | Finding::WatchedFromStart
             | Finding::WatchdogStopped => Strength::Stop,
             Finding::Interference(_) => Strength::Lock,
-            Finding::NewDevice(_) => Strength::Notify,
+            // Any program can take any name: what it does counts.
+            Finding::ToolName(_) | Finding::NewDevice(_) => Strength::Notify,
         }
     }
 }
@@ -134,6 +138,9 @@ impl fmt::Display for Finding {
             Finding::SecretModified => f.write_str("a key in Chatty's protected memory was changed"),
             Finding::Interference(what) => {
                 write!(f, "{what} is running on this computer: a tool that reads or changes other programs' memory")
+            }
+            Finding::ToolName(what) => {
+                write!(f, "a program on this computer goes by the name of a tool that reads or changes other programs' memory: {what}")
             }
             Finding::ForeignAccess(what) | Finding::Hardware(what) | Finding::NewDevice(what) => f.write_str(what),
             Finding::WatchedFromStart => {
@@ -350,16 +357,18 @@ pub(crate) fn tools_running() -> Option<Findings> {
     if allow_debugging() || !watching_others() {
         return None;
     }
-    Findings::new(tools::running().into_iter().map(Finding::Interference).collect())?.at_least(Strength::Lock)
+    Findings::new(tools::running())?.at_least(Strength::Lock)
 }
 
 /// What the look at the other programs on this computer did not cover, as a
 /// sentence without its full stop. Only to be shown: some of the system's own
 /// programs can never be looked into.
 pub fn not_inspected() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return linux::not_inspected();
     #[cfg(windows)]
     return windows::not_inspected();
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
@@ -388,7 +397,7 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
         }
     }
     if others {
-        tools::running().into_iter().map(Finding::Interference).for_each(&mut *report);
+        tools::running().into_iter().for_each(&mut *report);
     }
     if let Some(watch) = lock(&WATCH).as_ref() {
         #[cfg(target_os = "linux")]

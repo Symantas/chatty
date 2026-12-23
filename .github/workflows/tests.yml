@@ -38,6 +38,11 @@ jobs:
       - name: Install Tor (Linux), for the tests of onion services (skipped where there is no tor)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tor
+      - name: Let everyone make namespaces (Linux), for the tests of programs that hide in one (skipped elsewhere)
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo CHATTY_TEST_NAMESPACES=1 >> "$GITHUB_ENV"
       - name: Build (with exactly the dependencies in Cargo.lock)
         run: cargo build --locked --all-targets
       - name: Run the tests
