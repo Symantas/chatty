@@ -483,3 +483,22 @@ fn tor_proxy_headers() {
         }
     });
 }
+
+#[test]
+fn key_files_and_recovery_codes() {
+    use chatty::crypto::{DeviceKey, KeyFile, SCRYPT_LOG_N_MIN};
+    use chatty::vault::RecoveryCode;
+    let (identity, code) = (Identity::generate(), RecoveryCode::generate());
+    let device = DeviceKey::generate(&code).unwrap();
+    let seeds = [None, Some(&device)].map(|device| identity.export(b"pw", device, SCRYPT_LOG_N_MIN).unwrap());
+    fuzz("KeyFile::parse", 0x5eed_0016, seeds.to_vec(), |input| {
+        if let Some(tie) = KeyFile::parse(input).ok().as_ref().and_then(KeyFile::tie) {
+            let _ = DeviceKey::recover(tie, &code);
+        }
+    });
+    fuzz("RecoveryCode::parse", 0x5eed_0017, vec![code.text().as_bytes().to_vec()], |input| {
+        if let Ok(Ok(read)) = std::str::from_utf8(input).map(RecoveryCode::parse) {
+            assert_eq!(RecoveryCode::parse(&read.text()).unwrap(), read);
+        }
+    });
+}

@@ -133,3 +133,29 @@ copy of the list can't be swapped back in. A Linux machine without a keyring
 still works, without that protection, and Chatty reminds you each time. If
 the keyring is there but locked, Chatty refuses to open your contacts
 rather than skip the check. `CHATTY_NO_KEYRING=1` turns the keyring off.
+
+## Your key and your computer
+
+With a keyring, Chatty can tie your key to your computer: opening it then takes
+your passphrase and a secret that only the keyring has, so a copy of your Chatty
+folder can't be opened elsewhere. If you set up with 0.5.0 or older, Chatty asks
+you once; `chatty recovery-code` does it at any time.
+
+You get a **recovery code**, and type it back once. Write it on paper. Without
+the keyring's secret, only that code together with your passphrase opens your
+key, so keep the code *and* a copy of your Chatty folder somewhere else.
+
+- **A new computer, or a lost keyring:** put the folder in place, then run
+  `chatty recover`. Where there is no keyring, your passphrase alone protects
+  the key from then on.
+- **Someone may have seen the code:** `chatty recovery-code` makes a new one, and
+  the old one stops working for the key file you have now.
+- **Older copies** of `identity.key`, in a backup for example, still open the way
+  they did when they were made. Replace them after tying your key or changing
+  your passphrase (`chatty passphrase`).
+- **Over SSH** the keyring is often out of reach. Then a tied key doesn't open.
+- **Going back:** Chatty 0.5.0 and older can't open a tied key, and call it
+  corrupted.
+
+Malware that runs as you can usually read your keyring too, so this protects
+against stolen copies, not against that.

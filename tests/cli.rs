@@ -783,3 +783,27 @@ fn reanchor_shows_what_an_old_list_changes_before_it_asks() {
     let said = text(&run(&alice, &["reanchor"], &format!("{ALICE_PW}\ny\n")));
     assert!(said.contains("store.json is trusted again. Contacts: bob"), "{said}");
 }
+
+#[test]
+fn a_changed_passphrase_is_the_only_one_that_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    set_up(dir.path(), "alice", ALICE_PW);
+    let new = "another long passphrase";
+    let wrong = run(dir.path(), &["passphrase"], &format!("wrong\n{new}\n{new}\n"));
+    assert!(!wrong.status.success());
+    let changed = run(dir.path(), &["passphrase"], &format!("{ALICE_PW}\n{new}\n{new}\n"));
+    assert!(changed.status.success() && text(&changed).contains("Your passphrase is changed"), "{}", text(&changed));
+    assert!(!run(dir.path(), &["contacts"], &format!("{ALICE_PW}\n")).status.success());
+    assert!(run(dir.path(), &["contacts"], &format!("{new}\n")).status.success());
+}
+
+#[test]
+fn a_key_that_is_not_tied_needs_no_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(text(&run(dir.path(), &["recover"], "")).contains("chatty setup"));
+    set_up(dir.path(), "alice", ALICE_PW);
+    let recover = run(dir.path(), &["recover"], "");
+    assert!(recover.status.success() && text(&recover).contains("nothing to recover"), "{}", text(&recover));
+    let code = run(dir.path(), &["recovery-code"], &format!("{ALICE_PW}\n"));
+    assert!(!code.status.success() && text(&code).contains("needs a terminal"), "{}", text(&code));
+}

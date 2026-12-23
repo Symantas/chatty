@@ -13,6 +13,7 @@ mod setup;
 mod shell;
 #[cfg(test)]
 mod tests;
+mod vault;
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use protect::*;
 use run::*;
 pub use setup::*;
 pub use shell::*;
+use vault::*;
 
 /// Why a command stopped: a user-facing error (printed without a trace), or Ctrl-C at a prompt.
 #[derive(Debug)]
@@ -101,9 +103,12 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Add { yes, code } => cmd_add(code, *yes, &store),
         Command::RemoveContact { name } => cmd_remove_contact(name, &store),
         Command::Contacts => cmd_contacts(&store),
+        Command::Passphrase => cmd_passphrase(&store),
+        Command::RecoveryCode => cmd_recovery_code(&store),
+        Command::Recover => cmd_recover(&store),
         Command::Reanchor => cmd_reanchor(&store),
         Command::Group { action } => cmd_group(action, &store),
-        Command::Chat(args) => cmd_chat(args, &store, None),
+        Command::Chat(args) => offer_tie(&store).and_then(|identity| cmd_chat(args, &store, identity)),
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
     };

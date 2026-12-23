@@ -103,6 +103,9 @@ To change the size limit, start the chat with `chatty chat
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
 | `chatty guard lock` | move Chatty's program where only an administrator can change it (`--undo` moves it back) |
 | `chatty guard install`, `chatty guard remove` | turn the kernel guard on or off (Linux) |
+| `chatty passphrase` | change your passphrase |
+| `chatty recovery-code` | [tie your key to this computer](installing.md#your-key-and-your-computer), or get a new recovery code |
+| `chatty recover` | open your key on a new computer, with your recovery code |
 | `chatty reanchor` | trust `store.json` again after restoring a backup on purpose |
 
 `chatty help COMMAND` shows a command's options. The connecting commands are
