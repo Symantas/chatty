@@ -65,7 +65,12 @@ installers refuse.
 | `src/bridges.rs` | bridges, for where Tor is blocked |
 | `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
 | `src/invite.rs`, `src/tls.rs`, `src/hosting.rs` | invite codes, certificates, UPnP |
-| `src/cli.rs`, `src/app.rs`, `src/screen.rs` | commands, the chat window, the simple screens |
+| `src/cli.rs`, `src/cli/args.rs`, `src/cli/ask.rs` | the `chatty` command: where it starts, its options, questions and passphrases |
+| `src/cli/setup.rs`, `src/cli/account.rs`, `src/cli/contacts.rs` | setting up, unlocking, contacts and invites |
+| `src/cli/run.rs`, `src/cli/shell.rs` | a chat from connecting to leaving; what you type in it |
+| `src/cli/relay.rs`, `src/cli/onion.rs` | hosting a relay; the `tor` and `direct` commands |
+| `src/cli/administrator.rs` | `chatty guard`, and all that asks for administrator rights |
+| `src/app.rs`, `src/screen.rs` | the chat window, the simple screens |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
 | `src/lockdown.rs`, `build.rs` | the program where only an administrator can change it; how Windows loads its DLLs |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
