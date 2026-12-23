@@ -62,7 +62,7 @@ mod windows;
 
 pub use heartbeat::working;
 pub(crate) use respond::tell;
-pub use respond::{before_stop, on_lock, take_notices, tamper, OnLock, TAMPER_EXIT};
+pub use respond::{before_stop, erase_on_debugger, on_lock, take_notices, tamper, OnLock, TAMPER_EXIT};
 pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
 #[cfg(windows)]
 pub(crate) use windows::asking_windows;

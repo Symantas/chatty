@@ -28,7 +28,7 @@ pub(crate) use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
 };
 pub(crate) use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
-pub(crate) use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE};
+pub(crate) use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, SetConsoleCtrlHandler, STD_INPUT_HANDLE};
 pub(crate) use windows_sys::Win32::System::Diagnostics::Debug::{
     CheckRemoteDebuggerPresent, IsDebuggerPresent, ReadProcessMemory, SetErrorMode, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE,
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,

@@ -38,6 +38,16 @@ which workflow made each file. Keep the two apart when you change
 `.github/test-installers.sh` and `test-installers.ps1` test what the
 installers refuse.
 
+## The formal model
+
+`formal/` holds models of the login and the handshake, which
+[ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/) proves against an
+attacker who controls everything in between. `formal/run.sh` proves them in a
+few minutes, and checks that versions weakened on purpose fail. CI runs it too.
+If you change what the login or the handshake sends, signs or derives keys
+from, change the model with it: nothing checks that the two agree.
+[formal/README.md](../formal/README.md) says what is proved, and what isn't.
+
 ## Rules of the code
 
 - **`unsafe` is off**, except where the code says `#[allow(unsafe_code)]`:
@@ -62,13 +72,16 @@ installers refuse.
 | `src/vault.rs` | the secret in the keyring that ties your key to this computer; recovery codes |
 | `src/server.rs`, `src/logging.rs` | the server in an inbox (called a relay in the code), and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
-| `src/tor.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, getting Tor, linking up with friends |
+| `src/tor.rs`, `src/tor_auth.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, who can find yours, getting Tor, linking up with friends |
 | `src/bridges.rs` | bridges, for where Tor is blocked |
+| `src/group_check.rs` | whether everyone in a group got the same message |
+| `src/profiles.rs`, `src/cli/profiles.rs` | separate profiles: where they are, and that they share nothing |
 | `src/chats.rs`, `src/files.rs`, `src/clean.rs` | conversations, file transfer, safe file names, photos without metadata |
 | `src/invite.rs`, `src/tls.rs`, `src/download.rs` | invite codes, certificates, downloads |
 | `src/cli.rs`, `src/cli/args.rs`, `src/cli/ask.rs` | the `chatty` command: where it starts, its options, questions and passphrases |
 | `src/cli/setup.rs`, `src/cli/account.rs`, `src/cli/contacts.rs` | setting up, unlocking, contacts and invites |
 | `src/cli/vault.rs` | changing the passphrase, and recovery codes |
+| `src/wipe.rs`, `src/cli/wipe.rs` | erasing Chatty so that a power cut can't leave it half done (a new file of Chatty's needs its name there); `chatty wipe`, the panic key, the countdown after a debugger |
 | `src/cli/run.rs`, `src/cli/shell.rs` | a chat from connecting to leaving; what you type in it |
 | `src/cli/inbox.rs`, `src/cli/onion.rs`, `src/cli/bridges.rs` | your inbox while you chat; the `direct` and `bridges` commands |
 | `src/cli/protect.rs` | the offer to lock Chatty and load the kernel guard, at the first start |
@@ -87,8 +100,8 @@ installers refuse.
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
-(`server.rs`), friends linked over Tor (`mesh.rs`), Tor (`tor.rs`), damaged input
-(`fuzz.rs`) and file speed (`throughput.rs`). Those that need a real Tor skip
+(`server.rs`), friends linked over Tor (`mesh.rs`), appearing offline (`offline.rs`), separate profiles (`profiles.rs`), Tor (`tor.rs`), damaged input
+(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew) and file speed (`throughput.rs`). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
 own from torproject.org.
 

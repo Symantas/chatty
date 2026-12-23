@@ -20,15 +20,16 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
         return fail(format!("you are already set up in {}. Start chatting with: chatty", store.home.display()));
     }
     store.can_create()?; // before you are asked anything
+    let taken = meet_others(store)?;
     if pages_fit() {
-        return match first_run(store, None)? {
+        return match first_run(store, None, taken)? {
             Some(identity) => cmd_chat(&ChatArgs::default(), store, Some(identity)),
             None => Ok(()),
         };
     }
     println!("Welcome to Chatty! Two questions and you are ready.\n");
     println!("1/2  Your username: friends see it, so it need not be your real name.");
-    let username = ask_username()?;
+    let username = ask_username(&taken)?;
     println!("\n2/2  Your passphrase: it locks your keys on this computer, and Chatty asks for it");
     println!("     each time you start. Nobody can recover it for you.");
     let passphrase = ask_new_passphrase(&username)?;
@@ -47,7 +48,7 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
         return Ok(());
     }
     go_direct(store)?;
-    show_invite(store, *identity.public())?;
+    show_invite(store)?;
     println!("Your safety number, to compare with friends on a call: {}\n", identity.public().fingerprint());
     add_first_friend(store)?;
     println!();
@@ -60,15 +61,15 @@ pub(super) fn pages_fit() -> bool {
 }
 
 /// The first run's pages, or, with an `identity` already, those for what is
-/// still missing. None: closed before the end.
-pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Result<Option<Arc<Identity>>> {
+/// still missing. None: closed before the end. `taken`: the usernames of your other profiles.
+pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>, taken: Vec<String>) -> Result<Option<Arc<Identity>>> {
     let known = identity.is_some();
     if !known {
         crate::integrity::watch_others(false); // not before you have seen that it does
     }
     harden_process();
     check_startup_risks()?;
-    let host = Arc::new(Pages::new(store.clone(), identity));
+    let host = Arc::new(Pages { taken, ..Pages::new(store.clone(), identity) });
     let allowed = Allowed { install: (!install::installed()).then_some(true), watch: !known || store.watch().unwrap_or(false) };
     let end = welcome::first_run(host.clone(), allowed, known, known && store.relay()?.is_some());
     host.drop_device(); // one that was left before its code was written down
@@ -85,11 +86,13 @@ pub(super) struct Pages {
     device: Mutex<Option<(DeviceKey, RecoveryCode)>>,
     /// Why there is no such thing, though there is a keyring. Told once.
     not_tied: Mutex<Option<Trouble>>,
+    /// The usernames of your other profiles.
+    pub(super) taken: Vec<String>,
 }
 
 impl Pages {
     pub(super) fn new(store: Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Pages {
-        Pages { store, identity: Mutex::new(identity), device: Mutex::default(), not_tied: Mutex::default() }
+        Pages { store, identity: Mutex::new(identity), device: Mutex::default(), not_tied: Mutex::default(), taken: vec![] }
     }
 
     fn drop_device(&self) {
@@ -132,7 +135,7 @@ impl Pages {
         troubles.extend(store.take_warnings().into_iter().map(|warning| format!("Note: {warning}.")));
         let key = store.public_key()?;
         let me = match store.direct()? {
-            Some(_) => Some(Me { key, code: own_invite(store, key)?.encode() }),
+            Some(_) => Some(Me { key, code: store.invite()?.encode() }),
             None => None,
         };
         Ok((me, troubles))
@@ -142,8 +145,6 @@ impl Pages {
         let (name, own) = (&invite.username, self.store.snapshot()?);
         Ok(if *name == own.username || invite.key == own.public_key {
             Some("That is your own code. Send it to your friend, and paste theirs here.".into())
-        } else if let Err(why) = inbox_in(invite) {
-            Some(why)
         } else {
             match own.contacts.get(name) {
                 Some(key) if *key != invite.key => {
@@ -157,7 +158,9 @@ impl Pages {
 
 impl welcome::Host for Pages {
     fn name(&self, typed: &str) -> std::result::Result<String, String> {
-        plain_username(typed).ok_or_else(|| "Use letters a to z, digits and _.".into())
+        let name = plain_username(typed).ok_or("Use letters a to z, digits and _.")?;
+        refuse_taken(&name, &self.taken).map_err(|why| why + ".")?;
+        Ok(name)
     }
 
     fn recovery(&self) -> Option<Zeroizing<String>> {
@@ -202,8 +205,10 @@ impl welcome::Host for Pages {
 
     fn check(&self, invite: &Invite) -> std::result::Result<Option<Relay>, Trouble> {
         self.refusal(invite).map_err(|e| e.to_string())?.map_or(Ok(()), Err)?;
-        let saved = self.store.inbox(&invite.username).map_err(|e| e.to_string())?;
-        Ok(saved.filter(|saved| Some(saved) != invite.inbox()))
+        if !replaces(&self.store, invite).map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        self.store.inbox(&invite.username).map_err(|e| e.to_string())
     }
 
     fn add(&self, invite: &Invite, replacing: Option<&Relay>) -> std::result::Result<(), Trouble> {
@@ -211,7 +216,7 @@ impl welcome::Host for Pages {
             return Err(format!("{}'s address changed in the meantime. Paste their code again.", invite.username));
         }
         self.store.add_contact(&invite.username, invite.key).map_err(|e| e.to_string())?;
-        self.store.set_inbox(&invite.username, invite.inbox().cloned()).map_err(|e| e.to_string())
+        self.store.set_address(&invite.username, invite.inbox.clone(), invite.client).map_err(|e| e.to_string())
     }
 
     fn copy(&self, code: &str) -> bool {
@@ -242,7 +247,7 @@ pub(super) fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>
 /// Add the friend whose invite code you have, if you have one. `store` must be unlocked.
 pub(super) fn add_first_friend(store: &KeyStore) -> Result<()> {
     if let Some(invite) = ask_invite() {
-        match verify_invite(&invite, false).and_then(|()| add_invited(store, &invite, true)) {
+        match confirm_safety_number(&invite.username, &invite.key, false).and_then(|()| add_invited(store, &invite, true)) {
             Err(CliError::Message(e)) => println!("{e}. You can add them later with: chatty add <code>"),
             other => return other,
         }
@@ -254,12 +259,10 @@ pub(super) fn ask_invite() -> Option<Invite> {
     loop {
         match ask("If a friend sent you an invite code, paste it here (or just press Enter): ") {
             Ok(code) if code.is_empty() => return None,
-            Ok(code) => {
-                match Invite::decode(&code).map_err(|e| e.to_string()).and_then(|invite| inbox_in(&invite).map(|_| ()).map(|()| invite)) {
-                    Ok(invite) => return Some(invite),
-                    Err(e) => println!("{e}. Try again."),
-                }
-            }
+            Ok(code) => match Invite::decode(&code) {
+                Ok(invite) => return Some(invite),
+                Err(e) => println!("{e}. Try again."),
+            },
             Err(_) => {
                 println!(); // input ended: your identity exists, so finish as if no code was given
                 return None;
@@ -268,7 +271,7 @@ pub(super) fn ask_invite() -> Option<Invite> {
     }
 }
 
-pub(super) fn ask_username() -> Result<String> {
+pub(super) fn ask_username(taken: &[String]) -> Result<String> {
     let mut suggested = words::username();
     loop {
         let typed = ask(&format!("Pick a username (1-32 of a-z, 0-9, _), or press Enter for {suggested} (? for another): "))?;
@@ -276,7 +279,8 @@ pub(super) fn ask_username() -> Result<String> {
             suggested = words::username();
             continue;
         }
-        match username_from(if typed.is_empty() { &suggested } else { &typed }) {
+        let name = username_from(if typed.is_empty() { &suggested } else { &typed });
+        match name.and_then(|name| refuse_taken(&name, taken).map(|()| name).map_err(CliError::Message)) {
             Ok(name) => return Ok(name),
             Err(e) => println!("{e}."),
         }

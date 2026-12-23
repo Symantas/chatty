@@ -6,10 +6,13 @@
 //!
 //! Defences built in:
 //!
-//! * Login is a challenge-response signature over the relay's own name, so
-//!   nobody can use your username without your private key, and a signature
-//!   made for one relay is useless on another. An optional allowlist restricts
-//!   the relay to known friends' keys.
+//! * Login is a challenge-response signature over the relay's own name, its
+//!   owner's key and the TLS connection, so nobody can use your username without
+//!   your private key, and a signature made for one connection is useless on
+//!   any other. An optional allowlist restricts the relay to known friends' keys.
+//! * The relay proves first that it is its owner's, but only to a visitor who
+//!   knows the owner's key already (from their invite code): someone who found
+//!   the address alone does not learn whose it is.
 //! * Strangers cannot crowd friends out. Connections that have not logged in
 //!   have a small pool of their own, apart from logged-in clients: per network
 //!   (an IPv4 /24, an IPv6 /64) new connections are rate-limited before the
@@ -52,11 +55,13 @@ use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 use crate::client::Contacts;
-use crate::crypto::{random_bytes, PublicIdentity};
+use crate::crypto::{constant_time_eq, random_bytes, Identity, PublicIdentity};
 use crate::logging::{Level, Log};
 use crate::protocol::{
-    auth_payload, check_server_name, frame, FrameReader, FrameWriter, Message, ProtocolError, MAX_FRAME, MAX_LOGIN_FRAME, PROTOCOL_VERSION,
+    check_server_name, frame, FrameReader, FrameWriter, Login, Message, ProtocolError, MAX_FRAME, MAX_LOGIN_FRAME, OTHER_OWNER,
+    PROTOCOL_VERSION,
 };
+use crate::tls::login_binding;
 
 /// Per client: room for the file parts a sender may have in flight to it
 /// (see `client::Options::file_window`), several senders at once, and chat.
@@ -605,6 +610,8 @@ struct Shared {
     /// Bytes queued for all clients (see `ClientHandle`).
     queued: Arc<AtomicUsize>,
     name: String,
+    /// Proves at each login that this is its owner's relay.
+    identity: Arc<Identity>,
     /// None: anyone. May change while the relay runs.
     members: Option<Arc<dyn Contacts>>,
     on_refused: Option<OnRefused>,
@@ -666,6 +673,8 @@ pub struct RelayServer {
 pub struct RelayConfig {
     /// The address clients dial; they sign logins for it.
     pub name: String,
+    /// The relay's owner, who proves at each login that it is theirs.
+    pub identity: Arc<Identity>,
     /// Who may log in. `Contacts::get` may be slow (it runs off the async
     /// workers, one call at a time): it is called for logins of users the
     /// relay does not remember, and every `Limits::member_recheck` for each
@@ -688,9 +697,10 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
-    pub fn new(name: &str, tls: Option<Arc<ServerConfig>>, log: Log) -> RelayConfig {
+    pub fn new(name: &str, identity: Arc<Identity>, tls: Option<Arc<ServerConfig>>, log: Log) -> RelayConfig {
         RelayConfig {
             name: name.to_owned(),
+            identity,
             members: None,
             on_refused: None,
             on_presence: None,
@@ -741,6 +751,7 @@ impl RelayServer {
         let shared = Arc::new(Shared {
             queued: Arc::new(AtomicUsize::new(0)),
             name: config.name.clone(),
+            identity: config.identity,
             members: config.members,
             on_refused: config.on_refused,
             on_presence: config.on_presence,
@@ -1079,15 +1090,18 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, network: Network
 /// refused (and told why).
 async fn enter(shared: &Shared, tcp: TcpStream) -> Option<Entered> {
     let _ = tcp.set_nodelay(true);
-    let stream: Box<dyn Stream> = match &shared.tls {
-        None => Box::new(tcp),
-        Some(acceptor) => match acceptor.accept(tcp).await {
-            Ok(stream) => Box::new(stream),
-            Err(e) => {
-                (shared.log)(Level::Debug, &format!("connection ended: TLS handshake failed: {e}"));
-                return None;
+    let (stream, binding): (Box<dyn Stream>, [u8; 32]) = match &shared.tls {
+        None => (Box::new(tcp), [0; 32]),
+        Some(acceptor) => {
+            let accepted = acceptor.accept(tcp).await.map_err(|e| e.to_string());
+            match accepted.and_then(|stream| Ok((login_binding(stream.get_ref().1).map_err(|e| e.to_string())?, stream))) {
+                Ok((binding, stream)) => (Box::new(stream), binding),
+                Err(e) => {
+                    (shared.log)(Level::Debug, &format!("connection ended: TLS handshake failed: {e}"));
+                    return None;
+                }
             }
-        },
+        }
     };
     let (read, write) = tokio::io::split(stream);
     // The caller's deadline bounds every read until login.
@@ -1095,7 +1109,7 @@ async fn enter(shared: &Shared, tcp: TcpStream) -> Option<Entered> {
     // Until it logs in, a connection may be anyone's: only frames the size of a login are read.
     reader.max_frame = MAX_LOGIN_FRAME;
     let mut writer = FrameWriter::new(write);
-    match login(shared, &mut reader, &mut writer).await {
+    match login(shared, &binding, &mut reader, &mut writer).await {
         Ok((username, identity)) => Some(Entered { username, identity, reader, writer }),
         Err(Failure::Refused(refused)) => {
             shared.refused(Level::Info, &refused.log_text());
@@ -1224,37 +1238,51 @@ async fn until_set(flag: &mut watch::Receiver<bool>) {
 
 async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     shared: &Shared,
+    binding: &[u8; 32],
     reader: &mut FrameReader<R>,
     writer: &mut FrameWriter<W>,
 ) -> Result<(String, PublicIdentity), Failure> {
-    let Message::Hello { username, identity, version } = reader.receive().await? else {
-        return Err(Failure::Refused(LoginRefused::new("expected hello")));
+    let (theirs, proof) = match reader.receive().await? {
+        Message::Hello { nonce, proof } => (nonce, proof),
+        Message::OtherHello { version } => return Err(Failure::Refused(who_should_upgrade(version))),
+        _ => return Err(Failure::Refused(LoginRefused::new("expected hello"))),
     };
-    if version != PROTOCOL_VERSION {
-        // The number is not logged: a stranger chooses it, and could write anything with it.
-        let (reason, log_as) = if version < PROTOCOL_VERSION {
-            (
-                "your Chatty is older than this relay's: upgrade it (run its installer again, see github.com/symantas/chatty)",
-                "a client's Chatty is older than this relay's",
-            )
-        } else {
-            ("this relay runs an older Chatty than yours: ask its host to upgrade", "a client's Chatty is newer than this relay's")
-        };
-        return Err(Failure::Refused(LoginRefused { reason: reason.into(), log_as: Some(log_as.into()) }));
+    let login = Login { owner: shared.identity.public(), server: &shared.name, binding, nonce: &theirs };
+    if !constant_time_eq(&proof, &login.knock()) {
+        // The same words whatever they know or guess. Nothing was signed, so they have not learned whose relay this is.
+        return Err(Failure::Refused(LoginRefused {
+            reason: format!("{OTHER_OWNER}: ask for a new invite code"),
+            log_as: Some("a visitor who does not know whose inbox this is".into()),
+        }));
     }
+    let nonce: [u8; 32] = random_bytes();
+    let signature = shared.identity.sign(&login.owner_payload(&nonce));
+    writer.send(&Message::Challenge { nonce, server: shared.name.clone(), signature }).await?;
+    let Message::Auth { username, identity, signature } = reader.receive().await? else {
+        return Err(Failure::Refused(LoginRefused::new("expected auth")));
+    };
     let Ok(identity) = PublicIdentity::from_raw(&identity) else {
         return Err(Failure::Refused(LoginRefused::new("invalid identity key")));
     };
-    let nonce: [u8; 32] = random_bytes();
-    writer.send(&Message::Challenge { nonce, server: shared.name.clone() }).await?;
-    let Message::Auth { signature } = reader.receive().await? else {
-        return Err(Failure::Refused(LoginRefused::new("expected auth")));
-    };
-    if identity.verify(&signature, &auth_payload(&nonce, &username, &shared.name)).is_err() {
+    if identity.verify(&signature, &login.visitor_payload(&nonce, &identity, &username)).is_err() {
         return Err(Failure::Refused(LoginRefused::new("authentication failed")));
     }
     check_membership(shared, &username, identity).await.map_err(Failure::Refused)?;
     Ok((username, identity))
+}
+
+/// What someone with another version of Chatty is told. An older one shows these words to its user.
+fn who_should_upgrade(version: u64) -> LoginRefused {
+    // The number is not logged: a stranger chooses it, and could write anything with it.
+    let (reason, log_as) = if version < PROTOCOL_VERSION {
+        (
+            "your Chatty is older than your friend's: everyone has to upgrade (run its installer again, see github.com/symantas/chatty)",
+            "a client's Chatty is older than this relay's",
+        )
+    } else {
+        ("this inbox runs an older Chatty than yours: ask your friend to upgrade", "a client's Chatty is newer than this relay's")
+    };
+    LoginRefused { reason: reason.into(), log_as: Some(log_as.into()) }
 }
 
 async fn check_membership(shared: &Shared, username: &str, identity: PublicIdentity) -> Result<(), LoginRefused> {
@@ -1584,7 +1612,7 @@ mod tests {
 
     #[test]
     fn a_relay_name_must_be_a_lowercase_host_name() {
-        let config = RelayConfig::new("Bad Name", None, crate::logging::silent());
+        let config = RelayConfig::new("Bad Name", Arc::new(Identity::generate()), None, crate::logging::silent());
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let error = runtime.block_on(RelayServer::start(config, "127.0.0.1", 0)).err().unwrap();
         assert!(error.to_string().contains("use its lowercase hostname or IP"));

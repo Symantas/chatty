@@ -13,6 +13,9 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use chatty::tor_auth::base32;
+
 const ALICE_PW: &str = "a tall green lamp sings";
 const BOB_PW: &str = "four boats under moss";
 const WAIT: Duration = Duration::from_secs(30);
@@ -45,9 +48,14 @@ fn set_up(home: &Path, name: &str, passphrase: &str) -> String {
     };
     let output = run(home, &["setup"], &format!("{name}\n{passphrase}\n{passphrase}\n"));
     assert!(output.status.success() && text(&output).contains("chatty direct on"), "{}", text(&output));
-    let key = *KeyStore::with_anchor(home, Box::new(NullAnchor)).unlock(passphrase.as_bytes()).unwrap().public();
+    let identity = KeyStore::with_anchor(home, Box::new(NullAnchor)).unlock(passphrase.as_bytes()).unwrap();
     let inbox = Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([7; 32])).unwrap();
-    Invite::with_inbox(name, key, inbox).encode()
+    Invite::new(name, &identity, inbox, client(1)).encode()
+}
+
+/// A key to find an inbox with.
+fn client(byte: u8) -> chatty::tor_auth::ClientKey {
+    chatty::tor_auth::ClientSecret::new(|secret| *secret = [byte; 32]).public()
 }
 
 /// A program still running, whose output is read line by line as it comes.
@@ -331,36 +339,46 @@ fn invite_contacts_and_remove_contact() {
 }
 
 #[test]
-fn an_invite_saves_the_inbox_and_one_with_a_relay_is_refused() {
+fn an_invite_saves_the_inbox_and_a_forged_or_older_one_is_refused() {
+    use chatty::crypto::Identity;
     use chatty::invite::Invite;
     use chatty::keystore::Relay;
     let dir = tempfile::tempdir().unwrap();
-    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    let alice = dir.path().join("alice");
     set_up(&alice, "alice", ALICE_PW);
-    let bob_key = Invite::decode(&set_up(&bob, "bob", BOB_PW)).unwrap().key;
+    let bob = Identity::generate();
     let inbox = |byte| Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([byte; 32])).unwrap();
-    let code = Invite::with_inbox("bob", bob_key, inbox(1)).encode();
-    assert!(code.starts_with("chatty2."));
+    let real = Invite::new("bob", &bob, inbox(1), client(1));
+    let code = real.encode();
+    assert!(code.starts_with("chatty3."));
+
+    // Changed on its way: refused before anything is asked, or saved.
+    let mut forged = real;
+    forged.inbox = inbox(9);
+    let refused = run(&alice, &["add", "--yes", &forged.encode()], &format!("{ALICE_PW}\n"));
+    assert!(!refused.status.success() && text(&refused).contains("signature does not match"), "{}", text(&refused));
+    assert!(text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n"))).contains("No contacts yet"));
 
     let added = run(&alice, &["add", "--yes", &code], &format!("{ALICE_PW}\n"));
     let said = text(&added);
     assert!(added.status.success(), "{said}");
-    assert!(said.contains("bob's address on Tor: 2gzyxa5") && said.contains("Saved bob's address"), "{said}");
+    assert!(said.contains("Saved bob's address: 2gzyxa5"), "{said}");
     assert!(said.contains("chatty direct on"), "{said}");
-    // one from before 0.5, with a relay
-    let old = Invite::new("bob", bob_key, Some(Relay::new("relay.example.org", 7878, None).unwrap())).encode();
-    let refused = run(&alice, &["add", "--yes", &old], &format!("{ALICE_PW}\n"));
-    assert!(!refused.status.success() && text(&refused).contains("starts with chatty2."), "{}", text(&refused));
+    // from before codes were signed
+    for old in ["chatty1.AAAA", "chatty2.AAAA"] {
+        let refused = run(&alice, &["add", "--yes", old], &format!("{ALICE_PW}\n"));
+        assert!(!refused.status.success() && text(&refused).contains("starts with chatty3."), "{}", text(&refused));
+    }
 
     // a different inbox for bob is not taken without asking
-    let other = Invite::with_inbox("bob", bob_key, inbox(2)).encode();
+    let other = Invite::new("bob", &bob, inbox(2), client(1)).encode();
     let kept = run(&alice, &["add", "--yes", &other], &format!("{ALICE_PW}\n"));
     assert!(kept.status.success() && text(&kept).contains("Kept the address you had for bob"), "{}", text(&kept));
     // asked, only a yes takes it: anything else, or no answer, keeps the one you had
     for (answer, taken) in [("n\n", false), ("\n", false), ("y\n", true)] {
         let said = text(&run(&alice, &["add", &other], &format!("y\n{ALICE_PW}\n{answer}")));
         assert!(said.contains("bob has a new address"), "{said}");
-        assert_eq!((said.contains("Kept the address"), said.contains("bob's address is now")), (!taken, taken), "{said}");
+        assert_eq!((said.contains("Kept the address"), said.contains("Saved bob's address")), (!taken, taken), "{said}");
     }
     // removing bob forgets it: added again, it is saved anew
     assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
@@ -594,17 +612,26 @@ fn a_real_tor_makes_the_same_address_each_time() {
         started
     };
     let mut on = start("direct on");
-    let code = on.expect("chatty2.");
+    let code = on.expect("chatty3.");
     assert!(on.finish().success());
     let invite = chatty::invite::Invite::decode(&code).unwrap();
-    assert_eq!(chatty::tor::check_onion(&invite.inbox().unwrap().host), Ok(()));
+    assert_eq!(chatty::tor::check_onion(&invite.inbox.host), Ok(()));
     // The chat starts Tor again, and goes on only if its keys give the same address.
     let mut chat = start("chat");
     chat.expect("chatting over Tor as alice");
     chat.type_line("/invite");
-    assert_eq!(chat.expect("chatty2."), code);
+    assert_eq!(chat.expect("chatty3."), code);
+    // The same Tor without the address, and with it again.
+    chat.type_line("/offline");
+    chat.expect("you appear offline");
+    chat.type_line("/online");
+    chat.expect("you are online");
     chat.type_line("/quit");
     assert!(chat.finish().success());
+    let mut hidden = start("chat --offline");
+    hidden.expect("you appear offline");
+    hidden.type_line("/quit");
+    assert!(hidden.finish().success());
 }
 
 /// `chatty` with a stand-in `tor` program, whose onion address is `name`'s.
@@ -637,13 +664,15 @@ fn two_friends_chat_over_tor() {
         set_up(home, name, passphrase);
         let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
         on.type_line(passphrase);
-        codes.push(on.expect("chatty2."));
+        codes.push(on.expect("chatty3."));
         assert!(on.finish().success());
         assert!(on.seen.iter().any(|l| l.contains("Nobody in between sees")), "{:?}", on.seen);
     }
     for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
         let added = run(home, &["add", "--yes", code], &format!("{passphrase}\n"));
-        assert!(added.status.success() && text(&added).contains("address on Tor"), "{}", text(&added));
+        assert!(added.status.success() && text(&added).contains("only once both have added the other"), "{}", text(&added));
+        let onion = fake_tor::onion(if home == &alice { "bob" } else { "alice" });
+        assert!(text(&added).contains(&onion), "{}", text(&added));
     }
 
     let mut a = Running::start(chatty_on_tor(&alice, "alice", &tor, &["chat"]));
@@ -659,9 +688,26 @@ fn two_friends_chat_over_tor() {
     a.expect("bob: hi alice");
     a.type_line("/contacts");
     assert!(a.expect("  bob  ").ends_with("  online"));
+    // Tor was told of bob, and of a key that is nobody's; for making the address, only of that one.
+    let authorized = |name: &str| {
+        let network = tor.folder.lock().unwrap().clone().unwrap();
+        std::fs::read_to_string(network.join(format!("{}.clients", fake_tor::onion(name)))).unwrap()
+    };
+    let bobs = format!("descriptor:x25519:{}", base32(&chatty::invite::Invite::decode(&codes[1]).unwrap().client));
+    let now = authorized("alice");
+    assert!(now.lines().count() == 2 && now.lines().any(|line| line == bobs), "{now}");
+    let keys = |folder: &str| std::fs::read_dir(alice.join("inbox").join(folder)).unwrap().count();
+    assert_eq!((keys("onion/authorized_clients"), keys("tor/friends")), (1, 0), "who the friends are is not left in files");
     b.type_line("/quit");
     assert!(b.finish().success());
     a.expect("bob went offline");
+    // Removed in another terminal, bob is not authorized any more in the chat that runs here either.
+    assert!(run(&alice, &["remove-contact", "bob"], &format!("{ALICE_PW}\n")).status.success());
+    let removed = Instant::now();
+    while authorized("alice").lines().count() != 1 || authorized("alice").contains(&bobs) {
+        assert!(removed.elapsed() < WAIT, "bob can still find alice: {}", authorized("alice"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
     a.type_line("/quit");
     assert!(a.finish().success());
     assert!(tor.asked.lock().unwrap().iter().all(|name| name.ends_with(".onion")));
@@ -669,7 +715,7 @@ fn two_friends_chat_over_tor() {
     // Asked again, it is the same address.
     let mut on = Running::start(chatty_on_tor(&alice, "alice", &tor, &["direct", "on"]));
     on.type_line(ALICE_PW);
-    assert_eq!(on.expect("chatty2."), codes[0]);
+    assert_eq!(on.expect("chatty3."), codes[0]);
     assert!(on.finish().success());
     // Relays are gone, and the commands for them say so before they ask anything.
     let gone = run(&alice, &["serve"], "");
@@ -692,7 +738,7 @@ fn the_window_covers_and_locks_the_chats() {
         set_up(home, name, passphrase);
         let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
         on.type_line(passphrase);
-        codes.push(on.expect("chatty2."));
+        codes.push(on.expect("chatty3."));
         assert!(on.finish().success());
     }
     for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
@@ -775,6 +821,145 @@ fn the_window_covers_and_locks_the_chats() {
     assert!(b.finish().success());
 }
 
+/// `run`, on a computer whose user's own folders are all in `user`.
+fn run_as(user: &Path, home: &Path, args: &[&str], input: &str) -> Output {
+    let mut command = chatty(home);
+    for name in ["HOME", "XDG_DATA_HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        command.env(name, user);
+    }
+    let mut child = command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes()); // (it may have ended already)
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_wipe_asks_first_and_erases_only_chattys_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (user, home) = (dir.path().join("user"), dir.path().join("alice"));
+    let photo = user.join("Downloads/chatty/bob/photo.jpg");
+    std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+    std::fs::write(&photo, "a photo").unwrap();
+    set_up(&home, "alice", ALICE_PW);
+    std::fs::write(home.join("notes.txt"), "mine").unwrap();
+    // Nobody is there to ask.
+    let refused = run_as(&user, &home, &["wipe"], "erase\n");
+    assert!(!refused.status.success() && text(&refused).contains("--yes"), "{}", text(&refused));
+    assert!(home.join("identity.key").exists() && home.join("store.json").exists());
+
+    let wiped = run_as(&user, &home, &["wipe", "--yes"], "");
+    assert!(wiped.status.success(), "{}", text(&wiped));
+    let left: Vec<_> = std::fs::read_dir(&home).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes.txt"]);
+    assert!(text(&wiped).contains("notes.txt") && text(&wiped).contains("files you received"), "{}", text(&wiped));
+    assert!(photo.exists());
+    assert!(text(&run_as(&user, &home, &["wipe"], "")).contains("nothing of Chatty's"));
+
+    let wiped = run_as(&user, &home, &["wipe", "--yes", "--received"], "");
+    assert!(wiped.status.success() && !user.join("Downloads/chatty").exists(), "{}", text(&wiped));
+}
+
+#[test]
+fn a_wipe_that_was_cut_short_is_finished_before_anything_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let (user, home) = (dir.path().join("user"), dir.path().join("alice"));
+    std::fs::create_dir(&user).unwrap();
+    set_up(&home, "alice", ALICE_PW);
+    // Not Chatty's: nothing is erased, and nothing else is done either.
+    std::fs::write(home.join("wipe.pending"), "yes please").unwrap();
+    let refused = run_as(&user, &home, &["contacts"], &format!("{ALICE_PW}\n"));
+    assert!(!refused.status.success() && text(&refused).contains("Nothing was erased"), "{}", text(&refused));
+    assert!(home.join("identity.key").exists());
+    let marker = r#"{"format": "chatty-wipe-v1", "all": false, "received": [], "program": false}"#;
+    std::fs::write(home.join("wipe.pending"), marker).unwrap();
+    let finished = run_as(&user, &home, &["contacts"], &format!("{ALICE_PW}\n"));
+    assert!(finished.status.success() && text(&finished).contains("Finishing it now"), "{}", text(&finished));
+    assert!(!home.exists());
+    assert!(text(&run_as(&user, &home, &["contacts"], "")).contains("chatty setup"));
+}
+
+/// The two ways in which an open chat erases itself, at a real terminal: the panic key, and a
+/// countdown once a debugger is attached, which Ctrl-C stops.
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(unsafe_code)]
+fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network.clone());
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    let mut on = Running::start(chatty_on_tor(&home, "alice", &tor, &["direct", "on"]));
+    on.type_line(ALICE_PW);
+    assert!(on.finish().success());
+    let chosen = run(&home, &["guard", "erase", "on"], &format!("{ALICE_PW}\n"));
+    assert!(chosen.status.success() && text(&chosen).contains("no way back"), "{}", text(&chosen));
+    std::fs::write(home.join("notes.txt"), "mine").unwrap();
+
+    let open = || {
+        let mut chat = Terminal::start_with(&home, "chat", "stty cols 90 rows 24; echo pid=$$; exec ", |command| {
+            command
+                .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
+                .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
+                .env("CHATTY_TEST_TOR", &network)
+                .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
+                .env("CHATTY_STILL", "1")
+                .env("HOME", dir.path())
+                .env_remove("CHATTY_ALLOW_DEBUGGING")
+                .env("TERM", "xterm-256color");
+        });
+        chat.expect("\x1b[6n");
+        chat.type_keys("\x1b[1;1R");
+        chat.expect("Welcome back");
+        let shown = chat.text();
+        let pid: libc::pid_t = shown.split("pid=").nth(1).unwrap().lines().next().unwrap().trim().parse().unwrap();
+        chat.seen.clear();
+        chat.type_keys(ALICE_PW);
+        std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
+        chat.type_keys("\r");
+        chat.expect("\x1b[6n");
+        chat.type_keys("\x1b[1;1R");
+        chat.expect("friends"); // (what is drawn comes in pieces: one word at a time)
+        (chat, pid)
+    };
+
+    let (mut chat, pid) = open();
+    // Nobody pulls the files from under an open chat.
+    let refused = run(&home, &["wipe", "--yes"], "");
+    assert!(!refused.status.success() && text(&refused).contains("Chatty is open in"), "{}", text(&refused));
+    assert!(home.join("identity.key").exists() && !home.join("wipe.pending").exists());
+    // SAFETY: attaches to the program this test started, without halting it; no memory is involved.
+    let attached = unsafe { libc::ptrace(libc::PTRACE_SEIZE, pid, 0usize, 0usize) } == 0;
+    if attached {
+        chat.expect("press Ctrl-C");
+        chat.expect("58 seconds");
+        assert!(home.join("identity.key").exists());
+        chat.type_keys("\x03");
+        // SAFETY: a debugger has to see its program's threads end, before that can go on.
+        unsafe { while libc::waitpid(pid, std::ptr::null_mut(), libc::__WALL) == -1 && *libc::__errno_location() == libc::EINTR {} }
+        let shown = chat.finish();
+        assert!(!shown.contains("Erasing.") && home.join("identity.key").exists() && home.join("store.json").exists(), "{shown}");
+        (chat, _) = open();
+    } else {
+        eprintln!("skipped: no ptrace on a closed process here");
+    }
+
+    chat.type_keys("\x18"); // Ctrl-X
+    chat.expect("Erase");
+    for letter in ["e", "r", "a", "s"] {
+        chat.type_keys(letter);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(home.join("identity.key").exists(), "not before the whole word");
+    chat.type_keys("e");
+    let shown = chat.finish();
+    assert!(shown.contains("are erased"), "{shown}");
+    let left: Vec<_> = std::fs::read_dir(&home).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes.txt"], "{shown}");
+}
+
 /// Tampering ends Chatty without its usual clean-up. The Tor it started must end
 /// with it all the same, or your onion address would stay up without you.
 #[cfg(target_os = "linux")]
@@ -791,6 +976,8 @@ fn tor_ends_when_tampering_stops_chatty() {
     let mut on = Running::start(chatty_on_tor(&home, "alice", &tor, &["direct", "on"]));
     on.type_line(ALICE_PW);
     assert!(on.finish().success());
+    // Even if it may erase the key after a debugger: a spy tool by name is none.
+    assert!(run(&home, &["guard", "erase", "on"], &format!("{ALICE_PW}\n")).status.success());
     // Listed only for this Chatty, so no other one running now reacts to it.
     let name = format!("cttor{}", std::process::id() % 100_000);
     let mut command = chatty_on_tor(&home, "alice", &tor, &["chat"]);
@@ -831,6 +1018,7 @@ fn tor_ends_when_tampering_stops_chatty() {
     let _ = tool.kill();
     let _ = tool.wait();
     assert_eq!(status.code(), Some(70), "{}", chat.seen.join("\n"));
+    assert!(home.join("identity.key").exists() && !home.join("wipe.pending").exists());
     // Without Chatty's help it would go on for up to 15 seconds.
     let asked = Instant::now();
     while children.iter().any(|pid| parent(pid).is_some()) {

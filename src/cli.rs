@@ -8,6 +8,7 @@ mod bridges;
 mod contacts;
 mod inbox;
 mod onion;
+mod profiles;
 mod protect;
 mod run;
 mod setup;
@@ -15,6 +16,7 @@ mod shell;
 #[cfg(test)]
 mod tests;
 mod vault;
+mod wipe;
 
 use std::sync::Arc;
 
@@ -33,11 +35,14 @@ use bridges::*;
 use contacts::*;
 pub use inbox::*;
 use onion::*;
+use profiles::*;
 use protect::*;
 use run::*;
 pub use setup::*;
 pub use shell::*;
 use vault::*;
+pub(crate) use wipe::count_down;
+use wipe::*;
 
 /// Why a command stopped: a user-facing error (printed without a trace), or Ctrl-C at a prompt.
 #[derive(Debug)]
@@ -79,7 +84,9 @@ type Result<T> = std::result::Result<T, CliError>;
 fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
     match command {
         // It hands over to a child process first, or has nothing to hide.
-        Command::Guard { .. } => return Ok(()),
+        Command::Guard { .. } | Command::Profile { .. } => return Ok(()),
+        // It opens nothing, and must work next to a spy tool too.
+        Command::Wipe(_) => return Ok(()),
         // The pages ask first whether Chatty may look at other programs.
         Command::Setup if !store.exists() && pages_fit() => crate::integrity::watch_others(false),
         Command::Setup => {}
@@ -112,13 +119,34 @@ pub fn main(argv: Vec<String>) -> i32 {
     };
     // A Tor that Chatty started ends with it, also when tampering stops Chatty.
     crate::integrity::before_stop(crate::tor::stop_all);
-    let store = Arc::new(KeyStore::new(cli.home.clone().unwrap_or_else(default_home)));
     let opened = cli.command.is_none();
-    let command = cli.command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
+    let home = cli.home.clone().unwrap_or_else(default_home);
+    // An erase that was cut short comes before anything else, also of a profile that is half gone.
+    let named = cli.profile.as_ref().and_then(|name| crate::profiles::path(crate::profiles::base(&home), name).ok());
+    let _open = match finish_wipe(named.as_ref().unwrap_or(&home), opened, matches!(cli.command, Some(Command::Wipe(_)))) {
+        Ok(open) => open,
+        Err(status) => return status,
+    };
+    let (home, command) = match (cli.command, &cli.profile) {
+        (Some(Command::Profile { action: Some(ProfileAction::Create { name }) }), _) => {
+            (create_profile(&home, &name), Some(Command::Setup))
+        }
+        (command, Some(name)) => (profile_home(&home, name), command),
+        (command, None) => (Ok(home), command),
+    };
+    let home = match home {
+        Ok(home) => home,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let store = Arc::new(KeyStore::new(home));
+    let command = command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
     if matches!(command, Command::Setup | Command::Chat(_)) {
         offer_protection();
     }
-    let result = protect_early(&command, &store).and_then(|()| match &command {
+    let result = protect_early(&command, &store).and_then(|()| keep_apart(&command, &store)).and_then(|()| match &command {
         Command::Setup => cmd_setup(&store),
         Command::Invite => cmd_invite(&store),
         Command::Add { yes, code } => cmd_add(code, *yes, &store),
@@ -131,8 +159,10 @@ pub fn main(argv: Vec<String>) -> i32 {
         Command::Group { action } => cmd_group(action, &store),
         Command::Chat(args) => offer_tie(&store).and_then(|identity| cmd_chat(args, &store, identity)),
         Command::Direct { action } => cmd_direct(action.as_ref().unwrap_or(&DirectAction::Status), &store),
+        Command::Profile { .. } => cmd_profiles(&store),
         Command::Bridges { action } => cmd_bridges(action.as_ref().unwrap_or(&BridgesAction::Status), &store),
         Command::Guard { action } => cmd_guard(action.as_ref().unwrap_or(&GuardAction::Status), &store),
+        Command::Wipe(args) => cmd_wipe(args, &store),
     });
     window::release();
     match result {

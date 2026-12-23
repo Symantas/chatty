@@ -16,8 +16,10 @@ pub(super) fn megabytes(text: &str) -> std::result::Result<u64, String> {
 /// What to say about a command that is no more: Chatty had relays before 0.5.
 pub(super) fn gone(argv: &[String]) -> Option<&'static str> {
     let mut words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    if let Some(home) = words.iter().position(|word| *word == "--home") {
-        words.drain(home..words.len().min(home + 2));
+    for option in ["--home", "--profile"] {
+        if let Some(at) = words.iter().position(|word| *word == option) {
+            words.drain(at..words.len().min(at + 2));
+        }
     }
     words.retain(|word| !word.starts_with('-'));
     match words[..] {
@@ -40,6 +42,9 @@ pub struct Cli {
     /// Where your keys are kept (default: $CHATTY_HOME or ~/.chatty)
     #[arg(long, value_name = "HOME")]
     pub(super) home: Option<PathBuf>,
+    /// Use this profile instead of your default one (see 'chatty profile')
+    #[arg(long, value_name = "NAME", global = true)]
+    pub(super) profile: Option<String>,
     #[command(subcommand)]
     pub(super) command: Option<Command>,
 }
@@ -55,7 +60,7 @@ pub(super) enum Command {
         /// Skip the verification question (for scripts; never switches relays)
         #[arg(long)]
         yes: bool,
-        /// Their invite code (chatty2....)
+        /// Their invite code (chatty3....)
         code: String,
     },
     /// Forget a contact
@@ -82,6 +87,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: Option<DirectAction>,
     },
+    /// Your profiles: separate identities, with nothing in common that others could see
+    Profile {
+        #[command(subcommand)]
+        action: Option<ProfileAction>,
+    },
     /// The bridges Chatty reaches Tor through, for where Tor is blocked
     Bridges {
         #[command(subcommand)]
@@ -92,6 +102,30 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: Option<GuardAction>,
     },
+    /// Erase Chatty from this computer: your key, contacts and settings, for good. Asks first
+    Wipe(WipeArgs),
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub(super) struct WipeArgs {
+    /// The homes of your other profiles too
+    #[arg(long)]
+    pub(super) all: bool,
+    /// The files your friends sent you too (without this you are asked, and they stay unless you say yes)
+    #[arg(long)]
+    pub(super) received: bool,
+    /// The installed program too, and the Tor it downloaded
+    #[arg(long)]
+    pub(super) program: bool,
+    /// Do not ask (for scripts)
+    #[arg(long)]
+    pub(super) yes: bool,
+    /// Count down first (Chatty runs this itself, after it found a debugger)
+    #[arg(long, hide = true, conflicts_with_all = ["all", "received", "program", "yes"])]
+    pub(super) countdown: bool,
+    /// Keep the terminal for the countdown in this process (Chatty runs this itself)
+    #[arg(long, hide = true, value_name = "PID", conflicts_with = "countdown")]
+    pub(super) wait_for: Option<i32>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -100,6 +134,14 @@ pub(super) enum DirectAction {
     Status,
     /// Make your address, if you have none (it needs Tor, and offers to get it), and show your invite code
     On,
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum ProfileAction {
+    /// List your profiles (the default)
+    List,
+    /// Make a new one, and set it up. Its name is for you only: friends never see it
+    Create { name: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -147,6 +189,11 @@ pub(super) enum GuardAction {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Whether Chatty erases your key from this computer when it finds a debugger attached while it is open, after 60 seconds in which you can stop it. Off unless you turn it on
+    Erase {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Unload the kernel guard (and its start-up service)
     Remove {
         /// Do not ask
@@ -175,10 +222,13 @@ pub(super) struct ChatArgs {
     /// A plain prompt instead of the full-screen app (e.g. for screen readers)
     #[arg(long)]
     pub(super) simple: bool,
+    /// Appear offline: your address is not on Tor, and nobody is contacted until you write to them. Those you write to see you
+    #[arg(long)]
+    pub(super) offline: bool,
 }
 
 impl Default for ChatArgs {
     fn default() -> Self {
-        ChatArgs { max_file_size: MAX_FILE_SIZE >> 20, simple: false }
+        ChatArgs { max_file_size: MAX_FILE_SIZE >> 20, simple: false, offline: false }
     }
 }

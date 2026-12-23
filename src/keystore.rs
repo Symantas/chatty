@@ -46,9 +46,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, DeviceKey, Identity, KeyFile, PublicIdentity, Tie, PRODUCTION_SCRYPT_LOG_N};
+use crate::invite::Invite;
 use crate::json::{self, Value};
 use crate::locked::Locked;
 use crate::protocol::{check_server_name, check_username};
+use crate::tor_auth::{check_client_key, Access, ClientKey, ClientSecret};
 use crate::vault::{default_keeper, DeviceKeeper, NoKeeper, RecoveryCode};
 
 const STORE_DOMAIN: &[u8] = b"chatty/store/v1";
@@ -57,10 +59,13 @@ const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups",
 /// means none, no tor means off, no inboxes none, no direct means relay-free
 /// mode is off, no watch means that Chatty may look for spy tools, no devices
 /// that it may look at devices too if it may look for those, no bridges that Tor
-/// is reached without them. A version of Chatty that does not know a field refuses the
+/// is reached without them, no erase that Chatty never erases itself, no client_salt
+/// that you have no key yet for finding friends' inboxes, no clients that no friend
+/// can find yours. A version of Chatty that does not know a field refuses the
 /// file, so an older Chatty never connects without Tor, through a relay, or
 /// without your bridges, by mistake.
-const NEWER_FIELDS: [&str; 8] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges"];
+const NEWER_FIELDS: [&str; 11] =
+    ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges", "erase", "client_salt", "clients"];
 /// The longest list of bridges, in bytes: far more than anyone has.
 pub const MAX_BRIDGES_TEXT: usize = 32 * 1024;
 const IDENTITY: &str = "identity.key";
@@ -288,6 +293,15 @@ struct State {
     /// The bridges you set, a line each (see `bridges`, which checks them).
     /// Left out of the file when not set.
     bridges: Option<String>,
+    /// Random: your key for finding friends' inboxes is made from it and the store's
+    /// key ([`KeyStore::client_secret`]), so the secret itself is in no file. Left out of the file when not set.
+    client_salt: Option<[u8; 32]>,
+    /// The keys your contacts find your inbox with: each one a contact's. Left
+    /// out of the file when empty.
+    clients: BTreeMap<String, ClientKey>,
+    /// You want your keys erased from the disk once a debugger is found on an
+    /// open Chatty (see `wipe`). In the file only as `true`.
+    erase: bool,
     /// Incremented by every save.
     version: u64,
     /// Contacts whose inbox in the file cannot be right (see
@@ -311,6 +325,9 @@ impl State {
             watch: true,
             devices: true,
             bridges: None,
+            client_salt: None,
+            clients: BTreeMap::new(),
+            erase: false,
             version: 0,
             left_out: Vec::new(),
         }
@@ -342,6 +359,15 @@ impl State {
         }
         if let Some(bridges) = &self.bridges {
             fields.push(("bridges", Value::str(bridges)));
+        }
+        if let Some(salt) = &self.client_salt {
+            fields.push(("client_salt", Value::str(hex::encode(salt))));
+        }
+        if !self.clients.is_empty() {
+            fields.push(("clients", Value::object(self.clients.iter().map(|(n, key)| (n.clone(), Value::str(hex::encode(key)))))));
+        }
+        if self.erase {
+            fields.push(("erase", Value::Bool(true)));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -425,6 +451,20 @@ impl State {
             Some(Value::Str(text)) if plausible_bridges(text) => Some(text.clone()),
             Some(_) => return err("store.json is corrupt: invalid bridges"),
         };
+        let bad = || KeyStoreError::refused("store.json is corrupt: invalid key for finding an inbox");
+        let client_salt = data.get("client_salt").map(|value| parse_hex(value).ok_or_else(bad)).transpose()?;
+        let mut clients = BTreeMap::new();
+        if let Some(value) = data.get("clients") {
+            for (name, key) in value.as_object().filter(|m| !m.is_empty()).ok_or_else(bad)? {
+                let key = parse_hex(key).filter(|key| contacts.contains_key(name) && check_client_key(key).is_ok());
+                clients.insert(name.clone(), key.ok_or_else(bad)?);
+            }
+        }
+        let erase = match data.get("erase") {
+            None => false,
+            Some(Value::Bool(true)) => true, // written only when on
+            Some(_) => return err("store.json is corrupt: invalid erase setting"),
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
         // Earlier versions saved any inbox. Refusing the whole file would take every contact away.
         let (inboxes, left_out) = plausible_inboxes(inboxes, direct.as_ref());
@@ -440,6 +480,9 @@ impl State {
             watch,
             devices,
             bridges,
+            client_salt,
+            clients,
+            erase,
             version,
             left_out,
         })
@@ -457,6 +500,13 @@ fn parse_key(value: &Value) -> Result<PublicIdentity, KeyStoreError> {
         .as_str()
         .and_then(|text| PublicIdentity::from_hex(text).ok())
         .ok_or_else(|| KeyStoreError::refused("store.json contains an invalid key"))
+}
+
+/// 32 bytes, written as 64 small hex characters.
+fn parse_hex(value: &Value) -> Option<[u8; 32]> {
+    let text = value.as_str()?;
+    let bytes: [u8; 32] = hex::decode(text).ok()?.try_into().ok()?;
+    (hex::encode(bytes) == text).then_some(bytes)
 }
 
 /// The bytes the store's signature covers: the domain, then the file's fields
@@ -479,6 +529,10 @@ pub trait RollbackAnchor: Send + Sync {
     fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError>;
     /// Replace the anchored value.
     fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError>;
+    /// Remove it, for [`crate::wipe`]. False: something that names your identity may be left.
+    fn forget(&self) -> Result<bool, KeyStoreError> {
+        Ok(true)
+    }
 }
 
 /// No anchor available: every validly signed store.json is accepted.
@@ -508,6 +562,10 @@ impl RollbackAnchor for MemoryAnchor {
         *self.0.lock().unwrap() = Some((version, digest.to_owned()));
         Ok(())
     }
+    fn forget(&self) -> Result<bool, KeyStoreError> {
+        *self.0.lock().unwrap() = None;
+        Ok(true)
+    }
 }
 
 /// The anchor kept in the OS keyring (Keychain, Credential Locker, Secret Service).
@@ -529,6 +587,8 @@ pub struct KeyringAnchor {
 trait Keyring: Send + Sync {
     fn get(&self, name: &str) -> keyring::Result<Option<String>>;
     fn set(&self, name: &str, value: &str) -> keyring::Result<()>;
+    /// Fine if there is no such entry.
+    fn remove(&self, name: &str) -> keyring::Result<()>;
 }
 
 struct OsKeyring;
@@ -543,6 +603,12 @@ impl Keyring for OsKeyring {
     }
     fn set(&self, name: &str, value: &str) -> keyring::Result<()> {
         keyring::Entry::new(KEYRING_SERVICE, name)?.set_password(value)
+    }
+    fn remove(&self, name: &str) -> keyring::Result<()> {
+        match keyring::Entry::new(KEYRING_SERVICE, name)?.delete_credential() {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -583,6 +649,13 @@ fn identity_name(own: &PublicIdentity) -> String {
     format!("identity:{}", own.hex())
 }
 
+/// Where the keyring says whose store is at `path`. Your store is sealed, so
+/// without this an erase that has no passphrase could not find the entry of
+/// your identity. No path looks like it.
+fn owner_name(path: &str) -> String {
+    format!("owner:{path}")
+}
+
 impl RollbackAnchor for KeyringAnchor {
     fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
         let name = identity_name(own);
@@ -599,7 +672,28 @@ impl RollbackAnchor for KeyringAnchor {
 
     fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError> {
         self.set(&identity_name(own), version, digest)?;
-        self.set(&self.path, version, digest)
+        self.set(&self.path, version, digest)?;
+        // Only an erase needs this one: nothing depends on it, so it may fail.
+        let (owner, own) = (owner_name(&self.path), own.hex());
+        if !matches!(self.keyring.get(&owner), Ok(Some(known)) if known == own) {
+            let _ = self.keyring.set(&owner, &own);
+        }
+        Ok(())
+    }
+
+    /// The owner goes last: cut short, this can be done again.
+    fn forget(&self) -> Result<bool, KeyStoreError> {
+        let failed = |e| KeyStoreError::unavailable(format!("cannot remove the rollback anchor from your OS keyring: {e}"));
+        let owner = self.keyring.get(&owner_name(&self.path)).map_err(failed)?;
+        let own = owner.and_then(|hex| PublicIdentity::from_hex(&hex).ok());
+        // Nothing here at all: also nothing that could be left.
+        let known = own.is_some() || self.keyring.get(&self.path).map_err(failed)?.is_none();
+        if let Some(own) = own {
+            self.keyring.remove(&identity_name(&own)).map_err(failed)?;
+        }
+        self.keyring.remove(&self.path).map_err(failed)?;
+        self.keyring.remove(&owner_name(&self.path)).map_err(failed)?;
+        Ok(known)
     }
 }
 
@@ -688,6 +782,13 @@ pub struct Snapshot {
     pub devices: bool,
     /// The bridges Tor is reached through, a line each, if you set any.
     pub bridges: Option<String>,
+    /// What your key for finding friends' inboxes is made from, once you have one.
+    pub client_salt: Option<[u8; 32]>,
+    /// The keys your contacts find your inbox with, by contact name. A contact
+    /// whose code is from before there were such keys has none, and cannot find it.
+    pub clients: BTreeMap<String, ClientKey>,
+    /// Your keys are erased once a debugger is found on an open Chatty.
+    pub erase: bool,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -706,6 +807,9 @@ impl Snapshot {
             watch: state.watch,
             devices: state.devices,
             bridges: state.bridges.clone(),
+            client_salt: state.client_salt,
+            clients: state.clients.clone(),
+            erase: state.erase,
             version: state.version,
         }
     }
@@ -1308,6 +1412,7 @@ impl KeyStore {
             return err(format!("no contact named {name:?}"));
         }
         state.inboxes.remove(name);
+        state.clients.remove(name);
         for members in state.groups.values_mut() {
             members.retain(|m| m != name);
         }
@@ -1381,8 +1486,20 @@ impl KeyStore {
 
     /// Save (or with None forget) a contact's inbox: they must be a contact,
     /// and it must be an onion service with its certificate, neither yours nor
-    /// another contact's.
+    /// another contact's. A new inbox is no word about the key they find yours
+    /// with, so that is forgotten: [`set_address`](Self::set_address) saves both.
     pub fn set_inbox(&self, name: &str, inbox: Option<Relay>) -> Result<(), KeyStoreError> {
+        self.set_reach(name, inbox, None)
+    }
+
+    /// Save what a contact's invite says of reaching each other: their inbox, and the key they
+    /// find yours with. (From then on your onion service lets that key find it, and
+    /// not the one they had before.)
+    pub fn set_address(&self, name: &str, inbox: Relay, client: ClientKey) -> Result<(), KeyStoreError> {
+        self.set_reach(name, Some(inbox), Some(client))
+    }
+
+    fn set_reach(&self, name: &str, inbox: Option<Relay>, client: Option<ClientKey>) -> Result<(), KeyStoreError> {
         let _lock = self.lock(true)?;
         let mut state = self.load_locked()?;
         if !state.contacts.contains_key(name) {
@@ -1407,6 +1524,15 @@ impl KeyStore {
             }
             None => {
                 state.inboxes.remove(name);
+            }
+        }
+        match client {
+            Some(client) => {
+                check_client_key(&client).map_err(KeyStoreError::refused)?;
+                state.clients.insert(name.to_owned(), client);
+            }
+            None => {
+                state.clients.remove(name);
             }
         }
         self.save(state)
@@ -1438,6 +1564,58 @@ impl KeyStore {
         }
         state.direct = inbox;
         self.save(state)
+    }
+
+    // --- finding each other's inboxes ----------------------------------------------
+
+    /// Your invite code, signed. Makes your key for finding friends' inboxes if you have none yet.
+    pub fn invite(&self) -> Result<Invite, KeyStoreError> {
+        let identity = self.unlocked.lock().unwrap().identity.clone(); // the key you really hold, not what a file claims
+        let identity = identity.ok_or_else(|| KeyStoreError::refused("unlock your identity with your passphrase first"))?;
+        let snapshot = self.snapshot()?;
+        let inbox = snapshot
+            .direct
+            .clone()
+            .ok_or_else(|| KeyStoreError::refused("you have no address to put in an invite code yet: chatty direct on"))?;
+        let salt = self.client_salt()?;
+        Ok(Invite::new(&snapshot.username, &identity, inbox, self.client_secret(&salt)?.public()))
+    }
+
+    /// Make sure that you have a key for finding friends' inboxes: what it is made from.
+    fn client_salt(&self) -> Result<[u8; 32], KeyStoreError> {
+        if let Some(salt) = self.snapshot()?.client_salt {
+            return Ok(salt);
+        }
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        if let Some(salt) = state.client_salt {
+            return Ok(salt); // made by another Chatty just now
+        }
+        let salt = crypto::random_bytes();
+        state.client_salt = Some(salt);
+        self.save(state)?;
+        Ok(salt)
+    }
+
+    fn client_secret(&self, salt: &[u8; 32]) -> Result<ClientSecret, KeyStoreError> {
+        let store_key = self.unlocked.lock().unwrap().store_key.clone();
+        let store_key = store_key.ok_or_else(|| KeyStoreError::refused("unlock your identity with your passphrase first"))?;
+        Ok(store_key.with(|store_key| {
+            ClientSecret::new(|secret| {
+                hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), store_key)
+                    .expand(CLIENT_DOMAIN, secret)
+                    .expect("32 bytes is a valid HKDF length")
+            })
+        }))
+    }
+
+    /// Who may find your inbox, and whose you can find, as `snapshot` has it.
+    pub fn access(&self, snapshot: &Snapshot) -> Result<Access, KeyStoreError> {
+        Ok(Access {
+            friends: snapshot.clients.values().copied().collect(),
+            inboxes: snapshot.inboxes.values().map(|inbox| inbox.host.clone()).collect(),
+            secret: snapshot.client_salt.map(|salt| self.client_secret(&salt)).transpose()?.map(Arc::new),
+        })
     }
 
     // --- Tor ---------------------------------------------------------------------
@@ -1495,6 +1673,39 @@ impl KeyStore {
         let mut state = self.load_locked()?;
         state.devices = devices;
         self.save(state)
+    }
+
+    /// Whether Chatty erases your keys once it finds a debugger attached while it is open (`wipe`).
+    pub fn erase(&self) -> Result<bool, KeyStoreError> {
+        Ok(self.snapshot()?.erase)
+    }
+
+    pub fn set_erase(&self, erase: bool) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.erase = erase;
+        self.save(state)
+    }
+
+    // --- erasing -----------------------------------------------------------------
+
+    /// The name of the secret that identity.key is tied to. None: it is tied to nothing, or not there.
+    pub(crate) fn device_name(&self) -> Result<Option<String>, KeyStoreError> {
+        if !is_there(&self.home.join(IDENTITY)) {
+            return Ok(None);
+        }
+        Ok(self.key_file()?.tie().map(|tie| tie.name()))
+    }
+
+    /// Forget the secret with this name. False: no keyring is here that could hold it.
+    pub(crate) fn forget_device(&self, name: &str) -> Result<bool, KeyStoreError> {
+        self.keeper().forget(name)?;
+        Ok(self.keeper().available())
+    }
+
+    /// Forget what the keyring knows of this home; see [`RollbackAnchor::forget`].
+    pub(crate) fn forget_anchor(&self) -> Result<bool, KeyStoreError> {
+        self.anchor().forget()
     }
 
     // --- reading, cached ---------------------------------------------------------
@@ -1577,6 +1788,9 @@ impl KeyStore {
     /// without the lock if the lock file cannot be opened (a read-only home):
     /// reads only ever see a whole file.
     fn lock(&self, exclusive: bool) -> Result<LockGuard, KeyStoreError> {
+        if is_erased(&self.home) {
+            return Err(KeyStoreError::unavailable("Chatty is being erased"));
+        }
         if !self.home.is_dir() {
             return Ok(LockGuard(None)); // no home yet: reading fails with a clear message anyway
         }
@@ -1737,6 +1951,9 @@ impl KeyStore {
     }
 
     fn write(&self, name: &str, data: &[u8]) -> Result<(), KeyStoreError> {
+        if is_erased(&self.home) {
+            return Err(KeyStoreError::unavailable("Chatty is being erased"));
+        }
         write_private(&self.home.join(name), data).map_err(|e| KeyStoreError::unavailable(format!("cannot write {name}: {e}")))
     }
 }
@@ -1796,7 +2013,7 @@ fn relay_text(relay: &Relay) -> String {
 }
 
 /// Every setting of the store, by name, in words.
-fn settings(store: &Snapshot) -> [(&'static str, String); 7] {
+fn settings(store: &Snapshot) -> [(&'static str, String); 9] {
     let or_none = |relay: &Option<Relay>| relay.as_ref().map_or("none".to_owned(), relay_text);
     let on = |on: bool| if on { "on" } else { "off" }.to_owned();
     [
@@ -1805,8 +2022,10 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 7] {
         ("reaching relays only through Tor", store.tor.map_or("off".into(), |tor| format!("on ({})", tor.socks))),
         ("your address on Tor", store.direct.as_ref().map_or("none".into(), relay_text)),
         ("your bridges", store.bridges.as_ref().map_or("none".into(), |lines| lines.trim_end().replace('\n', "; "))),
+        ("your key for finding friends", store.client_salt.map_or("none".into(), |salt| format!("number {}", hex::encode(&salt[..4])))),
         ("looking for spy tools", on(store.watch)),
         ("looking at devices", on(store.devices)),
+        ("erasing your keys when a debugger is found", on(store.erase)),
     ]
 }
 
@@ -1830,6 +2049,11 @@ fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
             (before, after) if before == after => {}
             (_, Some(after)) => lines.push(format!("{name}'s inbox is {}", relay_text(after))),
             (_, None) => lines.push(format!("{name}'s inbox is not known")),
+        }
+        match (old.clients.get(name), new.clients.get(name)) {
+            (before, after) if before == after => {}
+            (_, Some(_)) => lines.push(format!("{name} finds your inbox with another key")),
+            (_, None) => lines.push(format!("{name} can no longer find your inbox")),
         }
     }
     for (name, members) in &new.groups {
@@ -1856,6 +2080,10 @@ fn contents(store: &Snapshot) -> Vec<String> {
         lines.push("no contacts".into());
     }
     lines.extend(store.inboxes.iter().map(|(name, inbox)| format!("{name}'s inbox: {}", relay_text(inbox))));
+    let blind: Vec<&str> = store.contacts.keys().filter(|name| !store.clients.contains_key(*name)).map(String::as_str).collect();
+    if !blind.is_empty() {
+        lines.push(format!("cannot find your inbox: {}", blind.join(", ")));
+    }
     lines.extend(store.groups.iter().map(|(name, members)| format!("group {name}: {}", members.join(", "))));
     lines.extend(settings(store).into_iter().map(|(what, is)| format!("{what}: {is}")));
     lines
@@ -1916,6 +2144,8 @@ fn sign_and_seal(state: &State, identity: &Identity, store_key: &Locked<32>) -> 
 }
 
 const SEAL_DOMAIN: &[u8] = b"chatty/store-enc/v1";
+/// Makes your key for finding friends' inboxes out of the store's key and a random salt.
+const CLIENT_DOMAIN: &[u8] = b"chatty/tor-client/v1";
 const STORE_KEY_MESSAGE: &[u8] = b"chatty/store-enc/v1: derive the key that seals store.json";
 
 fn seal_aad(version: u64) -> Vec<u8> {
@@ -1970,7 +2200,7 @@ fn unseal(data: &Value, key: &[u8; 32]) -> Result<Vec<u8>, KeyStoreError> {
 
 /// Whether anything has this name, a link that leads nowhere included. Yes if
 /// that cannot be told: the caller would write there.
-fn is_there(path: &Path) -> bool {
+pub(crate) fn is_there(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
@@ -1998,7 +2228,7 @@ fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
 
 /// Open for reading without following a symlink at the last step (Unix
 /// O_NOFOLLOW, Windows: the link itself is opened, and then refused).
-fn no_follow(options: &mut OpenOptions) {
+pub(crate) fn no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
@@ -2009,7 +2239,7 @@ fn no_follow(options: &mut OpenOptions) {
 /// Read one of the home's private files: never through a symlink, only a
 /// regular file you own. Unix: if others may read or write it, it is made
 /// private (0600) and a warning returned.
-fn read_private(path: &Path) -> std::io::Result<(Vec<u8>, Option<String>)> {
+pub(crate) fn read_private(path: &Path) -> std::io::Result<(Vec<u8>, Option<String>)> {
     let refused = |why: String| std::io::Error::new(ErrorKind::InvalidData, why);
     let mut options = OpenOptions::new();
     options.read(true);
@@ -2200,8 +2430,24 @@ fn verified_members(state: &State, members: &[String]) -> Result<Vec<String>, Ke
     Ok(unique)
 }
 
+/// The homes that this Chatty is erasing from itself, while the rest of it still runs.
+static ERASING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// From now on nothing in this process makes files in `home`, but the erase of it: a chat that
+/// looks at its store or starts its Tor again meanwhile would bring some of them back.
+pub(crate) fn erasing(home: &Path) {
+    ERASING.lock().unwrap_or_else(|e| e.into_inner()).push(home.to_owned());
+}
+
+fn is_erased(path: &Path) -> bool {
+    ERASING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|home| path.starts_with(home))
+}
+
 /// Make `path` (and its parents) a directory, then make it readable only by you.
 pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
+    if is_erased(path) {
+        return Err(std::io::Error::other("Chatty is being erased"));
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -2263,7 +2509,7 @@ fn write_private_new(target: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 /// Make a rename in `target`'s folder durable (Unix); Windows' move already is.
-fn sync_parent(target: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent(target: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -2567,6 +2813,10 @@ pub(crate) mod tests {
             self.0.lock().unwrap().insert(name.to_owned(), value.to_owned());
             Ok(())
         }
+        fn remove(&self, name: &str) -> keyring::Result<()> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
     }
 
     impl FakeKeyring {
@@ -2601,6 +2851,46 @@ pub(crate) mod tests {
         keyring.store_at(&elsewhere).unlock(b"pw").unwrap();
         // Another identity's store is not measured against this one's.
         keyring.store_at(&dir.path().join("other")).create("dave", b"pw").unwrap();
+    }
+
+    #[test]
+    fn the_keyring_forgets_an_identity_without_its_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = FakeKeyring::default();
+        let (home, other) = (dir.path().join("home"), dir.path().join("other"));
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&other).unwrap();
+        keyring.store_at(&other).create("dave", b"pw").unwrap();
+        let others = keyring.0.lock().unwrap().clone();
+        let own = *keyring.store_at(&home).create("alice", b"pw").unwrap().public();
+        assert!(keyring.0.lock().unwrap().contains_key(&identity_name(&own)));
+        // Also if it was cut short after any of its entries.
+        let all = keyring.0.lock().unwrap().clone();
+        for gone in [vec![], vec![identity_name(&own)], vec![identity_name(&own), anchor_name(&home)]] {
+            *keyring.0.lock().unwrap() = all.clone();
+            gone.iter().for_each(|name| drop(keyring.0.lock().unwrap().remove(name)));
+            assert!(keyring.store_at(&home).forget_anchor().unwrap());
+            assert_eq!(*keyring.0.lock().unwrap(), others, "and nobody else's entries go");
+        }
+        assert!(keyring.store_at(&home).forget_anchor().unwrap(), "there is nothing left");
+        // An earlier version did not write down whose it is: then it says that something stays.
+        *keyring.0.lock().unwrap() = all;
+        keyring.0.lock().unwrap().remove(&owner_name(&anchor_name(&home)));
+        assert!(!keyring.store_at(&home).forget_anchor().unwrap());
+    }
+
+    #[test]
+    fn erasing_after_a_debugger_is_off_until_turned_on_and_signed() {
+        let (_d, anchor, store) = setup();
+        assert!(!store.erase().unwrap());
+        assert!(!inner(&store).0.iter().any(|(k, _)| k == "erase"), "an older Chatty reads the store as long as it is off");
+        store.set_erase(true).unwrap();
+        assert!(reopen(&store, &anchor).erase().unwrap());
+        store.set_erase(false).unwrap();
+        assert!(!reopen(&store, &anchor).erase().unwrap());
+        let mut fields = State::new("alice", key()).payload().as_object().unwrap().to_vec();
+        fields.push(("erase".into(), Value::Bool(false))); // never written so
+        assert!(State::parse(&Value::Object(fields)).is_err());
     }
 
     #[test]
@@ -3111,6 +3401,113 @@ pub(crate) mod tests {
         assert!(json::parse(&fs::read(store.home.join(STORE)).unwrap()).unwrap().get("sealed").is_some());
         fresh.add_contact("bob", key()).unwrap();
         assert_eq!(anchor.load(&key()).unwrap().unwrap().0, 2);
+    }
+
+    /// A folder that 0.6.0 made: two contacts with inboxes, and a group.
+    #[test]
+    fn a_store_from_0_6_keeps_its_contacts_who_have_no_keys_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upgrade/0.6.0/alice");
+        for name in [IDENTITY, STORE] {
+            write_private(&dir.path().join(name), &fs::read(from.join(name)).unwrap()).unwrap();
+        }
+        let store = store_at(dir.path(), &MemoryAnchor::default());
+        store.unlock(b"a tall green lamp sings").unwrap();
+        let before = store.snapshot().unwrap();
+        assert_eq!((before.contacts.len(), before.inboxes.len()), (2, 2));
+        assert!(before.clients.is_empty() && before.client_salt.is_none());
+        assert_eq!(fs::read(dir.path().join(STORE)).unwrap(), fs::read(from.join(STORE)).unwrap(), "read, and not changed");
+        assert!(store.access(&before).unwrap().friends.is_empty(), "until new codes are swapped, nobody finds you");
+        // It goes on from there.
+        store.set_address("bob", before.inboxes["bob"].clone(), client(1)).unwrap();
+        let after = store.snapshot().unwrap();
+        assert_eq!((&after.contacts, &after.inboxes, &after.groups), (&before.contacts, &before.inboxes, &before.groups));
+        assert_eq!(store.access(&after).unwrap().friends, [client(1)].into());
+    }
+
+    #[test]
+    fn nothing_is_written_into_a_home_that_is_being_erased() {
+        let (_d, anchor, store) = setup();
+        let home = store.home.clone();
+        let other = tempfile::tempdir().unwrap();
+        let before = fs::read(home.join(STORE)).unwrap();
+        fs::remove_file(home.join(LOCK)).unwrap();
+        erasing(&home);
+        assert!(store.add_contact("bob", key()).is_err() && store_at(&home, &anchor).snapshot().is_err());
+        assert!(make_private_dir(&home.join("inbox/tor/friends")).is_err());
+        assert!(!home.join(LOCK).exists() && !home.join("inbox").exists());
+        assert_eq!(fs::read(home.join(STORE)).unwrap(), before);
+        make_private_dir(&other.path().join("inbox")).unwrap();
+    }
+
+    fn client(byte: u8) -> ClientKey {
+        ClientSecret::new(|secret| *secret = [byte; 32]).public()
+    }
+
+    #[test]
+    fn your_invite_is_signed_and_its_key_is_yours_for_good_but_in_no_file() {
+        let (_d, anchor, store) = setup();
+        assert!(store.invite().unwrap_err().0.contains("no address"));
+        assert_eq!(store.snapshot().unwrap().client_salt, None);
+        store.set_direct(Some(inbox())).unwrap();
+        let invite = store.invite().unwrap();
+        assert_eq!(Invite::decode(&invite.encode()).unwrap(), invite);
+        assert_eq!((invite.key, &invite.inbox), (store.public_key().unwrap(), &inbox()));
+        let fresh = reopen(&store, &anchor);
+        assert_eq!(fresh.invite().unwrap(), invite, "the same code each time");
+        let snapshot = fresh.snapshot().unwrap();
+        let secret = fresh.access(&snapshot).unwrap().secret.unwrap();
+        assert_eq!(secret.public(), invite.client);
+        // Someone else with the same salt has another key: it takes your identity too.
+        let (_d2, _a2, other) = setup();
+        assert_ne!(other.client_secret(&snapshot.client_salt.unwrap()).unwrap().public(), invite.client);
+        fresh.drop_private_key();
+        assert!(fresh.invite().unwrap_err().0.contains("unlock"));
+        assert_eq!(fresh.access(&snapshot).unwrap().secret.unwrap().public(), invite.client);
+    }
+
+    #[test]
+    fn a_contacts_key_goes_with_them_and_is_read_strictly() {
+        let (_d, anchor, store) = setup();
+        assert!(store.set_address("bob", inbox(), client(1)).unwrap_err().0.contains("no contact"));
+        store.add_contact("bob", key()).unwrap();
+        assert!(store.set_address("bob", inbox(), [0; 32]).unwrap_err().0.contains("weak"));
+        store.set_address("bob", inbox(), client(1)).unwrap();
+        let both = store.snapshot().unwrap();
+        assert_eq!(*reopen(&store, &anchor).snapshot().unwrap(), *both, "saved");
+        store.set_address("bob", inbox(), client(2)).unwrap();
+        let new = store.snapshot().unwrap();
+        assert_eq!(store.access(&new).unwrap().friends, [client(2)].into(), "in place of the one before");
+        assert_eq!(changes(&both, &new), ["bob finds your inbox with another key"]);
+        store.set_inbox("bob", Some(other_inbox(3))).unwrap();
+        assert!(store.snapshot().unwrap().clients.is_empty(), "an address without a key takes it away");
+        assert!(contents(&store.snapshot().unwrap()).contains(&"cannot find your inbox: bob".to_owned()));
+        store.set_address("bob", inbox(), client(1)).unwrap();
+        store.remove_contact("bob").unwrap();
+        let gone = store.snapshot().unwrap();
+        assert!(gone.clients.is_empty() && store.access(&gone).unwrap().friends.is_empty());
+
+        let mut state = State::new("alice", store.public_key().unwrap());
+        state.contacts.insert("bob".into(), key());
+        let with = |field: &'static str, value: Value| {
+            let Value::Object(mut members) = state.payload() else { panic!() };
+            members.push((field.into(), value));
+            State::parse(&Value::Object(members))
+        };
+        let clients = |name: &'static str, key: String| with("clients", Value::object([(name, Value::str(key))]));
+        assert_eq!(clients("bob", hex::encode(client(1))).unwrap().clients["bob"], client(1));
+        assert!(with("client_salt", Value::str("ab".repeat(32))).is_ok());
+        for bad in [
+            clients("carol", hex::encode(client(1))), // not a contact
+            clients("bob", hex::encode([0; 32])),
+            clients("bob", hex::encode(client(1)).to_uppercase()),
+            clients("bob", hex::encode([1; 31])),
+            with("clients", Value::object::<[(&str, Value); 0], &str>([])),
+            with("client_salt", Value::Null),
+            with("client_salt", Value::str("AB".repeat(32))),
+        ] {
+            assert!(bad.is_err());
+        }
     }
 
     #[test]

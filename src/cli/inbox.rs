@@ -11,6 +11,7 @@ use crate::logging::{self, Level, Log};
 use crate::screen::{notice, Screen};
 use crate::tls::{certificate_fingerprint, ensure_certificate, format_fingerprint, prepare_relay_directory};
 use crate::tor;
+use crate::tor_auth::{self, Access, FindAccess};
 
 use super::*;
 
@@ -24,7 +25,7 @@ pub fn describe_relay(relay: &Relay) -> String {
     }
 }
 
-/// How an address on Tor starts and ends: enough to compare it out loud, as
+/// How an address on Tor starts and ends: enough to tell two apart, as
 /// nobody can make another address that has both.
 pub fn address_ends(address: &Relay) -> String {
     let name = address.host.trim_end_matches(".onion");
@@ -36,10 +37,11 @@ pub fn address_ends(address: &Relay) -> String {
 }
 
 /// Make a Tor onion service in `directory` (or find the one you had: its keys
-/// are kept), and a certificate for its address. Tor runs only for a moment.
+/// are kept), and a certificate for its address. Tor runs only for a moment, and nobody can find it then.
 pub(super) fn make_onion(directory: &Path, port: u16) -> Result<Relay> {
     prepare_relay_directory(directory)?; // before Tor writes anything there
-    let service = tor::OnionService::start(directory, port, port, false, logging::silent()).map_err(CliError::Message)?;
+    let service =
+        tor::OnionService::start(directory, port, port, false, tor_auth::nobody(), logging::silent()).map_err(CliError::Message)?;
     let address = service.address.clone();
     drop(service);
     let (cert, _) = ensure_certificate(directory, &address)?;
@@ -52,12 +54,19 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
 
 /// Start a Tor of Chatty's own for the onion service `name`, whose keys are in
 /// `directory`, sending connections to `tor_port` and a way to reach others.
-pub(super) async fn run_onion_service(directory: &Path, name: &str, port: u16, tor_port: u16, log: Log) -> Result<tor::OnionService> {
+pub(super) async fn run_onion_service(
+    directory: &Path,
+    name: &str,
+    port: u16,
+    tor_port: u16,
+    access: FindAccess,
+    log: Log,
+) -> Result<tor::OnionService> {
     if let Some(note) = crate::bridges::take_note() {
         log(Level::Warning, &note);
     }
     let owned = directory.to_owned();
-    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&owned, port, tor_port, true, log))
+    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&owned, port, tor_port, true, access, log))
         .await
         .map_err(|e| CliError::Message(e.to_string()))?
         .map_err(CliError::Message)?;
@@ -71,49 +80,34 @@ pub(super) async fn run_onion_service(directory: &Path, name: &str, port: u16, t
     Ok(service)
 }
 
-/// Your inbox, while this chat is open: who asks to chat with you, and its warnings.
+/// The same Tor, but nobody can reach you through it: you appear offline.
+pub(super) async fn run_unpublished(directory: &Path, access: FindAccess, log: Log) -> Result<tor::OnionService> {
+    if let Some(note) = crate::bridges::take_note() {
+        log(Level::Warning, &note);
+    }
+    let owned = directory.to_owned();
+    tokio::task::spawn_blocking(move || tor::OnionService::unpublished(&owned, access, log))
+        .await
+        .map_err(|e| CliError::Message(e.to_string()))?
+        .map_err(CliError::Message)
+}
+
+/// The warnings of your inbox, while this chat is open.
 ///
-/// A friend who is not your contact yet is turned away by your inbox, which
-/// has checked that they hold the key they log in with. They are kept in
-/// `requests` for /accept, so you never need their invite code: comparing
-/// safety numbers is what makes the key trustworthy, as it is for a code.
-///
-/// Anyone on the internet can knock, as often as they like, so only the
-/// latest requests are kept, the same notice is shown at most once a minute,
-/// and at most a few a minute of each kind: enough to know, never enough to
-/// flood your chat. Requests and warnings are counted apart, so that strangers
-/// who knock cannot hide a warning. A friend who waits knocks again every few
-/// seconds, which keeps their request among the latest.
+/// The same one is shown at most once a minute, and at most a few a minute:
+/// enough to know, never enough to flood your chat.
 pub struct InboxNotices {
-    /// username -> the key they proved, oldest first.
-    pub requests: Arc<Mutex<Vec<(String, PublicIdentity)>>>,
     screen: Arc<dyn Screen>,
-    /// Requests: notice -> when it was last shown.
+    /// Warning -> when it was last shown.
     pub(super) shown: Mutex<Vec<(String, Instant)>>,
-    /// Warnings: the same.
-    warned: Mutex<Vec<(String, Instant)>>,
 }
 
 impl InboxNotices {
     pub const REPEAT_AFTER: Duration = Duration::from_secs(60);
     pub const MOST_PER_MINUTE: usize = 5;
-    pub const MOST_REQUESTS: usize = 200;
 
     pub fn new(screen: Arc<dyn Screen>) -> InboxNotices {
-        InboxNotices { requests: Arc::default(), screen, shown: Mutex::default(), warned: Mutex::default() }
-    }
-
-    /// Your inbox turned `username` away: not one of your contacts.
-    pub fn knock(&self, username: &str, key: PublicIdentity) {
-        {
-            let mut requests = self.requests.lock().unwrap();
-            requests.retain(|(name, _)| name != username);
-            requests.push((username.to_owned(), key)); // the latest key they came with
-            let extra = requests.len().saturating_sub(Self::MOST_REQUESTS);
-            requests.drain(..extra);
-        }
-        let text = format!("{username} wants to chat with you. Call them, compare safety numbers, and let them in: /accept {username}");
-        self.tell(&self.shown, &text, "more people want to chat with you; not all are shown. /accept lists them");
+        InboxNotices { screen, shown: Mutex::default() }
     }
 
     /// A record of the inbox's log: only its warnings are for you.
@@ -123,14 +117,14 @@ impl InboxNotices {
         }
         let text = format!("your inbox: {text}");
         let text = if level < Level::Error { text } else { format!("WARNING: {text}") };
-        self.tell(&self.warned, &text, "your inbox has more warnings; not all are shown");
+        self.tell(&text, "your inbox has more warnings; not all are shown");
     }
 
-    /// Show `text`, unless `shown` has it or enough others: then `rest`, once.
-    fn tell(&self, shown: &Mutex<Vec<(String, Instant)>>, text: &str, rest: &str) {
+    /// Show `text`, unless it was shown just now, or enough others were: then `rest`, once.
+    fn tell(&self, text: &str, rest: &str) {
         let now = Instant::now();
         let text = {
-            let mut shown = shown.lock().unwrap();
+            let mut shown = self.shown.lock().unwrap();
             shown.retain(|(_, at)| now.duration_since(*at) < Self::REPEAT_AFTER);
             let text = if shown.len() < Self::MOST_PER_MINUTE { text } else { rest };
             if shown.iter().any(|(seen, _)| seen == text) {
@@ -166,6 +160,20 @@ impl Contacts for LiveMembers {
             None
         })
     }
+}
+
+/// Who may find your inbox, and whose you can find: your contacts, looked up again each
+/// time it is asked, as [`LiveMembers`] does. While the store cannot be trusted, that is nobody.
+pub(super) fn live_access(store: Arc<KeyStore>) -> FindAccess {
+    let known: Mutex<(u64, Access)> = Mutex::default(); // of this version of the store
+    Arc::new(move || {
+        let Ok(snapshot) = store.snapshot() else { return Access::default() };
+        let mut known = known.lock().unwrap();
+        if known.0 != snapshot.version || known.1.secret.is_none() {
+            *known = (snapshot.version, store.access(&snapshot).unwrap_or_default());
+        }
+        known.1.clone()
+    })
 }
 
 pub(super) fn clock() -> String {

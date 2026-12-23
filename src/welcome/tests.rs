@@ -24,7 +24,7 @@ struct Stub {
 
 fn friend(name: &str) -> Invite {
     let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
-    Invite::with_inbox(name, *Identity::generate().public(), Relay::new(onion, 7878, Some([7; 32])).unwrap())
+    Invite::new(name, &Identity::generate(), Relay::new(onion, 7878, Some([7; 32])).unwrap(), x25519_dalek::X25519_BASEPOINT_BYTES)
 }
 
 impl Host for Stub {
@@ -147,11 +147,7 @@ fn from_opening_chatty_to_chatting() {
     p.asked.later();
     press(&mut p, KeyCode::Right);
     press(&mut p, KeyCode::Enter);
-    let text = shown(&mut p, 80, 24);
-    assert!(p.page == Page::Address && text.matches("2gzyxa5i … len53wid").count() == 2, "{text}");
-    p.asked.later();
-    press(&mut p, KeyCode::Right);
-    press(&mut p, KeyCode::Enter);
+    // The code is signed: its address needs no comparing.
     assert_eq!((p.page, host.added.lock().unwrap().clone()), (Page::Joined, vec!["bob".to_owned()]));
     press(&mut p, KeyCode::Enter);
     assert_eq!(p.end, Some(End::Done));
@@ -160,7 +156,7 @@ fn from_opening_chatty_to_chatting() {
 #[test]
 fn enter_alone_never_says_that_numbers_match() {
     let (mut p, host) = pages(Page::Friend);
-    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty2.x".into() });
+    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty3.x".into() });
     p.paste(Zeroizing::new(friend("bob").encode()));
     p.asked.later();
     press(&mut p, KeyCode::Enter);
@@ -171,8 +167,13 @@ fn enter_alone_never_says_that_numbers_match() {
     p.paste(Zeroizing::new(friend("alice").encode()));
     assert!(p.page == Page::Friend && p.said.contains("own code"));
     press(&mut p, KeyCode::Esc);
-    p.paste(Zeroizing::new("chatty2.abc".into()));
+    p.paste(Zeroizing::new("chatty3.abc".into()));
     assert!(p.page == Page::Friend && p.said.contains("not a whole code"));
+    // one from before codes were signed says what to do
+    p.go(Page::Friend);
+    p.code.clear();
+    p.paste(Zeroizing::new("chatty2.abc".into()));
+    assert!(p.page == Page::Friend && p.said.contains("older Chatty") && p.said.contains("newest Chatty"), "{}", p.said);
 }
 
 #[test]
@@ -277,6 +278,7 @@ fn every_page_fits_the_smallest_window_and_others() {
             let (mut p, _) = pages(page);
             p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
             p.friend = Some(bob.clone());
+            p.replacing = Some(bob.inbox.clone());
             p.field = 2;
             p.recovery = Some(Zeroizing::new(CODE.into()));
             if page == Page::Making {
@@ -314,6 +316,7 @@ fn draw_the_pages() {
                 p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
             }
             p.friend = Some(friend("bob"));
+            p.replacing = Some(friend("bob").inbox);
             p.name = "alice".chars().collect();
             p.field = usize::from(page != Page::Recovery);
             p.recovery = Some(Zeroizing::new(CODE.into()));
@@ -374,11 +377,6 @@ fn the_mouse_can_do_all_of_it() {
     assert_eq!(p.page, Page::Compare, "that click was meant for the page before");
     p.asked.later();
     click(&mut p, "Yes, it matches");
-    assert_eq!(p.page, Page::Address);
-    click(&mut p, "Yes, it matches");
-    assert_eq!(p.page, Page::Address, "that click was meant for the page before");
-    p.asked.later();
-    click(&mut p, "Yes, it matches");
     click(&mut p, "Start chatting");
     assert_eq!((p.end, host.added.lock().unwrap().len()), (Some(End::Done), 1));
 }
@@ -396,7 +394,7 @@ fn at_once(text: &str) -> Vec<Event> {
 #[test]
 fn nothing_that_comes_with_a_code_says_that_the_numbers_match() {
     let (mut p, host) = pages(Page::Friend);
-    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty2.x".into() });
+    p.me = Some(Me { key: *Identity::generate().public(), code: "chatty3.x".into() });
     let code = friend("mallory").encode();
     // Tab moves to "Yes, it matches", and Enter would press it.
     for keys in ["\n", "\t\n", "\t\n\n"] {
@@ -462,7 +460,7 @@ fn a_new_address_is_taken_only_if_you_say_so() {
                 text.contains("new address") && text.contains("certificate 07070707") && text.contains("certificate 09090909"),
                 "{text}"
             );
-            assert!(text.split_whitespace().collect::<Vec<_>>().join(" ").contains("Keep the old one then."), "{text}");
+            assert!(text.split_whitespace().collect::<Vec<_>>().join(" ").contains("Keep the one you had then."), "{text}");
         }
         p.asked.later();
         keys.iter().for_each(|key| press(&mut p, *key));

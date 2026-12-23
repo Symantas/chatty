@@ -19,6 +19,9 @@ What Chatty does when layer 2 or 3 finds something depends on how much it proves
 | **locks its chat window** | a known memory tool that is running, but leaves Chatty alone | it may be there for something else, and Chatty is closed to it. If it does reach for Chatty, Chatty stops |
 | **tells you** | a new keyboard, or a new device that isn't known to reach Chatty's memory; on Linux, a program that only has the name of a memory tool | it is probably yours, or proves nothing |
 
+None of this erases anything from the disk, unless you
+[choose that](#erasing-your-key-after-a-debugger).
+
 Where there is no window that can lock, as before you unlock your keys and in
 the simple screen, Chatty stops instead.
 
@@ -197,6 +200,29 @@ On Windows the same needs a driver signed by Microsoft, which Chatty doesn't
 have. There are ways around that rule, such as abusing another company's faulty
 driver, but they would open the very hole Chatty wants to close.
 
+## Erasing your key after a debugger
+
+`chatty guard erase on` has Chatty erase your key, contacts and settings from the
+disk when a debugger was attached to it. It is off by default, and signed with
+your other settings. Chatty versions up to 0.6 can't open your contact list
+while it is on.
+
+- **Only a debugger counts,** attached to Chatty itself after you unlocked it. Not
+  a tool's name, not a spy tool that merely runs, nor any other finding in the
+  table above. Any program can take a name that sets off an alarm. If that erased
+  your key, any program could destroy your identity.
+- **Memory first, then the disk.** Chatty wipes its keys from memory and stops,
+  as always. Another process, which the debugger isn't attached to, then counts
+  down 60 seconds. Ctrl-C keeps your files. On Windows the countdown has a window
+  of its own.
+- **No terminal, no erase.** Where you couldn't stop it, it doesn't happen.
+- **What it can't promise.** Whoever attached the debugger controls this
+  computer: they can stop the countdown as you can, end Chatty before it notices,
+  or have copied your key file already. It helps against someone who is careless,
+  or slow. The limits of [erasing](using-chatty.md#what-erasing-cant-do) hold too.
+
+A debugger you attach yourself sets it off too: set `CHATTY_ALLOW_DEBUGGING=1` first.
+
 ## What this can't stop
 
 - **What you type and see.** A keylogger or a screen recorder needs nothing from
@@ -246,7 +272,8 @@ changed keys stay on.
   MIT`. The rest of Chatty is Apache-2.0.
 - **What a finding leads to** is decided in one place, `Finding::strength` in
   `integrity.rs`, and done in one place, `respond` in `integrity/respond.rs`.
-  Whatever stops Chatty goes through `tamper` there.
+  Whatever stops Chatty goes through `tamper` there. What may also erase the key
+  from the disk is decided by `to_erase`, next to it: a debugger, and nothing else.
 - **A known tool locks the window; Chatty 0.5 stopped for it.** It is known by a
   name, which proves little, and stopping cut your chat off each time someone used a
   debugger for something else. It can't read the keys between two checks unless it

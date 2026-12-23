@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::crypto::PublicIdentity;
 use crate::hardening::harden_process;
 use crate::keystore::{make_private_dir, KeyStore, Relay};
 use crate::tor_bundle;
@@ -13,7 +12,7 @@ use super::*;
 pub(super) const INBOX_DIR: &str = "inbox";
 
 pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
-    let identity = unlock(store, false)?;
+    unlock(store, false)?;
     crate::bridges::take_note().iter().for_each(|note| println!("Note: {note}."));
     match (action, store.direct()?) {
         (DirectAction::Status, None) => {
@@ -21,7 +20,7 @@ pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result
         }
         (DirectAction::Status, Some(own)) => {
             println!("You and your friends connect directly, over Tor. Your address: {}", describe_relay(&own));
-            without_inbox(store).iter().for_each(|text| println!("{text}"));
+            swap_codes_with(store).iter().for_each(|text| println!("{text}"));
         }
         (DirectAction::On, on) => {
             match on {
@@ -31,8 +30,8 @@ pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result
                 }
                 None => go_direct(store)?,
             }
-            without_inbox(store).iter().for_each(|text| println!("{text}"));
-            show_invite(store, *identity.public())?;
+            swap_codes_with(store).iter().for_each(|text| println!("{text}"));
+            show_invite(store)?;
         }
     }
     Ok(())
@@ -64,9 +63,9 @@ pub(super) fn go_direct(store: &KeyStore) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn show_invite(store: &KeyStore, key: PublicIdentity) -> Result<()> {
+pub(super) fn show_invite(store: &KeyStore) -> Result<()> {
     println!("Your invite code. Send it to every friend, also those who only have an older one: they add it with 'chatty add <code>'.");
-    println!("{}", own_invite(store, key)?.encode());
+    println!("{}", store.invite()?.encode());
     Ok(())
 }
 
@@ -79,14 +78,16 @@ pub(super) fn make_inbox(store: &KeyStore) -> Result<Relay> {
     Ok(own)
 }
 
-/// The contacts whose inbox you do not know, if any, and what to do.
-pub(super) fn without_inbox(store: &KeyStore) -> Option<String> {
+/// The contacts who cannot find you, or you them, if any, and what to do: a line for all of them.
+/// Those from before 0.7 are, until you have swapped new codes.
+pub(super) fn swap_codes_with(store: &KeyStore) -> Option<String> {
     let snapshot = store.snapshot().ok()?;
-    let missing: Vec<&str> = snapshot.contacts.keys().filter(|name| !snapshot.inboxes.contains_key(*name)).map(String::as_str).collect();
+    let ready = |name: &String| snapshot.clients.contains_key(name) && snapshot.inboxes.contains_key(name);
+    let missing: Vec<&str> = snapshot.contacts.keys().filter(|name| !ready(name)).map(String::as_str).collect();
     (!missing.is_empty()).then(|| {
         format!(
-            "you have no address yet for {}: until you add their new invite code (it starts with chatty2.), \
-             you can only chat if they connect to you",
+            "you cannot chat yet with {}: Chatty has new invite codes, so that only friends find your address. Send your new code, \
+             and add theirs (it starts with chatty3.). Contacts and safety numbers stay as they are",
             missing.join(", ")
         )
     })

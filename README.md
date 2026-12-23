@@ -67,10 +67,11 @@ needs, on five pages:
    You also get a recovery code to write down: [a new
    computer](docs/installing.md#your-key-and-your-computer) needs it.
 3. **Swap codes.** Copy your code and send it to your friend, any way you
-   like. It isn't secret. Paste theirs.
+   like. It isn't secret. Paste theirs. Only once both of you have added the
+   other can you find each other.
 4. **Compare numbers**, on a call or in person. Your friend reads the number
    on their screen, and you say whether yours shows the same; then the other
-   way round. Then do the same with how your addresses on Tor start and end.
+   way round.
 5. **Chat.** You can write to each other whenever both of you have Chatty
    open. The first time, it can take a few minutes until you see each other,
    because Tor has to connect.
@@ -104,7 +105,8 @@ between sees who you write to, and nobody learns your IP address. That also
 works where Tor is blocked, [with a bridge](docs/connecting.md#where-tor-is-blocked-bridges).
 
 Chatty had relays before 0.5. If you used one,
-[everyone swaps new codes once](docs/connecting.md#if-you-used-a-relay-before).
+[everyone swaps new codes once](docs/connecting.md#if-you-used-a-relay-before);
+the same goes for [anyone who used 0.6 or older](docs/connecting.md#coming-from-06-or-older).
 
 ## How it works
 
@@ -150,7 +152,10 @@ The full list, with the reasoning behind each item, is in
 - **Skipping verification.** If you don't compare safety numbers, you're
   trusting whoever handed you the key.
 - **Being seen to use Tor.** Your network can see that, though not who you
-  chat with. Anyone with your invite code can tell when you're online.
+  chat with.
+- **Someone with your invite code knowing roughly when you're online.** They
+  can't connect to you unless you add them, but they can see that your address
+  [is in use](docs/connecting.md#what-others-can-still-see).
 - **Someone who watches both ends.** They could match the times at which you
   and your friend send and receive.
 

@@ -29,6 +29,7 @@ use fake_tor::{onion, FakeTor};
 struct Book {
     keys: Mutex<HashMap<String, PublicIdentity>>,
     inboxes: Mutex<BTreeMap<String, Relay>>,
+    groups: Mutex<HashMap<String, Vec<String>>>,
     /// This person's own inbox turns them away.
     locked_out: AtomicBool,
 }
@@ -36,6 +37,9 @@ struct Book {
 impl Contacts for Book {
     fn get(&self, name: &str) -> Option<PublicIdentity> {
         self.keys.lock().unwrap().get(name).copied()
+    }
+    fn group(&self, name: &str) -> Vec<String> {
+        self.groups.lock().unwrap().get(name).cloned().unwrap_or_default()
     }
 }
 
@@ -126,7 +130,7 @@ impl Person {
     }
 
     async fn start(&mut self, tor: &FakeTor) {
-        let mut relay = RelayConfig::new(&self.own.host, Some(self.tls.clone()), logging::silent());
+        let mut relay = RelayConfig::new(&self.own.host, self.identity.clone(), Some(self.tls.clone()), logging::silent());
         relay.members = Some(Arc::new(Members { me: (self.name.clone(), self.key()), book: self.book.clone() }));
         relay.limits = Limits { member_recheck: Duration::from_millis(100), login_burst: 20, ..Limits::default() };
         let inbox = Inbox::start(relay, &self.name, 0).await.unwrap();
@@ -268,7 +272,7 @@ fn starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing() 
 }
 
 fn config(person: &Person) -> RelayConfig {
-    let mut relay = RelayConfig::new(&person.own.host, Some(person.tls.clone()), logging::silent());
+    let mut relay = RelayConfig::new(&person.own.host, person.identity.clone(), Some(person.tls.clone()), logging::silent());
     relay.members = Some(Arc::new(Members { me: (person.name.clone(), person.key()), book: person.book.clone() }));
     relay
 }
@@ -432,11 +436,11 @@ fn a_forged_inbox_address_gets_nothing_and_never_wins_over_the_real_friend() {
         mallory.add_as("bob", bob.key(), bob.own.clone()); // mallory lets bob in
         mallory.start(&tor).await;
         bob.start(&tor).await;
-        assert!(until(|| bob.mesh().dialed().contains("alice")).await, "bob reached mallory's inbox");
-        bob.say("alice", "secret").await;
-        // nothing reached anyone: no session starts at mallory's inbox
+        bob.recorder.wait_for_notice(&["WARNING", "alice", "was not told who you are"]).await;
+        let _ = bob.mesh().send(&direct("alice"), "secret").await;
+        // nothing reached anyone, and mallory does not learn that bob came: there is not even a link
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(mallory.recorder.no_messages());
+        assert!(mallory.recorder.no_messages() && mallory.linked().is_empty() && bob.mesh().dialed().is_empty());
 
         // the real alice comes online and dials bob: she is at his inbox, which
         // beats the link he dialed, whatever the keys
@@ -479,6 +483,30 @@ fn a_first_dial_that_fails_is_tried_again_until_the_friend_can_be_reached() {
 }
 
 #[test]
+fn after_your_tor_started_again_you_look_for_your_friends_yourself() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await; // her only try
+        bob.start(&tor).await; // so bob dialed alice, and would dial again
+        alice.linked_with(&["bob"]).await;
+        // Her Tor ends: his link with it, and what his Tor knows of her inbox leads nowhere now.
+        tor.withdraw(&alice.own.host);
+        tor.cut(&alice.own.host);
+        alice.linked_with(&[]).await;
+        assert!(alice.mesh().dialed().is_empty());
+        alice.mesh().look_again();
+        alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await;
+        assert_eq!(alice.mesh().dialed(), ["bob".to_owned()].into());
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
 fn a_friend_let_in_later_gets_in_without_starting_again() {
     run(async {
         let tor = FakeTor::start().await;
@@ -488,7 +516,7 @@ fn a_friend_let_in_later_gets_in_without_starting_again() {
         alice.start(&tor).await;
         bob.start(&tor).await;
         bob.recorder.wait_for_notice(&["alice's inbox did not let you in"]).await;
-        alice.book.keys.lock().unwrap().insert("bob".into(), bob.key()); // as /accept does: no inbox known
+        alice.book.keys.lock().unwrap().insert("bob".into(), bob.key()); // no inbox known
         alice.linked_with(&["bob"]).await;
         bob.linked_with(&["alice"]).await;
         assert!(alice.mesh().dialed().is_empty());
@@ -602,5 +630,59 @@ fn what_a_link_closed_by_chatty_leaves_unconfirmed_is_told() {
         assert!(until(|| bob.recorder.has_notice(&["alice", "not confirmed"])).await, "{:?}", bob.recorder.notices());
         alice.stop(&tor).await;
         bob.stop(&tor).await;
+    });
+}
+
+/// Bob is at alice's inbox, or she at his, and so on: the check does not depend on the way each copy went.
+#[test]
+fn friends_in_a_group_compare_what_they_got_whatever_link_it_came_by() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let mut people = ["alice", "bob", "carol"].map(Person::new);
+        friends(&people.iter().collect::<Vec<_>>());
+        let grace = Duration::from_millis(1000);
+        for at in 0..people.len() {
+            let others = people.iter().filter(|p| p.name != people[at].name).map(|p| p.name.clone()).collect();
+            people[at].book.groups.lock().unwrap().insert("friends".into(), others);
+            // (a busy computer may be slow to confirm, which is not what this is about)
+            let confirm_timeout = Duration::from_secs(30);
+            people[at].options = Options { check_delay: Duration::from_millis(100), check_grace: grace, confirm_timeout, ..fast() };
+            // Everyone dials only those before them in the list.
+            for later in ["alice", "bob", "carol"].into_iter().skip(at + 1) {
+                people[at].book.inboxes.lock().unwrap().remove(later);
+            }
+            people[at].start(&tor).await;
+        }
+        let [alice, bob, carol] = &people;
+        for (person, others) in [(alice, ["bob", "carol"]), (bob, ["alice", "carol"]), (carol, ["alice", "bob"])] {
+            person.linked_with(&others).await;
+        }
+        for (from, to) in [(alice, bob), (alice, carol), (bob, carol)] {
+            from.say(&to.name, "hi").await;
+            assert_eq!(to.recorder.next_text().await, "hi");
+        }
+        assert_eq!((bob.mesh().dialed().len(), carol.mesh().dialed().len()), (1, 2));
+        tokio::time::sleep(grace + Duration::from_millis(300)).await;
+
+        // Bob's copies go two ways: over the link he dialed, and through his own inbox.
+        let file = bob._dir.path().join("photo.bin");
+        std::fs::write(&file, vec![7; 300_000]).unwrap();
+        let everyone = group("friends", &["alice", "carol"]);
+        bob.mesh().send(&everyone, "for all").await.unwrap();
+        bob.mesh().send_file(&everyone, &OutgoingFile::open(&file, MAX_FILE_SIZE).unwrap(), Box::new(|_| {})).await.unwrap();
+        for person in [alice, carol] {
+            assert_eq!(person.recorder.next_text().await, "for all");
+            assert!(until(|| person.recorder.files.lock().unwrap().len() == 1).await);
+        }
+        tokio::time::sleep(3 * grace).await;
+        for person in &people {
+            assert!(person.recorder.notices().is_empty(), "{}: {:?}", person.name, person.recorder.notices());
+        }
+        // Without carol, on purpose or by mistake.
+        bob.mesh().send(&group("friends", &["alice"]), "not for carol").await.unwrap();
+        carol.recorder.wait_for_notice(&["alice says bob", "friends", "did not reach you"]).await;
+        for person in &mut people {
+            person.stop(&tor).await;
+        }
     });
 }

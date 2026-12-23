@@ -113,6 +113,105 @@ pub(super) struct Door {
     pub forget: bool,
 }
 
+/// Erases your keys from the disk, and returns what to say about it.
+pub type Erase = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// What you type after Ctrl-X to erase your keys.
+const WORD: &str = "erase";
+/// How long Chatty waits for it.
+const PANIC_FOR: Duration = Duration::from_secs(10);
+/// Nobody types the word faster than this. On Windows a paste comes key by key, all at once.
+const TYPED_IN: Duration = Duration::from_millis(80);
+
+/// The panic key: Ctrl-X, then the word "erase". One key alone could be hit by accident, or held
+/// down by something on the keyboard; a paste never does it. It works at the lock too: whoever
+/// sits there could delete the files anyway.
+#[derive(Default)]
+pub(super) struct Panic {
+    pub erase: Option<Erase>,
+    /// When Ctrl-X was pressed, and how much of the word came since.
+    asked: Option<(Instant, usize)>,
+    /// When the first letter came.
+    began: Option<Instant>,
+    meant: bool,
+}
+
+impl Panic {
+    /// Whether the page that asks for the word is there.
+    pub fn asks(&self, now: Instant) -> bool {
+        self.asked.is_some_and(|(at, _)| now.saturating_duration_since(at) < PANIC_FOR)
+    }
+
+    pub fn ask(&mut self, now: Instant) {
+        self.asked = Some((now, 0));
+    }
+
+    /// Whether this event was for it.
+    pub fn takes(&mut self, event: &Event, now: Instant) -> bool {
+        if self.erase.is_none() {
+            return false;
+        }
+        let asks = self.asks(now);
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => return false,
+            Event::Key(key) if key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL => {
+                self.ask(now);
+                return true;
+            }
+            _ if !asks => {
+                self.asked = None;
+                return false;
+            }
+            Event::Key(key) => {
+                let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                let Some((_, typed)) = &mut self.asked else { return false };
+                let next = WORD.chars().nth(*typed);
+                if plain && key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Char(c) if Some(c.to_ascii_lowercase()) == next)
+                {
+                    if *typed == 0 {
+                        self.began = Some(now);
+                    }
+                    *typed += 1;
+                    if *typed == WORD.len() {
+                        self.meant = self.began.is_some_and(|began| now.saturating_duration_since(began) >= TYPED_IN);
+                        if !self.meant {
+                            *typed = 0; // pasted: it still waits for you to type it
+                        }
+                    }
+                } else {
+                    self.asked = None;
+                }
+            }
+            Event::Paste(_) => self.asked = None,
+            Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)) => self.asked = None,
+            Event::Mouse(_) => {}
+            _ => return false, // you went to another window, say
+        }
+        true
+    }
+
+    /// What to do now, if you typed the whole word.
+    pub fn take_meant(&mut self) -> Option<Erase> {
+        std::mem::take(&mut self.meant).then(|| self.erase.clone())?
+    }
+
+    /// The page instead of the chats.
+    pub fn draw(&self, buf: &mut Buffer) {
+        let area = buf.area;
+        let mut canvas = Canvas { buf };
+        canvas.clear();
+        let (x, mut y) = (if area.width >= 60 { 8 } else { 2 }, if area.height >= 22 { 5 } else { 1 });
+        let room = (i32::from(area.width) - x - 2).clamp(1, 60) as usize;
+        canvas.text(x, y, "Erase your keys from this computer?", bold(ALARM));
+        y += 2;
+        y = canvas.paragraph(x, y, room, "Your identity, contacts, groups, settings and address go, for good. Files you received, the program and your other profiles stay.", ink(ASH)) + 1;
+        y = canvas.paragraph(x, y, room, &format!("To do it now, type: {WORD}"), bold(BONE)) + 1;
+        let typed = self.asked.map_or(0, |(_, typed)| typed);
+        canvas.text(x, y, &WORD[..typed], bold(ALARM));
+        canvas.text(x, y + 2, "Any other key: nothing is erased.", ink(ASH));
+    }
+}
+
 impl State {
     /// Whether the chats must not be seen now.
     pub(super) fn hidden(&self) -> bool {
@@ -391,6 +490,14 @@ mod tests {
         text.chars().for_each(|c| handle(state, key(KeyCode::Char(c)), typed));
     }
 
+    /// As fingers do it.
+    fn type_by_hand(state: &mut State, text: &str, typed: &Typing) {
+        for c in text.chars() {
+            handle(state, key(KeyCode::Char(c)), typed);
+            std::thread::sleep(TYPED_IN / 3);
+        }
+    }
+
     /// Enter on the lock's page, and the answer.
     fn enter(state: &mut State, typed: &Typing) {
         handle(state, key(KeyCode::Enter), typed);
@@ -402,6 +509,60 @@ mod tests {
 
     fn has(state: &State, text: &str) -> bool {
         state.lines.values().flatten().any(|kept| kept.text().contains(text))
+    }
+
+    #[test]
+    fn only_the_panic_key_and_then_the_whole_word_erases() {
+        let (app, _chats, mut received, typed) = at_bobs();
+        let mut state = app.state.lock().unwrap();
+        // Without anything to erase with, there is no such key.
+        handle(&mut state, ctrl('x'), &typed);
+        type_text(&mut state, "erase", &typed);
+        assert!(state.panic.take_meant().is_none() && state.input.value() == "erase");
+        state.input.set("");
+        state.panic.erase = Some(Arc::new(|| "erased".into()));
+        // Nearly: the wrong word, the key held down, another key on the way, a paste, a release.
+        type_text(&mut state, "erase", &typed);
+        assert_eq!(state.input.value(), "erase", "in a message it is a word like others");
+        state.input.set("");
+        let quick = |state: &mut State, events: Vec<Event>| events.into_iter().for_each(|event| handle(state, event, &typed));
+        let word = |text: &str| text.chars().map(|c| key(KeyCode::Char(c))).collect::<Vec<_>>();
+        for near in [
+            vec![ctrl('x'); 40],
+            [vec![ctrl('x')], word("eraze"), word("erase")].concat(),
+            [vec![ctrl('x')], word("era"), vec![key(KeyCode::Enter)], word("se")].concat(),
+            [vec![ctrl('x')], word("era"), vec![ctrl('x')], word("se")].concat(),
+            vec![ctrl('x'), Event::Paste("erase".into())],
+            [vec![ctrl('x')], crate::window::gather(word("erase"))].concat(), // a paste, on Windows
+            [vec![ctrl('x')], word("erase"), word("erase")].concat(),
+            [vec![ctrl('x')], vec![ctrl('e'); 5]].concat(),
+        ] {
+            quick(&mut state, near);
+            assert!(state.panic.take_meant().is_none());
+            handle(&mut state, key(KeyCode::Esc), &typed);
+            state.input.set("");
+        }
+        // Too late.
+        let start = Instant::now();
+        assert!(state.panic.takes(&ctrl('x'), start) && state.panic.asks(start + PANIC_FOR / 2));
+        assert!(!state.panic.takes(&key(KeyCode::Char('e')), start + PANIC_FOR));
+        // Meant, in the chat; nothing of it is sent.
+        handle(&mut state, ctrl('x'), &typed);
+        assert!(screen_text(&mut state).contains("type: erase"));
+        type_by_hand(&mut state, "Erase", &typed);
+        assert_eq!(state.panic.take_meant().unwrap()(), "erased");
+        assert!(state.panic.take_meant().is_none(), "once");
+        // And with the window locked, without the passphrase.
+        handle(&mut state, key(KeyCode::Esc), &typed);
+        assert!(state.lock(""));
+        handle(&mut state, ctrl('x'), &typed);
+        type_text(&mut state, "erase", &typed);
+        assert!(state.panic.take_meant().is_none(), "pasted");
+        type_by_hand(&mut state, "erase", &typed);
+        assert!(state.panic.take_meant().is_some(), "typed after all, in the same ten seconds");
+        while let Ok(sent) = received.try_recv() {
+            assert!(!matches!(sent, Typed::Line(_)));
+        }
     }
 
     #[test]

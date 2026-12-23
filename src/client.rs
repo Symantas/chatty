@@ -62,12 +62,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep_until, Instant};
 use tokio_rustls::TlsConnector;
 
-use crate::chats::{open_body, seal_body, ChatBody, Conversation, Kind};
+use crate::chats::{new_id, open_body, seal_body, ChatBody, Conversation, Kind, MessageId};
 use crate::crypto::{
-    random_bytes, Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage,
+    random_bytes, Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Step,
 };
 use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
-use crate::protocol::{self, auth_payload, FrameReader, FrameWriter, Message, ProtocolError};
+use crate::group_check::GroupCheck;
+use crate::protocol::{self, FrameReader, FrameWriter, Login, Message, ProtocolError};
 use crate::server::TokenBucket;
 use crate::tls;
 use crate::tor;
@@ -123,6 +124,10 @@ pub trait Listener: Send + Sync {
 /// Your verified contacts, read anew at every use (they may change while the chat runs).
 pub trait Contacts: Send + Sync {
     fn get(&self, name: &str) -> Option<PublicIdentity>;
+    /// Who is in *your* group of this name; nobody if you have none.
+    fn group(&self, _name: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl Contacts for HashMap<String, PublicIdentity> {
@@ -159,6 +164,10 @@ pub enum LoginFailure {
     UnknownCertificate,
     /// The relay refused us: not one of the host's contacts (yet).
     NotMember,
+    /// The relay did not prove that it is its owner's: it was not told who we are.
+    NotTheirs,
+    /// The relay runs another version of Chatty.
+    OtherVersion,
     Other,
 }
 
@@ -199,6 +208,8 @@ pub struct Target {
     pub host: String,
     pub port: u16,
     pub security: Security,
+    /// Whose relay it is: it has to prove that before it learns who we are.
+    pub owner: PublicIdentity,
     /// The relay's name, if it is not `host`: for your own relay, dialed on this
     /// computer but known to friends by its public address. The login is signed
     /// for that name, so only with a pin (proving it is your relay) is another name allowed.
@@ -210,8 +221,8 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn new(host: &str, port: u16, security: Security) -> Target {
-        Target { host: host.to_owned(), port, security, name: None, timeout: Duration::from_secs(10), proxy: None }
+    pub fn new(host: &str, port: u16, security: Security, owner: PublicIdentity) -> Target {
+        Target { host: host.to_owned(), port, security, owner, name: None, timeout: Duration::from_secs(10), proxy: None }
     }
 }
 
@@ -238,6 +249,11 @@ pub struct Options {
     /// slow connection. The relay queues up to `server::MAX_QUEUE_BYTES` for
     /// each recipient.
     pub file_window: usize,
+    /// What arrived in groups is told to their other members (see `group_check`)
+    /// after half to one and a half times this long, at random, together with what came meanwhile.
+    pub check_delay: Duration,
+    /// A group message that a friend has, but that has not come here this long after they said so, is missing.
+    pub check_grace: Duration,
     /// For sending owed acks when closing.
     pub close_timeout: Duration,
     /// A relay that takes longer than this to accept a message has stopped
@@ -260,6 +276,8 @@ impl Default for Options {
             file_rate: 100.0,
             file_ack_rate: 50.0,
             file_window: 8,
+            check_delay: Duration::from_secs(5),
+            check_grace: Duration::from_secs(60),
             close_timeout: Duration::from_secs(1),
             write_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(180),
@@ -328,15 +346,18 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     let config = match &target.security {
         Security::Plain => None,
         Security::Pinned(pin) => Some(tls::pinned_config(*pin, mismatch.clone())),
-        Security::System => Some(tls::system_config()),
+        Security::System => Some(tls::system_relay_config()),
     };
-    let stream: Box<dyn Stream> = match config {
-        None => Box::new(tcp),
+    let (stream, binding): (Box<dyn Stream>, [u8; 32]) = match config {
+        None => (Box::new(tcp), [0; 32]),
         Some(config) => {
             let name = tls::server_name(host).map_err(|e| unreachable(&e))?;
             match tokio::time::timeout(target.timeout, TlsConnector::from(config).connect(name, tcp)).await {
                 Err(_) => return Err(no_answer()),
-                Ok(Ok(stream)) => Box::new(stream),
+                Ok(Ok(stream)) => {
+                    let binding = tls::login_binding(stream.get_ref().1).map_err(|e| unreachable(&io::Error::other(e)))?;
+                    (Box::new(stream), binding)
+                }
                 Ok(Err(_)) if mismatch.load(Ordering::SeqCst) => {
                     return Err(LoginError::new(
                         LoginFailure::PinMismatch,
@@ -364,7 +385,7 @@ async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(
     let mut reader = FrameReader::new(read, Some(target.timeout));
     reader.max_frame = protocol::MAX_LOGIN_FRAME; // nothing bigger is part of a login
     let mut writer = FrameWriter::new(write);
-    let relay = match handshake_login(username, identity, target, &mut reader, &mut writer).await {
+    let relay = match handshake_login(username, identity, target, &binding, &mut reader, &mut writer).await {
         Ok(relay) => relay,
         Err(e) => {
             writer.close().await;
@@ -380,32 +401,43 @@ async fn handshake_login(
     username: &str,
     identity: &Identity,
     target: &Target,
+    binding: &[u8; 32],
     reader: &mut Reader,
     writer: &mut Writer,
 ) -> Result<String, LoginError> {
     let failed = |e: ProtocolError| LoginError::new(LoginFailure::Other, format!("login failed: {e}"));
-    let hello = Message::Hello { username: username.to_owned(), identity: *identity.public().raw(), version: protocol::PROTOCOL_VERSION };
-    writer.send(&hello).await.map_err(failed)?;
+    let dialed = target.name.as_deref().unwrap_or(&target.host).to_lowercase();
+    let ours: [u8; 32] = random_bytes();
+    let login = Login { owner: &target.owner, server: &dialed, binding, nonce: &ours };
+    writer.send(&Message::Hello { nonce: ours, proof: login.knock() }).await.map_err(failed)?;
     let challenge = reader.receive().await.map_err(|e| match e {
-        // A relay of Chatty 0.2 hangs up on a hello with a version.
+        // A relay of Chatty 0.6 or older hangs up on this hello, which has no name in it.
         ProtocolError::Closed(_) => LoginError::new(
-            LoginFailure::Other,
-            "login failed: the relay hung up (if it runs an older Chatty than yours, ask its host to upgrade)",
+            LoginFailure::OtherVersion,
+            "login failed: the relay hung up. If it runs an older Chatty than yours, everyone has to upgrade",
         ),
         e => failed(e),
     })?;
-    let (nonce, server) = match expect(challenge)? {
-        Message::Challenge { nonce, server } => (nonce, server),
+    // It has not proved whose it is: only the owner's own inbox can say who is a member.
+    let unproven = |e: LoginError| if e.kind == LoginFailure::NotMember { LoginError { kind: LoginFailure::NotTheirs, ..e } } else { e };
+    let (nonce, server, signature) = match expect(challenge).map_err(unproven)? {
+        Message::Challenge { nonce, server, signature } => (nonce, server, signature),
         _ => return Err(LoginError::new(LoginFailure::Other, "server did not follow the protocol")),
     };
     // Sign only for the relay we dialed: otherwise that relay could pass
     // us another relay's challenge and log in there as us.
-    let dialed = target.name.as_deref().unwrap_or(&target.host);
-    if server != dialed.to_lowercase() {
+    if server != dialed {
         return Err(LoginError::new(LoginFailure::Other, format!("the relay at {dialed} calls itself '{server}'; refusing to log in")));
     }
-    let signature = identity.sign(&auth_payload(&nonce, username, &server));
-    writer.send(&Message::Auth { signature }).await.map_err(failed)?;
+    // Until here it was told nothing of who we are, and it is not unless it is theirs.
+    if target.owner.verify(&signature, &login.owner_payload(&nonce)).is_err() {
+        return Err(LoginError::new(
+            LoginFailure::NotTheirs,
+            format!("the relay at {dialed} did not prove whose it is; it was not told who you are"),
+        ));
+    }
+    let signature = identity.sign(&login.visitor_payload(&nonce, identity.public(), username));
+    writer.send(&Message::Auth { username: username.to_owned(), identity: *identity.public().raw(), signature }).await.map_err(failed)?;
     match expect(reader.receive().await.map_err(failed)?)? {
         Message::Welcome => Ok(server),
         _ => Err(LoginError::new(LoginFailure::Other, "server did not follow the protocol")),
@@ -415,7 +447,12 @@ async fn handshake_login(
 fn expect(message: Message) -> Result<Message, LoginError> {
     match message {
         Message::Error { reason } => {
-            let kind = if reason.contains("not a member") { LoginFailure::NotMember } else { LoginFailure::Other };
+            let kinds = [
+                ("not a member", LoginFailure::NotMember),
+                (protocol::OTHER_OWNER, LoginFailure::NotTheirs),
+                ("upgrade", LoginFailure::OtherVersion),
+            ];
+            let kind = kinds.into_iter().find(|(words, _)| reason.contains(words)).map_or(LoginFailure::Other, |(_, kind)| kind);
             Err(LoginError::new(kind, format!("server refused login: {reason}")))
         }
         other => Ok(other),
@@ -458,6 +495,22 @@ impl Client {
         options: Options,
         target: &Target,
     ) -> Result<Client, LoginError> {
+        let checks = Arc::new(GroupCheck::new(contacts.clone(), listener.clone(), options.check_grace));
+        Client::connect_with(username, identity, contacts, listener, inbox, options, target, checks).await
+    }
+
+    /// The same, for one of several connections that share what arrived in groups.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with(
+        username: &str,
+        identity: Arc<Identity>,
+        contacts: Arc<dyn Contacts>,
+        listener: Arc<dyn Listener>,
+        inbox: Option<FileInbox>,
+        options: Options,
+        target: &Target,
+        checks: Arc<GroupCheck>,
+    ) -> Result<Client, LoginError> {
         let (reader, writer, relay) = login(username, &identity, target).await?;
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (finished_tx, finished) = watch::channel(false);
@@ -494,7 +547,10 @@ impl Client {
             timers: BinaryHeap::new(),
             next_id: 0,
             parked: VecDeque::new(),
+            connection: checks.connection(),
+            checks,
         };
+        actor.schedule_checks();
         actor.schedule(options.ping_interval, Timer::Ping);
         let stop_reading = reading.abort_handle();
         let running = tokio::spawn(async move {
@@ -521,7 +577,12 @@ impl Client {
     }
 
     pub async fn send(&self, conversation: &Conversation, text: &str) -> Result<(), ClientError> {
-        let body = ChatBody::text(text, conversation.group()).map_err(|e| ClientError(format!("cannot send this text: {e}")))?;
+        self.send_as(conversation, text, new_id()).await
+    }
+
+    /// With this id, if it goes to a group: some of its members may be on other connections.
+    pub async fn send_as(&self, conversation: &Conversation, text: &str, id: MessageId) -> Result<(), ClientError> {
+        let body = ChatBody::text(text, conversation.group()).map_err(|e| ClientError(format!("cannot send this text: {e}")))?.with_id(id);
         let recipients = conversation.recipients();
         self.ask(|reply| Command::Send { recipients, body, reply }).await
     }
@@ -543,12 +604,23 @@ impl Client {
         &self,
         conversation: &Conversation,
         parts: impl Iterator<Item = Result<FilePart, FileError>>,
+        progress: impl FnMut(&FilePart),
+    ) -> Result<(), ClientError> {
+        self.send_file_as(conversation, parts, new_id(), progress).await
+    }
+
+    /// With this id, as [`send_as`](Self::send_as).
+    pub async fn send_file_as(
+        &self,
+        conversation: &Conversation,
+        parts: impl Iterator<Item = Result<FilePart, FileError>>,
+        id: MessageId,
         mut progress: impl FnMut(&FilePart),
     ) -> Result<(), ClientError> {
         let recipients = conversation.recipients();
         for part in parts {
             let part = part.map_err(|e| ClientError(e.0))?;
-            let body = ChatBody::file(part.clone(), conversation.group()).map_err(|e| ClientError(e.to_string()))?;
+            let body = ChatBody::file(part.clone(), conversation.group()).map_err(|e| ClientError(e.to_string()))?.with_id(id);
             self.file_part_turn(recipients.len()).await;
             let (index, recipients) = (part.index, recipients.clone());
             self.ask(|reply| Command::FilePart { recipients, body, index, reply }).await?;
@@ -846,6 +918,8 @@ struct Responding {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Timer {
     Ping,
+    /// Tell friends what arrived in groups, and the user what did not.
+    Checks,
     Ack {
         peer: String,
         link: u64,
@@ -926,6 +1000,9 @@ struct Actor {
     next_id: u64,
     /// File parts waiting for room in a recipient's window, oldest first.
     parked: VecDeque<Parked>,
+    /// What arrived in groups, here and on your other connections, and this one's number there.
+    checks: Arc<GroupCheck>,
+    connection: u64,
 }
 
 /// When something was last allowed, per key: at most once per [`NOTICE_INTERVAL`].
@@ -954,6 +1031,8 @@ impl Drop for Actor {
             self.report_lost();
         }
         self.report_unsent("the connection takes no more messages");
+        self.links.clear();
+        self.tell_sessions();
     }
 }
 
@@ -1067,6 +1146,11 @@ impl Actor {
                     self.write(&Message::Ping).await.ok();
                     self.schedule(self.options.ping_interval, Timer::Ping);
                 }
+                Timer::Checks => {
+                    self.send_checks().await;
+                    self.checks.overdue(Instant::now());
+                    self.schedule_checks();
+                }
                 Timer::Ack { peer, link } => self.ack_timer_fired(&peer, link).await,
                 Timer::Confirm { peer, link, generation } => self.confirmation_overdue(&peer, link, generation).await,
                 Timer::HandshakeOverdue { peer, handshake } => self.handshake_overdue(&peer, handshake),
@@ -1126,11 +1210,10 @@ impl Actor {
 
     async fn handle(&mut self, message: Message) {
         match message {
-            Message::Offer { peer, stage, ephemeral, answers, signature } => match (stage, answers) {
-                (Stage::Init, None) => self.on_init(&peer, Init { ephemeral, signature }).await,
-                (Stage::Reply, Some(answers)) => self.on_reply(&peer, Reply { ephemeral, answers, signature }).await,
-                (Stage::Confirm, Some(answers)) => self.on_confirm(&peer, Confirm { ephemeral, answers, signature }).await,
-                _ => {} // refused when decoded
+            Message::Offer { peer, step } => match step {
+                Step::Init(init) => self.on_init(&peer, init).await,
+                Step::Reply(reply) => self.on_reply(&peer, reply).await,
+                Step::Confirm(confirm) => self.on_confirm(&peer, confirm).await,
             },
             Message::Cipher { peer, counter, ciphertext } => self.on_cipher(&peer, counter, &ciphertext).await,
             Message::Undeliverable { peer } => self.on_undeliverable(&peer),
@@ -1301,6 +1384,36 @@ impl Actor {
         self.renew(peer).await
     }
 
+    fn schedule_checks(&mut self) {
+        let part = 0.5 + f64::from(u16::from_le_bytes(random_bytes())) / 65536.0;
+        self.schedule(self.options.check_delay.mul_f64(part), Timer::Checks);
+    }
+
+    /// Tell each friend we have a session with what arrived in the groups we share: one
+    /// message each at a time. No session is started or renewed only for this.
+    async fn send_checks(&mut self) {
+        let due = |peer: &&String| self.ready(peer) && !self.is_queued(peer) && self.checks.waits_for(peer);
+        let peers: Vec<String> = self.links.keys().filter(due).cloned().collect();
+        for peer in peers {
+            if self.current_key(&peer).is_none() {
+                continue; // removed just now
+            }
+            if !self.queued.allow() {
+                return; // the others next time
+            }
+            let Some((group, items)) = self.checks.take(&peer, Instant::now()) else { continue };
+            if let Ok(body) = ChatBody::check(&group, items) {
+                let _ = self.transmit(&peer, body).await;
+            }
+        }
+    }
+
+    /// Whom we have a session with has changed.
+    fn tell_sessions(&self) {
+        let with = self.links.keys().filter(|peer| self.usable(peer)).cloned().collect();
+        self.checks.sessions(self.connection, with, Instant::now());
+    }
+
     /// Start the handshake that queued messages wait for. A spent session is
     /// not replaced while texts carried over wait for the peer (see
     /// `transmit`): then this is called again once the peer has shown it
@@ -1329,7 +1442,7 @@ impl Actor {
         // unconfirmed, so a routine re-key waits: at most until they run out
         // of time, when the re-key happens anyway.
         let rekey = link.due(&self.options) && !link.awaiting_peer();
-        if body.kind != Kind::Ack {
+        if !body.is_automatic() {
             link.unconfirmed.push_back((Some(counter), Instant::now()));
             self.watch_confirmations(peer);
         }
@@ -1356,6 +1469,7 @@ impl Actor {
         let link = Link::new(id, session, replaced, grace);
         let (stranded, waiting) = (link.stranded, !link.unconfirmed.is_empty());
         self.links.insert(peer.to_owned(), link);
+        self.tell_sessions();
         if stranded > 0 {
             self.report_unconfirmed(peer, stranded, &format!("the session was renewed before {peer} could confirm them"));
         }
@@ -1408,7 +1522,7 @@ impl Actor {
         let id = self.new_id();
         self.pending.insert(peer.to_owned(), Pending { id, handshake });
         self.schedule(self.options.confirm_timeout, Timer::HandshakeOverdue { peer: peer.to_owned(), handshake: id });
-        self.write(&offer_message(peer, Stage::Init, init.ephemeral, None, init.signature)).await
+        self.write(&offer_message(peer, Step::Init(init))).await
     }
 
     /// What every handshake with `peer` is signed for.
@@ -1481,6 +1595,7 @@ impl Actor {
         if let Some(inbox) = self.inbox.as_mut() {
             inbox.discard(reason, Some(peer));
         }
+        self.tell_sessions();
         self.pending.remove(peer);
         self.responding.remove(peer);
         self.unanswered.remove(peer);
@@ -1557,7 +1672,7 @@ impl Actor {
         let id = self.new_id();
         self.responding.insert(peer.to_owned(), Responding { id, responder });
         self.schedule(self.options.confirm_timeout, Timer::ConfirmOverdue { peer: peer.to_owned(), handshake: id });
-        let _ = self.write(&offer_message(peer, Stage::Reply, reply.ephemeral, Some(reply.answers), reply.signature)).await;
+        let _ = self.write(&offer_message(peer, Step::Reply(reply))).await;
     }
 
     /// The peer answered our Init: switch to the new session, and confirm it.
@@ -1574,7 +1689,7 @@ impl Actor {
             Err(_) => return, // it answers an older handshake: late or replayed, and harmless
         };
         self.pending.remove(peer);
-        let confirm = offer_message(peer, Stage::Confirm, confirm.ephemeral, Some(confirm.answers), confirm.signature);
+        let confirm = offer_message(peer, Step::Confirm(confirm));
         if self.write(&confirm).await.is_ok() {
             self.install(peer, session, true).await;
         }
@@ -1644,6 +1759,9 @@ impl Actor {
                 let _ = self.renew(peer).await; // the peer is there, and may have been waited for
             }
         }
+        if let Some(key) = self.keys.get(peer) {
+            self.checks.received(peer, key, &body, Instant::now());
+        }
         match body.kind {
             Kind::Text => self.listener.on_message(peer, body.text.as_deref().unwrap_or_default(), body.group.as_deref()),
             Kind::File => {
@@ -1661,6 +1779,7 @@ impl Actor {
                     self.ack_files(peer).await;
                 }
             }
+            Kind::Check => self.checks.told(peer, body.group.as_deref().unwrap_or_default(), &body.checks, Instant::now()),
             Kind::Ack => {}
         }
     }
@@ -1697,10 +1816,10 @@ impl Actor {
                 link.pace(count, sent, ahead);
             }
         }
-        // Acks are not acked (no ping-pong), except an announcement that the
+        // Acks and checks are not acked (no ping-pong), except an announcement that the
         // peer may be waiting on to confirm messages of the sessions before: even
         // one of 0, when the previous one was replaced before anything was sent in it.
-        let owe = body.kind != Kind::Ack || body.prev_sent.is_some();
+        let owe = !body.is_automatic() || body.prev_sent.is_some();
         if started_over > 0 {
             self.watch_confirmations(peer);
             self.report_unconfirmed(peer, started_over, &format!("{peer} started over without the previous session"));
@@ -1913,8 +2032,8 @@ fn unconfirmed_text(peer: &str, count: usize, reason: &str) -> String {
     format!("{count} message(s) to {peer} not confirmed delivered: {reason}. They may be lost, or held back on the way.")
 }
 
-fn offer_message(peer: &str, stage: Stage, ephemeral: [u8; 32], answers: Option<[u8; 32]>, signature: [u8; 64]) -> Message {
-    Message::Offer { peer: peer.to_owned(), stage, ephemeral, answers, signature }
+fn offer_message(peer: &str, step: Step) -> Message {
+    Message::Offer { peer: peer.to_owned(), step }
 }
 
 /// Binds each ciphertext to its sender and recipient, so the relay cannot
