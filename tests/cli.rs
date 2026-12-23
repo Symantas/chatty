@@ -799,6 +799,63 @@ fn an_onion_relay_without_its_own_certificate_waits_for_a_new_one() {
     assert!(serve.expect("Your relay:").contains(&fake_tor::onion("alice")));
 }
 
+/// Tampering ends Chatty without its usual clean-up. The Tor it started must end
+/// with it all the same, or your onion address would stay up without you.
+#[cfg(target_os = "linux")]
+#[test]
+fn tor_ends_when_tampering_stops_chatty() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let network = dir.path().join("network");
+    std::fs::create_dir(&network).unwrap();
+    *tor.folder.lock().unwrap() = Some(network);
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    // Listed only for this Chatty, so no other one running now reacts to it.
+    let name = format!("cttor{}", std::process::id() % 100_000);
+    let mut command = chatty_on_tor(&home, "alice", &tor, &["serve", "--onion", "--port", "17879"]);
+    command.env("CHATTY_EXTRA_KNOWN_TOOLS", &name).env_remove("CHATTY_ALLOW_DEBUGGING");
+    let mut serve = Running::start(command);
+    serve.type_line(ALICE_PW);
+    serve.expect("Your relay:");
+
+    let parent = |pid: &str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_name = stat.rsplit_once(')')?.1; // state, parent, ...
+        let mut fields = after_name.split_whitespace();
+        (fields.next()? != "Z").then(|| fields.next().map(str::to_owned))?
+    };
+    let chatty = serve.child.id().to_string();
+    let its_children = || -> Vec<String> {
+        let processes = std::fs::read_dir("/proc").unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
+        processes.filter(|pid| parent(pid).as_ref() == Some(&chatty)).collect()
+    };
+    // The Tor that made the address has ended by now; the one for the relay starts next.
+    let asked = Instant::now();
+    let mut children = its_children();
+    while children.is_empty() {
+        assert!(asked.elapsed() < WAIT, "its Tor never ran");
+        std::thread::sleep(Duration::from_millis(20));
+        children = its_children();
+    }
+
+    // Any program will do: only its name counts.
+    let tool = dir.path().join(&name);
+    std::fs::copy("/bin/sleep", &tool).unwrap();
+    let mut tool = Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' 30", tool.display())).spawn().unwrap();
+    let status = serve.finish();
+    let _ = tool.kill();
+    let _ = tool.wait();
+    assert_eq!(status.code(), Some(70), "{}", serve.seen.join("\n"));
+    // Without Chatty's help it would go on for up to 15 seconds.
+    let asked = Instant::now();
+    while children.iter().any(|pid| parent(pid).is_some()) {
+        assert!(asked.elapsed() < Duration::from_secs(3), "Tor goes on without Chatty");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn relay_free_mode_without_tor_installed_says_so_and_stays_off() {

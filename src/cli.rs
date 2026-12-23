@@ -3733,6 +3733,8 @@ pub fn main(argv: Vec<String>) -> i32 {
             return e.exit_code();
         }
     };
+    // A Tor that Chatty started ends with it, also when tampering stops Chatty.
+    crate::integrity::before_stop(crate::tor::stop_all);
     let store = Arc::new(KeyStore::new(cli.home.clone().unwrap_or_else(default_home)));
     let opened = cli.command.is_none();
     let command = cli.command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
