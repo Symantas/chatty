@@ -49,7 +49,9 @@ function Ordinary($name, $command) {
 $text = Ordinary 'lock' "`"$program`" guard lock --yes"
 if ($text -notmatch 'Windows asks you now') { throw 'it did not ask Windows' }
 if ((Get-FileHash $locked).Hash -ne $agreed) { throw 'another program was locked' }
-if (@(Get-ChildItem -Force (Split-Path $locked)).Count -ne 1) { throw 'something was left next to it' }
+# (removed.exe: from an --undo before, until the computer starts again)
+$left = @(Get-ChildItem -Force (Split-Path $locked) | Where-Object Name -NotIn 'chatty.exe', 'removed.exe')
+if ($left) { throw "left next to it: $left" }
 $text = Ordinary 'guard' "`"$locked`" guard"
 if ($text -notmatch 'Program file: locked') { throw 'it does not say that it is locked' }
 if ($text -notmatch 'could not be looked into') { throw 'it does not say what it could not look into' }
