@@ -33,7 +33,9 @@ to your contact list each have a page of memory to themselves:
 - between two pages that nobody can touch, so a read or write past the end
   crashes Chatty instead of leaking the key;
 - locked in RAM, so never written to swap, and left out of dumps and child
-  processes;
+  processes. Windows can lock it only while Chatty uses the key; in between,
+  what it might write there is encrypted (see below). If your system refuses to
+  lock all keys, Chatty says so as it starts;
 - readable only for the moment Chatty uses the key;
 - sealed with a keyed hash, checked at every use and every two seconds, so a
   change behind Chatty's back shows;
