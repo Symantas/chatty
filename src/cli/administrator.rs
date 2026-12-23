@@ -56,7 +56,8 @@ pub(super) fn cmd_guard_watch(on: bool, store: &Arc<KeyStore>) -> Result<()> {
     follow_permission(store)?;
     if on {
         println!("From now on Chatty looks at the programs running on this computer for ones that try to read it, while it is open.");
-        println!("If it finds one, it wipes its keys from memory and closes. What it sees stays on this computer.");
+        println!("If one is running, it locks its screen, or closes. If one reaches for Chatty, it wipes its keys from memory and closes.");
+        println!("What it sees stays on this computer.");
     } else {
         println!("Chatty no longer looks at the other programs on this computer. It still checks itself for debuggers and changed code.");
     }
@@ -124,7 +125,7 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
         );
         if crate::integrity::watching_others() {
             println!(
-                "  known memory tools ({} listed, plus {}): stop Chatty if running anywhere on this computer",
+                "  known memory tools ({} listed, plus {}): lock the chat window if running anywhere on this computer, or stop Chatty",
                 crate::integrity::KNOWN_TOOLS.len(),
                 crate::integrity::EXTRA_TOOLS
             );
@@ -145,9 +146,10 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
             println!("  injected threads, executable memory no file backs, new DLLs: stop Chatty");
             println!("  code of Chatty and every loaded DLL (system DLLs too): hashed, hooks stop Chatty");
         }
-        println!("  on any of these: keys wiped, Chatty exits with status {}", crate::integrity::TAMPER_EXIT);
-    } else {
-        println!("  tamper watchdog: checks the keys only on this system");
+        println!("  when Chatty stops: keys wiped, exit status {}", crate::integrity::TAMPER_EXIT);
+    }
+    if let Err(why) = crate::integrity::working() {
+        println!("  tamper watchdog: NOT WORKING, so Chatty does not unlock your keys: {why}");
     }
     if crate::locked::guarded() {
         let swap_risk = crate::locked::swap_risk();

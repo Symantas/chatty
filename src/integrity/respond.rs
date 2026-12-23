@@ -1,6 +1,7 @@
-//! What Chatty does once tampering was found: it stops.
+//! What Chatty does with what was found: it tells you, locks its screen, or stops.
 
 use super::*;
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::sync::mpsc;
 
@@ -11,6 +12,96 @@ pub const TAMPER_EXIT: i32 = 70;
 const STOP_WITHIN: Duration = Duration::from_secs(3);
 /// How much of that what `before_stop` was given may take.
 const ACTIONS_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long locking the screen may take, before Chatty stops instead.
+const LOCK_WITHIN: Duration = Duration::from_secs(1);
+/// Notices kept until the chat shows them; older ones than this are enough.
+const MAX_NOTICES: usize = 20;
+
+/// The one place where findings from the checks arrive, graded. Those that stop
+/// Chatty all go through [`tamper`], also from elsewhere.
+pub(super) fn respond(findings: &Findings) {
+    for finding in findings.all().iter().filter(|finding| finding.strength() == Strength::Notify) {
+        tell_once(finding);
+    }
+    let Some(serious) = findings.at_least(Strength::Lock) else { return };
+    if serious.strength() == Strength::Stop || !lock_screen(&serious) {
+        tamper(serious);
+    }
+}
+
+static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What there is to tell the user since the last call.
+pub fn take_notices() -> Vec<String> {
+    std::mem::take(&mut *lock(&NOTICES))
+}
+
+/// Say something in the chat, when there is one.
+pub(crate) fn tell(notice: String) {
+    let mut notices = lock(&NOTICES);
+    if notices.len() < MAX_NOTICES {
+        notices.push(notice);
+    }
+}
+
+/// A look finds most things again each time: say them once, and so many at
+/// most, or a program could fill the chat. A device is only found when it is new.
+fn tell_once(finding: &Finding) {
+    static TOLD: Mutex<Option<HashSet<Finding>>> = Mutex::new(None);
+    if !matches!(finding, Finding::NewDevice(_)) {
+        let mut told = lock(&TOLD);
+        let told = told.get_or_insert_default();
+        if told.len() >= MAX_NOTICES || !told.insert(finding.clone()) {
+            return;
+        }
+    }
+    tell(crate::protocol::printable(&finding.to_string(), 500));
+}
+
+type LockRequest = (Findings, mpsc::Sender<bool>);
+/// The number of the registration, and where its thread takes requests.
+static SCREEN: Mutex<Option<(u64, mpsc::Sender<LockRequest>)>> = Mutex::new(None);
+
+/// The screen can be locked for as long as this is kept; see [`on_lock`].
+#[must_use = "Chatty stops instead of locking once this is dropped"]
+pub struct OnLock(u64);
+
+impl Drop for OnLock {
+    fn drop(&mut self) {
+        let mut screen = lock(&SCREEN);
+        if screen.as_ref().is_some_and(|(number, _)| *number == self.0) {
+            *screen = None;
+        }
+    }
+}
+
+/// Have `action` cover the screen when a finding calls for that. It returns
+/// whether it did, within `LOCK_WITHIN`; otherwise Chatty stops, as it does while
+/// nothing is registered. It is called at every look for as long as the reason is
+/// there, so it must not mind a screen that is locked already. It must not panic.
+pub fn on_lock(mut action: impl FnMut(&Findings) -> bool + Send + 'static) -> OnLock {
+    static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::SeqCst);
+    let (sender, requests) = mpsc::channel::<LockRequest>();
+    // A thread of its own: a screen that hangs must hold up nothing else.
+    let thread = std::thread::Builder::new().name("chatty-lock".into()).spawn(move || {
+        for (findings, answer) in requests {
+            let _ = answer.send(action(&findings));
+        }
+    });
+    if thread.is_ok() {
+        *lock(&SCREEN) = Some((number, sender));
+    }
+    OnLock(number)
+}
+
+/// Whether the screen is locked now.
+fn lock_screen(findings: &Findings) -> bool {
+    let (answer, locked) = mpsc::channel();
+    let asked = lock(&SCREEN).as_ref().is_some_and(|(_, screen)| screen.send((findings.clone(), answer)).is_ok());
+    asked && locked.recv_timeout(LOCK_WITHIN).unwrap_or(false)
+}
 
 type Action = Box<dyn FnOnce() + Send>;
 static BEFORE_STOP: Mutex<Vec<Action>> = Mutex::new(Vec::new());
@@ -90,6 +181,8 @@ pub fn tamper(findings: impl Into<Findings>) -> ! {
         let _ = crossterm::execute!(
             std::io::stderr(),
             crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableFocusChange,
+            crossterm::event::DisableBracketedPaste,
             crossterm::terminal::LeaveAlternateScreen,
             crossterm::cursor::Show
         );
