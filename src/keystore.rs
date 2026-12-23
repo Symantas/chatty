@@ -54,10 +54,13 @@ const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups",
 /// Missing from files written by older versions: no version means 0, no relay
 /// means none, no tor means off, no inboxes none, no direct means relay-free
 /// mode is off, no watch means that Chatty may look for spy tools, no devices
-/// that it may look at devices too if it may look for those. A version of Chatty that does not know a field refuses the
-/// file, so an older Chatty never connects without Tor, or through a relay, by
-/// mistake.
-const NEWER_FIELDS: [&str; 7] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices"];
+/// that it may look at devices too if it may look for those, no bridges that Tor
+/// is reached without them. A version of Chatty that does not know a field refuses the
+/// file, so an older Chatty never connects without Tor, through a relay, or
+/// without your bridges, by mistake.
+const NEWER_FIELDS: [&str; 8] = ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges"];
+/// The longest list of bridges, in bytes: far more than anyone has.
+pub const MAX_BRIDGES_TEXT: usize = 32 * 1024;
 const IDENTITY: &str = "identity.key";
 const STORE: &str = "store.json";
 const LOCK: &str = "store.lock";
@@ -280,6 +283,9 @@ struct State {
     /// You let Chatty look at this computer's devices (see `hardware`). Not in
     /// the file when it is off along with `watch`; versions up to 0.4 can read it only as `true`.
     devices: bool,
+    /// The bridges you set, a line each (see `bridges`, which checks them).
+    /// Left out of the file when not set.
+    bridges: Option<String>,
     /// Incremented by every save.
     version: u64,
     /// Contacts whose inbox in the file cannot be right (see
@@ -302,6 +308,7 @@ impl State {
             direct: None,
             watch: true,
             devices: true,
+            bridges: None,
             version: 0,
             left_out: Vec::new(),
         }
@@ -330,6 +337,9 @@ impl State {
         }
         if self.devices || self.watch {
             fields.push(("devices", Value::Bool(self.devices)));
+        }
+        if let Some(bridges) = &self.bridges {
+            fields.push(("bridges", Value::str(bridges)));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -408,6 +418,11 @@ impl State {
             Some(Value::Bool(devices)) => *devices,
             Some(_) => return err("store.json is corrupt: invalid devices setting"),
         };
+        let bridges = match data.get("bridges") {
+            None => None,
+            Some(Value::Str(text)) if plausible_bridges(text) => Some(text.clone()),
+            Some(_) => return err("store.json is corrupt: invalid bridges"),
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
         // Earlier versions saved any inbox. Refusing the whole file would take every contact away.
         let (inboxes, left_out) = plausible_inboxes(inboxes, direct.as_ref());
@@ -422,10 +437,17 @@ impl State {
             direct,
             watch,
             devices,
+            bridges,
             version,
             left_out,
         })
     }
+}
+
+/// Whether `text` can be a list of bridges: lines of plain ASCII, and not too
+/// long. What the lines say is for `bridges` to check.
+fn plausible_bridges(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_BRIDGES_TEXT && text.bytes().all(|b| b == b'\n' || (b' '..=b'~').contains(&b))
 }
 
 fn parse_key(value: &Value) -> Result<PublicIdentity, KeyStoreError> {
@@ -662,6 +684,8 @@ pub struct Snapshot {
     pub watch: bool,
     /// Chatty may look at this computer's devices.
     pub devices: bool,
+    /// The bridges Tor is reached through, a line each, if you set any.
+    pub bridges: Option<String>,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -679,6 +703,7 @@ impl Snapshot {
             direct: state.direct.clone(),
             watch: state.watch,
             devices: state.devices,
+            bridges: state.bridges.clone(),
             version: state.version,
         }
     }
@@ -1267,6 +1292,23 @@ impl KeyStore {
         self.save(state)
     }
 
+    /// The bridges you set, a line each.
+    pub fn bridges(&self) -> Result<Option<String>, KeyStoreError> {
+        Ok(self.snapshot()?.bridges.clone())
+    }
+
+    /// Save the bridges to reach Tor through, a line each (plain ASCII), or with
+    /// None forget them. Only their size and characters are checked here.
+    pub fn set_bridges(&self, bridges: Option<&str>) -> Result<(), KeyStoreError> {
+        if bridges.is_some_and(|text| !plausible_bridges(text)) {
+            return err("these are no bridges: give lines of plain text, 32 KB at most");
+        }
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        state.bridges = bridges.map(str::to_owned);
+        self.save(state)
+    }
+
     // --- watching for spy tools ----------------------------------------------------
 
     /// Whether Chatty may look at the other programs on this computer for spy tools.
@@ -1592,7 +1634,7 @@ fn relay_text(relay: &Relay) -> String {
 }
 
 /// Every setting of the store, by name, in words.
-fn settings(store: &Snapshot) -> [(&'static str, String); 6] {
+fn settings(store: &Snapshot) -> [(&'static str, String); 7] {
     let or_none = |relay: &Option<Relay>| relay.as_ref().map_or("none".to_owned(), relay_text);
     let on = |on: bool| if on { "on" } else { "off" }.to_owned();
     [
@@ -1600,6 +1642,7 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 6] {
         ("your relay", or_none(&store.relay)),
         ("reaching relays only through Tor", store.tor.map_or("off".into(), |tor| format!("on ({})", tor.socks))),
         ("your address on Tor", store.direct.as_ref().map_or("none".into(), relay_text)),
+        ("your bridges", store.bridges.as_ref().map_or("none".into(), |lines| lines.trim_end().replace('\n', "; "))),
         ("looking for spy tools", on(store.watch)),
         ("looking at devices", on(store.devices)),
     ]
@@ -3180,5 +3223,22 @@ pub(crate) mod tests {
         let (_d, anchor, store) = setup();
         fs::remove_file(store.home.join(STORE)).unwrap();
         assert!(store_at(&store.home, &anchor).unlock(b"secret passphrase").unwrap_err().0.contains("backup"));
+    }
+
+    #[test]
+    fn bridges_are_kept_signed_and_a_store_without_them_has_no_such_field() {
+        let (_d, anchor, store) = setup();
+        assert_eq!(store.bridges().unwrap(), None);
+        let (state, ..) = store.verified().unwrap();
+        assert!(state.payload().get("bridges").is_none(), "a Chatty that does not know the field can read it");
+        let lines = "snowflake\n192.0.2.1:443 AAAA";
+        store.set_bridges(Some(lines)).unwrap();
+        assert_eq!(reopen(&store, &anchor).bridges().unwrap().as_deref(), Some(lines));
+        for bad in ["", "caf\u{e9}", "a\0b", "a\rb", &"a".repeat(MAX_BRIDGES_TEXT + 1)] {
+            assert!(store.set_bridges(Some(bad)).is_err());
+        }
+        assert_eq!(store.bridges().unwrap().as_deref(), Some(lines), "a refused list changes nothing");
+        store.set_bridges(None).unwrap();
+        assert_eq!(reopen(&store, &anchor).bridges().unwrap(), None);
     }
 }
