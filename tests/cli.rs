@@ -124,6 +124,13 @@ impl Drop for Running {
     }
 }
 
+/// Copy a program to run it. Not by this process: a child that another test starts
+/// meanwhile would have the copy open for writing for a moment, and then it cannot run.
+#[cfg(unix)]
+fn copy_program(from: &str, to: &Path) {
+    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success());
+}
+
 /// The program at a terminal, which `script` (util-linux) makes for it.
 #[cfg(target_os = "linux")]
 struct Terminal {
@@ -482,7 +489,7 @@ fn guard_asks_before_it_wants_administrator_rights_and_trusts_no_sudo_of_yours()
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Installed for one user, whose programs can all change it.
     let exe = dir.path().join("chatty");
-    std::fs::copy(env!("CARGO_BIN_EXE_chatty"), &exe).unwrap();
+    copy_program(env!("CARGO_BIN_EXE_chatty"), &exe);
     let remove = |answer: &[u8]| {
         let mut child = Command::new(&exe)
             .arg("--home")
@@ -691,7 +698,7 @@ fn tor_ends_when_tampering_stops_chatty() {
     // Any program will do that works under another name, and it must go on running. Not sleep: where
     // it is one program with the other coreutils, it asks its name what to do. A shell waits for a line.
     let tool = dir.path().join(&name);
-    std::fs::copy("/bin/sh", &tool).unwrap();
+    copy_program("/bin/sh", &tool);
     let mut tool =
         Command::new("/bin/sh").arg("-c").arg(format!("exec '{}' -c 'read line'", tool.display())).stdin(Stdio::piped()).spawn().unwrap();
     // (Its input stays open: the end of it would end the chat.)
