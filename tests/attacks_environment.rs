@@ -336,16 +336,10 @@ mod linux {
                 window.expect("[y/N]");
                 window.type_keys("y\r");
             }
-            // Each page first asks where the cursor is, which a real terminal answers.
-            window.expect("\x1b[6n");
-            window.type_keys("\x1b[1;1R");
             window.expect("Welcome back");
-            window.seen.retain(|byte| *byte != b'\x1b'); // (so that the next question is a new one)
             window.type_keys(ALICE_PW);
             std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
             window.type_keys("\r");
-            window.expect("\x1b[6n");
-            window.type_keys("\x1b[1;1R");
             window.expect("your safety number"); // the last of what it says at first
             window
         }

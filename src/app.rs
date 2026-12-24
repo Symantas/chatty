@@ -44,11 +44,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style as Look};
 use ratatui::text::{Line as Row, Span};
+use secret_input::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tokio::sync::{mpsc, Notify};
 use unicode_width::UnicodeWidthChar;
 
@@ -342,7 +342,8 @@ struct State {
     /// The window as last drawn.
     shown: Option<Buffer>,
     /// Where something pasted with the mouse is heard.
-    events: Option<mpsc::UnboundedSender<Event>>,
+    /// (In boxes: a channel keeps what went through it for a while, and a box is wiped once it was taken.)
+    events: Option<mpsc::UnboundedSender<Box<Event>>>,
 }
 
 impl State {
@@ -508,7 +509,7 @@ impl State {
     /// What is on the clipboard comes as if pasted in the terminal.
     fn paste(&self) {
         if let Some(events) = self.events.clone() {
-            std::thread::spawn(move || events.send(Event::Paste(crate::clipboard::paste().to_string())));
+            std::thread::spawn(move || events.send(Box::new(Event::Paste(crate::clipboard::paste().as_str().into()))));
         }
     }
 
@@ -946,10 +947,10 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
     let reading = stop.clone();
     let reader = std::thread::spawn(move || {
         while !reading.load(Ordering::SeqCst) {
-            if event::poll(Duration::from_millis(100)).unwrap_or(false) {
-                match event::read() {
+            if secret_input::poll(Duration::from_millis(100)).unwrap_or(false) {
+                match secret_input::read() {
                     Ok(event) => {
-                        if events_tx.send(event).is_err() {
+                        if events_tx.send(Box::new(event)).is_err() {
                             return;
                         }
                     }
@@ -991,10 +992,10 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
         tokio::select! {
             event = events.recv() => match event {
                 Some(event) => {
-                    let mut together = vec![event];
+                    let mut together = vec![*event];
                     // Something pasted comes in many events: take them as one.
                     while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(if together.len() > 3 { 5 } else { 0 }), events.recv()).await {
-                        together.push(event);
+                        together.push(*event);
                         if together.len() >= 2 * MAX_INPUT {
                             break;
                         }
@@ -2183,7 +2184,7 @@ pub(super) mod tests {
         let (typed, _received) = mpsc::unbounded_channel();
         let mut state = app.state.lock().unwrap();
         let start = std::time::Instant::now();
-        handle(&mut state, Event::Paste("x".repeat(10 * MAX_INPUT)), &typed);
+        handle(&mut state, Event::Paste("x".repeat(10 * MAX_INPUT).into()), &typed);
         handle(&mut state, Event::Paste("more".into()), &typed);
         assert_eq!(state.input.text.len(), MAX_INPUT);
         assert_eq!(state.input.cursor, MAX_INPUT);

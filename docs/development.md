@@ -144,6 +144,7 @@ its test with the fix, not before.
 | `src/lockdown.rs`, `build.rs` | the program where only an administrator can change it; how Windows loads its DLLs |
 | `src/words.rs`, `src/words.txt` | random names and passphrases, and how strong a passphrase is |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
+| `secret-input/` | reading keys, pastes and lines, without keeping a copy: a package of its own that knows nothing of Chatty |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
 | `src/integrity.rs`, `src/integrity/`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |

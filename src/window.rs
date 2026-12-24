@@ -7,14 +7,17 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture,
 };
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
-use ratatui::backend::CrosstermBackend;
-use ratatui::buffer::Buffer;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
+};
+use ratatui::backend::{Backend, ClearType as Part, CrosstermBackend, WindowSize};
+use ratatui::buffer::{Buffer, Cell};
+use ratatui::layout::{Position, Size};
 use ratatui::Terminal;
+use secret_input::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::rings::Moving;
 
@@ -41,8 +44,67 @@ pub fn left() -> Option<Last> {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Draws through crossterm, and never reads: whoever asks a terminal where its cursor is has to
+/// read the answer, and with it the keys that came before. Only `secret_input` reads those.
+struct Drawing {
+    through: CrosstermBackend<Stdout>,
+    cursor: Position,
+}
+
+impl Drawing {
+    fn new() -> std::io::Result<Terminal<Drawing>> {
+        Terminal::new(Drawing { through: CrosstermBackend::new(stdout()), cursor: Position::ORIGIN })
+    }
+}
+
+impl Backend for Drawing {
+    type Error = std::io::Error;
+
+    fn draw<'a, I: Iterator<Item = (u16, u16, &'a Cell)>>(&mut self, content: I) -> std::io::Result<()> {
+        self.through.draw(content)
+    }
+
+    fn hide_cursor(&mut self) -> std::io::Result<()> {
+        self.through.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> std::io::Result<()> {
+        self.through.show_cursor()
+    }
+
+    /// Where it was last put.
+    fn get_cursor_position(&mut self) -> std::io::Result<Position> {
+        Ok(self.cursor)
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> std::io::Result<()> {
+        self.cursor = position.into();
+        self.through.set_cursor_position(self.cursor)
+    }
+
+    fn clear(&mut self) -> std::io::Result<()> {
+        self.through.clear()
+    }
+
+    fn clear_region(&mut self, part: Part) -> std::io::Result<()> {
+        self.through.clear_region(part)
+    }
+
+    fn size(&self) -> std::io::Result<Size> {
+        self.through.size()
+    }
+
+    fn window_size(&mut self) -> std::io::Result<WindowSize> {
+        self.through.window_size()
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Backend::flush(&mut self.through)
+    }
+}
+
 pub struct Window {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Terminal<Drawing>,
     mouse: bool,
     fresh: bool,
     forget: bool,
@@ -51,17 +113,17 @@ pub struct Window {
 impl Window {
     /// Take the whole terminal (it is given back on a panic too).
     pub fn open() -> std::io::Result<Window> {
-        let terminal = if KEPT.swap(false, Ordering::SeqCst) {
-            Terminal::new(CrosstermBackend::new(stdout()))?
-        } else {
-            let terminal = ratatui::try_init()?;
+        if !KEPT.swap(false, Ordering::SeqCst) {
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 let _ = execute!(stdout(), DisableMouseCapture, DisableFocusChange, DisableBracketedPaste);
+                ratatui::restore();
                 hook(info);
             }));
-            terminal
-        };
+            enable_raw_mode()?;
+            execute!(stdout(), EnterAlternateScreen)?;
+        }
+        let terminal = Drawing::new()?;
         // Many terminals say when you go to another window, and when you are back.
         let _ = execute!(stdout(), EnableBracketedPaste, EnableFocusChange);
         let mut window = Window { terminal, mouse: false, fresh: true, forget: false };
@@ -88,8 +150,7 @@ impl Window {
         let _ = execute!(stdout(), BeginSynchronizedUpdate);
         let mut result = Ok(());
         if std::mem::take(&mut self.forget) {
-            // (Not `Terminal::clear`, which asks the terminal where the cursor is and waits.)
-            result = Terminal::new(CrosstermBackend::new(stdout())).map(|terminal| self.terminal = terminal);
+            result = Drawing::new().map(|terminal| self.terminal = terminal);
             result = result.and_then(|()| execute!(stdout(), Clear(ClearType::All)));
         }
         if std::mem::take(&mut self.fresh) {
@@ -161,8 +222,8 @@ pub fn quiet() -> bool {
         return true;
     }
     let mut stopped = false;
-    while !stopped && event::poll(QUIET).unwrap_or(false) {
-        match event::read() {
+    while !stopped && secret_input::poll(QUIET).unwrap_or(false) {
+        match secret_input::read() {
             Ok(Event::Key(key)) => stopped = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL),
             Ok(_) => {}
             Err(_) => break,
@@ -170,6 +231,19 @@ pub fn quiet() -> bool {
     }
     let _ = disable_raw_mode();
     !stopped
+}
+
+/// What happens next, within `wait`: nothing, or all that comes at once with it. (Something pasted
+/// comes in many events on some systems: `gather` makes one of them.)
+pub fn next_events(wait: Duration) -> std::io::Result<Vec<Event>> {
+    let mut events = Vec::new();
+    while secret_input::poll(if events.is_empty() { wait } else { Duration::from_millis(u64::from(events.len() > 3) * 5) })? {
+        events.push(secret_input::read()?);
+        if events.len() >= 8192 {
+            break;
+        }
+    }
+    Ok(events)
 }
 
 /// The character, if AltGr typed it: many keyboards need it for @, and some even
@@ -216,7 +290,7 @@ pub fn gather(mut events: Vec<Event>) -> Vec<Event> {
     }
     let ends = keys().all(|key| text_of(key).is_some()).then(|| keys().next_back().filter(|key| key.code == KeyCode::Enter).cloned());
     let mut gathered: Vec<Event> = events.iter().filter(|event| !matches!(event, Event::Key(_))).cloned().collect();
-    gathered.push(Event::Paste(text));
+    gathered.push(Event::Paste(text.into()));
     gathered.extend(ends.flatten().map(Event::Key));
     gathered
 }

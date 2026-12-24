@@ -1,0 +1,30 @@
+[package]
+name = "secret-input"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Reads keys, pastes and lines from a terminal or a pipe, and wipes its own copies of them"
+license = "MIT"
+publish = false
+
+[dependencies]
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_code = "deny" # only where a module allows it, each block justified
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

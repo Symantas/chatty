@@ -33,7 +33,7 @@ def packages(target):
     # Not those that only help to build it (build scripts and macros).
     tree = output("cargo", "tree", "--locked", "--target", target, "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
     names = sorted({" ".join(line.split()[:2]) for line in tree.splitlines() if line})
-    return [(name, described[name]) for name in names if described[name]["name"] != "chatty"]
+    return [(name, described[name]) for name in names if described[name]["name"] not in ("chatty", "secret-input")]
 
 
 def notices(package):

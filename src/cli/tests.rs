@@ -992,6 +992,21 @@ fn only_the_passphrase_of_who_chats_opens_the_window() {
     assert!(opens(typed(b"mallory's own")).unwrap_err().contains("not the ones"));
 }
 
+#[test]
+fn a_passphrase_saved_by_an_older_chatty_opens_as_it_is_typed() {
+    // On Windows, versions up to 0.3 missed both of these characters, later ones the emoji.
+    for saved in ["a@b😀 lamp", "a@b lamp", "ab lamp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(dir.path());
+        store.create("alice", saved.as_bytes()).unwrap();
+        let typed = Typed { text: "a@b😀 lamp".to_owned().into(), alt_gr: "@😀".to_owned().into() };
+        assert!(typed.open(&store, |passphrase| store.unlock(passphrase)).is_ok(), "{saved}");
+        assert!(store.unlock("a@b😀 lamp".as_bytes()).is_ok(), "saved in full from now on");
+        let wrong = Typed { text: "a@c😀 lamp".to_owned().into(), alt_gr: "@😀".to_owned().into() };
+        assert!(wrong.open(&store, |passphrase| store.unlock(passphrase)).is_err());
+    }
+}
+
 /// A Mesh that appears offline: whoever you write to is dialed first, which here never ends.
 #[derive(Default)]
 struct Hidden {

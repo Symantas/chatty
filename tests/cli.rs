@@ -508,21 +508,17 @@ fn two_friends_chat_over_tor() {
     assert!(!gone.status.success() && text(&gone).contains("no relays any more"), "{}", text(&gone));
 }
 
-/// The window at a real terminal: covered while you are elsewhere, locked, opened again.
+/// alice and bob, who have each other's codes: their homes, and the folder where their Tor finds them.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_window_covers_and_locks_the_chats() {
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let tor = runtime.block_on(fake_tor::FakeTor::start());
-    let network = dir.path().join("network");
+fn two_friends(folder: &Path, tor: &fake_tor::FakeTor) -> [std::path::PathBuf; 3] {
+    let network = folder.join("network");
     std::fs::create_dir(&network).unwrap();
     *tor.folder.lock().unwrap() = Some(network.clone());
-    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    let (alice, bob) = (folder.join("alice"), folder.join("bob"));
     let mut codes = vec![];
     for (home, name, passphrase) in [(&alice, "alice", ALICE_PW), (&bob, "bob", BOB_PW)] {
         set_up(home, name, passphrase);
-        let mut on = Running::start(chatty_on_tor(home, name, &tor, &["direct", "on"]));
+        let mut on = Running::start(chatty_on_tor(home, name, tor, &["direct", "on"]));
         on.type_line(passphrase);
         codes.push(on.expect("chatty3."));
         assert!(on.finish().success());
@@ -530,6 +526,72 @@ fn the_window_covers_and_locks_the_chats() {
     for (home, passphrase, code) in [(&alice, ALICE_PW, &codes[1]), (&bob, BOB_PW, &codes[0])] {
         assert!(run(home, &["add", "--yes", code], &format!("{passphrase}\n")).status.success());
     }
+    [alice, bob, network]
+}
+
+/// The simple screen at a real terminal: a line is edited, stays below what arrives, and comes back with the up arrow.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_simple_screen_keeps_your_line_below_the_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let [alice, bob, network] = two_friends(dir.path(), &tor);
+    let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
+    b.type_line(BOB_PW);
+    b.expect("chatting over Tor");
+    let mut a = Terminal::start_with(&alice, "chat --simple", "stty cols 60 rows 24; ", |command| {
+        command
+            .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
+            .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
+            .env("CHATTY_TEST_TOR", &network)
+            .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
+            .env("TERM", "xterm-256color");
+    });
+    a.expect("Passphrase: ");
+    a.type_keys(&format!("{ALICE_PW}\r"));
+    b.expect("alice is online");
+    a.expect("bob is online");
+    a.expect("bob> ");
+    assert!(!a.text().contains("lamp"), "{}", a.text());
+    // A letter at a time, as someone types; one is wrong, and put right.
+    let type_in = |a: &mut Terminal, keys: &[&str]| {
+        for key in keys {
+            a.type_keys(key);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    type_in(&mut a, &["l", "a", "s", "\x1b[D", "b", "a", "\x1b[F", "ą"]);
+    a.expect("labasą");
+    a.seen.clear();
+    b.type_line("pizza");
+    a.expect("pizza");
+    a.expect("> labasą"); // drawn again, below it
+    type_in(&mut a, &["\x7f", "\r"]);
+    b.expect("alice: labas");
+    // Two lines at once are two. Something pasted is one, and waits for its Enter.
+    a.type_keys("pirmas\rantras\r");
+    b.expect("alice: pirmas");
+    b.expect("alice: antras");
+    a.type_keys("\x1b[200~trys\nketuri\x1b[201~");
+    a.expect("trys keturi");
+    type_in(&mut a, &["\r"]);
+    b.expect("alice: trys keturi");
+    type_in(&mut a, &["\x1b[A", "\x1b[A", "\x1b[A", "\x1b[A", "\r"]);
+    b.expect("alice: labas");
+    type_in(&mut a, &["/", "q", "u", "i", "t", "\r"]);
+    let shown = a.finish();
+    assert!(!shown.contains("panicked"), "{shown}");
+}
+
+/// The window at a real terminal: covered while you are elsewhere, locked, opened again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_window_covers_and_locks_the_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let [alice, bob, network] = two_friends(dir.path(), &tor);
 
     let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
     b.type_line(BOB_PW);
@@ -547,16 +609,11 @@ fn the_window_covers_and_locks_the_chats() {
             .env("TERM", "xterm-256color")
             .env_remove("CHATTY_COVER");
     });
-    // Each window first asks where the cursor is, which a real terminal answers.
-    a.expect("\x1b[6n");
-    a.type_keys("\x1b[1;1R");
     a.expect("Welcome back");
     a.seen.clear();
     a.type_keys(ALICE_PW);
     std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
     a.type_keys("\r");
-    a.expect("\x1b[6n");
-    a.type_keys("\x1b[1;1R");
     b.expect("alice is online");
     b.type_line("pizza");
     a.expect("pizza");
@@ -696,8 +753,6 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
                 .env_remove("CHATTY_ALLOW_DEBUGGING")
                 .env("TERM", "xterm-256color");
         });
-        chat.expect("\x1b[6n");
-        chat.type_keys("\x1b[1;1R");
         chat.expect("Welcome back");
         let shown = chat.text();
         let pid: libc::pid_t = shown.split("pid=").nth(1).unwrap().lines().next().unwrap().trim().parse().unwrap();
@@ -705,8 +760,6 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
         chat.type_keys(ALICE_PW);
         std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
         chat.type_keys("\r");
-        chat.expect("\x1b[6n");
-        chat.type_keys("\x1b[1;1R");
         chat.expect("friends"); // (what is drawn comes in pieces: one word at a time)
         (chat, pid)
     };
