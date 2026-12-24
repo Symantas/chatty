@@ -9,6 +9,7 @@
 //! Chatty's memory behind it.
 
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::time::SystemTime;
 
@@ -17,7 +18,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::cli::{empty_secret, push_secret, Typed as Passphrase, MAX_SECRET_BYTES};
 use crate::keystore::Protection;
-use crate::screen::Clear;
+use crate::screen::{notice, Clear};
 
 /// Says whether a passphrase is yours, or why not. Slow, as key files are.
 pub type Check = Arc<dyn Fn(Passphrase) -> Result<(), String> + Send + Sync>;
@@ -54,13 +55,31 @@ pub(super) struct Kept {
     /// It is, or was, on the screen.
     pub drawn: bool,
     read: Option<Instant>,
+    /// The first line of a chat that held more: how many lines are gone, by who wrote them.
+    pub gone: Option<Gone>,
 }
+
+/// None: Chatty itself.
+type Gone = BTreeMap<Option<String>, usize>;
 
 impl Kept {
     /// What you wrote yourself you have read.
     pub fn new(line: Line) -> Kept {
         let own = line.parts.iter().any(|(style, _)| *style == Style::Own);
-        Kept { line, drawn: false, read: own.then(Instant::now) }
+        Kept { line, drawn: false, read: own.then(Instant::now), gone: None }
+    }
+
+    /// Says that a chat held more than it can.
+    pub fn note_of(gone: Gone) -> Kept {
+        let whose = |(name, count): (&Option<String>, &usize)| format!("{count} of {}", name.as_deref().unwrap_or("Chatty's own"));
+        let whose = gone.iter().map(whose).collect::<Vec<_>>().join(", ");
+        let text = format!("Chatty keeps {} lines of a chat. Older ones are gone: {whose}", super::KEEP_LINES);
+        Kept { gone: Some(gone), ..Kept::new(notice(&text)) }
+    }
+
+    /// Who wrote it; None: Chatty itself.
+    pub fn writer(&self) -> Option<&str> {
+        self.line.parts.iter().find(|(style, _)| matches!(style, Style::Sender | Style::Own)).map(|(_, name)| name.trim())
     }
 
     /// Shown elsewhere too, where it waits for you to read it.

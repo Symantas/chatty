@@ -98,7 +98,8 @@ pub struct Timing {
     ///
     /// A link that drops before it `lasted` does not start this list afresh:
     /// each such drop in a row skips one more wait, and then nobody is dialed.
-    /// Else someone who answers and hangs up would be dialed without end.
+    /// Else someone who answers and hangs up would be dialed without end. The same
+    /// goes for a friend who comes to your inbox, and leaves it before that.
     pub redial: Vec<Duration>,
     pub lasted: Duration,
     /// After your own login to your inbox drops, wait each of these in turn and
@@ -322,6 +323,7 @@ impl Mesh {
             tried: HashMap::new(),
             told: HashSet::new(),
             short_links: HashMap::new(),
+            came: HashMap::new(),
             retiring: Vec::new(),
             retire_timers: JoinSet::new(),
             next_id: 0,
@@ -572,6 +574,8 @@ struct Coordinator {
     told: HashSet<String>,
     /// How many links in a row dropped soon (see [`Timing::redial`]), by friend.
     short_links: HashMap<String, usize>,
+    /// Since when each friend is at your own inbox.
+    came: HashMap<String, Instant>,
     /// Links closing after their grace period, and the timers that close them.
     retiring: Vec<Client>,
     retire_timers: JoinSet<()>,
@@ -740,9 +744,13 @@ impl Coordinator {
         // The relay's word is a hint (a reconnect can report out of order): ask it.
         if self.server.is_online(name) {
             self.routes.lock().unwrap().present.insert(name.to_owned());
-            self.short_links.remove(name); // they came by themselves
+            self.came.entry(name.to_owned()).or_insert_with(Instant::now);
             self.settle(name);
         } else {
+            // They came by themselves, and stayed: as good as a link that lasted.
+            if self.came.remove(name).is_some_and(|came| came.elapsed() >= self.config.timing.lasted) {
+                self.short_links.remove(name);
+            }
             self.routes.lock().unwrap().present.remove(name);
         }
     }

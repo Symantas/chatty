@@ -105,7 +105,8 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    signed for others to see. If a friend has a message that hasn't reached you a minute
    later, though you had a session with its sender all along, you get one
    notice. Both are shown only if sender and friend are in your own group
-   of that name, and seldom for the same people. A check holds neither the ID nor the sender's
+   of that name, and seldom for the same people. A file counts as received only once it
+   is saved: one that was not is never confirmed to the others. A check holds neither the ID nor the sender's
    key, so a member who was left out can't work out the text from it; they
    learn that someone wrote to the group, and who, if they know them.
 7. **Inbox.** Your inbox is on your own computer, on 127.0.0.1, behind an
@@ -164,7 +165,7 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    is opened once, so another one can't take its place. Files travel inside ordinary messages, in parts of 252 KiB, so they
    are encrypted, padded, acknowledged and re-keyed like everything else.
    The last part carries the SHA-256 of the whole file. Only files from
-   verified contacts are accepted, at most 3 at once from each, none larger
+   verified contacts are accepted, at most 3 at once from each, over all your links to them, none larger
    than 1 GB (or `--max-file-size`), and none that would leave less than
    1 GB free on your disk. The parts must add up to the size the
    first one announced and arrive in order; they are written to a private

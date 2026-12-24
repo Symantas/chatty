@@ -66,7 +66,7 @@ use crate::chats::{new_id, open_body, seal_body, ChatBody, Conversation, Kind, M
 use crate::crypto::{
     random_bytes, Confirm, Context, Handshake, HandshakeError, Identity, Init, PublicIdentity, Reply, Responder, Session, Step,
 };
-use crate::files::{file_saved, fmt_seconds, FileError, FileInbox, FilePart};
+use crate::files::{file_saved, fmt_seconds, Fate, FileError, FileInbox, FilePart};
 use crate::group_check::GroupCheck;
 use crate::protocol::{self, FrameReader, FrameWriter, Login, Message, ProtocolError};
 use crate::server::TokenBucket;
@@ -1759,15 +1759,14 @@ impl Actor {
                 let _ = self.renew(peer).await; // the peer is there, and may have been waited for
             }
         }
+        let group = body.group.as_deref();
+        let fate = body.file.as_ref().map(|part| self.inbox.as_mut().map_or(Fate::Ignored, |inbox| inbox.receive(peer, part, group)));
         if let Some(key) = self.keys.get(peer) {
-            self.checks.received(peer, key, &body, Instant::now());
+            self.checks.received(peer, key, &body, fate, Instant::now());
         }
         match body.kind {
-            Kind::Text => self.listener.on_message(peer, body.text.as_deref().unwrap_or_default(), body.group.as_deref()),
+            Kind::Text => self.listener.on_message(peer, body.text.as_deref().unwrap_or_default(), group),
             Kind::File => {
-                if let (Some(inbox), Some(part)) = (self.inbox.as_mut(), body.file.as_ref()) {
-                    inbox.receive(peer, part, body.group.as_deref());
-                }
                 // The sender waits for room in its window: confirm parts as they
                 // come (every other one, and the last), not after `ack_delay`.
                 let last = body.file.as_ref().is_some_and(FilePart::last);
@@ -1779,7 +1778,7 @@ impl Actor {
                     self.ack_files(peer).await;
                 }
             }
-            Kind::Check => self.checks.told(peer, body.group.as_deref().unwrap_or_default(), &body.checks, Instant::now()),
+            Kind::Check => self.checks.told(peer, group.unwrap_or_default(), &body.checks, Instant::now()),
             Kind::Ack => {}
         }
     }

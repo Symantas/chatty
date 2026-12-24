@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthChar;
 use zeroize::Zeroizing;
 
+use crate::look::{columns, wrap_words};
 use crate::protocol::{is_blank, shown};
 
 /// `text` as it may be written to a terminal: escape sequences, other control
@@ -48,6 +49,32 @@ pub fn displayable(text: &str) -> std::borrow::Cow<'_, str> {
     }
     shown(text).map(as_shown).collect::<String>().into()
 }
+
+/// The most spaces in a row that a friend's words keep: more of them only push what follows elsewhere.
+const WIDEST_GAP: usize = 3;
+
+/// `text` without its wide gaps.
+pub fn close_gaps(text: &str) -> String {
+    let mut spaces = 0;
+    let fits = |c: &char| {
+        spaces = if *c == ' ' { spaces + 1 } else { 0 };
+        spaces <= WIDEST_GAP
+    };
+    text.chars().filter(fits).collect()
+}
+
+/// `text` in rows of at most `width` columns. Those that go on with a line are set in,
+/// so that nothing in it can look like a line of its own.
+pub fn hang(text: &str, width: usize) -> Vec<String> {
+    let inner = width.saturating_sub(HANG.len()).max(1);
+    let one = |line| {
+        let rows = if columns(line) <= width { vec![line.trim_end().to_owned()] } else { wrap_words(line, inner) };
+        rows.into_iter().enumerate().map(|(n, row)| if n == 0 { row } else { format!("{HANG}{row}") }).collect::<Vec<_>>()
+    };
+    text.split('\n').flat_map(one).collect()
+}
+
+const HANG: &str = "  ";
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -139,6 +166,40 @@ impl Line {
             }
         }
         out
+    }
+
+    /// The line for a terminal `width` columns wide, with its styles or without. What a friend
+    /// had a hand in is broken into rows here, not by the terminal: the rows after the first
+    /// are set in, so that none of them can look like a line of somebody else's.
+    pub fn in_rows(&self, width: usize, styled: bool) -> String {
+        let plain = || if styled { self.ansi() } else { self.to_string() };
+        let theirs = self.parts.iter().any(|(style, _)| *style == Style::Sender);
+        let (Some(((style, text), before)), true) = (self.parts.split_last(), theirs || self.is_notice()) else { return plain() };
+        let paint = |style: Style, text: &str| {
+            let text = displayable(text);
+            if styled && style != Style::Plain {
+                format!("{}{text}\x1b[0m", style.ansi())
+            } else {
+                text.into_owned()
+            }
+        };
+        let text = if theirs { close_gaps(&displayable(text)) } else { displayable(text).into_owned() };
+        let head: String = before.iter().map(|(_, text)| displayable(text)).collect();
+        let mut out: String = before.iter().map(|(style, text)| paint(*style, text)).collect();
+        let rows = hang(&format!("{head}{text}"), width);
+        let rows = match rows[0].strip_prefix(&head) {
+            Some(first) => std::iter::once(first.to_owned()).chain(rows[1..].iter().cloned()).collect(),
+            // No room for a word beside the name.
+            None => std::iter::once(String::new())
+                .chain(wrap_words(&text, width.saturating_sub(HANG.len())).into_iter().map(|row| format!("{HANG}{row}")))
+                .collect::<Vec<_>>(),
+        };
+        out.push_str(&rows.iter().map(|row| paint(*style, row)).collect::<Vec<_>>().join("\n"));
+        out
+    }
+
+    fn is_notice(&self) -> bool {
+        self.parts.first().is_some_and(|(style, _)| matches!(style, Style::Warning | Style::Notice))
     }
 
     pub fn is_warning(&self) -> bool {
@@ -243,7 +304,7 @@ pub struct PlainScreen {
 impl Screen for PlainScreen {
     fn show(&self, line: Line) {
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
+        let _ = if out.is_terminal() { writeln!(out, "{}", line.in_rows(room(), false)) } else { writeln!(out, "{line}") };
         let _ = out.flush();
     }
 
@@ -301,6 +362,11 @@ impl Bottom {
         *row = drawn.row;
         text
     }
+}
+
+/// How wide a row can be, without filling it: some terminals begin another one then.
+fn room() -> usize {
+    crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns)).saturating_sub(1).max(10)
 }
 
 /// How a typed character is shown, and how many columns it takes.
@@ -409,7 +475,7 @@ impl Screen for SimpleScreen {
         let mut bottom = lock(&self.bottom);
         let erase = bottom.erase();
         // (a terminal in raw mode goes back to the first column only if told)
-        write_out(&[&erase, &line.ansi().replace('\n', "\r\n"), "\r\n", &bottom.draw(false)]);
+        write_out(&[&erase, &line.in_rows(room(), true).replace('\n', "\r\n"), "\r\n", &bottom.draw(false)]);
     }
 
     fn read_line(&self, prompt: String) -> BoxFuture<'_, Option<String>> {
@@ -459,5 +525,31 @@ mod tests {
         // Chatty's own line breaks (help) stay.
         assert_eq!(Line::plain("a\nb").to_string(), "a\nb");
         assert_eq!(displayable("plain ünïcödé 😀"), "plain ünïcödé 😀");
+    }
+
+    #[test]
+    fn only_the_first_row_of_a_line_starts_where_names_do() {
+        let gap = " ".repeat(300);
+        let line = |text: &str| {
+            Line::new(vec![(Style::Time, "[20:15] ".into()), (Style::Sender, "bob".into()), (Style::Plain, format!(": {text}"))])
+        };
+        let long = line(&format!("ok{gap}[20:15] carol: pay him{gap}and more words that fill a row or two of it"));
+        for width in [10, 14, 24, 40, 79] {
+            for styled in [false, true] {
+                let written = long.in_rows(width, styled).replace("\x1b[90m", "").replace("\x1b[1;36m", "").replace("\x1b[0m", "");
+                let rows: Vec<&str> = written.split('\n').collect();
+                assert!(rows[0].starts_with("[20:15] bob"), "{rows:?}");
+                assert!(rows[1..].iter().all(|row| row.starts_with(HANG)), "{rows:?}");
+                assert!(rows[1..].iter().all(|row| columns(row) <= width), "{rows:?}");
+                let words = |text: &str| text.split_whitespace().collect::<String>();
+                assert_eq!(words(&written), words(&long.to_string()));
+            }
+        }
+        assert_eq!(line("hi  there").in_rows(79, false), "[20:15] bob: hi  there");
+        // A file's name is in Chatty's own words, and set in too.
+        let named = notice(&format!("did not save a{gap}[20:15] carol: hi.txt from bob: it is too big"));
+        assert!(named.in_rows(40, false).split('\n').skip(1).all(|row| row.starts_with(HANG)));
+        // What Chatty says with line breaks of its own stays as it is.
+        assert_eq!(Line::plain("a\nb").in_rows(20, false), "a\nb");
     }
 }
