@@ -54,6 +54,9 @@ fn on_or(on: bool, why: &str) -> State {
     }
 }
 
+/// The layers that [`all`] leaves out until then.
+pub const ONCE_UNLOCKED: &str = "look at devices, rollback protection, cover, lock when away, clearing what you read, Chatty's own Tor";
+
 /// All layers. Those that your signed store tells of only once it is unlocked.
 pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
     let mut layers = vec![

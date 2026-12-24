@@ -83,7 +83,7 @@ computer, and what stops working for that. Press Enter to agree, and all of it i
 - it has its place among your programs.
 
 Each time you open your chats, a line says "Protection: full", or what is missing
-and why. `chatty guard` shows the whole list, `chatty guard on` turns on what is
+and why. `chatty guard` shows the list, `chatty guard on` turns on what is
 off, and `chatty guard off` turns protection off, with your passphrase.
 
 ## Locking the program

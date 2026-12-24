@@ -177,8 +177,11 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
     } else {
         println!("Program file: other programs of yours can replace it ('chatty guard on' stops that)");
     }
-    println!("Every layer (those of the chat window are shown in the chat):");
+    println!("Every layer:");
     crate::layers::all(store, crate::layers::Shown::Nowhere).iter().for_each(|layer| println!("  {layer}"));
+    if store.protection().is_err() {
+        println!("  {}: known once you unlock Chatty; the chat names what is missing", crate::layers::ONCE_UNLOCKED);
+    }
     println!("Inside Chatty:");
     if crate::integrity::watching() {
         let debugging = if crate::integrity::allow_debugging() {
@@ -434,11 +437,18 @@ pub(super) fn guard_upgrade(file: &Path, sha256: &str, allow_elsewhere: bool, al
     #[cfg(windows)]
     lockdown::put(&program, &target).map_err(CliError::Message)?;
     #[cfg(not(windows))]
-    run_copy_as_root(&program, &in_place_of_the_old(), true)?;
+    let done = run_copy_as_root(&program, &in_place_of_the_old(), true);
+    #[cfg(windows)]
+    let done: Result<()> = Ok(());
     if !std::fs::read(&target).is_ok_and(|now| now == program) {
+        done?;
         return fail(format!("{} is not the new version", target.display()));
     }
     println!("The locked Chatty is the new version: {}", target.display());
+    // The program is moved first, and its kernel guard loaded then.
+    if let Err(why) = done {
+        eprintln!("warning: but its kernel guard is not loaded ({why}). To try again: chatty guard on");
+    }
     Ok(())
 }
 

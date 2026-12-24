@@ -185,7 +185,7 @@ with the same key or address, does not start. The rest is up to you:
 | `chatty --profile work` | open that profile; every command takes `--profile` |
 | `chatty direct` | your address on Tor; `direct on` makes it, and shows your invite code |
 | `chatty bridges` | the [bridges](connecting.md#where-tor-is-blocked-bridges) Chatty reaches Tor through; `set FILE` and `off` change them |
-| `chatty guard` | see every protection, and whether it is on |
+| `chatty guard` | see the protections, and which are on (some are known only once you unlock Chatty: the chat names those that are missing) |
 | `chatty guard on`, `chatty guard off` | turn [all of it](memory-protection.md) on or off, in one step |
 | `chatty guard cover on`, `chatty guard cover off` | whether your chats are covered while another window is in front |
 | `chatty guard lock-after 30` | lock after 30 minutes without a key or click, instead of 10 (`0`: only when you lock it) |

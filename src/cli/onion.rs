@@ -58,8 +58,9 @@ pub(super) fn offer_tor() -> Result<()> {
 pub(super) fn go_direct(store: &KeyStore) -> Result<()> {
     offer_tor()?;
     println!("Making your address, a Tor onion service (Tor runs for a moment)...");
-    make_inbox(store)?;
-    say_which_tor(store);
+    let made = make_inbox(store);
+    say_which_tor(store); // also when it failed: another Tor may be why
+    made?;
     println!("Nobody in between sees who you write to or when, or learns where you are. Friends reach you while your chat is open.");
     Ok(())
 }
