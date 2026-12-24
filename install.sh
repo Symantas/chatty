@@ -23,6 +23,7 @@
 #   --no-modify-path   leave your shell's startup file alone
 #   --no-setup         do not start Chatty afterwards
 #   --allow-older      replace Chatty even with an older version
+#   --allow-elsewhere  upgrade a locked Chatty from elsewhere than its own releases
 #
 # Environment: CHATTY_VERSION=v0.3.0 installs that release instead of the
 # latest. For a private copy of the repository, log in with GitHub's `gh`
@@ -38,14 +39,15 @@ fail() {
 }
 say() { echo "chatty: $*"; }
 
-source_only='' modify_path=yes setup=yes allow_older=''
+source_only='' modify_path=yes setup=yes allow_older='' allow_elsewhere=''
 for option in "$@"; do
     case "$option" in
         --source) source_only=yes ;;
         --no-modify-path) modify_path= ;;
         --no-setup) setup= ;;
         --allow-older) allow_older=yes ;;
-        *) fail "unknown option '$option' (the options are --source, --no-modify-path, --no-setup and --allow-older)" ;;
+        --allow-elsewhere) allow_elsewhere=yes ;;
+        *) fail "unknown option '$option' (the options are --source, --no-modify-path, --no-setup, --allow-older and --allow-elsewhere)" ;;
     esac
 done
 
@@ -209,6 +211,15 @@ locked=/usr/local/bin/chatty
 if [ -n "$locked" ] && [ ! -f "$locked" ]; then
     say "warning: Chatty was locked here, but its locked program $locked is gone. To lock this one, run once it is installed: chatty guard on"
     locked=
+fi
+
+# Any program of yours can set these two, and the checksums come from there too.
+elsewhere=
+[ -z "${CHATTY_REPO:-}" ] || elsewhere="the variable CHATTY_REPO has this install the Chatty of $CHATTY_REPO"
+[ -z "${CHATTY_RELEASE_URL:-}" ] || elsewhere="the variable CHATTY_RELEASE_URL has this install the Chatty from $CHATTY_RELEASE_URL"
+if [ -n "$elsewhere" ]; then
+    [ -z "$locked" ] || [ -n "$allow_elsewhere" ] || fail "$elsewhere, in place of your locked one. If you did not set that, unset it. If you did, add --allow-elsewhere"
+    say "warning: $elsewhere. If you did not set that, stop this and unset it"
 fi
 
 new=$work/chatty program_sum=

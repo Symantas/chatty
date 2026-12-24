@@ -17,6 +17,7 @@
 #   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
 #   install.ps1 -AllowOlder   replace Chatty even with an older version
+#   install.ps1 -AllowElsewhere   upgrade a locked Chatty from elsewhere than its own releases
 #   install.ps1 -AllowAdmin   install even from an administrator's window
 #
 # $env:CHATTY_VERSION = 'v0.3.0' installs that release instead of the latest.
@@ -28,7 +29,7 @@
 # cargo, using exactly the dependency versions and checksums in Cargo.lock).
 # Nothing outside your user profile is touched; no administrator rights needed.
 # (Plain ASCII on purpose: Windows PowerShell 5.1 reads this file in the ANSI code page.)
-param([switch]$Source, [switch]$NoSetup, [switch]$AllowOlder, [switch]$AllowAdmin)
+param([switch]$Source, [switch]$NoSetup, [switch]$AllowOlder, [switch]$AllowElsewhere, [switch]$AllowAdmin)
 
 # Piped into iex, this has the settings of your PowerShell: with SilentlyContinue, 'throw' would not stop it.
 $ErrorActionPreference = 'Continue'
@@ -224,6 +225,17 @@ $programSum = $null
 $locked = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Chatty\chatty.exe'
 $isLocked = Test-Path $locked
 $upgradesItself = $false
+# Any program of yours can set these two, and the checksums come from there too.
+$elsewhere = $null
+if ($env:CHATTY_REPO) { $elsewhere = "the variable CHATTY_REPO has this install the Chatty of $env:CHATTY_REPO" }
+if ($env:CHATTY_RELEASE_URL) { $elsewhere = "the variable CHATTY_RELEASE_URL has this install the Chatty from $env:CHATTY_RELEASE_URL" }
+if ($elsewhere) {
+    if ($isLocked -and -not $AllowElsewhere) {
+        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+        Fail "$elsewhere, in place of your locked one. If you did not set that, unset it. If you did, add -AllowElsewhere"
+    }
+    Say "warning: $elsewhere. If you did not set that, stop this and unset it"
+}
 if ($isLocked) {
     try { & $locked guard upgrade --help *> $null; $upgradesItself = ($LASTEXITCODE -eq 0) } catch { }
 }
