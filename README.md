@@ -52,31 +52,29 @@ files, and how to remove it.
 
 ## Getting started
 
-Open Chatty. First it offers to protect its own program: press Enter, and your
-system asks for your computer's password. Then it asks for everything else it
-needs, on five pages:
+Open Chatty. First, one page says how it protects itself on this computer: press
+Enter to turn all of it on, and your system asks for your computer's password.
+What Chatty sees of your computer never leaves it.
+[What that covers](docs/installing.md#turning-protection-on). Then it asks for
+everything else it needs, on four pages:
 
-1. **What Chatty may do.** Two switches: put Chatty in your Start menu (on
-   Linux, with your other programs), and watch for programs and devices
-   made to read other programs' memory. If it finds one, it wipes its keys
-   and closes. What it sees never leaves your computer.
-2. **Your name and passphrase.** Chatty suggests a random name, so that friends
+1. **Your name and passphrase.** Chatty suggests a random name, so that friends
    needn't see your real one. The passphrase locks your keys, and nobody can
    recover it for you. Chatty refuses one that is easy to guess, and can make
    one for you. It then gets Tor, if you have none.
    You also get a recovery code to write down: [a new
    computer](docs/installing.md#your-key-and-your-computer) needs it.
-3. **Swap codes.** Copy your code and send it to your friend, any way you
+2. **Swap codes.** Copy your code and send it to your friend, any way you
    like. It isn't secret. Paste theirs. Only once both of you have added the
    other can you find each other.
-4. **Compare numbers**, on a call or in person. Your friend reads the number
+3. **Compare numbers**, on a call or in person. Your friend reads the number
    on their screen, and you say whether yours shows the same; then the other
    way round.
-5. **Chat.** You can write to each other whenever both of you have Chatty
+4. **Chat.** You can write to each other whenever both of you have Chatty
    open. The first time, it can take a few minutes until you see each other,
    because Tor has to connect.
 
-**Don't skip step 4.** It's what protects you: if someone swapped a key on
+**Don't skip step 3.** It's what protects you: if someone swapped a key on
 the way, the numbers won't match, and you should answer no.
 
 From then on, open Chatty and type your passphrase. To add another friend,
@@ -111,7 +109,7 @@ the same goes for [anyone who used 0.6 or older](docs/connecting.md#coming-from-
 ## How it works
 
 Your Chatty and your friend's agree on fresh keys in a handshake, signed with
-the keys you compared in step 4. Every message then gets a key of its own, and
+the keys you compared in step 3. Every message then gets a key of its own, and
 is padded so that its length says little. After 100 messages or 10 minutes
 they agree on new keys, so stolen ones stop working soon. In a group,
 each member gets their own encrypted copy.

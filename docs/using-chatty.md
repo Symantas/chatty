@@ -185,7 +185,11 @@ with the same key or address, does not start. The rest is up to you:
 | `chatty --profile work` | open that profile; every command takes `--profile` |
 | `chatty direct` | your address on Tor; `direct on` makes it, and shows your invite code |
 | `chatty bridges` | the [bridges](connecting.md#where-tor-is-blocked-bridges) Chatty reaches Tor through; `set FILE` and `off` change them |
-| `chatty guard` | see how Chatty's memory is protected |
+| `chatty guard` | see the protections, and which are on (some are known only once you unlock Chatty: the chat names those that are missing) |
+| `chatty guard on`, `chatty guard off` | turn [all of it](memory-protection.md) on or off, in one step |
+| `chatty guard cover on`, `chatty guard cover off` | whether your chats are covered while another window is in front |
+| `chatty guard lock-after 30` | lock after 30 minutes without a key or click, instead of 10 (`0`: only when you lock it) |
+| `chatty guard clear-after 15` | messages go 15 minutes after you read them, instead of 60 (`0`: only when it locks or you quit) |
 | `chatty guard watch on`, `chatty guard watch off` | whether Chatty may look at other programs for spy tools |
 | `chatty guard devices on`, `chatty guard devices off` | the same for connected devices |
 | `chatty guard erase on`, `chatty guard erase off` | whether Chatty erases your key [after it finds a debugger](#erasing-chatty) |
@@ -266,19 +270,19 @@ certainly not a program that only has a spy tool's name. More in
 ## Settings
 
 There is no settings file to edit. What you choose with `chatty guard` and `chatty bridges`
-is kept in your signed contact list. These
-environment variables change how Chatty runs:
+is kept in your signed contact list, so only your passphrase changes it. These
+environment variables change how Chatty runs. Any program of yours can set one, so
+none turns a protection off unseen: where one matters, Chatty names it.
 
 | Variable | |
 |---|---|
 | `CHATTY_HOME` | the folder with your keys and contacts, instead of `~/.chatty` (or `--home` for one command) |
 | `CHATTY_STILL=1` | nothing moves on the screen |
-| `CHATTY_COVER=0` | your chats stay visible while another window is in front |
-| `CHATTY_LOCK_AFTER=30` | lock after 30 minutes without a key or click, instead of 10 (`0`: only when you lock it) |
-| `CHATTY_CLEAR_AFTER=15` | messages go 15 minutes after you read them, instead of 60 (`0`: only when it locks or you quit) |
 | `NO_COLOR=1` | no colours |
 | `CHATTY_NO_KEYRING=1` | don't use the [keyring](installing.md#the-keyring) |
 | `CHATTY_TOR` | the `tor` program Chatty starts, instead of its own or the one on your PATH |
 | `CHATTY_BRIDGES` | the file with your [bridges](connecting.md#where-tor-is-blocked-bridges), instead of those in your store |
 | `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2` | more programs that make Chatty close when it [watches for spy tools](memory-protection.md#3-watching-for-spy-tools-and-devices) |
-| `CHATTY_ALLOW_DEBUGGING=1` | for [debugging Chatty itself](memory-protection.md#debugging-chatty-on-purpose): turns off its checks for debuggers and memory tools |
+
+`CHATTY_COVER`, `CHATTY_LOCK_AFTER` and `CHATTY_CLEAR_AFTER` no longer change anything:
+choose these with `chatty guard`, as above.

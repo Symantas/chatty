@@ -217,12 +217,17 @@ jobs:
           $writers | Format-Table IdentityReference, FileSystemRights
           Check 'ordinary users cannot write to it' (-not ($writers | Where-Object { $_.IdentityReference -match 'Users|Everyone|INTERACTIVE' }))
           Check 'it says so' ((& $locked guard) -match 'Program file: locked')
-          for ($try = 1; ; $try++) { # Windows can hold a program for a moment after it ends
-            try { Set-Content -Path $locked -Value 'old' -ErrorAction Stop; break } catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
-          }
-          & (Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc\install.bat') /quiet /admin
+          # Another program than the one agreed to, and then one that a byte more makes new.
+          $archive = Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc'
+          & $locked guard upgrade --allow-elsewhere --allow-older "$env:SystemRoot\System32\whoami.exe" $agreed
+          Check 'another program is refused' ($LASTEXITCODE -ne 0 -and (Get-FileHash $locked).Hash -eq $agreed)
+          Add-Content -NoNewline -Path (Join-Path $archive 'chatty.exe') -Value 'x'
+          & (Join-Path $archive 'install.bat') /quiet /admin
+          Check 'one that no release lists is refused' ($LASTEXITCODE -ne 0 -and (Get-FileHash $locked).Hash -eq $agreed)
+          & (Join-Path $archive 'install.bat') /quiet /admin /elsewhere
           Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
-          Check 'and upgrades the locked one' ((& $locked guard) -match 'Program file: locked')
+          Check 'and upgrades the locked one' ((Get-FileHash $locked).Hash -eq (Get-FileHash (Join-Path $archive 'chatty.exe')).Hash)
+          Check 'which is locked still' ((& $locked guard) -match 'Program file: locked')
           & $locked guard lock --undo --yes
           Check 'undo' ($LASTEXITCODE -eq 0 -and -not (Test-Path $locked) -and (Test-Path $chatty))
           Check 'PATH leads back' ((UserPath) -contains $bin -and (UserPath) -notcontains (Split-Path $locked))
@@ -321,8 +326,17 @@ jobs:
           test "$(stat -c '%U %a' $locked)" = "root 755"
           if touch $locked; then exit 1; fi
           $chatty guard | grep "Program file: locked"
-          sudo sh -c "echo old >$locked"
-          sh "$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl/install.sh"
+          # Another program than the one agreed to, and then one that a byte more makes new.
+          if $chatty guard upgrade --allow-elsewhere --allow-older "$RUNNER_TEMP/other" "$(sha256sum <$locked | cut -d' ' -f1)"; then exit 1; fi
+          cmp "$RUNNER_TEMP/agreed" $locked
+          archive=$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl
+          echo >>"$archive/chatty"
+          if sh "$archive/install.sh"; then exit 1; fi # no release lists it
+          cmp "$RUNNER_TEMP/agreed" $locked
+          rm $chatty && install "$RUNNER_TEMP/other" $chatty # something took the place of the link
+          sh "$archive/install.sh" --allow-elsewhere
+          test ! -e "$RUNNER_TEMP/ran"
+          cmp "$archive/chatty" $locked
           test "$(readlink $chatty)" = $locked
           $chatty guard | grep "Program file: locked"
           $chatty guard lock --undo --yes

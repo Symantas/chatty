@@ -12,6 +12,11 @@ publish = false
 name = "chatty"
 path = "src/main.rs"
 
+[features]
+# Lets CHATTY_ALLOW_DEBUGGING=1 turn off the checks for debuggers and memory tools, to debug Chatty
+# itself. Never in a release: there the variable does nothing (build.yml checks that).
+debugging = []
+
 [dependencies]
 # Cryptography: audited RustCrypto / dalek implementations; nothing hand-rolled.
 ed25519-dalek = { version = "3", features = ["zeroize"] }

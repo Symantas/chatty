@@ -273,7 +273,10 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    on your PATH) and otherwise asks first.
    Every time before its own Tor starts, Chatty checks each of its files
    against the SHA-256 built in, and that no other file is there; if
-   anything differs, it runs neither that Tor nor another in its place. A
+   anything differs, it runs neither that Tor nor another in its place. Once
+   its own Tor has run here, your signed contact list says so, and Chatty does
+   not use the one on your PATH if its own is gone. If it does use another Tor,
+   or `CHATTY_BRIDGES`, it names it. A
    Tor from elsewhere (and `CHATTY_TOR`) must be version 0.4.9.14 or newer: older ones lack
    fixes that protect you. (These checks stop a swapped or damaged Tor, not
    a program that already runs as you and changes files at the right moment.)
@@ -281,8 +284,10 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    the same address and SOCKS port.
    **Nothing outside Tor.** Chatty itself connects only to this computer: to its
    own inbox, and to Tor's SOCKS port. Any other address is refused in the code
-   that connects, and names are never looked up. The one exception is the first
-   download of Tor. A test runs a whole chat where there is no network, and fails
+   that connects, and names are never looked up. There are two exceptions: the first
+   download of Tor, and the list of a release, which a
+   [locked Chatty](installing.md#locking-the-program) gets from GitHub when you
+   upgrade it. A test runs a whole chat where there is no network, and fails
    if anything tried to leave.
    **Bridges.** With [bridges](connecting.md#where-tor-is-blocked-bridges) set,
    every Tor that Chatty starts reaches the network only through them,

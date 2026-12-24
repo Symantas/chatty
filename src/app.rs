@@ -56,6 +56,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::chats::Conversation;
 use crate::crypto::PublicIdentity;
+use crate::keystore::Protection;
 use crate::look::{
     bold, color, columns, finish, ink, mix, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, HOVER, INK, LIME, PANEL,
     VIOLET,
@@ -745,7 +746,7 @@ impl ChatApp {
             input_of: None,
             drafts: HashMap::new(),
             answering: false,
-            habits: Habits::here(),
+            habits: Protection::default().into(),
             door: Door::default(),
             panic: Panic::default(),
             hint: String::new(),

@@ -8,8 +8,8 @@ them, and what it can't stop. `chatty guard` shows what is on for you.
 |---|---|---|---|
 | [1. Closed to other programs](#1-closed-to-other-programs) | always | keeps your other programs from reading Chatty's memory, and your keys out of swap and crash dumps | `hardening.rs`, `locked.rs`, `alloc.rs` |
 | [2. Watching itself](#2-watching-itself) | always | notices a debugger, changed or injected code, and changed keys | `integrity.rs`, `integrity/` |
-| [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | if you allow it | notices programs and devices that can read other programs' memory | `integrity.rs`, `integrity/`, `hardware.rs` |
-| [4. The kernel guard](#4-the-kernel-guard-linux) | if you turn it on, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
+| [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | unless you say no | notices programs and devices that can read other programs' memory | `integrity.rs`, `integrity/`, `hardware.rs` |
+| [4. The kernel guard](#4-the-kernel-guard-linux) | unless you say no, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
 
 What Chatty does when layer 2 or 3 finds something depends on how much it proves:
 
@@ -89,8 +89,9 @@ five seconds if a debugger did it, otherwise after half a minute.
 
 ## 3. Watching for spy tools and devices
 
-Chatty looks at other programs and at devices by default. A switch in the first
-run turns both off, and so do these commands:
+Chatty looks at other programs and at devices by default. It says so before it
+starts, on the page that turns [all protection on](installing.md#turning-protection-on).
+These commands turn them off by themselves:
 
 ```sh
 chatty guard watch off      # other programs (or on)
@@ -103,8 +104,10 @@ and let Chatty look at other programs, it now looks at devices too.
 What Chatty sees is not stored and never leaves your computer. Your choice is
 kept in your signed contact list, so another program can't change it there.
 Chatty can't read that list before you type your passphrase. So if you turned
-the first one off, a file named `not-watching` next to the list keeps it off
-until then, and a file put there by someone else does no more than that.
+the first one off, a file named `not-watching` next to the list says so until then.
+Any program could have put that file there, so Chatty asks you before you type
+your passphrase, each time. A script has to answer that, too: `y` on a line before
+the passphrase.
 
 **Programs.** Chatty looks for:
 
@@ -221,7 +224,7 @@ while it is on.
   or have copied your key file already. It helps against someone who is careless,
   or slow. The limits of [erasing](using-chatty.md#what-erasing-cant-do) hold too.
 
-A debugger you attach yourself sets it off too: set `CHATTY_ALLOW_DEBUGGING=1` first.
+A debugger you attach yourself sets it off too: use [a build for debugging](#debugging-chatty-on-purpose).
 
 ## What this can't stop
 
@@ -253,9 +256,10 @@ Antivirus services that only scan memory, as the system itself, don't set it off
 
 ## Debugging Chatty on purpose
 
-Set `CHATTY_ALLOW_DEBUGGING=1`. It turns off the checks for debuggers, memory
+Build it for that, `cargo build --features debugging`, and set
+`CHATTY_ALLOW_DEBUGGING=1`. It turns off the checks for debuggers, memory
 tools, open memory, changed code and devices. The checks for injected code and
-changed keys stay on.
+changed keys stay on. In any other build, as in every release, that variable does nothing.
 
 ## For maintainers
 
