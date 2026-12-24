@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chatty::client::{Contacts, Options};
+use chatty::client::{Client, Contacts, Options, Security, Target};
 use chatty::crypto::{Identity, PublicIdentity};
 use chatty::files::{FileInbox, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
 use chatty::keystore::Relay;
@@ -336,6 +336,38 @@ fn a_friend_who_answers_and_hangs_up_is_not_dialed_without_end() {
         for drops in 1..=4 {
             bob.linked_with(&["alice"]).await;
             assert_eq!(dials(), drops);
+            tor.cut(&alice.own.host);
+            bob.linked_with(&[]).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(dials(), 4);
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+#[test]
+fn a_friend_who_drops_in_between_is_not_dialed_without_end_either() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        while bob.key().raw() < alice.key().raw() {
+            bob.identity = Arc::new(Identity::generate()); // else he closes his link once she is there
+        }
+        friends(&[&alice, &bob]);
+        alice.start(&tor).await;
+        tor.missed(&bob.own.host).await;
+        bob.lasted = Duration::from_secs(600); // no link of this test lasts, and no visit
+        bob.start(&tor).await;
+        let dials = || tor.asked.lock().unwrap().iter().filter(|n| **n == alice.own.host).count();
+        let mut target = Target::new(&bob.own.host, bob.own.port, Security::Pinned(bob.own.fingerprint.unwrap()), bob.key());
+        target.proxy = Some(tor.address());
+        for drops in 1..=4 {
+            bob.linked_with(&["alice"]).await;
+            assert_eq!(dials(), drops);
+            let visit = Client::connect("alice", alice.identity.clone(), alice.book.clone(), alice.recorder.clone(), None, fast(), &target);
+            visit.await.unwrap().close().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             tor.cut(&alice.own.host);
             bob.linked_with(&[]).await;
         }

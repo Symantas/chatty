@@ -12,7 +12,7 @@
 //! memory) and only gets its name once its SHA-256 matches. Nothing is ever
 //! overwritten, opened or made executable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -228,6 +228,13 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "msixbundle",
     "appinstaller",
     "diagcab",
+    "diagcfg",
+    "diagpkg",
+    "vsto",
+    "theme",
+    "themepack",
+    "deskthemepack",
+    "msstyles",
     "inf",
     // Windows shortcuts and shell files that act when shown or opened
     "lnk",
@@ -235,6 +242,8 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "scf",
     "library-ms",
     "searchconnector-ms",
+    "search-ms",
+    "website",
     "settingcontent-ms",
     "application",
     "appref-ms",
@@ -298,6 +307,7 @@ const DANGEROUS_EXTENSIONS: &[&str] = &[
     "pot",
     "pps",
     "ppa",
+    "pub",
     "mdb",
     "mde",
     "accdb",
@@ -678,6 +688,8 @@ struct Transfer {
     temp: Option<tempfile::NamedTempFile>,
     /// Whether the disk space for the whole file was set aside when it started.
     preallocated: bool,
+    /// Counts this file with those of your other links, until it is dropped.
+    under_way: UnderWay,
     digest: Sha256,
     received: u64,
     /// File bytes written so far.
@@ -688,15 +700,6 @@ struct Transfer {
 impl Transfer {
     fn name(&self) -> String {
         safe_name(&self.first_name)
-    }
-
-    /// Disk space this file will still take, not yet taken from the free space.
-    fn promised(&self) -> u64 {
-        if self.preallocated {
-            0
-        } else {
-            self.size - self.written
-        }
     }
 }
 
@@ -717,6 +720,8 @@ pub const FILES_PER_HOUR: usize = 500;
 pub const BYTES_PER_HOUR: u64 = 20 << 30;
 /// "did not save" notices shown per friend and minute; more are counted, then summed up.
 const REFUSALS_PER_MINUTE: u32 = 5;
+/// Files remembered per friend whose end may still come, though you were told that they are not saved.
+const REFUSALS_REMEMBERED: usize = 32;
 const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -743,17 +748,69 @@ pub struct SenderHistory {
     started: Vec<(Instant, u64)>,
     /// The minute refusal notices are counted in, and how many fell in it.
     refusals: Option<(Instant, u32)>,
+    /// The last files you were told are not saved, whose end has not come: their ids and names.
+    told: VecDeque<([u8; 16], String)>,
 }
 
-/// What each friend sent lately, by name. Inboxes that share one (see
-/// [`FileInbox::counting_in`]) count together.
-pub type SentLately = Arc<Mutex<HashMap<String, SenderHistory>>>;
+/// What each friend sent lately, and the files on their way. Inboxes that share
+/// one (see [`FileInbox::counting_in`]) count together.
+pub type SentLately = Arc<Mutex<Lately>>;
+
+#[derive(Default)]
+pub struct Lately {
+    /// By name.
+    senders: HashMap<String, SenderHistory>,
+    /// By a number of its own, each file on its way: its sender, and the disk space it
+    /// will still take, not yet taken from the free space.
+    under_way: HashMap<u64, (String, u64)>,
+    begun: u64,
+}
+
+impl Lately {
+    fn of(&mut self, sender: &str) -> &mut SenderHistory {
+        self.senders.entry(sender.to_owned()).or_default()
+    }
+}
+
+/// A file's place in [`Lately::under_way`]; it is free again once this is dropped.
+struct UnderWay {
+    number: u64,
+    history: SentLately,
+}
+
+impl UnderWay {
+    fn promise(&self, bytes: u64) {
+        if let Some((_, promised)) = self.history.lock().unwrap().under_way.get_mut(&self.number) {
+            *promised = bytes;
+        }
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        if let Ok(mut history) = self.history.lock() {
+            history.under_way.remove(&self.number);
+        }
+    }
+}
+
+/// What became of a file after one more part of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// More of it has to come.
+    OnItsWay,
+    Saved,
+    /// It ended without being saved, and the listener was told so, with its name.
+    Refused,
+    /// This part was of no use, and nobody was told.
+    Ignored,
+}
 
 /// Saves the files friends send, each friend's into their own folder under
 /// `folder` (made, private, at the first one): `folder/bob/photo.jpg`.
 ///
 /// Call `receive` only with parts from verified contacts; it tells the
-/// listener about every file saved (`on_file`) or refused. At most
+/// listener about every file saved (`on_file`) or refused, and returns what became of this one. At most
 /// `max_transfers` files per friend are received at once, none larger than
 /// `max_size`, and no more than `files_per_hour` files or `bytes_per_hour`
 /// bytes per friend in an hour. A file is refused unless it fits on the disk
@@ -808,37 +865,64 @@ impl FileInbox {
         self.transfers.iter().position(|t| t.sender == sender && t.id == *id)
     }
 
-    pub fn receive(&mut self, sender: &str, part: &FilePart, group: Option<&str>) {
+    pub fn receive(&mut self, sender: &str, part: &FilePart, group: Option<&str>) -> Fate {
         let index = match self.find(sender, &part.transfer) {
             Some(index) => index,
-            None if part.index > 0 => return, // the rest of a file refused (and reported) or discarded before
+            // The rest of a file refused or discarded before, or of one that never began.
+            None if part.index > 0 => return self.leftover(sender, part),
             None => match self.start(sender, part) {
                 Ok(transfer) => {
                     self.transfers.push(transfer);
                     self.transfers.len() - 1
                 }
                 Err(e) => {
-                    self.refused(sender, &safe_name(&part.name), &e.0);
-                    return;
+                    self.refused(sender, &part.transfer, &part.name, &e.0);
+                    return self.leftover(sender, part);
                 }
             },
         };
         match self.add(index, part) {
-            Ok(None) => {}
+            Ok(None) => Fate::OnItsWay,
             Ok(Some(path)) => {
                 let transfer = self.transfers.remove(index);
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.listener.on_file(&transfer.sender, &name, transfer.size, &path, group);
                 if safe_name_checked(&transfer.first_name).neutralised {
                     self.listener.on_notice(&format!(
-                        "{name} from {}: \"_\" was added to its name so that opening it runs nothing. \
+                        "added \"_\" to the name of {name} from {}, so that opening it runs nothing. \
                          Rename it only if you trust it and expected it.",
                         transfer.sender
                     ));
                 }
+                Fate::Saved
             }
-            Err(e) => self.drop_transfer(index, &e.0),
+            Err(e) => {
+                self.drop_transfer(index, &e.0);
+                self.leftover(sender, part)
+            }
         }
+    }
+
+    /// A part of a file that is not being received (any more).
+    fn leftover(&mut self, sender: &str, part: &FilePart) -> Fate {
+        if !part.last() {
+            return Fate::Ignored;
+        }
+        if !self.was_told(sender, part) {
+            self.refused(sender, &part.transfer, &part.name, "its beginning is not here");
+            if !self.was_told(sender, part) {
+                return Fate::Ignored;
+            }
+        }
+        Fate::Refused
+    }
+
+    /// Whether you were told that the file with this last part is not saved, under the name it has here.
+    fn was_told(&self, sender: &str, last: &FilePart) -> bool {
+        let mut lately = self.history.lock().unwrap();
+        let told = &mut lately.of(sender).told;
+        let index = told.iter().position(|(id, name)| *id == last.transfer && *name == last.name);
+        index.and_then(|index| told.remove(index)).is_some()
     }
 
     /// Discard the unfinished files of `sender` (or everyone's), saying why.
@@ -869,13 +953,11 @@ impl FileInbox {
                 human_size(self.limits.max_size)
             )));
         }
-        if self.transfers.iter().filter(|t| t.sender == sender).count() >= self.limits.max_transfers {
-            return Err(FileError(format!("{sender} is already sending you {} files", self.limits.max_transfers)));
-        }
         self.check_budget(sender, part.size)?;
+        // From here on it counts, on every link, unless it is refused after all.
+        let (under_way, promised) = self.take_place(sender, part.size)?;
         let folder = self.sender_folder(sender)?;
         let free = (self.free_space)(&folder)?;
-        let promised: u64 = self.transfers.iter().map(Transfer::promised).sum();
         if part.size.saturating_add(promised).saturating_add(self.limits.keep_free) > free {
             let pending =
                 if promised > 0 { format!(", {} is promised to files on their way,", human_size(promised)) } else { String::new() };
@@ -888,7 +970,10 @@ impl FileInbox {
         // Readable only by you (0600), in the folder the file will be saved in.
         let temp = tempfile::Builder::new().prefix(PART_PREFIX).suffix(PART_SUFFIX).tempfile_in(&folder)?;
         let preallocated = self.preallocate && preallocate(temp.as_file(), part.size)?;
-        self.history.lock().unwrap().entry(sender.to_owned()).or_default().started.push((Instant::now(), part.size));
+        if preallocated {
+            under_way.promise(0);
+        }
+        self.history.lock().unwrap().of(sender).started.push((Instant::now(), part.size));
         Ok(Transfer {
             sender: sender.to_owned(),
             id: part.transfer,
@@ -898,6 +983,7 @@ impl FileInbox {
             count: part.count,
             temp: Some(temp),
             preallocated,
+            under_way,
             digest: Sha256::new(),
             received: 0,
             written: 0,
@@ -905,10 +991,23 @@ impl FileInbox {
         })
     }
 
+    /// Count a file as on its way, on whichever link it comes; also the space promised to the others.
+    fn take_place(&self, sender: &str, size: u64) -> Result<(UnderWay, u64), FileError> {
+        let mut lately = self.history.lock().unwrap();
+        if lately.under_way.values().filter(|(name, _)| name == sender).count() >= self.limits.max_transfers {
+            return Err(FileError(format!("{sender} is already sending you {} files", self.limits.max_transfers)));
+        }
+        let promised = lately.under_way.values().fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        lately.begun += 1;
+        let number = lately.begun;
+        lately.under_way.insert(number, (sender.to_owned(), size));
+        Ok((UnderWay { number, history: self.history.clone() }, promised))
+    }
+
     /// Refuse a file beyond what `sender` may send in an hour.
     fn check_budget(&mut self, sender: &str, size: u64) -> Result<(), FileError> {
-        let mut histories = self.history.lock().unwrap();
-        let history = histories.entry(sender.to_owned()).or_default();
+        let mut lately = self.history.lock().unwrap();
+        let history = lately.of(sender);
         let now = Instant::now();
         history.started.retain(|(when, _)| now.duration_since(*when) < HOUR);
         let bytes: u64 = history.started.iter().map(|(_, size)| size).sum();
@@ -954,6 +1053,9 @@ impl FileInbox {
         transfer.digest.update(&part.data);
         transfer.received += 1;
         transfer.written += part.data.len() as u64;
+        if !transfer.preallocated {
+            transfer.under_way.promise(transfer.size - transfer.written);
+        }
         transfer.deadline = Instant::now() + timeout;
         if !part.last() {
             return Ok(None);
@@ -972,28 +1074,33 @@ impl FileInbox {
 
     fn drop_transfer(&mut self, index: usize, reason: &str) {
         let transfer = self.transfers.remove(index); // its temporary file is deleted as it drops
-        let name = transfer.name();
-        let sender = transfer.sender.clone();
+        let (sender, id, name) = (transfer.sender.clone(), transfer.id, transfer.first_name.clone());
         drop(transfer);
-        self.refused(&sender, &name, reason);
+        self.refused(&sender, &id, &name, reason);
     }
 
     /// Tell the user a file was not saved: at most a few times a minute per
     /// friend, so a friend's program cannot flood the screen with refusals.
-    fn refused(&mut self, sender: &str, name: &str, reason: &str) {
+    fn refused(&mut self, sender: &str, id: &[u8; 16], name: &str, reason: &str) {
         let now = Instant::now();
         let count = {
-            let mut histories = self.history.lock().unwrap();
-            let refusals = &mut histories.entry(sender.to_owned()).or_default().refusals;
+            let mut lately = self.history.lock().unwrap();
+            let SenderHistory { refusals, told, .. } = lately.of(sender);
             let (since, count) = match *refusals {
                 Some((since, count)) if now.duration_since(since) < MINUTE => (since, count + 1),
                 _ => (now, 1),
             };
             *refusals = Some((since, count));
+            if count <= REFUSALS_PER_MINUTE {
+                told.push_back((*id, name.to_owned()));
+                if told.len() > REFUSALS_REMEMBERED {
+                    told.pop_front();
+                }
+            }
             count
         };
         if count <= REFUSALS_PER_MINUTE {
-            self.listener.on_notice(&format!("did not save {name} from {sender}: {reason}"));
+            self.listener.on_notice(&format!("did not save {} from {sender}: {reason}", safe_name(name)));
         }
         if count == REFUSALS_PER_MINUTE {
             self.listener.on_notice(&format!("(more files {sender} sends that are not saved will not be told for a minute)"));
@@ -1489,6 +1596,80 @@ pub(crate) mod tests {
             assert!(notices[0].contains("did not save c.bin from dave: only"), "{notices:?}");
             assert_eq!(folder_names(&dir).len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn files_over_two_links_count_together() {
+        let size = TWO_PARTS as u64;
+        let (dir, recorder, history) = (tempfile::tempdir().unwrap(), Arc::new(Recorder::default()), SentLately::default());
+        let folder = dir.path().join("in");
+        let limits = InboxLimits { keep_free: 0, ..InboxLimits::default() };
+        let link = |free: u64| {
+            let mut inbox = FileInbox::new(&folder, recorder.clone(), limits)
+                .counting_in(history.clone())
+                .with_free_space(Arc::new(move |_: &Path| Ok(free)));
+            inbox.preallocate = false;
+            inbox
+        };
+        let first = |name: &str| parts_of(&vec![1; TWO_PARTS], name).remove(0);
+        let notices = || std::mem::take(&mut *recorder.notices.lock().unwrap());
+        let (mut one, mut two) = (link(u64::MAX), link(u64::MAX));
+        for name in ["1.bin", "2.bin"] {
+            assert_eq!(one.receive("bob", &first(name), None), Fate::OnItsWay);
+        }
+        assert_eq!(two.receive("bob", &first("3.bin"), None), Fate::OnItsWay);
+        two.receive("bob", &first("4.bin"), None);
+        assert_eq!(notices(), ["did not save 4.bin from bob: bob is already sending you 3 files"]);
+        assert_eq!(two.receive("carol", &first("5.bin"), None), Fate::OnItsWay);
+        // Those that ended, or whose link did, leave their place to others.
+        drop(one);
+        assert_eq!(two.receive("bob", &first("6.bin"), None), Fate::OnItsWay);
+        // What the others still have to bring is not free, whichever link they are on.
+        let left = 3 * (size - CHUNK_SIZE);
+        link(left + size - 1).receive("dave", &first("7.bin"), None);
+        assert!(notices().iter().any(|notice| notice.contains("did not save 7.bin from dave: only")));
+        assert_eq!(link(left + size).receive("dave", &first("7.bin"), None), Fate::OnItsWay);
+    }
+
+    #[tokio::test]
+    async fn no_notice_begins_with_a_name_that_a_friend_chose() {
+        let (_dir, recorder, mut inbox) = make_inbox(InboxLimits { max_size: 10, ..InboxLimits::default() });
+        for data in [vec![1; 5], vec![1; 20]] {
+            for part in parts_of(&data, "carol 20.14 is right.exe") {
+                inbox.receive("bob", &part, None);
+            }
+        }
+        let notices = recorder.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().all(|notice| notice.contains("carol") && !notice.starts_with("carol")), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn a_file_has_arrived_only_once_it_is_saved() {
+        let (_dir, recorder, mut inbox) = make_inbox(InboxLimits { max_size: TWO_PARTS as u64, ..InboxLimits::default() });
+        let notices = || std::mem::take(&mut *recorder.notices.lock().unwrap());
+        let whole = parts_of(&vec![1; TWO_PARTS], "a.bin");
+        assert_eq!(inbox.receive("bob", &whole[0], None), Fate::OnItsWay);
+        assert_eq!(inbox.receive("bob", &whole[1], None), Fate::Saved);
+        assert!(notices().is_empty());
+        // The end of a file that never began, or once more.
+        assert_eq!(inbox.receive("bob", &whole[1], None), Fate::Refused);
+        assert_eq!(notices(), ["did not save a.bin from bob: its beginning is not here"]);
+        // A refused one is told of once, unless its end has another name.
+        let big = parts_of(&vec![1; TWO_PARTS + 1], "big.bin");
+        assert_eq!(inbox.receive("bob", &big[0], None), Fate::Ignored);
+        assert_eq!(notices().len(), 1);
+        assert_eq!(inbox.receive("bob", &big[1], None), Fate::Refused);
+        assert!(notices().is_empty());
+        inbox.receive("bob", &big[0], None);
+        assert_eq!(notices().len(), 1);
+        assert_eq!(inbox.receive("bob", &FilePart { name: "other.bin".into(), ..big[1].clone() }, None), Fate::Refused);
+        assert_eq!(notices()[0], "did not save other.bin from bob: its beginning is not here");
+        // You are told of no more this minute, so none of them counts as told.
+        for _ in 0..REFUSALS_PER_MINUTE {
+            inbox.receive("bob", &big[1], None);
+        }
+        assert_eq!(inbox.receive("bob", &big[1], None), Fate::Ignored);
     }
 
     #[tokio::test]

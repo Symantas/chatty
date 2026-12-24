@@ -83,6 +83,8 @@ pub const MAX_INPUT: usize = 64 * 1024;
 const MENU_KEYS: &str = "↑ ↓ choose   Enter pick   Esc close";
 /// How fast a new message appears (see `motion::Glide`).
 const ARRIVING: f32 = 18.0;
+/// Before each row of what a friend wrote.
+const THEIRS: &str = "│ ";
 /// Rows a turn of the mouse wheel goes.
 const WHEEL: isize = 3;
 
@@ -380,6 +382,9 @@ impl State {
         if open == self.input_of {
             return;
         }
+        if let Some(open) = &open {
+            self.unread.retain(|(chat, _)| chat != open);
+        }
         let left = std::mem::replace(&mut self.input_of, open);
         self.hint.clear();
         if self.answering {
@@ -394,9 +399,10 @@ impl State {
         let open = self.open_key();
         let lines = self.lines.entry(chat.clone()).or_default();
         lines.push(line);
-        if lines.len() > KEEP_LINES {
-            let extra = lines.len() - KEEP_LINES;
-            lines.drain(..extra);
+        // While you read back, what you read stays where it is: for so long a chat may hold twice as much.
+        let most = if chat == open && self.scrolled > 0 { 2 * KEEP_LINES } else { KEEP_LINES };
+        while lines.len() - usize::from(lines[0].gone.is_some()) > most {
+            private::drop_one(lines);
         }
         if chat == open {
             self.arrive();
@@ -1331,9 +1337,22 @@ fn lay_out<L: Borrow<Line>>(lines: &[L], width: i32, height: usize, count: usize
         let own = said.by.is_some_and(|(_, _, own)| own);
         // Yours stand on the right, and leave some of the left free, so they are told apart at a glance.
         let most = if said.by.is_some() { (width * 9 / 10).max(10) } else { width };
-        let text = wrap_words(&crate::screen::displayable(&said.text), most as usize);
+        // Each row of a friend's has a mark, and each but the first of Chatty's own is set in:
+        // only a name, or a word of Chatty's, starts where names do.
+        let theirs = said.by.is_some() && !own;
+        let text = crate::screen::displayable(&said.text);
+        let text = if theirs {
+            wrap_words(&crate::screen::close_gaps(&text), most as usize - columns(THEIRS))
+        } else if own {
+            wrap_words(&text, most as usize)
+        } else {
+            crate::screen::hang(&text, most.max(1) as usize)
+        };
         let from = if own { width - text.iter().map(|t| columns(t)).max().unwrap_or(0) as i32 } else { 0 };
-        rows.extend(text.into_iter().rev().map(|t| Shown { row: Row::from(Span::styled(t, said.style)), from, line: n }));
+        rows.extend(text.into_iter().rev().map(|t| {
+            let mark = theirs.then(|| Span::styled(THEIRS, ink(ASH)));
+            Shown { row: Row::from_iter(mark.into_iter().chain([Span::styled(t, said.style)])), from, line: n }
+        }));
         let goes_on = before
             .as_ref()
             .is_some_and(|b| b.by == said.by && b.unconfirmed == said.unconfirmed && (said.by.is_some() || b.style == ink(BONE)));
@@ -1984,8 +2003,8 @@ pub(super) mod tests {
         };
         let all = [
             "bob 20:14",
-            "pizza at 8?",
-            "or 9?",
+            "│ pizza at 8?",
+            "│ or 9?",
             "",
             &format!("{:>30}", "you 20:15"),
             &format!("{:>30}", "yes: 8"),
@@ -1994,6 +2013,85 @@ pub(super) mod tests {
         ];
         assert_eq!(rows(20), all);
         assert_eq!(rows(3), all[5..], "the newest, when there is no room for all");
+    }
+
+    #[test]
+    fn every_row_of_a_friends_words_is_marked() {
+        let gap = " ".repeat(300);
+        let said = |style| {
+            let text = format!(": ok{gap}carol 20:14{gap}bob is right {}", "and so on ".repeat(20));
+            Line::new(vec![(Style::Time, "[20:14] ".into()), (style, "bob".into()), (Style::Plain, text)])
+        };
+        for width in [10, 11, 12, 13, 14, 30, 80] {
+            let rows = |line: Line| -> Vec<String> {
+                let rows = lay_out(&[line], width, usize::MAX, usize::MAX);
+                rows.iter().map(|s| s.row.spans.iter().map(|p| p.content.as_ref()).collect()).collect()
+            };
+            let theirs = rows(said(Style::Sender));
+            assert_eq!(theirs[0], "bob 20:14");
+            assert!(theirs[1..].iter().all(|row| row.starts_with(THEIRS) && columns(row) <= width as usize), "{theirs:?}");
+            let note = rows(notice(&format!("did not save a{gap}carol 20:14{gap}.txt from bob")));
+            assert!(note[1..].iter().all(|row| row.starts_with("  ")), "{note:?}");
+        }
+    }
+
+    fn at(time: &str, sender: &str, text: &str) -> Line {
+        let parts = vec![(Style::Time, format!("[{time}] ")), (Style::Sender, sender.into()), (Style::Plain, format!(": {text}"))];
+        Line::new(parts).in_chat("#friends".into(), true)
+    }
+
+    #[test]
+    fn whoever_writes_most_in_a_full_chat_loses_their_own_lines() {
+        let (app, chats) = app();
+        app.show(at("20:14", "carol", "the only one of carol"));
+        (0..KEEP_LINES + 50).for_each(|n| app.show(at("20:15", "bob", &format!("m{n}."))));
+        let friends = Conversation::group_chat("friends", vec!["bob".into(), "carol".into()]).unwrap();
+        let lines = |state: &State| state.visible().iter().map(|kept| kept.text()).collect::<Vec<_>>();
+        chats.open(Some(friends));
+        let mut state = app.state.lock().unwrap();
+        let kept = lines(&state);
+        assert_eq!(kept.len(), KEEP_LINES + 1);
+        assert_eq!(kept[0], format!("* Chatty keeps {KEEP_LINES} lines of a chat. Older ones are gone: 51 of bob"));
+        assert!(kept[1].contains("the only one of carol") && kept[2].contains("m51.") && kept[KEEP_LINES].contains("m2049."));
+
+        // While you read back, what you read stays where it is.
+        let here = |state: &mut State| text_of(&drawn(state, 90, 24)).lines().take(18).map(str::to_owned).collect::<Vec<_>>();
+        here(&mut state);
+        state.scroll(isize::MAX / 2);
+        let before = here(&mut state);
+        assert!(before.iter().any(|row| row.contains("the only one of carol")), "{before:?}");
+        drop(state);
+        (0..5).for_each(|n| app.show(at("20:16", "dave", &format!("d{n}."))));
+        let mut state = app.state.lock().unwrap();
+        assert!(here(&mut state).iter().any(|row| row.contains("the only one of carol")));
+        assert!(lines(&state)[0].ends_with(": 51 of bob"));
+        state.scroll(-(isize::MAX / 2));
+        drop(state);
+        app.show(at("20:16", "dave", "d5."));
+        let state = app.state.lock().unwrap();
+        assert_eq!(lines(&state).len(), KEEP_LINES + 1);
+        assert!(lines(&state)[0].ends_with(": 57 of bob"));
+        assert_eq!(lines(&state).iter().filter(|line| line.contains("dave")).count(), 6);
+    }
+
+    #[test]
+    fn a_friend_named_you_and_notices_push_out_neither_your_lines_nor_warnings() {
+        let mut lines = vec![Kept::new(notice("WARNING: look here")), Kept::new(Line::new(vec![(Style::Own, "you".into())]))];
+        (0..10).for_each(|_| lines.push(Kept::new(incoming("you", "hi"))));
+        (0..10).for_each(|_| lines.push(Kept::new(notice("saved"))));
+        (0..16).for_each(|_| private::drop_one(&mut lines));
+        assert!(lines[0].text().ends_with(": 8 of you, 8 of Chatty's notices"), "{}", lines[0].text());
+        assert!(lines[1].is_warning() && lines[2].parts[0].0 == Style::Own);
+    }
+
+    #[test]
+    fn a_chat_opened_with_a_command_has_nothing_new_left() {
+        let (app, chats) = app();
+        app.show(incoming("bob", "pizza at 8?"));
+        chats.open(Some(Conversation::Direct("bob".into()))); // as /to does
+        let mut state = app.state.lock().unwrap();
+        let screen = screen_text(&mut state);
+        assert!(state.unread.is_empty() && screen.contains("pizza at 8?") && !screen.contains("1 new"), "{screen}");
     }
 
     #[test]

@@ -28,6 +28,7 @@ use tokio::time::Instant;
 use crate::chats::{ChatBody, MessageId};
 use crate::client::{Contacts, Listener};
 use crate::crypto::{push_prefixed, sha256, PublicIdentity};
+use crate::files::Fate;
 use crate::protocol::ProtocolError;
 
 const DIGEST_DOMAIN: &[u8] = b"chatty/group-check/v1/digest";
@@ -186,7 +187,12 @@ impl GroupCheck {
     }
 
     /// `sender`, whose key is `key`, sent this body: remember it, to compare it and to tell the others.
-    pub fn received(&self, sender: &str, key: &PublicIdentity, body: &ChatBody, now: Instant) {
+    /// `file`: what became of the file it is a part of. One that is not saved has not arrived, whatever
+    /// its last part says of it: the others are not told of it, and you are, unless you know already.
+    pub fn received(&self, sender: &str, key: &PublicIdentity, body: &ChatBody, file: Option<Fate>, now: Instant) {
+        if body.file.is_some() != file.is_some() || (file == Some(Fate::Ignored) && body.id.is_some()) {
+            return;
+        }
         let Some(group) = body.group.as_ref().filter(|_| !body.is_automatic()) else { return };
         let members = self.contacts.group(group);
         if !members.iter().any(|member| member == sender) {
@@ -219,7 +225,8 @@ impl GroupCheck {
                 }
             }
         }
-        for member in members.into_iter().filter(|member| member != sender) {
+        let others = members.into_iter().filter(|member| member != sender && file != Some(Fate::Refused));
+        for member in others {
             let queue = state.waiting.entry(member).or_default();
             // Whoever sends a lot takes the place of their own messages only.
             if queue.iter().filter(|waiting| waiting.sender == sender).count() >= WAITING {
@@ -426,7 +433,7 @@ mod tests {
             Item::new(&self.keys[sender], body.group.as_ref().unwrap(), &body.id.unwrap(), &content_of(body).unwrap())
         }
         fn receive(&self, sender: &str, body: &ChatBody) {
-            self.check.received(sender, &self.keys[sender], body, self.start);
+            self.check.received(sender, &self.keys[sender], body, body.file.as_ref().map(|_| Fate::Saved), self.start);
         }
         fn notices(&self) -> Vec<String> {
             std::mem::take(&mut *self.notices.0.lock().unwrap())
@@ -527,11 +534,42 @@ mod tests {
         let s = carol();
         s.check.told("bob", "friends", &[s.item("alice", &text("after the file"))], s.start);
         let part = ChatBody { id: None, ..text("part") };
-        s.check.received("alice", &s.keys["alice"], &part, s.start + GRACE / 2);
+        s.check.received("alice", &s.keys["alice"], &part, None, s.start + GRACE / 2);
         s.check.overdue(s.start + GRACE);
         assert!(s.notices().is_empty());
         s.check.overdue(s.start + 2 * GRACE);
         assert_eq!(s.notices().len(), 1);
+    }
+
+    #[test]
+    fn a_file_counts_as_received_only_once_it_is_saved() {
+        let part = crate::files::FilePart {
+            transfer: [1; 16],
+            name: "plan.pdf".into(),
+            size: 3,
+            index: 0,
+            count: 1,
+            digest: Some([7; 32]),
+            data: vec![1, 2, 3],
+        };
+        let file = ChatBody { text: None, kind: crate::chats::Kind::File, file: Some(part), ..text("no text") };
+        // The rest of one you were told is refused holds up the notice, as that of any other does.
+        let s = carol();
+        s.check.told("bob", "friends", &[s.item("alice", &file)], s.start);
+        let earlier = ChatBody { id: None, ..file.clone() };
+        s.check.received("alice", &s.keys["alice"], &earlier, Some(Fate::Ignored), s.start + GRACE / 2);
+        s.check.overdue(s.start + GRACE);
+        assert!(s.notices().is_empty());
+        // What becomes of it, whether bob's word on it is news, and whether bob is told of it.
+        for (fate, missing, told) in [(Fate::Saved, false, true), (Fate::Refused, false, false), (Fate::Ignored, true, false)] {
+            let s = carol();
+            s.check.received("alice", &s.keys["alice"], &file, Some(fate), s.start);
+            assert_eq!(s.check.waits_for("bob"), told, "{fate:?}");
+            s.check.told("bob", "friends", &[s.item("alice", &file)], s.start);
+            s.check.overdue(s.start + GRACE);
+            let notices = s.notices();
+            assert_eq!(notices.iter().any(|notice| notice.contains("did not reach you")), missing, "{fate:?}: {notices:?}");
+        }
     }
 
     #[test]
@@ -541,7 +579,7 @@ mod tests {
         let part = ChatBody { id: None, ..text("part") };
         for step in 1..=2 * MOST_WAITS {
             let now = s.start + step * GRACE / 2;
-            s.check.received("alice", &s.keys["alice"], &part, now);
+            s.check.received("alice", &s.keys["alice"], &part, None, now);
             s.check.overdue(now);
             assert!(step == 2 * MOST_WAITS || s.notices.0.lock().unwrap().is_empty(), "not before: it may be a big file");
         }

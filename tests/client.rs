@@ -2313,6 +2313,43 @@ fn a_group_told_different_things_finds_out() {
 }
 
 #[test]
+fn a_member_who_gets_only_the_end_of_a_group_file_finds_out() {
+    use chatty::files::{FileInbox, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
+    run(async {
+        // (a busy computer may be slow to confirm, which is not what this is about)
+        let options = || Options { check_delay: soon().check_delay, check_grace: soon().check_grace, ..Options::default() };
+        let mut net = Network::new(&["alice", "bob", "carol"]).await;
+        let (alice, _) = net.join_group("alice", options()).await;
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["bob", "carol"] {
+            let keys = net.identities.iter().filter(|(n, _)| *n != name).map(|(n, i)| (n.clone(), *i.public())).collect();
+            let group = ("friends".to_owned(), vec!["alice".into(), "bob".into(), "carol".into()]);
+            let downloads = folder.path().join(name);
+            let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> =
+                Box::new(move |recorder| FileInbox::new(downloads, recorder, InboxLimits { keep_free: 0, ..InboxLimits::default() }));
+            net.join_with(name, options(), Arc::new(Friends { keys, group }), Some(make)).await.unwrap();
+        }
+        let (bob, carol) = (net.listeners["bob"].clone(), net.listeners["carol"].clone());
+        for (name, inbox) in [("bob", &bob), ("carol", &carol)] {
+            alice.send(&direct(name), "hi").await.unwrap();
+            assert_eq!(inbox.next_text().await, "hi");
+        }
+        let source = folder.path().join("plan.txt");
+        std::fs::write(&source, vec![b'x'; chatty::files::CHUNK_SIZE as usize + 10]).unwrap();
+        let file = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap();
+        let (last, id) = (file.parts().unwrap().last().unwrap(), chatty::chats::new_id());
+        alice.send_file_as(&group("friends", &["carol"]), std::iter::once(last), id, |_| {}).await.unwrap();
+        alice.send_file_as(&group("friends", &["bob"]), file.parts().unwrap(), id, |_| {}).await.unwrap();
+        assert!(until(|| bob.files.lock().unwrap().len() == 1).await, "{:?}", bob.notices());
+        carol.wait_for_notice(&["did not save plan.txt from alice"]).await;
+        sleep(3 * soon().check_grace).await;
+        assert!(carol.files.lock().unwrap().is_empty());
+        assert_eq!((carol.notices().len(), bob.notices().len()), (1, 0), "{:?} {:?}", carol.notices(), bob.notices());
+        net.close().await;
+    });
+}
+
+#[test]
 fn a_member_left_out_of_a_group_message_finds_out() {
     run(async {
         let mut net = Network::new(&["alice", "bob", "carol"]).await;

@@ -37,6 +37,16 @@ Chatty keeps no history on disk. Messages are only in its window, and go an hour
 after you read them, when the window locks, and when you quit. Whatever a friend sends is shown as plain text: it can't add
 colours, move the cursor or mess with your terminal.
 
+## Reading a chat
+
+In the window, every row of what a friend wrote starts with a `│`, so that no
+part of a message can pass for a line of somebody else's. In the simple view,
+the rows after the first are set in. Long runs of spaces are shortened.
+
+A chat keeps 2,000 lines. When it is full, the oldest line goes of whoever wrote the
+most there: nobody can push out what others wrote by writing a lot. The first line
+of the chat then says how many are gone, and whose they were.
+
 ## When you leave the window
 
 - **Covered.** While another window is in front, Chatty hides your chats and
