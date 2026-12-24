@@ -27,7 +27,7 @@ exec sleep 300
     );
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let find = Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None }));
+    let find = Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None, own: false }));
     let start = |name: &str| {
         OnionService::start_with(find.clone(), &dir.path().join(name), 7878, 1, false, nobody(), chatty::logging::silent()).unwrap()
     };

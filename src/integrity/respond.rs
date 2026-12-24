@@ -210,12 +210,7 @@ pub fn tamper(findings: impl Into<Findings>) -> ! {
     give_back_terminal();
     let findings = findings.into();
     // Not eprintln, which panics if nobody can hear it.
-    let _ = writeln!(
-        std::io::stderr(),
-        "\nchatty: {}.\nChatty {keys}, so whoever did this cannot take them from here on.\n\
-         (To debug Chatty on purpose, set {ALLOW_DEBUGGING}=1.)",
-        findings
-    );
+    let _ = writeln!(std::io::stderr(), "\nchatty: {}.\nChatty {keys}, so whoever did this cannot take them from here on.", findings);
     forget_typed();
     if let Some(home) = to_erase(&findings) {
         crate::cli::count_down(&home);

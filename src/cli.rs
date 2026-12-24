@@ -87,9 +87,8 @@ fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
         Command::Guard { .. } | Command::Profile { .. } => return Ok(()),
         // It opens nothing, and must work next to a spy tool too.
         Command::Wipe(_) => return Ok(()),
-        // The pages ask first whether Chatty may look at other programs.
-        Command::Setup if !store.exists() && pages_fit() => crate::integrity::watch_others(false),
-        Command::Setup => {}
+        // As you answered just now. (A script is not asked: it is told what is on.)
+        Command::Setup => crate::integrity::watch_others(agreed() != Some(false)),
         _ if !store.exists() => return Ok(()), // it only says that you are not set up
         _ => await_permission(store),
     }
@@ -97,10 +96,18 @@ fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
     crate::hardening::refuse_debugger().map_err(CliError::Message)
 }
 
+/// In every program, for the installers: they read the version of a new one without running it.
+static VERSION: &str = concat!("chatty-version=", env!("CARGO_PKG_VERSION"), ";");
+
 /// Run `chatty` with `argv` (without the program's name); returns the exit status.
 pub fn main(argv: Vec<String>) -> i32 {
+    std::hint::black_box(VERSION); // used, so that it is not left out
+    if argv.first().is_some_and(|first| first == AS_ADMINISTRATOR) {
+        return as_administrator(&argv[1..]); // before anything of yours is looked at
+    }
     crate::hardening::require_watchdog();
     let mut argv = argv;
+    hear_answer(&mut argv);
     if matches!(argv.first().map(String::as_str), Some("help" | "/help")) {
         // how people ask, as in the chat: same as --help
         argv.remove(0);
@@ -123,9 +130,14 @@ pub fn main(argv: Vec<String>) -> i32 {
     let home = cli.home.clone().unwrap_or_else(default_home);
     // An erase that was cut short comes before anything else, also of a profile that is half gone.
     let named = cli.profile.as_ref().and_then(|name| crate::profiles::path(crate::profiles::base(&home), name).ok());
-    let _open = match finish_wipe(named.as_ref().unwrap_or(&home), opened, matches!(cli.command, Some(Command::Wipe(_)))) {
-        Ok(open) => open,
-        Err(status) => return status,
+    // (Not in what only leads to administrator rights: that has no business in your folders.)
+    let _open = if matches!(&cli.command, Some(Command::Guard { action: Some(action) }) if action.for_administrators()) {
+        None
+    } else {
+        match finish_wipe(named.as_ref().unwrap_or(&home), opened, matches!(cli.command, Some(Command::Wipe(_)))) {
+            Ok(open) => open,
+            Err(status) => return status,
+        }
     };
     let (home, command) = match (cli.command, &cli.profile) {
         (Some(Command::Profile { action: Some(ProfileAction::Create { name }) }), _) => {
@@ -144,7 +156,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     let store = Arc::new(KeyStore::new(home));
     let command = command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
     if matches!(command, Command::Setup | Command::Chat(_)) {
-        offer_protection();
+        offer_protection(&store);
     }
     let result = protect_early(&command, &store).and_then(|()| keep_apart(&command, &store)).and_then(|()| match &command {
         Command::Setup => cmd_setup(&store),

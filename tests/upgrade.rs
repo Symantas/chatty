@@ -65,7 +65,13 @@ impl Homes {
 
     /// Run `chatty` in `name`'s home, with the passphrase typed in.
     fn run(&self, name: &str, args: &[&str]) -> Output {
-        run(self.command(name, args), PASSPHRASE)
+        run(self.command(name, args), &self.typed(name))
+    }
+
+    /// The passphrase. Who did not let the old version look at other programs is asked first whether that was them.
+    fn typed(&self, name: &str) -> String {
+        let not_looking = self.home(name).join("not-watching").exists();
+        format!("{}{PASSPHRASE}", if not_looking { "y\n" } else { "" })
     }
 
     fn command(&self, name: &str, args: &[&str]) -> Command {
@@ -73,6 +79,7 @@ impl Homes {
         command.arg("--home").arg(self.home(name)).args(args);
         // Nothing of the person who runs the tests: neither their folder nor their keyring.
         command.env("HOME", self.dir.path()).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+        command.env_remove("LD_LIBRARY_PATH"); // cargo sets it for its tests; Chatty asks before it goes on with it
         command
     }
 
@@ -297,7 +304,7 @@ fn friends_swap_new_codes_and_keep_everything_else() {
                 .env("CHATTY_TEST_SOCKS", tor.address().port().to_string());
             command
         };
-        let on_tor = |name: &str, args: &[&str]| run(command_on_tor(name, args), PASSPHRASE);
+        let on_tor = |name: &str, args: &[&str]| run(command_on_tor(name, args), &homes.typed(name));
         let mut codes = vec![];
         for name in ["alice", "bob"] {
             let on = on_tor(name, &["direct", "on"]);
@@ -325,7 +332,7 @@ fn friends_swap_new_codes_and_keep_everything_else() {
             // Bridges need a helper that the stand-in Tor lacks: with them kept, no Tor starts.
             assert!(on_tor(name, &["bridges", "off"]).status.success());
             // The inbox opens with the certificate and the onion keys that the old version made.
-            let chat = run(command_on_tor(name, &["chat"]), &format!("{PASSPHRASE}\n/quit"));
+            let chat = run(command_on_tor(name, &["chat"]), &format!("{}\n/quit", homes.typed(name)));
             assert!(chat.status.success() && text(&chat).contains(&format!("chatting over Tor as {name}")), "{version}: {}", text(&chat));
         }
     }

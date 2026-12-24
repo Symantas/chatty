@@ -90,8 +90,8 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
 | read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
 | take a picture of the window | not tried | gets in: phase 5 (a friend's name) |
-| switch protections off with `CHATTY_` variables | gets in: phase 1 | gets in: phase 1 (two of them tried) |
-| have it start next to a program that looks into others, with a planted `not-watching` file | gets in: phase 1 | gets in: phase 1 |
+| switch protections off with `CHATTY_` variables | refused, or named | refused, or named (two of them tried) |
+| have it start next to a program that looks into others, with a planted `not-watching` file | you are asked first | you are asked first |
 
 Without a test yet:
 
@@ -99,8 +99,6 @@ Without a test yet:
   (phase 3). The test comes with the split, which decides what each may do.
 - An identity key stays in memory while the chat is locked (phase 4). Its test
   comes with the fix.
-- Protections are split over an offer, setup switches and `chatty guard`
-  commands (phase 1). That is no attack: phase 1 tests what is on after setup.
 - What the timing of messages tells the network (phase 6), and that malware can
   copy an unlocked identity key (phase 7), need the design of those phases first.
 - On Windows nothing chats in these tests, since the stand-in for Tor needs Unix.
@@ -136,7 +134,8 @@ its test with the fix, not before.
 | `src/wipe.rs`, `src/cli/wipe.rs` | erasing Chatty so that a power cut can't leave it half done (a new file of Chatty's needs its name there); `chatty wipe`, the panic key, the countdown after a debugger |
 | `src/cli/run.rs`, `src/cli/shell.rs` | a chat from connecting to leaving; what you type in it |
 | `src/cli/inbox.rs`, `src/cli/onion.rs`, `src/cli/bridges.rs` | your inbox while you chat; the `direct` and `bridges` commands |
-| `src/cli/protect.rs` | the offer to lock Chatty and load the kernel guard, at the first start |
+| `src/cli/protect.rs` | the one page that turns protection on, `chatty guard on` and `off` |
+| `src/layers.rs` | every protection, and whether it is on: the line in the chat and `chatty guard` |
 | `src/cli/administrator.rs` | `chatty guard`, and all that asks for administrator rights |
 | `src/app.rs`, `src/screen.rs` | the chat window, the simple screens |
 | `src/app/private.rs` | covering and locking the chat window, forgetting what was read |

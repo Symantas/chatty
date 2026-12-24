@@ -59,6 +59,7 @@ fn command(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
 #[cfg(not(windows))]
 mod system {
     use super::*;
+    use crate::lockdown::system_program;
     use std::io::Write;
 
     type Program = (&'static str, &'static [&'static str]);
@@ -99,11 +100,13 @@ mod system {
 
     pub fn readers() -> Vec<Command> {
         [("pbpaste", &[][..]), ("wl-paste", &["-n"]), ("xclip", &["-selection", "clipboard", "-o"]), ("xsel", &["-b", "-o"])]
-            .map(|(program, args)| command(program, args))
-            .into()
+            .into_iter()
+            .filter_map(|(program, args)| Some(command(system_program(program)?, args)))
+            .collect()
     }
 
     fn pipe(program: &str, args: &[&str], text: &str) -> std::io::Result<bool> {
+        let program = system_program(program).ok_or(std::io::ErrorKind::NotFound)?;
         let mut child = command(program, args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let written = match child.stdin.take() {
             Some(mut input) => input.write_all(text.as_bytes()),

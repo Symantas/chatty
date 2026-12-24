@@ -12,7 +12,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
-/// Set to `1` to debug Chatty on purpose: unlocking under a debugger is then
+/// Set to `1` to debug a Chatty built with `--features debugging`: unlocking under a debugger is then
 /// allowed, macOS lets debuggers attach, and the watchdog skips its debugger,
 /// tool and code checks. The same switch as [`crate::integrity::ALLOW_DEBUGGING`].
 pub const ALLOW_DEBUGGER: &str = crate::integrity::ALLOW_DEBUGGING;
@@ -70,7 +70,7 @@ pub(crate) fn protect_threads() {
 }
 
 fn debugger_allowed() -> bool {
-    std::env::var_os(ALLOW_DEBUGGER).is_some_and(|v| v == "1")
+    crate::integrity::allow_debugging()
 }
 
 /// Whether this process may unlock keys only while its watchdog works.
@@ -87,16 +87,13 @@ pub fn require_watchdog() {
 /// passphrase and keys: another process that traces this one, e.g. Chatty
 /// started under a debugger or `strace` (Linux only), or a known memory tool that
 /// runs. Also while the watchdog does not work, after [`require_watchdog`].
-/// `CHATTY_ALLOW_DEBUGGING=1` allows it all.
+/// `CHATTY_ALLOW_DEBUGGING=1` allows it all, in a build for debugging.
 pub fn refuse_debugger() -> Result<(), String> {
     if debugger_allowed() {
         return Ok(());
     }
     if let Some(pid) = tracer() {
-        return Err(format!(
-            "another program (process {pid}) is tracing Chatty and could read your keys; not unlocking. \
-             To debug Chatty on purpose, set {ALLOW_DEBUGGER}=1"
-        ));
+        return Err(format!("another program (process {pid}) is tracing Chatty and could read your keys; not unlocking"));
     }
     if WATCHDOG_NEEDED.load(Ordering::SeqCst) {
         crate::integrity::working().map_err(|why| {
@@ -105,11 +102,21 @@ pub fn refuse_debugger() -> Result<(), String> {
                  Close Chatty and open it again; if that does not help, restart the computer"
             )
         })?;
+        closed().map_err(|why| format!("Chatty's memory is not closed to other programs: {why}. Your keys stay locked"))?;
         if let Some(tools) = crate::integrity::tools_running() {
             return Err(format!("{tools}. Your keys stay locked until you close it"));
         }
     }
     Ok(())
+}
+
+/// Whether the system says that [`harden_process`] did its work, or what is still open. It asks a
+/// second way than it was set, where there is one: what set it could have been told anything.
+pub fn closed() -> Result<(), String> {
+    #[cfg(unix)]
+    return unix::closed();
+    #[cfg(windows)]
+    return windows::closed(debugger_allowed());
 }
 
 /// The process tracing this one, if any (Linux: `TracerPid` of each thread, as
@@ -181,13 +188,32 @@ mod unix {
         }
         let _ = debugger_allowed;
     }
+
+    pub fn closed() -> Result<(), String> {
+        let mut cores = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+        // SAFETY: getrlimit writes into a valid rlimit.
+        if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut cores) } != 0 || cores.rlim_max != 0 {
+            return Err("a crash could write it to a file".into());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: PR_GET_DUMPABLE takes no arguments, and returns a plain number.
+            let open = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0;
+            // What the kernel does with it: the files of a closed process are not its user's.
+            let owner = std::fs::metadata("/proc/self/stat").map(|info| std::os::unix::fs::MetadataExt::uid(&info));
+            if open || (euid() != 0 && owner.is_ok_and(|owner| owner == euid())) {
+                return Err("the system did not close it".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
     use crate::winapi::*;
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
 
     /// Everyone, the owner included (OW limits the owner's implicit rights,
     /// WRITE_DAC among them, so it cannot undo this): SYNCHRONIZE,
@@ -220,6 +246,49 @@ mod windows {
         }
         if !debugger_allowed {
             protect_threads();
+        }
+    }
+
+    pub fn closed(debugger_allowed: bool) -> Result<(), String> {
+        let mut rules = vec![
+            (ProcessDynamicCodePolicy, 1u32, "new code"),
+            (ProcessExtensionPointDisablePolicy, 1, "hooks"),
+            (ProcessImageLoadPolicy, 0b111, "libraries from elsewhere"),
+        ];
+        if !debugger_allowed {
+            rules.push((ProcessSignaturePolicy, 1, "unsigned libraries"));
+        }
+        for (policy, needed, what) in rules {
+            let mut set = 0u32;
+            // SAFETY: each policy is a single DWORD of flags, written by pointer with its size.
+            let read = unsafe { GetProcessMitigationPolicy(GetCurrentProcess(), policy, (&mut set as *mut u32).cast(), 4) };
+            if read == 0 || set & needed != needed {
+                return Err(format!("Windows does not keep {what} out"));
+            }
+        }
+        if opens_as_another_program() {
+            return Err("other programs may still open it".into());
+        }
+        Ok(())
+    }
+
+    /// Whether an ordinary program of yours can open this process to read it: the access list counts for
+    /// Chatty itself, too. Tried without the rights that lead past every access list, which an
+    /// administrator's terminal may have turned on, and only on this thread.
+    fn opens_as_another_program() -> bool {
+        let mut token = null_mut();
+        // SAFETY: this thread gets a copy of our own token, whose rights are turned off, and gives it back;
+        // the process is opened by its id, and both handles are closed.
+        unsafe {
+            let alone = ImpersonateSelf(SecurityImpersonation) != 0;
+            if alone && OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, 1, &mut token) != 0 {
+                AdjustTokenPrivileges(Owned(token).0, 1, null(), 0, null_mut(), null_mut());
+            }
+            let opens = Owned(OpenProcess(PROCESS_VM_READ, 0, std::process::id())).is_open();
+            if alone {
+                RevertToSelf();
+            }
+            opens
         }
     }
 

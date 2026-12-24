@@ -766,12 +766,41 @@ fn a_typed_name_becomes_a_username_letter_by_letter() {
 #[cfg(unix)]
 fn a_sudo_that_others_can_change_is_passed_over() {
     let dir = tempfile::tempdir().unwrap(); // under /tmp, where anyone can write
-    std::fs::write(dir.path().join("sh"), "").unwrap();
-    std::os::unix::fs::symlink(dir.path().join("sh"), dir.path().join("linked")).unwrap();
-    let path = std::env::join_paths([dir.path(), Path::new("bin"), Path::new("/bin")]).unwrap();
-    assert_eq!(root_tool("sh", &path), Some("/bin/sh".into()));
+    std::fs::write(dir.path().join("su"), "").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("su"), dir.path().join("linked")).unwrap();
+    let own = dir.path().to_str().unwrap();
+    let path = format!("{own}:bin:/bin");
+    if Path::new("/bin/su").exists() {
+        assert_eq!(root_tool("su", &path), Some("/bin/su".into()));
+    }
+    assert_eq!(root_tool("sh", &path), None, "it does not run as root");
     assert_eq!(root_tool("linked", &path), None);
-    assert_eq!(root_tool("sh", dir.path().as_os_str()), None);
+    assert_eq!(root_tool("su", own), None);
+}
+
+#[test]
+fn a_program_says_its_version_without_being_run() {
+    let version = |text: &str| written_version(text.as_bytes());
+    assert_eq!(version("\0\x01chatty-version=0.8.10;\0"), Some([0, 8, 10]));
+    assert_eq!(version("chatty-version= chatty-version=1.2.3;"), Some([1, 2, 3]));
+    for other in ["", "chatty-version=", "chatty-version=1.2.3", "chatty-version=1.2;", "chatty-version=1.2.+3;", "chatty-version=1.2.3.4;"]
+    {
+        assert_eq!(version(other), None, "{other}");
+    }
+    assert!(Some([0, 7, 9]) < Some([0, 8, 0]) && None < Some([0, 0, 0]));
+}
+
+#[test]
+fn only_the_program_that_a_release_lists_for_this_system_is_known() {
+    let (own, other) = ("a".repeat(64), "b".repeat(64));
+    let list = format!(
+        "{other}  chatty-x86_64-unknown-linux-musl.tar.gz\n{own}  chatty-x86_64-unknown-linux-musl/chatty\n{other}  chatty-x86_64-pc-windows-msvc/chatty.exe\n"
+    );
+    assert!(lists(&list, &own, "linux", "x86_64") && lists(&list, &own.to_uppercase(), "linux", "x86_64"));
+    assert!(lists(&list, &other, "windows", "x86_64"));
+    for (hash, os, arch) in [(&other, "linux", "x86_64"), (&own, "linux", "aarch64"), (&own, "windows", "x86_64")] {
+        assert!(!lists(&list, hash, os, arch), "{os} {arch}");
+    }
 }
 
 /// Root runs, and keeps, only the program whose SHA-256 it was told.

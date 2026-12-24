@@ -66,6 +66,12 @@ pub fn follow(store: &KeyStore) {
 
 /// What you should know about your bridges, once.
 pub fn take_note() -> Option<String> {
+    if let Some(file) = named() {
+        return Some(format!(
+            "the variable CHATTY_BRIDGES has Chatty reach Tor through the bridges in {}, not yours. If you did not set that, unset it",
+            file.display()
+        ));
+    }
     kept().as_mut()?.note.take()
 }
 
@@ -341,7 +347,7 @@ mod tests {
     const FINGERPRINT: &str = "0123456789ABCDEF0123456789abcdef01234567";
 
     fn program(libraries: Option<PathBuf>, transports: Option<PathBuf>) -> Program {
-        Program { path: "tor".into(), libraries, transports }
+        Program { path: "tor".into(), libraries, transports, own: false }
     }
 
     #[test]

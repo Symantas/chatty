@@ -56,6 +56,16 @@ pub fn changeable_by_others(path: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// The system's program `name`: the first on your PATH that only root can change. Any other could be there to
+/// get what Chatty would give it.
+#[cfg(unix)]
+pub fn system_program(name: &str) -> Option<PathBuf> {
+    let safe = |file: &Path| matches!(changeable_by_others(file), Ok(None));
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|folder| folder.join(name))
+        .find(|file| file.is_absolute() && file.is_file() && safe(file) && file.canonicalize().is_ok_and(|real| safe(&real)))
+}
+
 #[cfg(windows)]
 pub use windows::{put, remove, remove_as_administrator};
 
@@ -184,6 +194,9 @@ mod windows {
         }
     }
 
+    /// What a program that still runs is renamed to.
+    const ASIDE: &str = "removed.exe";
+
     const NOT_COPIED: i32 = 3;
     const NOT_THE_PROGRAM: i32 = 4;
     const NOT_REPLACED: i32 = 5;
@@ -201,12 +214,13 @@ mod windows {
             _ => Err(format!("Chatty cannot be copied by way of a folder with this name: {}", path.display())),
         };
         let (system, source, folder, target) = (text(system)?, text(source)?, text(folder)?, text(target)?);
-        let (checked, new) = (format!("{folder}\\check"), format!("{folder}\\new.exe"));
+        let (checked, new, aside) = (format!("{folder}\\check"), format!("{folder}\\new.exe"), format!("{folder}\\{ASIDE}"));
         let (copy, sum) = (format!("{checked}\\new.exe"), format!("{checked}\\new.txt"));
         let clean = format!(r#"rmdir /s /q "{checked}""#);
         let steps = [
             format!(r#"mkdir "{folder}" 2>nul"#),
-            format!("{clean} 2>nul"), // left by one that was stopped half-way
+            format!("{clean} 2>nul"),          // left by one that was stopped half-way
+            format!(r#"del "{aside}" 2>nul"#), // the one before the last, if nothing runs it any more
             format!(r#"mkdir "{checked}" || exit {NOT_COPIED}"#),
             // Only for administrators and Windows itself, by the numbers of these groups: their names depend on the language.
             format!(
@@ -220,8 +234,9 @@ mod windows {
             format!(r#"copy /b /y "{copy}" "{new}" >nul || ({clean} & del "{new}" & exit {NOT_COPIED})"#),
             clean,
             // Windows (or an antivirus) can hold a program for a moment after it ends: try again after two seconds.
+            // One that runs, as while it upgrades itself, can't be replaced, but it can be renamed.
             format!(
-                r#"move /y "{new}" "{target}" >nul || ("{system}\ping.exe" -n 3 127.0.0.1 >nul & move /y "{new}" "{target}" >nul) || (del "{new}" & exit {NOT_REPLACED})"#
+                r#"move /y "{new}" "{target}" >nul || ("{system}\ping.exe" -n 3 127.0.0.1 >nul & move /y "{new}" "{target}" >nul) || (move /y "{target}" "{aside}" >nul && (move /y "{new}" "{target}" >nul || (move /y "{aside}" "{target}" >nul & del "{new}" & exit {NOT_REPLACED}))) || (del "{new}" & exit {NOT_REPLACED})"#
             ),
             "exit 0".into(),
         ];
@@ -251,7 +266,7 @@ mod windows {
 
     /// Have the locked program take itself away, as administrator: no one else can change that one.
     pub fn remove_as_administrator(target: &Path) -> Result<(), String> {
-        match as_administrator(target, "guard lock --undo --as-administrator")? {
+        match as_administrator(target, "--as-administrator unlock")? {
             0 => Ok(()),
             _ => Err(format!("cannot remove {}. Close every other Chatty window and try again", target.display())),
         }
@@ -261,7 +276,7 @@ mod windows {
     /// delete it: it is renamed now, and deleted when the computer next starts.
     pub fn remove(target: &Path) -> Result<(), String> {
         let folder = target.parent().ok_or("no folder")?;
-        let aside = folder.join("removed.exe");
+        let aside = folder.join(ASIDE);
         let (from, to, folder) = (wide_path(target), wide_path(&aside), wide_path(folder));
         // SAFETY: NUL-terminated paths; a null target means delete.
         unsafe {

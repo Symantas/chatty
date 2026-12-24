@@ -24,8 +24,9 @@ pub(crate) use windows_sys::Win32::Security::Authorization::{
 };
 pub(crate) use windows_sys::Win32::Security::Cryptography::{CryptProtectMemory, CryptUnprotectMemory};
 pub(crate) use windows_sys::Win32::Security::{
-    EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, SetKernelObjectSecurity, TokenUser, DACL_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
+    AdjustTokenPrivileges, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, ImpersonateSelf, RevertToSelf, SecurityImpersonation,
+    SetKernelObjectSecurity, TokenUser, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 pub(crate) use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 pub(crate) use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, SetConsoleCtrlHandler, STD_INPUT_HANDLE};
@@ -45,10 +46,10 @@ pub(crate) use windows_sys::Win32::System::Memory::{
 };
 pub(crate) use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 pub(crate) use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessId, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess, OpenProcessToken, OpenThread,
-    ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy,
-    SetProcessMitigationPolicy, TerminateProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_QUERY_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetProcessId, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess, OpenProcessToken,
+    OpenThread, OpenThreadToken, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+    ProcessSignaturePolicy, SetProcessMitigationPolicy, TerminateProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_QUERY_INFORMATION,
 };
 
 /// A NUL-terminated UTF-16 string.

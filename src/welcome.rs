@@ -1,16 +1,15 @@
 //! The first run, and every start: full-screen pages from opening Chatty to chatting.
 //!
 //! ```text
-//! What Chatty may do  ->  your name and passphrase  ->  your recovery code  ->
+//! your name and passphrase  ->  your recovery code  ->
 //! swap codes with a friend  ->  compare numbers and addresses on a call  ->  the chat
 //! ```
 //!
 //! Each page asks one thing. One thing on it is lit, and Enter does what it
 //! says; the arrows and Tab move the light, and the mouse does the same as
 //! both. It starts on the next step; where agreeing matters (do the numbers
-//! match?), it starts on "No", so Enter alone never agrees. Chatty asks here,
-//! once and in plain words, for what it does to this computer: installing
-//! itself, and looking at other programs and devices for spy tools.
+//! match?), it starts on "No", so Enter alone never agrees. What Chatty may do to
+//! this computer was asked before these pages, in one question (`cli::protect`).
 //!
 //! The pages only ask and show: what they lead to (making keys, installing,
 //! adding a friend) is done by a [`Host`], in a thread of its own so the window
@@ -30,7 +29,7 @@ use crate::cli::{address_ends, empty_secret, push_secret, Typed, MAX_SECRET_BYTE
 use crate::crypto::PublicIdentity;
 use crate::invite::Invite;
 use crate::keystore::Relay;
-use crate::look::{bold, color, columns, finish, ink, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME};
+use crate::look::{bold, color, columns, finish, ink, tail, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, INK, LIME};
 use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::protocol::MAX_USERNAME;
 use crate::rings::{self, cast, Gallery, Moving, Scene, Seed};
@@ -47,8 +46,8 @@ const REST: Duration = Duration::from_millis(50);
 /// What you let Chatty do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allowed {
-    /// Install itself (None: it is installed already, so this is not asked).
-    pub install: Option<bool>,
+    /// Put itself with your other programs, if it is not there.
+    pub install: bool,
     /// Look at the other programs and the devices of this computer for spy tools.
     pub watch: bool,
 }
@@ -107,7 +106,6 @@ pub enum End {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
-    Allow,
     You,
     Recovery,
     Making,
@@ -132,7 +130,7 @@ enum Told {
 /// Something on a page to click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot {
-    /// A switch or button, as `chosen` counts them.
+    /// A button, as `chosen` counts them.
     Choice(usize),
     /// A field on the name's page.
     Field(usize),
@@ -142,11 +140,8 @@ enum Spot {
 #[derive(Default)]
 struct Motion {
     still: bool,
-    /// The bar beside the lit switch, in pixels from the top, and its height.
-    marker: Option<[Glide; 2]>,
-    /// How much each button is lit, and each switch is on.
+    /// How much each button is lit.
     buttons: Vec<Glide>,
-    switches: Vec<Glide>,
     rings: Moving,
 }
 
@@ -164,7 +159,7 @@ impl Motion {
     }
 
     fn step(&mut self, dt: f32) -> bool {
-        let lights = self.marker.iter_mut().flatten().chain(&mut self.buttons).chain(&mut self.switches);
+        let lights = self.buttons.iter_mut();
         let moving = lights.fold(false, |moving, glide| glide.step(dt) | moving);
         self.rings.step(dt) | moving
     }
@@ -178,8 +173,6 @@ struct Pages {
     chosen: usize,
     /// The keys exist already: do not ask for a name.
     known: bool,
-    /// You chatted through a relay until now.
-    from_relay: bool,
     name: Vec<char>,
     cursor: usize,
     /// On the name's page: 0 the name, 1 the passphrase, 2 the passphrase again.
@@ -222,7 +215,6 @@ impl Pages {
             allowed,
             chosen: 0,
             known,
-            from_relay: false,
             name: Vec::new(),
             cursor: 0,
             field: 0,
@@ -257,10 +249,10 @@ impl Pages {
 
     fn go(&mut self, page: Page) {
         (self.page, self.said) = (page, String::new());
-        self.chosen = if page == Page::Allow { self.switches().len() } else { 0 };
+        self.chosen = 0;
         self.asked = if matches!(page, Page::Compare | Page::Address) { Question::asked() } else { Question::default() };
         // The lights of another page are not these.
-        (self.motion.marker, self.motion.buttons, self.over) = (None, Vec::new(), None);
+        (self.motion.buttons, self.over) = (Vec::new(), None);
     }
 
     /// Have the host do something; what it says is heard in `hear`.
@@ -423,7 +415,6 @@ impl Pages {
             return;
         }
         match self.page {
-            Page::Allow => self.allow_key(key.code),
             Page::You => self.you_key(key.code, control),
             Page::Recovery => self.recovery_key(key.code, control),
             Page::Making => self.making_key(key.code),
@@ -469,48 +460,6 @@ impl Pages {
         }
     }
 
-    /// The switches shown: those there is something to ask about.
-    fn switches(&self) -> Vec<(&'static str, &'static str, bool)> {
-        let mut shown = Vec::new();
-        if let Some(install) = self.allowed.install {
-            let whereto = if cfg!(windows) {
-                "Puts Chatty in your Start menu. No administrator needed."
-            } else {
-                "Puts Chatty with your other programs. No administrator needed."
-            };
-            shown.push(("Install for me", whereto, install));
-        }
-        shown.push((
-            "Watch for spy tools",
-            "Looks for programs and devices that could read Chatty, and closes if it finds one. Tells you of a new keyboard. Nothing leaves this computer.",
-            self.allowed.watch,
-        ));
-        shown
-    }
-
-    /// Flip the lit switch.
-    fn flip(&mut self) {
-        let first = usize::from(self.allowed.install.is_none());
-        match self.chosen + first {
-            0 => self.allowed.install = self.allowed.install.map(|on| !on),
-            _ => self.allowed.watch = !self.allowed.watch,
-        }
-    }
-
-    fn allow_key(&mut self, key: KeyCode) {
-        let button = self.switches().len();
-        if self.choose(key, button + 1) {
-            return;
-        }
-        match key {
-            KeyCode::Enter | KeyCode::Char(' ') if self.chosen < button => self.flip(),
-            KeyCode::Enter if self.known => self.make(),
-            KeyCode::Enter => self.go(Page::You),
-            KeyCode::Esc => self.end = Some(End::Left),
-            _ => {}
-        }
-    }
-
     fn you_key(&mut self, key: KeyCode, control: bool) {
         // A click on the second button, which has a key of its own.
         let another = std::mem::take(&mut self.chosen) == 1 && key == KeyCode::Enter;
@@ -518,7 +467,7 @@ impl Pages {
             _ if self.field < 2 && (another || control && key == KeyCode::Char('r')) => self.make_one(),
             KeyCode::Enter | KeyCode::Tab | KeyCode::Down => self.next_field(key == KeyCode::Enter),
             KeyCode::Up | KeyCode::BackTab | KeyCode::Esc if self.field > 0 => self.back_a_field(),
-            KeyCode::Esc => self.go(Page::Allow),
+            KeyCode::Esc => self.end = Some(End::Left),
             KeyCode::Left if self.field == 0 => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right if self.field == 0 => self.cursor = (self.cursor + 1).min(self.name.len()),
             KeyCode::Char('u') if control && self.field == 0 => (self.name, self.cursor) = (Vec::new(), 0),
@@ -793,7 +742,6 @@ impl Pages {
     /// How solid the ring should be by now, from what you have done so far.
     fn wanted(&self) -> f32 {
         match self.page {
-            Page::Allow => 0.24,
             Page::You if self.field == 0 => 0.30,
             Page::You => 0.34 + 0.02 * self.secret.chars().count().min(12) as f32,
             Page::Recovery => 0.60,
@@ -853,7 +801,6 @@ impl Pages {
         };
         sheet.width = i32::from(width) - sheet.x - 3;
         match self.page {
-            Page::Allow => self.draw_allow(&mut sheet),
             Page::You => self.draw_you(&mut sheet),
             Page::Recovery => self.draw_recovery(&mut sheet),
             Page::Making => self.draw_making(&mut sheet),
@@ -877,37 +824,6 @@ impl Pages {
         }
     }
 
-    fn draw_allow(&self, s: &mut Sheet) {
-        if self.from_relay {
-            s.title("Chatty now needs no relay", "It connects you to friends directly, over Tor. Swap new codes once.");
-        } else {
-            s.title("Chatty", "Private chat with friends, over Tor. Chatty gets Tor for you.");
-        }
-        let switches = self.switches();
-        let count = switches.len();
-        for (i, (name, what, on)) in switches.into_iter().enumerate() {
-            let rows = wrap_words(what, (s.width - 12).clamp(20, 44) as usize);
-            let height = 1 + rows.len() as i32;
-            if i == self.chosen {
-                s.marker(height);
-            }
-            let slid = Motion::send(&mut s.motion.switches, i, if on { 1.0 } else { 0.0 }, s.motion.still);
-            s.canvas.switch(s.x, s.y, on, slid);
-            let lit = i == self.chosen || s.over == Some(Spot::Choice(i));
-            s.canvas.text(s.x + 12, s.y, name, bold(if lit { LIME } else { BONE }));
-            for (j, row) in rows.iter().enumerate() {
-                s.canvas.text(s.x + 12, s.y + 1 + j as i32, row, ink(ASH));
-            }
-            s.spot(s.x - 3, s.y, s.width.min(56) + 3, height, Spot::Choice(i));
-            s.y += height + if s.roomy { 2 } else { 1 };
-        }
-        if self.chosen == count {
-            s.motion.marker = None;
-        }
-        let after = s.buttons(&["Continue"], count, self.chosen);
-        s.hint(after, if self.chosen < count { "Enter switches it" } else { "Enter, or ↑ ↓ to change" });
-    }
-
     fn draw_you(&self, s: &mut Sheet) {
         s.title("What should friends call you?", "Friends see it. It need not be your real name.");
         s.y += 1;
@@ -929,9 +845,9 @@ impl Pages {
             s.y = s.canvas.paragraph(s.x, s.y + 1, s.width.min(60) as usize, offered, bold(LIME));
         }
         let after = match self.field {
-            0 => s.buttons(&["Continue", "Another name"], 0, 0),
-            1 => s.buttons(&["Continue", "Make one for me"], 0, 0),
-            _ => s.buttons(&["Continue"], 0, 0),
+            0 => s.buttons(&["Continue", "Another name"], 0),
+            1 => s.buttons(&["Continue", "Make one for me"], 0),
+            _ => s.buttons(&["Continue"], 0),
         };
         s.hint(after, if self.field < 2 { "or Ctrl-R" } else { "Enter" });
     }
@@ -949,7 +865,7 @@ impl Pages {
             let text = "Your key is tied to this computer: a stolen copy of it can't be opened elsewhere. For a new computer you \
                         need a copy of your Chatty folder, this code and your passphrase. The code is shown only now.";
             s.y = s.canvas.paragraph(s.x, s.y, width, text, ink(ASH));
-            let after = s.buttons(&["I wrote it down", "Go without"], 0, self.chosen);
+            let after = s.buttons(&["I wrote it down", "Go without"], self.chosen);
             s.hint(after, "← →  Enter");
             return;
         }
@@ -958,7 +874,7 @@ impl Pages {
         s.typing(&self.code, Some(self.code.len()));
         s.y += 3;
         s.say(&self.said);
-        let after = s.buttons(&["Continue", "Show it again"], 0, self.chosen);
+        let after = s.buttons(&["Continue", "Show it again"], self.chosen);
         s.hint(after, "← →  Enter");
     }
 
@@ -976,7 +892,7 @@ impl Pages {
             s.y = s.canvas.paragraph(s.x, s.y, s.width.min(60) as usize, trouble, ink(BONE)) + 1;
         }
         let without = if self.me.is_some() { "Go on without it" } else { "Close Chatty" };
-        let after = s.buttons(&["Try again", without], 0, self.chosen);
+        let after = s.buttons(&["Try again", without], self.chosen);
         s.hint(after, "← →  Enter");
     }
 
@@ -999,7 +915,7 @@ impl Pages {
         s.typing(&self.code, Some(self.code.len()));
         s.y += 2;
         s.say(&self.said);
-        s.buttons(&[if self.code.is_empty() { "Not now" } else { "Continue" }, "Copy my code again"], 0, self.chosen);
+        s.buttons(&[if self.code.is_empty() { "Not now" } else { "Continue" }, "Copy my code again"], self.chosen);
     }
 
     fn draw_compare(&self, s: &mut Sheet) {
@@ -1029,7 +945,7 @@ impl Pages {
         if !s.roomy {
             s.canvas.text(s.x, s.y, "If someone is in the middle, the numbers won't match.", ink(ASH));
         }
-        let after = s.buttons(&["No", "Yes, it matches"], 0, self.chosen);
+        let after = s.buttons(&["No", "Yes, it matches"], self.chosen);
         s.hint(after, "← →  Enter");
     }
 
@@ -1056,7 +972,7 @@ impl Pages {
         line(s, "The one you had:", &certificate(before), ink(BONE));
         let text = format!("If {name} has not set up Chatty again, this may be an old code of theirs. Keep the one you had then.");
         s.y = s.canvas.paragraph(s.x, s.y, width, &text, ink(ASH));
-        let after = s.buttons(&["Keep the old one", "Use the new one"], 0, self.chosen);
+        let after = s.buttons(&["Keep the old one", "Use the new one"], self.chosen);
         s.hint(after, "← →  Enter");
     }
 
@@ -1066,7 +982,7 @@ impl Pages {
         s.y += 1;
         let text = format!("Has {name} added your code too? Only then can you find each other, whenever you both have Chatty open.");
         s.y = s.canvas.paragraph(s.x, s.y, s.width.min(48) as usize, &text, ink(ASH));
-        let after = s.buttons(&["Start chatting"], 0, 0);
+        let after = s.buttons(&["Start chatting"], 0);
         s.hint(after, "Enter");
     }
 
@@ -1081,7 +997,7 @@ impl Pages {
             }
             None => s.say(&self.said),
         }
-        let after = s.buttons(&["Open"], 0, 0);
+        let after = s.buttons(&["Open"], 0);
         s.hint(after, "Enter");
     }
 }
@@ -1113,20 +1029,6 @@ impl Sheet<'_> {
     fn spot(&mut self, x: i32, y: i32, width: i32, height: i32, spot: Spot) {
         let cell = |v: i32| v.clamp(0, u16::MAX.into()) as u16;
         self.spots.push((Rect::new(cell(x), cell(y), cell(width), cell(height)), spot));
-    }
-
-    /// The bar beside what is lit, here and `height` rows high: it slides over from where it was.
-    fn marker(&mut self, height: i32) {
-        let goals = [self.y as f32 * 2.0, height as f32 * 2.0];
-        let glides = self.motion.marker.get_or_insert_with(|| goals.map(|goal| Glide::new(goal, QUICK)));
-        for (glide, goal) in glides.iter_mut().zip(goals) {
-            glide.goal = goal;
-            if self.motion.still {
-                glide.rest();
-            }
-        }
-        let [top, tall] = glides.map(|glide| glide.at.round() as i32);
-        self.canvas.block(self.x - 3, top, 1, tall, LIME);
     }
 
     fn title(&mut self, title: &str, line: &str) {
@@ -1181,12 +1083,12 @@ impl Sheet<'_> {
         }
     }
 
-    /// The buttons at the bottom, the first of them choice number `first`; returns the column after them.
-    fn buttons(&mut self, buttons: &[&str], first: usize, chosen: usize) -> i32 {
+    /// The buttons at the bottom, with `chosen` lit; returns the column after them.
+    fn buttons(&mut self, buttons: &[&str], chosen: usize) -> i32 {
         let (mut x, y) = (self.x, self.button_row());
         for (i, text) in buttons.iter().enumerate() {
-            let spot = Spot::Choice(first + i);
-            let lit = Motion::send(&mut self.motion.buttons, i, if first + i == chosen { 1.0 } else { 0.0 }, self.motion.still);
+            let spot = Spot::Choice(i);
+            let lit = Motion::send(&mut self.motion.buttons, i, if i == chosen { 1.0 } else { 0.0 }, self.motion.still);
             let after = self.canvas.button(x, y, text, lit, self.over == Some(spot));
             self.spot(x, y - 1, after - x, 3, spot);
             x = after + 2;
@@ -1207,17 +1109,19 @@ pub fn fits() -> bool {
 
 /// The first run. `known`: the keys exist, so only what is missing is asked.
 /// It starts from a random name.
-pub fn first_run(host: Arc<dyn Host>, allowed: Allowed, known: bool, from_relay: bool) -> std::io::Result<End> {
-    let mut pages = Pages::new(host, Page::Allow, known, allowed);
-    pages.from_relay = from_relay;
+pub fn first_run(host: Arc<dyn Host>, allowed: Allowed, known: bool) -> std::io::Result<End> {
+    let mut pages = Pages::new(host, Page::You, known, allowed);
     pages.name = words::username().chars().collect();
     pages.cursor = pages.name.len();
+    if known {
+        pages.make();
+    }
     show(pages)
 }
 
 /// Ask for the passphrase until it opens your keys, or you leave.
 pub fn unlock(host: Arc<dyn Host>) -> std::io::Result<End> {
-    show(Pages::new(host, Page::Unlock, true, Allowed { install: None, watch: false }))
+    show(Pages::new(host, Page::Unlock, true, Allowed { install: false, watch: false }))
 }
 
 fn show(mut pages: Pages) -> std::io::Result<End> {

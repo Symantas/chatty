@@ -210,13 +210,17 @@ impl DeviceKeeper for KeyringKeeper {
     }
 }
 
+/// Whether `CHATTY_NO_KEYRING` has Chatty do without the OS keyring (it says so, naming the variable).
+pub fn keyring_off() -> bool {
+    std::env::var_os("CHATTY_NO_KEYRING").is_some_and(|v| !v.is_empty())
+}
+
 /// The OS keyring if this computer has one that lasts, else none: see
 /// `keystore::default_anchor`, which decides the same way. One that is there
 /// but fails is still the keeper, and says why.
 pub fn default_keeper() -> Box<dyn DeviceKeeper> {
     use keyring::credential::CredentialPersistence;
-    let off = std::env::var_os("CHATTY_NO_KEYRING").is_some_and(|v| !v.is_empty());
-    if off || !matches!(keyring::default::default_credential_builder().persistence(), CredentialPersistence::UntilDelete) {
+    if keyring_off() || !matches!(keyring::default::default_credential_builder().persistence(), CredentialPersistence::UntilDelete) {
         return Box::new(NoKeeper);
     }
     match KeyringKeeper::entry("any").and_then(|entry| entry.get_password()) {

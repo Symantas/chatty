@@ -86,7 +86,7 @@ impl Host for Stub {
     }
 }
 
-const ALLOWED: Allowed = Allowed { install: Some(true), watch: false };
+const ALLOWED: Allowed = Allowed { install: true, watch: false };
 
 fn pages(page: Page) -> (Pages, Arc<Stub>) {
     let host = Arc::new(Stub::default());
@@ -97,7 +97,11 @@ fn pages(page: Page) -> (Pages, Arc<Stub>) {
 
 fn press(pages: &mut Pages, code: KeyCode) {
     pages.key(KeyEvent::new(code, KeyModifiers::NONE));
-    // what the host was asked is done before the next key
+    heard(pages);
+}
+
+/// What the host was asked is done before the next key.
+fn heard(pages: &mut Pages) {
     let start = std::time::Instant::now();
     while pages.told.is_some() {
         assert!(start.elapsed() < Duration::from_secs(20), "the host never answered");
@@ -120,10 +124,7 @@ fn shown(pages: &mut Pages, width: u16, height: u16) -> String {
 
 #[test]
 fn from_opening_chatty_to_chatting() {
-    let (mut p, host) = pages(Page::Allow);
-    let text = shown(&mut p, 80, 24);
-    assert!(text.contains("Install for me") && text.contains("Watch for spy tools"), "{text}");
-    press(&mut p, KeyCode::Enter);
+    let (mut p, host) = pages(Page::You);
     type_in(&mut p, "Alice");
     press(&mut p, KeyCode::Enter);
     type_in(&mut p, "a long passphrase");
@@ -177,24 +178,6 @@ fn enter_alone_never_says_that_numbers_match() {
 }
 
 #[test]
-fn permissions_are_as_you_switch_them() {
-    let (mut p, _) = pages(Page::Allow);
-    // It starts on Continue; Enter does what is lit.
-    press(&mut p, KeyCode::Up);
-    press(&mut p, KeyCode::Enter);
-    press(&mut p, KeyCode::Down);
-    press(&mut p, KeyCode::Down); // around to the first
-    press(&mut p, KeyCode::Char(' '));
-    assert_eq!((p.page, p.allowed), (Page::Allow, Allowed { install: Some(false), watch: true }));
-    // Installed already: not asked, and the rows still switch what they say.
-    p.allowed = Allowed { install: None, watch: false };
-    p.chosen = 0;
-    press(&mut p, KeyCode::Char(' '));
-    assert_eq!(p.allowed, Allowed { install: None, watch: true });
-    assert!(!shown(&mut p, 80, 24).contains("Install for me"));
-}
-
-#[test]
 fn a_passphrase_is_long_enough_and_typed_twice_the_same() {
     let (mut p, host) = pages(Page::You);
     press(&mut p, KeyCode::Enter);
@@ -214,10 +197,11 @@ fn a_passphrase_is_long_enough_and_typed_twice_the_same() {
 
 #[test]
 fn what_did_not_work_can_be_tried_again_or_left() {
-    let (mut p, host) = pages(Page::Allow);
+    let (mut p, host) = pages(Page::You);
     p.known = true;
     host.troubles.lock().unwrap().extend([vec!["Tor is not installed.".to_owned()], vec!["Still not.".to_owned()]]);
-    press(&mut p, KeyCode::Enter);
+    p.make();
+    heard(&mut p);
     assert_eq!(p.page, Page::Making);
     assert!(shown(&mut p, 80, 24).contains("Tor is not installed."));
     press(&mut p, KeyCode::Enter);
@@ -234,11 +218,10 @@ fn what_did_not_work_can_be_tried_again_or_left() {
 fn without_an_address_there_is_no_chat() {
     let host = Arc::new(Stub { no_address: true, ..Stub::default() });
     host.troubles.lock().unwrap().push(vec!["Tor is not installed.".to_owned()]);
-    let mut p = Pages::new(host, Page::Allow, true, ALLOWED);
+    let mut p = Pages::new(host, Page::You, true, ALLOWED);
     p.motion.still = true;
-    p.from_relay = true;
-    assert!(shown(&mut p, 80, 24).contains("Swap new codes once"));
-    press(&mut p, KeyCode::Enter);
+    p.make();
+    heard(&mut p);
     assert!(shown(&mut p, 80, 24).contains("Close Chatty"));
     press(&mut p, KeyCode::Right);
     press(&mut p, KeyCode::Enter);
@@ -271,9 +254,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
 #[test]
 fn every_page_fits_the_smallest_window_and_others() {
     let bob = friend("a_name_as_long_as_names_can_be_32");
-    for page in
-        [Page::Allow, Page::You, Page::Recovery, Page::Making, Page::Friend, Page::Compare, Page::Address, Page::Joined, Page::Unlock]
-    {
+    for page in [Page::You, Page::Recovery, Page::Making, Page::Friend, Page::Compare, Page::Address, Page::Joined, Page::Unlock] {
         for (width, height) in [SMALLEST, (80, 24), (120, 30), (200, 60)] {
             let (mut p, _) = pages(page);
             p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
@@ -294,10 +275,6 @@ fn every_page_fits_the_smallest_window_and_others() {
                 })
                 .count();
             assert!(buttons >= 1, "{page:?} at {width}x{height}:\n{text}");
-            if page == Page::Allow {
-                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                assert!(words.contains("leaves this computer."), "the last permission is cut off at {width}x{height}:\n{text}");
-            }
         }
     }
 }
@@ -307,12 +284,10 @@ fn every_page_fits_the_smallest_window_and_others() {
 fn draw_the_pages() {
     let Some(folder) = std::env::var_os("CHATTY_DRAW") else { return };
     let gallery = Gallery::patient();
-    for page in
-        [Page::Allow, Page::You, Page::Recovery, Page::Making, Page::Friend, Page::Compare, Page::Address, Page::Joined, Page::Unlock]
-    {
+    for page in [Page::You, Page::Recovery, Page::Making, Page::Friend, Page::Compare, Page::Address, Page::Joined, Page::Unlock] {
         for (width, height) in [(120, 34), (120, 30), (80, 24)] {
             let (mut p, _) = pages(page);
-            if !matches!(page, Page::Allow | Page::You) {
+            if page != Page::You {
                 p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
             }
             p.friend = Some(friend("bob"));
@@ -351,11 +326,7 @@ fn click(p: &mut Pages, text: &str) {
 
 #[test]
 fn the_mouse_can_do_all_of_it() {
-    let (mut p, host) = pages(Page::Allow);
-    click(&mut p, "Watch for spy tools");
-    assert!(p.allowed.watch && p.page == Page::Allow);
-    click(&mut p, "Continue");
-    assert_eq!(p.page, Page::You);
+    let (mut p, host) = pages(Page::You);
     type_in(&mut p, "alice");
     click(&mut p, "Continue");
     type_in(&mut p, "a long passphrase");
@@ -424,21 +395,21 @@ fn a_pasted_name_is_only_the_first_line() {
 
 #[test]
 fn a_page_s_lights_glide_and_come_to_rest() {
-    let (mut p, _) = pages(Page::Allow);
+    let (mut p, _) = pages(Page::Friend);
+    p.me = Some(Me { key: *Identity::generate().public(), code: friend("alice").encode() });
     p.motion.still = false;
-    let knob = |p: &Pages| p.motion.switches[0].at;
+    let light = |p: &Pages| p.motion.buttons[0].at;
     shown(&mut p, 80, 24);
     assert!(!p.motion.step(0.016), "nothing moves by itself");
-    press(&mut p, KeyCode::Down);
-    press(&mut p, KeyCode::Enter);
+    press(&mut p, KeyCode::Right);
     shown(&mut p, 80, 24);
     assert!(p.motion.step(0.03));
-    assert!(knob(&p) > 0.0 && knob(&p) < 1.0);
+    assert!(light(&p) > 0.0 && light(&p) < 1.0);
     for _ in 0..100 {
         shown(&mut p, 80, 24);
         p.motion.step(0.016);
     }
-    assert!(knob(&p) == 0.0 && !p.motion.step(0.016));
+    assert!(light(&p) == 0.0 && !p.motion.step(0.016));
 }
 
 #[test]

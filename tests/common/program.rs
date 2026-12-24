@@ -29,8 +29,12 @@ pub fn stand_in_tor() -> String {
 pub fn chatty(home: &Path) -> Command {
     let mut command = Command::new(program());
     command.arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+    command.env_remove(LIBRARIES);
     command
 }
+
+/// cargo sets it for its tests; Chatty asks before it goes on with it.
+pub const LIBRARIES: &str = "LD_LIBRARY_PATH";
 
 /// Run `chatty --home home args...` with `input` typed in, to the end.
 pub fn run(home: &Path, args: &[&str], input: &str) -> Output {
@@ -170,15 +174,26 @@ impl Terminal {
         Self::start_with(home, args, "", |_| {})
     }
 
+    /// `chatty setup`, and no to "Turn on protection?": a yes would change this computer.
+    pub fn set_up(home: &Path) -> Terminal {
+        let mut terminal = Self::start_with(home, "setup", "", |_| {
+            std::fs::remove_file(home.with_extension("data").join("chatty/protection-asked")).unwrap();
+        });
+        terminal.expect("Turn on protection?");
+        terminal.type_keys("n\r");
+        terminal.expect("Not now");
+        terminal
+    }
+
     /// `first` is run in the terminal before Chatty.
     pub fn start_with(home: &Path, args: &str, first: &str, configure: impl FnOnce(&mut Command)) -> Terminal {
         let command = format!("{first}'{}' --home '{}' {args}", program(), home.display());
         let mut script = Command::new("script");
-        script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
-        // Asked already whether to move Chatty where only an administrator can change it.
+        script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME").env_remove(LIBRARIES);
+        // Asked already whether to turn protection on.
         let data = home.with_extension("data");
         std::fs::create_dir_all(data.join("chatty")).unwrap();
-        std::fs::write(data.join("chatty/protection-asked"), "").unwrap();
+        std::fs::write(data.join("chatty/protection-asked"), "yes").unwrap();
         script.env("XDG_DATA_HOME", &data).env("CHATTY_TOR", data.join("no-tor"));
         configure(&mut script);
         let mut child = script.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();

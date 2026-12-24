@@ -28,6 +28,8 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::crypto::sha256;
@@ -142,14 +144,42 @@ pub struct Program {
     pub libraries: Option<PathBuf>,
     /// The program that disguises connections to bridges (lyrebird), if there is one.
     pub transports: Option<PathBuf>,
+    /// One from a bundle that Chatty got, with every file checked just now. Never by where it is: any
+    /// program of yours can put another there.
+    pub own: bool,
 }
+
+/// All that Chatty's own Tor gets of Chatty's variables: what it needs to run, and nothing that has it load code.
+const KEPT: [&str; 14] = [
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "TZ",
+    "LANG",
+    "LC_ALL",
+    "NUMBER_OF_PROCESSORS",
+];
 
 impl Program {
     /// A command that runs this Tor, with nothing around it that would have it load other code.
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
-        for name in ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"] {
-            command.env_remove(name);
+        if self.own {
+            command.env_clear();
+            command.envs(KEPT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+        }
+        for (name, _) in std::env::vars_os() {
+            // (LD_LIBRARY_PATH too: Chatty asks about it, but Tor would load from there as well)
+            if name.to_str().is_none_or(|name| ["LD_", "DYLD_", "GLIBC_TUNABLES", "TOR_PT_"].iter().any(|start| name.starts_with(start))) {
+                command.env_remove(name);
+            }
         }
         // OpenSSL's settings can name code to load, too.
         const OPENSSL: [&str; 3] = ["OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"];
@@ -203,6 +233,45 @@ pub fn find() -> Option<Program> {
 /// that is an error, and no other Tor is run in its place. The others say which
 /// version they are, and an old one is refused.
 pub fn locate() -> Result<Program, String> {
+    let program = choose()?;
+    let own = program.own;
+    *USED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Used { path: program.path.clone().into(), own });
+    Ok(program)
+}
+
+/// The Tor that was found last.
+#[derive(Clone, Debug)]
+pub struct Used {
+    pub path: PathBuf,
+    /// Chatty's own, whose files it knows.
+    pub own: bool,
+}
+
+static USED: Mutex<Option<Used>> = Mutex::new(None);
+
+pub fn used() -> Option<Used> {
+    USED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What you should know about that Tor: that it is not Chatty's own.
+pub fn note() -> Option<String> {
+    let tor = used().filter(|tor| !tor.own)?;
+    let path = tor.path.display();
+    Some(if std::env::var_os("CHATTY_TOR").is_some() {
+        format!("the variable CHATTY_TOR has Chatty use another Tor than its own: {path}. It learns who your friends are. If you did not set that, unset it")
+    } else {
+        format!("Chatty has no Tor of its own here, so it uses the one on your PATH: {path}. It learns who your friends are")
+    })
+}
+
+/// Your signed store says that Chatty has its own Tor here.
+static OWN_EXPECTED: AtomicBool = AtomicBool::new(false);
+
+pub fn expect_own(own: bool) {
+    OWN_EXPECTED.store(own, Ordering::SeqCst);
+}
+
+fn choose() -> Result<Program, String> {
     if let Some(chosen) = std::env::var_os("CHATTY_TOR") {
         // Its full path: Tor may be started in another folder.
         let chosen = Path::new(&chosen);
@@ -215,7 +284,7 @@ pub fn locate() -> Result<Program, String> {
         // (one from an unpacked bundle needs the libraries next to it)
         let libraries = folder.join("libevent-2.1.so.7").is_file().then(|| folder.to_owned());
         let transports = lyrebird(&folder.join(TRANSPORTS)).or_else(lyrebird_on_path);
-        let program = Program { path: path.into_os_string(), libraries, transports };
+        let program = Program { path: path.into_os_string(), libraries, transports, own: false };
         return recent(program).map_err(|why| if why == MISSING { why } else { format!("{why} (CHATTY_TOR names it)") });
     }
     let mut old = None;
@@ -224,6 +293,13 @@ pub fn locate() -> Result<Program, String> {
             return own(&home, bundle.files);
         }
         old = holds_one(&home).then(|| own(&home, bundle.files).err()).flatten();
+    }
+    if OWN_EXPECTED.load(Ordering::SeqCst) {
+        // (`old`: it is there, but not as it should be)
+        return Err(old.unwrap_or_else(|| {
+            let place = home().map(|home| home.display().to_string()).unwrap_or_default();
+            format!("Chatty's own Tor is gone from {place}, and Chatty does not use another in its place unseen. {}", get_another())
+        }));
     }
     let Some(found) = installed() else { return Err(old.unwrap_or(MISSING.into())) };
     recent(found).map_err(|why| format!("{why}. {}", get_another()))
@@ -246,7 +322,7 @@ fn lyrebird_on_path() -> Option<PathBuf> {
 /// The Tor installed on this computer, not checked yet.
 fn installed() -> Option<Program> {
     let path = on_path(Path::new(&format!("tor{}", std::env::consts::EXE_SUFFIX)))?;
-    Some(Program { path: path.into_os_string(), libraries: None, transports: lyrebird_on_path() })
+    Some(Program { path: path.into_os_string(), libraries: None, transports: lyrebird_on_path(), own: false })
 }
 
 /// The folder of the programs for bridges, next to `tor` in a bundle.
@@ -293,6 +369,7 @@ fn bundled(folder: PathBuf) -> Program {
         path: folder.join(format!("tor{}", std::env::consts::EXE_SUFFIX)).into_os_string(),
         transports: lyrebird(&folder.join(TRANSPORTS)),
         libraries: Some(folder),
+        own: true,
     }
 }
 
@@ -658,7 +735,8 @@ mod tests {
     #[test]
     fn a_bundled_tor_looks_for_code_only_in_its_own_folder() {
         let of = |libraries: Option<PathBuf>| {
-            let command = Program { path: "tor".into(), libraries, transports: None }.command();
+            let own = libraries.is_some();
+            let command = Program { path: "tor".into(), libraries, transports: None, own }.command();
             let set = command.get_envs().map(|(name, value)| (name.to_owned(), value.map(PathBuf::from)));
             set.collect::<std::collections::HashMap<_, _>>()
         };
@@ -669,7 +747,7 @@ mod tests {
             assert_eq!(other[std::ffi::OsStr::new(name)], None);
         }
         for name in ["LD_PRELOAD", "LD_AUDIT"] {
-            assert!(own[std::ffi::OsStr::new(name)].is_none() && other[std::ffi::OsStr::new(name)].is_none());
+            assert!([&own, &other].iter().all(|set| set.get(std::ffi::OsStr::new(name)).is_none_or(Option::is_none)));
         }
     }
 
@@ -697,11 +775,11 @@ mod tests {
             std::fs::write(dir.path().join("new"), format!("#!/bin/sh\necho '{says}'\n")).unwrap();
             std::fs::set_permissions(dir.path().join("new"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
             assert!(Command::new("cp").arg("-p").arg(dir.path().join("new")).arg(&path).status().unwrap().success());
-            Program { path: path.into_os_string(), libraries: None, transports: None }
+            Program { path: path.into_os_string(), libraries: None, transports: None, own: false }
         };
         assert!(recent(program("Tor version 0.4.9.18.")).is_ok());
         assert!(recent(program("Tor version 0.4.8.25.")).unwrap_err().contains("0.4.9.14 or newer"));
         assert!(recent(program("not a tor")).unwrap_err().contains("which version"));
-        assert_eq!(recent(Program { path: "/no/such/tor".into(), libraries: None, transports: None }), Err(MISSING.into()));
+        assert_eq!(recent(Program { path: "/no/such/tor".into(), libraries: None, transports: None, own: false }), Err(MISSING.into()));
     }
 }
