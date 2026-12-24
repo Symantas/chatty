@@ -28,6 +28,8 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::crypto::sha256;
@@ -144,12 +146,42 @@ pub struct Program {
     pub transports: Option<PathBuf>,
 }
 
+/// All that Chatty's own Tor gets of Chatty's variables: what it needs to run, and nothing that has it load code.
+const KEPT: [&str; 14] = [
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "TZ",
+    "LANG",
+    "LC_ALL",
+    "NUMBER_OF_PROCESSORS",
+];
+
 impl Program {
+    /// Whether this is one from a bundle that Chatty got and checked, in its own folder.
+    pub fn is_own(&self) -> bool {
+        self.libraries.as_ref().zip(home()).is_some_and(|(libraries, home)| libraries.starts_with(home))
+    }
+
     /// A command that runs this Tor, with nothing around it that would have it load other code.
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
-        for name in ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"] {
-            command.env_remove(name);
+        if self.is_own() {
+            command.env_clear();
+            command.envs(KEPT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+        }
+        for (name, _) in std::env::vars_os() {
+            // (LD_LIBRARY_PATH too: Chatty asks about it, but Tor would load from there as well)
+            if name.to_str().is_none_or(|name| ["LD_", "DYLD_", "GLIBC_TUNABLES", "TOR_PT_"].iter().any(|start| name.starts_with(start))) {
+                command.env_remove(name);
+            }
         }
         // OpenSSL's settings can name code to load, too.
         const OPENSSL: [&str; 3] = ["OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"];
@@ -203,6 +235,45 @@ pub fn find() -> Option<Program> {
 /// that is an error, and no other Tor is run in its place. The others say which
 /// version they are, and an old one is refused.
 pub fn locate() -> Result<Program, String> {
+    let program = choose()?;
+    let own = program.is_own();
+    *USED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Used { path: program.path.clone().into(), own });
+    Ok(program)
+}
+
+/// The Tor that was found last.
+#[derive(Clone, Debug)]
+pub struct Used {
+    pub path: PathBuf,
+    /// Chatty's own, whose files it knows.
+    pub own: bool,
+}
+
+static USED: Mutex<Option<Used>> = Mutex::new(None);
+
+pub fn used() -> Option<Used> {
+    USED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What you should know about that Tor: that it is not Chatty's own.
+pub fn note() -> Option<String> {
+    let tor = used().filter(|tor| !tor.own)?;
+    let path = tor.path.display();
+    Some(if std::env::var_os("CHATTY_TOR").is_some() {
+        format!("the variable CHATTY_TOR has Chatty use another Tor than its own: {path}. It learns who your friends are. If you did not set that, unset it")
+    } else {
+        format!("Chatty has no Tor of its own here, so it uses the one on your PATH: {path}. It learns who your friends are")
+    })
+}
+
+/// Your signed store says that Chatty has its own Tor here.
+static OWN_EXPECTED: AtomicBool = AtomicBool::new(false);
+
+pub fn expect_own(own: bool) {
+    OWN_EXPECTED.store(own, Ordering::SeqCst);
+}
+
+fn choose() -> Result<Program, String> {
     if let Some(chosen) = std::env::var_os("CHATTY_TOR") {
         // Its full path: Tor may be started in another folder.
         let chosen = Path::new(&chosen);
@@ -224,6 +295,13 @@ pub fn locate() -> Result<Program, String> {
             return own(&home, bundle.files);
         }
         old = holds_one(&home).then(|| own(&home, bundle.files).err()).flatten();
+    }
+    if OWN_EXPECTED.load(Ordering::SeqCst) {
+        // (`old`: it is there, but not as it should be)
+        return Err(old.unwrap_or_else(|| {
+            let place = home().map(|home| home.display().to_string()).unwrap_or_default();
+            format!("Chatty's own Tor is gone from {place}, and Chatty does not use another in its place unseen. {}", get_another())
+        }));
     }
     let Some(found) = installed() else { return Err(old.unwrap_or(MISSING.into())) };
     recent(found).map_err(|why| format!("{why}. {}", get_another()))
@@ -669,7 +747,7 @@ mod tests {
             assert_eq!(other[std::ffi::OsStr::new(name)], None);
         }
         for name in ["LD_PRELOAD", "LD_AUDIT"] {
-            assert!(own[std::ffi::OsStr::new(name)].is_none() && other[std::ffi::OsStr::new(name)].is_none());
+            assert!([&own, &other].iter().all(|set| set.get(std::ffi::OsStr::new(name)).is_none_or(Option::is_none)));
         }
     }
 

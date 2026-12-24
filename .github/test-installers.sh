@@ -21,18 +21,20 @@ while [ $# -gt 1 ]; do
     [ "$1" != -o ] || out=$2
     shift
 done
+[ "$out" = - ] && exec cat "$SERVED/${1##*/}" 2>/dev/null
 cp "$SERVED/${1##*/}" "$out" 2>/dev/null
 END
 chmod +x "$t/bin/curl"
 export PATH="$t/bin:$PATH"
 
 release() { # folder version
+    # (the last line is what an installer reads without running it)
     mkdir -p "$t/$1/$name"
-    printf '#!/bin/sh\necho "chatty %s"\n' "$2" >"$t/$1/$name/chatty"
+    printf '#!/bin/sh\necho "chatty %s"\n# chatty-version=%s;\n' "$2" "$2" >"$t/$1/$name/chatty"
     chmod +x "$t/$1/$name/chatty"
     cp "$installer" "$t/$1/$name/"
     tar -czf "$t/$1/$name.tar.gz" -C "$t/$1" "$name"
-    (cd "$t/$1" && sha256sum "$name.tar.gz" >SHA256SUMS)
+    (cd "$t/$1" && sha256sum "$name.tar.gz" "$name/chatty" >SHA256SUMS)
 }
 
 tests=0
@@ -61,6 +63,8 @@ cp -r "$t/0.11" "$t/damaged"
 echo more >>"$t/damaged/$name.tar.gz"
 cp -r "$t/0.11" "$t/not-listed"
 sed -i 's/chatty/other/' "$t/not-listed/SHA256SUMS"
+cp -r "$t/0.11" "$t/other-program"
+sed -i "s|^[0-9a-f]*  $name/chatty|$(printf '%064d' 0)  $name/chatty|" "$t/other-program/SHA256SUMS"
 
 check "a damaged archive, on a new computer" damaged "does not match its SHA-256" none "$installer"
 check "a release" 0.9 accepted "chatty 0.9.0" "$installer"
@@ -68,6 +72,7 @@ check "an upgrade" 0.10 accepted "chatty 0.10.0" "$installer"
 check "an older release in place of the latest" 0.9 "older than the 0.10.0 you have" "chatty 0.10.0" "$installer"
 check "a damaged archive" damaged "does not match its SHA-256" "chatty 0.10.0" "$installer"
 check "an archive that is not in the list" not-listed "does not match its SHA-256" "chatty 0.10.0" "$installer"
+check "a program that is not the one in the list" other-program "does not match its SHA-256" "chatty 0.10.0" "$installer"
 check "nothing to download" nowhere "could not download" "chatty 0.10.0" "$installer"
 check "an older version, with --allow-older" 0.9 accepted "chatty 0.9.0" "$installer" --allow-older
 check "an unpacked archive" nowhere accepted "chatty 0.11.0" "$t/0.11/$name/install.sh"

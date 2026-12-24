@@ -622,14 +622,14 @@ mod linux_only {
     }
 
     #[test]
-    fn debugging_on_purpose_is_allowed() {
+    fn debugging_on_purpose_is_allowed_only_in_a_build_for_it() {
         if is_child() {
             crate::hardening::harden_process();
-            assert!(allow_debugging());
+            assert_eq!(allow_debugging(), cfg!(feature = "debugging"));
             return;
         }
         let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "integrity::tests::linux_only::debugging_on_purpose_is_allowed", "--nocapture"])
+            .args(["--exact", "integrity::tests::linux_only::debugging_on_purpose_is_allowed_only_in_a_build_for_it", "--nocapture"])
             .env(CHILD, "1")
             .env(ALLOW_DEBUGGING, "1")
             .status()

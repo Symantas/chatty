@@ -49,6 +49,10 @@ pub(super) fn finish_wipe(home: &Path, opened: bool, wiping: bool) -> std::resul
             shared => shared.ok().flatten(), // (nothing can be written there, perhaps: it still opens)
         };
     }
+    #[cfg(unix)]
+    if is_root() && std::fs::metadata(home).is_ok_and(|info| std::os::unix::fs::MetadataExt::uid(&info) != 0) {
+        return Ok(open); // with root's rights it could reach what its owner can't: they finish it themselves
+    }
     let pending = wipe::pending(home);
     let home = pending.as_ref().ok().and_then(|pending| pending.as_deref()).unwrap_or(home).to_owned();
     let done = match pending {

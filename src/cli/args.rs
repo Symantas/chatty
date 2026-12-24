@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::files::MAX_FILE_SIZE;
+use crate::keystore::Protection;
 
 pub(super) fn megabytes(text: &str) -> std::result::Result<u64, String> {
     match text.parse::<u64>() {
@@ -158,6 +159,14 @@ pub(super) enum BridgesAction {
 pub(super) enum GuardAction {
     /// Show how Chatty's memory is protected (the default)
     Status,
+    /// Turn on every protection that this computer can run: one question, and your system asks for your password once
+    On {
+        /// Do not ask (you agree to what 'chatty guard on' explains)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Go back to what Chatty does without your permission. Asks for your passphrase
+    Off,
     /// Load the kernel guard: no other program, administrator included, can then debug Chatty or open its memory. Asks first; needs administrator rights once
     Install {
         /// Do not ask (you agree to what 'chatty guard install' explains)
@@ -180,9 +189,6 @@ pub(super) enum GuardAction {
         /// Move it back into your own folder
         #[arg(long)]
         undo: bool,
-        /// Only the part of --undo that needs administrator rights (on Windows, Chatty runs this itself)
-        #[arg(long, hide = true, requires = "undo")]
-        as_administrator: bool,
     },
     /// Whether Chatty may look at the devices connected to this computer for ones that can read its memory or type for you
     Devices {
@@ -194,12 +200,41 @@ pub(super) enum GuardAction {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Whether the chats are covered while another window is in front
+    Cover {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Lock the chat window after so many minutes without a key or click (10 unless you change it; 0: only when you lock it)
+    LockAfter {
+        #[arg(value_parser = clap::value_parser!(u32).range(0..=i64::from(Protection::MOST_MINUTES)))]
+        minutes: u32,
+    },
+    /// Forget messages so many minutes after you read them (60 unless you change it; 0: only when it locks or you quit)
+    ClearAfter {
+        #[arg(value_parser = clap::value_parser!(u32).range(0..=i64::from(Protection::MOST_MINUTES)))]
+        minutes: u32,
+    },
+    /// Replace the locked Chatty with another version of it. The installers use this
+    Upgrade {
+        /// The new program
+        file: PathBuf,
+        /// Its SHA-256, as you know it from elsewhere than from that file's folder
+        sha256: String,
+    },
     /// Unload the kernel guard (and its start-up service)
     Remove {
         /// Do not ask
         #[arg(long)]
         yes: bool,
     },
+}
+
+impl GuardAction {
+    /// Whether it is all about the program and the kernel guard, and needs nothing of your Chatty folder.
+    pub(super) fn for_administrators(&self) -> bool {
+        matches!(self, GuardAction::Install { .. } | GuardAction::Lock { .. } | GuardAction::Remove { .. } | GuardAction::Upgrade { .. })
+    }
 }
 
 #[derive(Subcommand, Debug)]

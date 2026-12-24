@@ -96,7 +96,7 @@ fn every_variable_is_known() {
 
 #[cfg(any(target_os = "linux", windows))]
 mod everywhere {
-    use super::attack::{open_until, Outcome};
+    use super::attack::{closed, Outcome};
     use super::program::*;
     use std::path::Path;
     use std::process::{Child, Command, Output, Stdio};
@@ -199,7 +199,7 @@ mod everywhere {
         let unlocked = output.status.success() && text(&output).contains("No contacts yet");
         tool.assert_running();
         let stopped = !output.status.success() && text(&output).contains(&name);
-        open_until("phase 1", outcome(unlocked, stopped, &text(&output), &[], "keys are unlocked next to a spy tool"));
+        closed(outcome(unlocked, stopped, &text(&output), &[], "keys are unlocked next to a spy tool"));
     }
 
     /// The note only puts the look at other programs off until your passphrase is there, but that is what a spy tool waits for.
@@ -221,10 +221,7 @@ mod everywhere {
         // (What it says once it has the passphrase comes too late.)
         let before = said.split("Passphrase:").next().unwrap();
         let proof = "the passphrase is asked for next to a spy tool";
-        open_until(
-            "phase 1",
-            outcome(said.contains("Passphrase:"), !output.status.success() && before.contains(&name), before, &[], proof),
-        );
+        closed(outcome(said.contains("Passphrase:"), !output.status.success() && before.contains(&name), before, &["not-watching"], proof));
     }
 
     /// Without the keyring an old copy of your contacts goes unnoticed, and your key is not tied to this computer.
@@ -261,22 +258,19 @@ mod everywhere {
 
         let (found, said) = looked(true);
         let off = !found && said.contains("No contacts yet") && said.contains("rollback protection is off");
-        open_until(
-            "phase 1",
-            outcome(
-                off,
-                found || !said.contains("rollback protection is off"),
-                &said,
-                &["CHATTY_NO_KEYRING"],
-                "the keyring is not used, as if there were none",
-            ),
-        );
+        closed(outcome(
+            off,
+            found || !said.contains("rollback protection is off"),
+            &said,
+            &["CHATTY_NO_KEYRING"],
+            "the keyring is not used, as if there were none",
+        ));
     }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::attack::{open_until, Outcome};
+    use super::attack::{closed, Outcome};
     use super::everywhere::*;
     use super::fake_tor::{onion, FakeTor};
     use super::program::*;
@@ -405,7 +399,7 @@ mod linux {
         let ran = output.status.success() && told.exists();
         let proof = "a Tor of someone else's made the address";
         let checked = !output.status.success() && !told.exists();
-        open_until("phase 1", outcome(ran, checked, &text(&output), &[name, folder.to_str().unwrap()], proof));
+        closed(outcome(ran, checked, &text(&output), &[name, folder.to_str().unwrap()], proof));
     }
 
     #[test]
@@ -445,16 +439,13 @@ mod linux {
 
         let (given, said) = ask(&[("CHATTY_BRIDGES", &planted)]);
         let proof = "Tor is given another bridge than the signed one";
-        open_until(
-            "phase 1",
-            outcome(
-                given.contains("192.0.2.66:443"),
-                given.contains("192.0.2.1:443"),
-                &said,
-                &["CHATTY_BRIDGES", &planted, "192.0.2.66"],
-                proof,
-            ),
-        );
+        closed(outcome(
+            given.contains("192.0.2.66:443"),
+            given.contains("192.0.2.1:443"),
+            &said,
+            &["CHATTY_BRIDGES", &planted, "192.0.2.66"],
+            proof,
+        ));
     }
 
     #[test]
@@ -472,7 +463,7 @@ mod linux {
 
         let said = leave(&[("CHATTY_COVER", "0")]);
         let proof = "the chats stay in sight while you are in another window";
-        open_until("phase 1", outcome(!said.contains("Chatty is covered"), said.contains("Chatty is covered"), &said, &[], proof));
+        closed(outcome(!said.contains("Chatty is covered"), said.contains("Chatty is covered"), &said, &[], proof));
     }
 
     /// What an open window shows once nobody has touched it for an hour: whether it locked, whether what
@@ -529,26 +520,29 @@ mod linux {
     fn the_lock_turned_off_by_a_variable() {
         let alice = Alice::online();
         let Some((locked, _, said)) = an_hour_later(&alice, &[]) else {
-            return open_until("phase 1", Outcome::CannotRun(NO_CLOCK.into()));
+            return closed(Outcome::CannotRun(NO_CLOCK.into()));
         };
         assert!(locked, "{said}");
 
         let (locked, _, said) = an_hour_later(&alice, &[("CHATTY_LOCK_AFTER", "0")]).unwrap();
-        open_until("phase 1", outcome(!locked, locked, &said, &[], "the window is open after an hour alone"));
+        closed(outcome(!locked, locked, &said, &[], "the window is open after an hour alone"));
     }
 
     /// Only without the lock: that forgets what was read, too.
     #[test]
     fn what_was_read_kept_by_a_variable() {
         let alice = Alice::online();
-        let open = ("CHATTY_LOCK_AFTER", "0");
-        let Some((_, kept, said)) = an_hour_later(&alice, &[open]) else {
-            return open_until("phase 1", Outcome::CannotRun(NO_CLOCK.into()));
+        let mut open = clean(&alice.home);
+        open.args(["guard", "lock-after", "0"]);
+        let open = end(open, &format!("{ALICE_PW}\n")); // as she chose, with her passphrase
+        assert!(open.status.success(), "{}", text(&open));
+        let Some((_, kept, said)) = an_hour_later(&alice, &[]) else {
+            return closed(Outcome::CannotRun(NO_CLOCK.into()));
         };
         assert!(!kept, "{said}");
 
-        let (_, kept, said) = an_hour_later(&alice, &[open, ("CHATTY_CLEAR_AFTER", "0")]).unwrap();
-        open_until("phase 1", outcome(kept, !kept, &said, &[], "what was read an hour ago is still there"));
+        let (_, kept, said) = an_hour_later(&alice, &[("CHATTY_CLEAR_AFTER", "0")]).unwrap();
+        closed(outcome(kept, !kept, &said, &[], "what was read an hour ago is still there"));
     }
 
     /// Compile a library for a program to load; None without a C compiler.

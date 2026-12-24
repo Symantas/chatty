@@ -11,6 +11,9 @@ on:
       sha256:
         description: The SHA-256 of the archive
         value: ${{ jobs.build.outputs.sha256 }}
+      program:
+        description: The SHA-256 of the program in it, which a locked Chatty checks when it upgrades itself
+        value: ${{ jobs.build.outputs.program }}
 
 permissions:
   contents: read
@@ -29,6 +32,7 @@ jobs:
     timeout-minutes: 40
     outputs:
       sha256: ${{ steps.sum.outputs.sha256 }}
+      program: ${{ steps.sum.outputs.program }}
     steps:
       # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -43,6 +47,12 @@ jobs:
       - name: Build (with exactly the dependencies in Cargo.lock)
         shell: bash
         run: cargo build --release --locked --target ${{ inputs.target }}
+      - name: Check that it is no build for debugging, and that it says its version to the installers
+        shell: bash
+        run: |
+          program=target/${{ inputs.target }}/release/chatty${{ runner.os == 'Windows' && '.exe' || '' }}
+          if grep -qa CHATTY_ALLOW_DEBUGGING "$program"; then echo "this program can be debugged"; exit 1; fi
+          grep -qaF "chatty-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1);" "$program"
       - name: Let the test that nothing goes past Tor make a network of its own (Linux)
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -67,10 +77,13 @@ jobs:
           python .github/notices.py ${{ inputs.target }} "$name/THIRD-PARTY-NOTICES.txt"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Compress-Archive -Path $name -DestinationPath "$name.zip"
-      - name: Report its SHA-256
+      - name: Report its SHA-256, and that of the program
         id: sum
         shell: bash
-        run: echo "sha256=$(sha256sum < chatty-${{ inputs.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }} | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        run: |
+          name=chatty-${{ inputs.target }}
+          echo "sha256=$(sha256sum < "$name.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "program=$(sha256sum < "$name/chatty${{ runner.os == 'Windows' && '.exe' || '' }}" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       # Pinned as above. (v7.0.2)
       - name: Hand the archive to the job that publishes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

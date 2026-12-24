@@ -40,6 +40,7 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
         }
     })?;
     say_warnings(store);
+    allow_looking(store, agreed() != Some(false))?;
     follow_permission(store)?;
     warn_if_unanchored(store);
     println!("Created your identity in {}.\n", store.home.display());
@@ -55,6 +56,17 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
     cmd_chat(&ChatArgs::default(), store, Some(identity)) // unlocked already: no second passphrase
 }
 
+/// Whether Chatty may look at other programs and at devices, in your signed store: the page asked about both at once.
+fn allow_looking(store: &KeyStore, allowed: bool) -> Result<()> {
+    if store.watch()? != allowed {
+        store.set_watch(allowed)?;
+    }
+    if store.devices()? != allowed {
+        store.set_devices(allowed)?;
+    }
+    Ok(())
+}
+
 /// A person at a terminal with room for the full-screen pages.
 pub(super) fn pages_fit() -> bool {
     interactive() && std::env::var("TERM").as_deref() != Ok("dumb") && welcome::fits()
@@ -64,14 +76,14 @@ pub(super) fn pages_fit() -> bool {
 /// still missing. None: closed before the end. `taken`: the usernames of your other profiles.
 pub(super) fn first_run(store: &Arc<KeyStore>, identity: Option<Arc<Identity>>, taken: Vec<String>) -> Result<Option<Arc<Identity>>> {
     let known = identity.is_some();
-    if !known {
-        crate::integrity::watch_others(false); // not before you have seen that it does
-    }
     harden_process();
     check_startup_risks()?;
     let host = Arc::new(Pages { taken, ..Pages::new(store.clone(), identity) });
-    let allowed = Allowed { install: (!install::installed()).then_some(true), watch: !known || store.watch().unwrap_or(false) };
-    let end = welcome::first_run(host.clone(), allowed, known, known && store.relay()?.is_some());
+    let allowed = Allowed {
+        install: agreed() == Some(true) && !install::installed(),
+        watch: if known { store.watch()? } else { agreed() != Some(false) },
+    };
+    let end = welcome::first_run(host.clone(), allowed, known);
     host.drop_device(); // one that was left before its code was written down
     let end = end?;
     let identity = host.identity.lock().unwrap().take();
@@ -88,11 +100,14 @@ pub(super) struct Pages {
     not_tied: Mutex<Option<Trouble>>,
     /// The usernames of your other profiles.
     pub(super) taken: Vec<String>,
+    /// There was no key yet when the pages opened.
+    new: bool,
 }
 
 impl Pages {
     pub(super) fn new(store: Arc<KeyStore>, identity: Option<Arc<Identity>>) -> Pages {
-        Pages { store, identity: Mutex::new(identity), device: Mutex::default(), not_tied: Mutex::default(), taken: vec![] }
+        let new = !store.exists();
+        Pages { store, identity: Mutex::new(identity), device: Mutex::default(), not_tied: Mutex::default(), taken: vec![], new }
     }
 
     fn drop_device(&self) {
@@ -110,15 +125,12 @@ impl Pages {
             self.drop_device(); // (one that the key uses stays)
             *self.identity.lock().unwrap() = Some(made?);
         }
-        if store.watch()? != allowed.watch {
-            store.set_watch(allowed.watch)?;
-        }
-        if store.devices()? != allowed.watch {
-            store.set_devices(allowed.watch)?; // the page asks about both at once
+        if self.new {
+            allow_looking(store, allowed.watch)?; // (one that is set up has what you chose)
         }
         follow_permission(store)?;
         let mut troubles: Vec<Trouble> = self.not_tied.lock().unwrap().take().into_iter().collect();
-        if allowed.install == Some(true) && !install::installed() {
+        if allowed.install && !install::installed() {
             doing("Installing Chatty");
             troubles.extend(install::install().err().map(|e| format!("Chatty could not install itself: {e}.")));
         }
@@ -131,6 +143,8 @@ impl Pages {
         if have_tor && store.direct()?.is_none() {
             doing("Making your address on Tor");
             troubles.extend(make_inbox(store).err().map(|e| format!("Your address on Tor could not be made: {e}.")));
+            remember_own_tor(store);
+            troubles.extend(tor_bundle::note().map(|note| format!("Note: {note}.")));
         }
         troubles.extend(store.take_warnings().into_iter().map(|warning| format!("Note: {warning}.")));
         let key = store.public_key()?;

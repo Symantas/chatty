@@ -15,6 +15,10 @@
 # first time, starts Chatty's setup. Nothing outside your home directory is
 # touched. It never replaces Chatty with an older version unless you ask.
 #
+# A locked Chatty ('chatty guard on') is upgraded by itself, with your password: it
+# puts the new program in its place, checked against its SHA-256. The new one is
+# never run from your folders, where another program could have changed it.
+#
 #   --source           build from source
 #   --no-modify-path   leave your shell's startup file alone
 #   --no-setup         do not start Chatty afterwards
@@ -102,8 +106,17 @@ target() {
     esac
 }
 
-# The version that the program $1 says it is, such as 0.4.2 (nothing if it does not say).
-version_of() { "$1" --version 2>/dev/null </dev/null | sed -n 's/^chatty \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p'; }
+# The version written in the program $1, such as 0.8.0 (nothing before that): read, not run.
+written_version() {
+    LC_ALL=C tr -c '0-9a-z.=;-' '\n' <"$1" | LC_ALL=C sed -n 's/^.*chatty-version=\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\);.*$/\1/p' | head -n 1
+}
+
+# The version of the program $1, which may be run (nothing if it does not say).
+version_of() {
+    written=$(written_version "$1" 2>/dev/null)
+    if [ -n "$written" ]; then echo "$written"
+    else "$1" --version 2>/dev/null </dev/null | sed -n 's/^chatty \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p'; fi
+}
 
 older() { # whether version $1 is older than version $2
     awk -v a="$1" -v b="$2" 'BEGIN {
@@ -114,22 +127,29 @@ older() { # whether version $1 is older than version $2
 }
 
 # The release's program for this computer, into $1, checked against the release's
-# SHA256SUMS. Fails (quietly) if it cannot be downloaded.
+# SHA256SUMS, and what its SHA-256 must be into $program_sum. The list stays in this
+# script, never in a file. Fails (quietly) if it cannot be downloaded.
 download() {
     name=chatty-$(target)
     tag=$version
     [ "$tag" != latest ] || tag=
     # shellcheck disable=SC2086 # no tag: the latest release
-    if ! use_gh || ! gh release download $tag --repo "$REPO" --dir "$work" --pattern "$name.tar.gz" --pattern SHA256SUMS 2>/dev/null; then
-        fetch "$release_url/$name.tar.gz" "$work/$name.tar.gz" && fetch "$release_url/SHA256SUMS" "$work/SHA256SUMS" || return 1
+    if ! use_gh || ! gh release download $tag --repo "$REPO" --dir "$work" --pattern "$name.tar.gz" 2>/dev/null ||
+        ! sums=$(gh release download $tag --repo "$REPO" --pattern SHA256SUMS --output - 2>/dev/null); then
+        fetch "$release_url/$name.tar.gz" "$work/$name.tar.gz" && sums=$(fetch "$release_url/SHA256SUMS" -) || return 1
     fi
-    expected=$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")
+    expected=$(listed "$name.tar.gz")
+    program_sum=$(listed "$name/chatty")
     if [ -z "$expected" ] || [ "$expected" != "$(sha256 "$work/$name.tar.gz")" ]; then
         fail "the download of $name.tar.gz does not match its SHA-256 checksum: not installed. Try again later, or build from source: add --source"
     fi
     # (set -e does not apply inside a function called as a condition: check each step.)
-    tar -xzf "$work/$name.tar.gz" -C "$work" && cp "$work/$name/chatty" "$1"
+    tar -xzf "$work/$name.tar.gz" -C "$work" && cp "$work/$name/chatty" "$1" || return 1
+    [ -z "$program_sum" ] || [ "$program_sum" = "$(sha256 "$1")" ] || fail "the program in $name.tar.gz does not match its SHA-256 checksum: not installed"
 }
+
+# What $sums has for the file $1.
+listed() { printf '%s\n' "$sums" | awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }'; }
 
 # The source code: the one next to this file, or downloaded.
 source_dir() {
@@ -183,7 +203,15 @@ if [ "$(uname -s)" = Darwin ] && [ -n "$source_only" ]; then
     say "warning: macOS is deprecated. Chatty is not tested on it; this builds it as it stands, without fixes for macOS."
 fi
 
-new=$work/chatty
+# Locked: what starts Chatty leads to a program that only an administrator can change.
+locked=/usr/local/bin/chatty
+[ "$(readlink "$bin/chatty" 2>/dev/null)" = "$locked" ] || locked=
+if [ -n "$locked" ] && [ ! -f "$locked" ]; then
+    say "warning: Chatty was locked here, but its locked program $locked is gone. To lock this one, run once it is installed: chatty guard on"
+    locked=
+fi
+
+new=$work/chatty program_sum=
 if [ -z "$source_only" ] && [ -n "$here" ] && [ -f "$here/chatty" ] && [ ! -f "$here/Cargo.toml" ]; then
     say "installing the ready-made Chatty from $here"
     cp "$here/chatty" "$new"
@@ -197,29 +225,36 @@ else
     say "downloaded, and its checksum matches"
 fi
 chmod 755 "$new"
-"$new" --version >/dev/null 2>&1 || fail "the program does not run on this computer"
+[ -n "$program_sum" ] || [ -z "$locked" ] || program_sum=$(sha256 "$new")
+if [ -n "$locked" ]; then
+    version_new=$(written_version "$new") # not run: it is in your folder
+    [ -n "$version_new" ] || [ -n "$allow_older" ] || fail "the new program does not say its version, so it may be older than yours: not installed. If you do want it, add --allow-older"
+else
+    "$new" --version >/dev/null 2>&1 || fail "the program does not run on this computer"
+    version_new=$(version_of "$new")
+fi
 installed=
 if [ -e "$bin/chatty" ]; then
     installed=$(version_of "$bin/chatty")
-    [ -n "$installed" ] || say "the Chatty you have does not say its version, so this may be an older one: $("$new" --version)"
+    [ -n "$installed" ] || say "the Chatty you have does not say its version, so this may be an older one: $version_new"
 fi
-if [ -n "$installed" ] && [ -z "$allow_older" ] && older "$(version_of "$new")" "$installed"; then
-    fail "this is Chatty $(version_of "$new"), older than the $installed you have: not installed. If you do want the older one, add --allow-older"
+if [ -n "$installed" ] && [ -z "$allow_older" ] && older "$version_new" "$installed"; then
+    fail "this is Chatty $version_new, older than the $installed you have: not installed. If you do want the older one, add --allow-older"
 fi
 
-# Replace the program in one step, never writing through an old link (Chatty
-# 0.1, in Python, put a link to its environment here).
-locked=
-[ "$(readlink "$bin/chatty" 2>/dev/null)" != /usr/local/bin/chatty ] || locked=yes
-tmp=$(mktemp "$bin/.chatty.XXXXXX")
-cp "$new" "$tmp"
-chmod 755 "$tmp"
-mv -f "$tmp" "$bin/chatty"
 rm -rf "$data/venv" # Chatty 0.1's Python environment, if there is one
-say "installed $("$bin/chatty" --version) as $bin/chatty"
-if [ -n "$locked" ]; then # with 'chatty guard lock' or 'guard install': this version goes there too
-    "$bin/chatty" guard lock --yes </dev/null ||
-        say "the locked Chatty is still the old version. This one works, but is not locked: run $bin/chatty guard lock"
+if [ -n "$locked" ] && "$locked" guard upgrade --help >/dev/null 2>&1 </dev/null; then
+    "$locked" guard upgrade "$new" "$program_sum" </dev/null || fail "the locked Chatty is still the old version (see above)"
+    say "installed $("$locked" --version) as $locked"
+else
+    # Replace the program in one step, never writing through an old link (Chatty
+    # 0.1, in Python, put a link to its environment here).
+    tmp=$(mktemp "$bin/.chatty.XXXXXX")
+    cp "$new" "$tmp"
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$bin/chatty"
+    say "installed $("$bin/chatty" --version) as $bin/chatty"
+    [ -z "$locked" ] || say "your locked Chatty is from before 0.8 and can't upgrade itself. To lock this one in its place, run once: $bin/chatty guard lock"
 fi
 
 # --- PATH ------------------------------------------------------------------------------

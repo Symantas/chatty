@@ -29,9 +29,9 @@
 //! Each time, every check runs, and all they found is reported ([`Findings`]).
 //! What Chatty does then depends on how much it proves ([`Strength`]): it stops
 //! (wipes the keys in guarded memory, says what it saw and exits with status
-//! 70), locks its screen, or tells you. To debug Chatty on purpose, set
-//! CHATTY_ALLOW_DEBUGGING=1: debugger and code checks are then skipped (a
-//! breakpoint changes code), the others stay.
+//! 70), locks its screen, or tells you. To debug Chatty on purpose, build it with
+//! `--features debugging` and set CHATTY_ALLOW_DEBUGGING=1: debugger and code checks are
+//! then skipped (a breakpoint changes code), the others stay. A released Chatty has no such switch.
 //!
 //! No keys are unlocked while the watchdog does not work ([`working`]), and if it
 //! stops looking later, a second thread (`heartbeat`) stops Chatty.
@@ -67,7 +67,7 @@ pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
 #[cfg(windows)]
 pub(crate) use windows::asking_windows;
 
-/// Set to 1 to allow debugging Chatty.
+/// Set to 1 to allow debugging Chatty, in one built with `--features debugging`. Any other ignores it.
 pub const ALLOW_DEBUGGING: &str = "CHATTY_ALLOW_DEBUGGING";
 const INTERVAL: Duration = Duration::from_secs(2);
 /// How long the other checks may still take once one has found something. They
@@ -210,7 +210,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub fn allow_debugging() -> bool {
-    std::env::var(ALLOW_DEBUGGING).is_ok_and(|v| v == "1")
+    // (the name is in no program that ignores it, so that build.yml can look for it)
+    #[cfg(feature = "debugging")]
+    return std::env::var(ALLOW_DEBUGGING).is_ok_and(|v| v == "1");
+    #[cfg(not(feature = "debugging"))]
+    false
 }
 
 /// Whether the watchdog may look at the other programs on this computer.
@@ -455,15 +459,30 @@ pub fn startup_risks() -> Vec<String> {
     let variables: &[&str] = if cfg!(target_os = "macos") {
         &["DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"]
     } else if cfg!(unix) {
-        &["LD_PRELOAD", "LD_AUDIT"]
+        // (a program built with musl, as those released are, loads no libraries, so many people's setting is no risk)
+        if cfg!(target_env = "musl") {
+            &["LD_PRELOAD", "LD_AUDIT"]
+        } else {
+            &["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"]
+        }
     } else {
         &[]
     };
     for name in variables {
         if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
-            risks.push(format!("{name} loads code into every program you start: {}", value.to_string_lossy()));
+            let what = if name.ends_with("LIBRARY_PATH") {
+                "has every program you start look for its libraries in"
+            } else {
+                "loads code into every program you start:"
+            };
+            risks.push(format!("{name} {what} {}", value.to_string_lossy()));
         }
     }
+    // A library can hide the variable that brought it, but not that it is there.
+    #[cfg(target_os = "linux")]
+    risks.extend(
+        linux::libraries_from_elsewhere().iter().map(|path| format!("a library from outside the system's folders is in Chatty: {path}")),
+    );
     #[cfg(target_os = "linux")]
     if let Ok(text) = std::fs::read_to_string("/etc/ld.so.preload") {
         let libraries: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();

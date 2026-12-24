@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::hardening::harden_process;
-use crate::keystore::KeyStore;
+use crate::keystore::{KeyStore, Protection};
 use crate::{guard, install, lockdown};
 
 use super::*;
@@ -51,6 +51,9 @@ that loads the guard at every start-up, until 'chatty guard remove'.";
 pub(super) const BOOT_UNIT: &str = "/etc/systemd/system/chatty-guard.service";
 
 pub(super) fn cmd_guard_watch(on: bool, store: &Arc<KeyStore>) -> Result<()> {
+    if on {
+        look_from_now_on(store);
+    }
     unlock(store, true)?;
     store.set_watch(on)?;
     follow_permission(store)?;
@@ -86,13 +89,72 @@ pub(super) fn cmd_guard_devices(on: bool, store: &Arc<KeyStore>) -> Result<()> {
 pub(super) fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<()> {
     match action {
         GuardAction::Status => guard_status(store),
+        GuardAction::On { yes } => cmd_guard_on(*yes, store),
+        GuardAction::Off => cmd_guard_off(store),
+        GuardAction::Cover { state } => {
+            let on = state == "on";
+            change(store, |chosen| chosen.cover = on)?;
+            println!("Your chats {} while another window is in front.", if on { "are covered" } else { "stay visible" });
+            Ok(())
+        }
+        GuardAction::LockAfter { minutes } => {
+            change(store, |chosen| chosen.lock_after = *minutes)?;
+            match minutes {
+                0 => println!("The chat window locks only when you lock it: Ctrl-L."),
+                minutes => println!("The chat window locks after {minutes} minutes without a key or click."),
+            }
+            Ok(())
+        }
+        GuardAction::ClearAfter { minutes } => {
+            change(store, |chosen| chosen.clear_after = *minutes)?;
+            match minutes {
+                0 => println!("Messages you read stay until the chat window locks or you quit."),
+                minutes => println!("Messages go {minutes} minutes after you read them."),
+            }
+            Ok(())
+        }
+        GuardAction::Upgrade { file, sha256 } => guard_upgrade(file, sha256, store),
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot, store),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
         GuardAction::Devices { state } => cmd_guard_devices(state == "on", store),
         GuardAction::Erase { state } => cmd_guard_erase(state == "on", store),
-        GuardAction::Lock { yes, undo: false, .. } => guard_lock(*yes, store),
-        GuardAction::Lock { yes, undo: true, as_administrator } => guard_unlock(*yes, *as_administrator, store),
+        GuardAction::Lock { yes, undo: false } => guard_lock(*yes, store),
+        GuardAction::Lock { yes, undo: true } => guard_unlock(*yes, store),
         GuardAction::Remove { yes } => guard_remove(*yes, store),
+    }
+}
+
+/// Change what your signed store says of how Chatty protects itself: that takes your passphrase.
+fn change(store: &Arc<KeyStore>, change: impl FnOnce(&mut Protection)) -> Result<()> {
+    unlock(store, true)?;
+    Ok(store.change_protection(change)?)
+}
+
+/// What an administrator's part of Chatty is started with, before anything else.
+pub(super) const AS_ADMINISTRATOR: &str = "--as-administrator";
+
+/// The part of a command that runs with administrator rights, which Chatty starts itself (as does the
+/// system, for the kernel guard). It knows nothing of a Chatty folder: what is in one, any program of
+/// yours can have put there, and with these rights it could reach much further.
+pub(super) fn as_administrator(args: &[String]) -> i32 {
+    let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        _ if cfg!(unix) && !is_root() => fail("only an administrator can do this. Chatty asks for these rights itself: chatty guard on"),
+        ["lock"] => Ok(()), // the copy that runs this is in its place already
+        ["install"] => load_guard(false),
+        ["install", "--boot"] => load_guard(true),
+        ["remove"] => unload_guard(),
+        #[cfg(windows)]
+        ["unlock"] => lockdown::locked()
+            .ok_or_else(|| CliError::Message("Chatty is not locked".into()))
+            .and_then(|target| lockdown::remove(&target).map_err(CliError::Message)),
+        _ => fail("this is for Chatty itself"),
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
     }
 }
 
@@ -111,12 +173,14 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
     } else if let Some(locked) = lockdown::locked() {
         println!("Program file: this is not the locked Chatty, which is {}", locked.display());
     } else {
-        println!("Program file: other programs of yours can replace it ('chatty guard lock' stops that)");
+        println!("Program file: other programs of yours can replace it ('chatty guard on' stops that)");
     }
+    println!("Every layer (those of the chat window are shown in the chat):");
+    crate::layers::all(store, crate::layers::Shown::Nowhere).iter().for_each(|layer| println!("  {layer}"));
     println!("Inside Chatty:");
     if crate::integrity::watching() {
         let debugging = if crate::integrity::allow_debugging() {
-            " (debugger, tool, open-memory and code-change checks off: CHATTY_ALLOW_DEBUGGING=1)"
+            " (debugger, tool, open-memory and code-change checks off: a build for debugging)"
         } else {
             ""
         };
@@ -225,7 +289,6 @@ pub(super) fn protect_before_administrator(store: &KeyStore) -> Result<()> {
     #[cfg(target_os = "linux")]
     go_on_in_fresh_memory()?;
     harden_process();
-    // Not even with CHATTY_ALLOW_DEBUGGING=1.
     if let Some(pid) = crate::hardening::tracer() {
         return fail(format!("another program (process {pid}) is tracing Chatty, so it does not ask for administrator rights"));
     }
@@ -306,13 +369,7 @@ pub(super) fn guard_lock(yes: bool, store: &KeyStore) -> Result<()> {
         lockdown::put(&program, &target).map_err(CliError::Message)?;
         #[cfg(not(windows))]
         {
-            // The kernel guard knows Chatty by its file, so a new one needs it loaded again.
-            let guarded = guard::status().loaded();
-            let mut args = if guarded { vec!["guard", "install", "--yes"] } else { vec!["guard", "lock", "--yes"] };
-            if guarded && Path::new(BOOT_UNIT).exists() {
-                args.push("--boot");
-            }
-            run_copy_as_root(&program, &args, true)?;
+            run_copy_as_root(&program, &in_place_of_the_old(), true)?;
         }
         if !locked() {
             return fail(format!("{} is not the program you agreed to", target.display()));
@@ -323,15 +380,47 @@ pub(super) fn guard_lock(yes: bool, store: &KeyStore) -> Result<()> {
     Ok(())
 }
 
-/// `chatty guard lock --undo`
-pub(super) fn guard_unlock(yes: bool, as_administrator: bool, store: &KeyStore) -> Result<()> {
-    #[cfg(windows)]
-    if as_administrator {
-        // Chatty runs this itself, from the locked program.
-        let target = lockdown::locked().ok_or_else(|| CliError::Message("Chatty is not locked".into()))?;
-        return lockdown::remove(&target).map_err(CliError::Message);
+/// What a new locked program does first. The kernel guard knows Chatty by its file, so a new one needs it loaded again.
+#[cfg(not(windows))]
+fn in_place_of_the_old() -> Vec<&'static str> {
+    match (guard::status().loaded(), Path::new(BOOT_UNIT).exists()) {
+        (_, true) => vec!["install", "--boot"],
+        (true, false) => vec!["install"],
+        (false, false) => vec!["lock"],
     }
-    let _ = as_administrator;
+}
+
+/// `chatty guard upgrade`: the locked Chatty, which only an administrator can have changed, puts a new
+/// version in its own place. The new one may be in a folder of yours, so it is not run from there: it is
+/// read once, must have the SHA-256 that the installer got with the release, and is checked against it
+/// again by the administrator's part, on a copy that nobody else can change.
+pub(super) fn guard_upgrade(file: &Path, sha256: &str, store: &KeyStore) -> Result<()> {
+    if !lockdown::running_locked() {
+        return fail("only a locked Chatty upgrades itself this way. To lock this one: chatty guard on");
+    }
+    protect_before_administrator(store)?;
+    let program = std::fs::read(file).map_err(|e| CliError::Message(format!("cannot read {}: {e}", file.display())))?;
+    if !hex::encode(crate::crypto::sha256(&program)).eq_ignore_ascii_case(sha256) {
+        return fail(format!("{} is not the program it should be: nothing was changed", file.display()));
+    }
+    let target = lockdown::program().unwrap_or_default();
+    if std::fs::read(&target).is_ok_and(|now| now == program) {
+        println!("This version is locked already.");
+        return Ok(());
+    }
+    #[cfg(windows)]
+    lockdown::put(&program, &target).map_err(CliError::Message)?;
+    #[cfg(not(windows))]
+    run_copy_as_root(&program, &in_place_of_the_old(), true)?;
+    if !std::fs::read(&target).is_ok_and(|now| now == program) {
+        return fail(format!("{} is not the new version", target.display()));
+    }
+    println!("The locked Chatty is the new version: {}", target.display());
+    Ok(())
+}
+
+/// `chatty guard lock --undo`
+pub(super) fn guard_unlock(yes: bool, store: &KeyStore) -> Result<()> {
     let Some(target) = lockdown::locked() else {
         println!("Chatty is not locked.");
         return Ok(());
@@ -381,11 +470,7 @@ pub(super) fn guard_install(yes: bool, boot: bool, store: &KeyStore) -> Result<(
         }
     }
     if !is_root() || movable {
-        let mut args = vec!["guard", "install", "--yes"];
-        if boot {
-            args.push("--boot");
-        }
-        elevate(&exe, &args, true)?;
+        elevate(&exe, if boot { &["install", "--boot"] } else { &["install"] }, true)?;
         if movable {
             let locked = lockdown::program().unwrap_or_default();
             let moved = install::moved_to(&locked).map_err(CliError::Message)?;
@@ -393,6 +478,18 @@ pub(super) fn guard_install(yes: bool, boot: bool, store: &KeyStore) -> Result<(
             println!("Chatty is now in {}. Close any Chatty that is open, and start it {how}", locked.display());
         }
         return Ok(());
+    }
+    load_guard(boot)
+}
+
+/// The administrator's part of `guard install`.
+fn load_guard(boot: bool) -> Result<()> {
+    if let Some(reason) = guard::unsupported_reason() {
+        return fail(format!("the kernel guard cannot run here: {reason}"));
+    }
+    let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
+    if lockdown::changeable_by_others(&exe)?.is_some() {
+        return fail(format!("{} can be changed by others, so it is not protected", exe.display()));
     }
     guard::install(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
     println!("Kernel guard: {}", guard::status());
@@ -417,8 +514,13 @@ pub(super) fn guard_remove(yes: bool, store: &KeyStore) -> Result<()> {
     }
     if !is_root() {
         let exe = guard::current_exe().map_err(|e| CliError::Message(e.0))?;
-        return elevate(&exe, &["guard", "remove", "--yes"], false);
+        return elevate(&exe, &["remove"], false);
     }
+    unload_guard()
+}
+
+/// The administrator's part of `guard remove`.
+fn unload_guard() -> Result<()> {
     let had_service = remove_boot_service()?;
     let removed = guard::remove(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
     println!(
@@ -452,27 +554,32 @@ pub(super) fn running_program() -> Result<Vec<u8>> {
     std::fs::read(exe).map_err(|e| CliError::Message(format!("cannot read Chatty's program: {e}")))
 }
 
-/// Run Chatty again with `args` as administrator. One that others can change is
+/// Run the administrator's part `args` of Chatty ([`as_administrator`]). One that others can change is
 /// not run: malware running as you could put its own there, and wait for you to
 /// type your password. A copy is, which stays as the locked program if `keep`.
 pub(super) fn elevate(exe: &Path, args: &[&str], keep: bool) -> Result<()> {
     if lockdown::changeable_by_others(exe)?.is_some() {
         return run_copy_as_root(&running_program()?, args, keep);
     }
-    let mut command = ask_for_root(exe, &format!("{} {}", exe.display(), args.join(" ")))?;
-    finished(command.args(args).status().map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?)
+    let mut command = ask_for_root(exe, &format!("{} {AS_ADMINISTRATOR} {}", exe.display(), args.join(" ")))?;
+    finished(
+        command
+            .arg(AS_ADMINISTRATOR)
+            .args(args)
+            .status()
+            .map_err(|e| CliError::Message(format!("cannot ask for administrator rights: {e}")))?,
+    )
 }
 
 /// A command that runs `program` as root. sudo (or pkexec) asks for the
 /// password itself: Chatty never sees it. Without them, says to run `instead`.
 pub(super) fn ask_for_root(program: &Path, instead: &str) -> Result<std::process::Command> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut command = if let Some(sudo) = root_tool("sudo", &path) {
+    let mut command = if let Some(sudo) = root_tool("sudo", ASKING_TOOLS) {
         let mut c = std::process::Command::new(sudo);
         // -k: always your password, which sudo then does not remember for your other programs.
         c.args(["-k", "--"]);
         c
-    } else if let Some(pkexec) = root_tool("pkexec", &path) {
+    } else if let Some(pkexec) = root_tool("pkexec", ASKING_TOOLS) {
         std::process::Command::new(pkexec)
     } else {
         return fail(format!("this needs administrator rights: run '{instead}' as an administrator"));
@@ -482,13 +589,40 @@ pub(super) fn ask_for_root(program: &Path, instead: &str) -> Result<std::process
     Ok(command)
 }
 
-/// The first `tool` on this PATH that only root can change. Others are passed
-/// over: a program of yours could put its own there, to learn your password.
-pub(super) fn root_tool(tool: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+/// Where the system's own sudo and pkexec are. Not your PATH: a program of yours can put a folder of its own on it,
+/// even one that looks like root's (a file system it made itself says of its files whatever it likes).
+pub(super) const ASKING_TOOLS: &str = "/run/wrappers/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The `tool` in the first of these folders that has it, which only root can change and which runs as root.
+/// Others are passed over: they could be there to learn your password.
+pub(super) fn root_tool(tool: &str, folders: &str) -> Option<PathBuf> {
     let safe = |file: &Path| matches!(lockdown::changeable_by_others(file), Ok(None));
-    std::env::split_paths(path)
+    std::env::split_paths(folders)
         .map(|folder| folder.join(tool))
-        .find(|file| file.is_absolute() && file.is_file() && safe(file) && file.canonicalize().is_ok_and(|real| safe(&real)))
+        .find(|file| file.is_file() && safe(file) && file.canonicalize().is_ok_and(|real| safe(&real)) && becomes_root(file))
+}
+
+/// Whether the system gives a program root's rights: it is root's, says so, and is not on a file system
+/// where that does not count, as on all that a user mounted.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn becomes_root(file: &Path) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let Ok(path) = std::ffi::CString::new(file.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a NUL-terminated path in, and a zeroed statvfs (plain integers) for the answer.
+    let flags = unsafe {
+        let mut info = std::mem::zeroed::<libc::statvfs>();
+        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
+            return false;
+        }
+        info.f_flag
+    };
+    flags & libc::ST_NOSUID == 0 && std::fs::metadata(file).is_ok_and(|info| info.uid() == 0 && info.mode() & 0o4000 != 0)
+}
+
+#[cfg(not(unix))]
+fn becomes_root(_: &Path) -> bool {
+    false
 }
 
 pub(super) fn finished(status: std::process::ExitStatus) -> Result<()> {
@@ -548,9 +682,10 @@ pub(super) fn run_copy_as_root(program: &[u8], args: &[&str], keep: bool) -> Res
     let mut command = if is_root() {
         std::process::Command::new("/bin/sh")
     } else {
-        ask_for_root(Path::new("/bin/sh"), &format!("chatty {}", args.join(" ")))?
+        ask_for_root(Path::new("/bin/sh"), &format!("chatty {AS_ADMINISTRATOR} {}", args.join(" ")))?
     };
-    command.args(["-c", COPY_AND_RUN, "chatty", &hash]).arg(if keep { &*target } else { Path::new("") }).args(args);
+    command.args(["-c", COPY_AND_RUN, "chatty", &hash]).arg(if keep { &*target } else { Path::new("") });
+    command.arg(AS_ADMINISTRATOR).args(args);
     let mut child = command.stdin(std::process::Stdio::piped()).spawn().map_err(cannot)?;
     // An error here means that it ended early, and it says why.
     let _ = child.stdin.take().map(|mut input| input.write_all(program));
@@ -561,11 +696,18 @@ pub(super) fn install_boot_service(exe: &Path) -> Result<()> {
     let unit = format!(
         "[Unit]\nDescription=Chatty kernel guard: no other program may debug Chatty or open its memory\n\
          Documentation=https://github.com/Symantas/chatty\nDefaultDependencies=no\nAfter=sys-fs-bpf.mount\n\n\
-         [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={} guard install --yes\n\n\
+         [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={} {AS_ADMINISTRATOR} install\n\n\
          [Install]\nWantedBy=sysinit.target\n",
         exe.display()
     );
-    std::fs::write(BOOT_UNIT, unit).map_err(|e| CliError::Message(format!("cannot write {BOOT_UNIT}: {e}")))?;
+    let write = || -> std::io::Result<()> {
+        std::fs::write(BOOT_UNIT, unit)?;
+        // Whatever the umask was: who can write to it decides what root runs.
+        #[cfg(unix)]
+        std::fs::set_permissions(BOOT_UNIT, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        Ok(())
+    };
+    write().map_err(|e| CliError::Message(format!("cannot write {BOOT_UNIT}: {e}")))?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "chatty-guard.service"])
 }

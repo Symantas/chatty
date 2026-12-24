@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::cli::{empty_secret, push_secret, Typed as Passphrase, MAX_SECRET_BYTES};
+use crate::keystore::Protection;
 use crate::screen::Clear;
 
 /// Says whether a passphrase is yours, or why not. Slow, as key files are.
@@ -32,21 +33,18 @@ pub(super) struct Habits {
     pub clear_after: Option<Duration>,
 }
 
-impl Habits {
-    pub fn here() -> Habits {
-        Self::of(|name| std::env::var(name).ok())
+impl From<Protection> for Habits {
+    /// From your signed store, and nothing else: a variable could come from any program of yours.
+    fn from(chosen: Protection) -> Habits {
+        let minutes = |minutes: u32| (minutes > 0).then(|| Duration::from_secs(60 * u64::from(minutes)));
+        Habits { cover: chosen.cover, lock_after: minutes(chosen.lock_after), clear_after: minutes(chosen.clear_after) }
     }
+}
 
-    pub fn of(var: impl Fn(&str) -> Option<String>) -> Habits {
-        let minutes = |name: &str, usual: u32| {
-            let minutes = var(name).and_then(|v| v.trim().parse().ok()).unwrap_or(usual);
-            (minutes > 0).then(|| Duration::from_secs(60 * u64::from(minutes)))
-        };
-        Habits {
-            cover: var("CHATTY_COVER").is_none_or(|v| v.trim() != "0"),
-            lock_after: minutes("CHATTY_LOCK_AFTER", 10),
-            clear_after: minutes("CHATTY_CLEAR_AFTER", 60),
-        }
+impl ChatApp {
+    /// Cover, lock and forget as `chosen` says. Until this is called: as by default.
+    pub fn look_after_itself(&self, chosen: Protection) {
+        self.state.lock().unwrap().habits = chosen.into();
     }
 }
 
@@ -480,7 +478,7 @@ mod tests {
     fn at_bobs() -> (ChatApp, Arc<Chats>, mpsc::UnboundedReceiver<Typed>, Typing) {
         let (app, chats) = app();
         app.open_with(Arc::new(|typed| if *typed.text == *"right" { Ok(()) } else { Err("wrong passphrase".into()) }));
-        app.state.lock().unwrap().habits = Habits::of(|_| None);
+        app.state.lock().unwrap().habits = Protection::default().into();
         chats.open(Some(Conversation::Direct("bob".into())));
         let (typed, received) = mpsc::unbounded_channel();
         (app, chats, received, typed)
@@ -804,11 +802,15 @@ mod tests {
 
     #[test]
     fn habits_come_from_the_environment() {
-        let usual = Habits::of(|_| None);
-        assert_eq!(usual, Habits { cover: true, lock_after: Some(Duration::from_secs(600)), clear_after: Some(HOUR) });
-        assert_eq!(Habits::of(|_| Some("0".into())), Habits { cover: false, lock_after: None, clear_after: None });
-        assert_eq!(Habits::of(|_| Some("soon".into())), usual, "what makes no sense changes nothing");
-        assert_eq!(Habits::of(|_| Some("2".into())).lock_after, Some(Duration::from_secs(120)));
+        let habits = |change: fn(&mut Protection)| {
+            let mut chosen = Protection::default();
+            change(&mut chosen);
+            Habits::from(chosen)
+        };
+        assert_eq!(habits(|_| ()), Habits { cover: true, lock_after: Some(Duration::from_secs(600)), clear_after: Some(HOUR) });
+        let never = habits(|chosen| (chosen.cover, chosen.lock_after, chosen.clear_after) = (false, 0, 0));
+        assert_eq!(never, Habits { cover: false, lock_after: None, clear_after: None });
+        assert_eq!(habits(|chosen| chosen.lock_after = 2).lock_after, Some(Duration::from_secs(120)));
     }
 
     #[test]

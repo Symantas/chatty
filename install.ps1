@@ -10,7 +10,9 @@
 # it builds Chatty instead, from the source next to this file or the newest,
 # downloaded, which needs Rust. Then it puts chatty.exe on your PATH and, the
 # first time, starts Chatty's setup. It never replaces Chatty with an older
-# version unless you ask.
+# version unless you ask. A locked Chatty ('chatty guard on') upgrades itself, with
+# your permission: the new program is not run from your folders, where another
+# program could have changed it, but checked against its SHA-256 and put in its place.
 #
 #   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
@@ -80,46 +82,69 @@ function UseGh {
     return ($LASTEXITCODE -eq 0)
 }
 
-# The version that a chatty.exe says it is, such as 0.4.2 ($null if it does not say).
+# The version written in a chatty.exe, such as 0.8.0 ($null before that): read, not run.
+function WrittenVersion([string]$program) {
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($program))
+    if ($text -cmatch 'chatty-version=([0-9]+\.[0-9]+\.[0-9]+);') { return [version]$Matches[1] }
+    return $null
+}
+
+# The version of a chatty.exe that may be run ($null if it does not say).
 function VersionOf([string]$program) {
-    $said = $null
+    $said = WrittenVersion $program
+    if ($said) { return $said }
     try { $said = @(& $program --version 2>$null)[0] } catch { } # (all of it, so that the program has ended)
     if ("$said" -match '^chatty ([0-9]+\.[0-9]+\.[0-9]+)\s*$') { return [version]$Matches[1] }
     return $null
 }
 
-# The release's chatty.exe, into $new, checked against the release's SHA256SUMS.
+# What a SHA256SUMS has for a file.
+function Listed($sums, [string]$file) {
+    foreach ($line in $sums) {
+        $fields = $line -split '\s+'
+        if ($fields.Count -ge 2 -and $fields[1].TrimStart('*') -eq $file) { return $fields[0] }
+    }
+    return $null
+}
+
+# The release's chatty.exe, into $new, checked against the release's SHA256SUMS, and what
+# its SHA-256 must be into $programSum. The list stays in this script, never in a file.
 # Returns $false if it cannot be downloaded.
 function Download {
     $name = "chatty-$Target"
     $zip = Join-Path $work "$name.zip"
-    $sums = Join-Path $work 'SHA256SUMS'
+    $sums = @()
     $downloaded = $false
     if (UseGh) {
         $tag = @()
         if ($Version -ne 'latest') { $tag = @($Version) }
-        gh release download @tag --repo $Repo --dir $work --pattern "$name.zip" --pattern SHA256SUMS *> $null
-        $downloaded = ($LASTEXITCODE -eq 0)
+        gh release download @tag --repo $Repo --dir $work --pattern "$name.zip" *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $sums = @(gh release download @tag --repo $Repo --pattern SHA256SUMS --output - 2>$null)
+            $downloaded = ($LASTEXITCODE -eq 0)
+        }
     }
     if (-not $downloaded) {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/$name.zip" -OutFile $zip
-            Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS" -OutFile $sums
+            $content = (Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS").Content
+            if ($content -is [byte[]]) { $content = [Text.Encoding]::ASCII.GetString($content) }
+            $sums = $content -split "`n"
         } catch {
             return $false
         }
     }
-    $expected = $null
-    foreach ($line in Get-Content $sums) {
-        $fields = $line -split '\s+'
-        if ($fields.Count -ge 2 -and $fields[1].TrimStart('*') -eq "$name.zip") { $expected = $fields[0] }
-    }
+    $expected = Listed $sums "$name.zip"
     $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash
     if (-not $expected -or $expected -ne $actual) { # -ne ignores case, as hex digits may differ in it
         Fail "the download of $name.zip does not match its SHA-256 checksum: not installed. Try again later, or build from source with: install.bat /source"
     }
     Expand-Archive -Force -Path $zip -DestinationPath $work
     Copy-Item -Force -Path (Join-Path $work "$name\chatty.exe") -Destination $new -ErrorAction Stop
+    $script:programSum = Listed $sums "$name/chatty.exe"
+    if ($programSum -and $programSum -ne (Get-FileHash -Algorithm SHA256 -Path $new).Hash) {
+        Fail "the program in $name.zip does not match its SHA-256 checksum: not installed"
+    }
     return $true
 }
 
@@ -193,9 +218,15 @@ function Build {
 }
 
 $finished = $false
-# Locked ('chatty guard lock'): the locked program is the one that starts.
+$programSum = $null
+# Locked ('chatty guard on'): the locked program is the one that starts.
 # (Not $env:ProgramFiles, which your other programs can change.)
 $locked = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Chatty\chatty.exe'
+$isLocked = Test-Path $locked
+$upgradesItself = $false
+if ($isLocked) {
+    try { & $locked guard upgrade --help *> $null; $upgradesItself = ($LASTEXITCODE -eq 0) } catch { }
+}
 try {
     if (-not $Source -and $here -and (Test-Path (Join-Path $here 'chatty.exe')) -and -not (Test-Path (Join-Path $here 'Cargo.toml'))) {
         Say "installing the ready-made Chatty from $here"
@@ -212,10 +243,18 @@ try {
         }
         Say 'downloaded, and its checksum matches'
     }
-    $runs = $false
-    try { & $new --version *> $null; $runs = ($LASTEXITCODE -eq 0) } catch { }
-    if (-not $runs) { Fail 'the program does not run on this computer' }
-    $newVersion = VersionOf $new
+    if (-not $programSum) { $programSum = (Get-FileHash -Algorithm SHA256 -Path $new).Hash }
+    if ($isLocked) {
+        $newVersion = WrittenVersion $new # not run: it is in your folder
+        if (-not $newVersion -and -not $AllowOlder) {
+            Fail 'the new program does not say its version, so it may be older than yours: not installed. If you do want it, add -AllowOlder (install.bat /older)'
+        }
+    } else {
+        $runs = $false
+        try { & $new --version *> $null; $runs = ($LASTEXITCODE -eq 0) } catch { }
+        if (-not $runs) { Fail 'the program does not run on this computer' }
+        $newVersion = VersionOf $new
+    }
     foreach ($program in $command, $locked) {
         if ($AllowOlder -or -not (Test-Path $program)) { continue }
         $installed = VersionOf $program
@@ -225,6 +264,11 @@ try {
         }
     }
     $moved = $false
+    if ($upgradesItself) {
+        & $locked guard upgrade $new $programSum
+        if ($LASTEXITCODE -ne 0) { Fail 'the locked Chatty is still the old version (see above). If Chatty is running, close it and try again.' }
+        $moved = $true
+    }
     for ($try = 1; -not $moved -and $try -le 10; $try++) { # Windows can hold a program for a moment after it ends
         try { Move-Item -Force -Path $new -Destination $command -ErrorAction Stop; $moved = $true } catch { Start-Sleep -Milliseconds 300 }
     }
@@ -235,15 +279,11 @@ try {
 }
 # PowerShell shows an unexpected error, leaves the block above and goes on here.
 if (-not $finished) { Fail 'Chatty was not installed (see the error above)' }
-# The locked program, if there is one, is the one that starts: upgrade it too.
-if (Test-Path $locked) {
-    & $command guard lock --yes
-    if ($LASTEXITCODE -eq 0) {
-        $command = $locked
-        $bin = Split-Path $locked
-    } else {
-        Say "the locked Chatty is still the old version. To upgrade it, close Chatty and run: & '$command' guard lock"
-    }
+if ($upgradesItself) {
+    $command = $locked
+    $bin = Split-Path $locked
+} elseif ($isLocked) {
+    Say "your locked Chatty is from before 0.8 and can't upgrade itself. To lock this one in its place, close Chatty and run once: & '$command' guard lock"
 }
 # Chatty 0.1 (in Python) kept its environment here; chatty.exe replaces it.
 $venv = Join-Path $data 'venv'

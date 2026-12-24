@@ -37,6 +37,8 @@ concurrency: # one at a time, so that two runs never work on the same release
 
 jobs:
   check:
+    # Only what is on main, or tagged: a run by hand can start from any branch.
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -144,6 +146,9 @@ jobs:
           LINUX_X86_64: ${{ needs.linux_x86_64.outputs.sha256 }}
           LINUX_AARCH64: ${{ needs.linux_aarch64.outputs.sha256 }}
           WINDOWS_X86_64: ${{ needs.windows_x86_64.outputs.sha256 }}
+          LINUX_X86_64_PROGRAM: ${{ needs.linux_x86_64.outputs.program }}
+          LINUX_AARCH64_PROGRAM: ${{ needs.linux_aarch64.outputs.program }}
+          WINDOWS_X86_64_PROGRAM: ${{ needs.windows_x86_64.outputs.program }}
         run: |
           mkdir files
           mv from/linux_aarch64/chatty-aarch64-unknown-linux-musl.tar.gz from/windows_x86_64/chatty-x86_64-pc-windows-msvc.zip \
@@ -156,9 +161,22 @@ jobs:
             echo "$INSTALL_PS1  install.ps1"
             echo "$INSTALL_SH  install.sh"
           } > SHA256SUMS
-          cat SHA256SUMS
           [ "$(grep -Ecx '[0-9a-f]{64}  [a-z0-9_.-]+' SHA256SUMS)" = 5 ]
           sha256sum --strict -c SHA256SUMS
+          # The programs in the archives: a locked Chatty checks a new one against these.
+          {
+            echo "$LINUX_AARCH64_PROGRAM  chatty-aarch64-unknown-linux-musl/chatty"
+            echo "$WINDOWS_X86_64_PROGRAM  chatty-x86_64-pc-windows-msvc/chatty.exe"
+            echo "$LINUX_X86_64_PROGRAM  chatty-x86_64-unknown-linux-musl/chatty"
+          } > programs
+          mkdir ../unpacked
+          for archive in *.tar.gz; do tar -xzf "$archive" -C ../unpacked; done
+          unzip -q ./*.zip -d ../unpacked
+          (cd ../unpacked && sha256sum --strict -c ../files/programs)
+          cat programs >> SHA256SUMS
+          rm programs
+          cat SHA256SUMS
+          [ "$(grep -Ecx '[0-9a-f]{64}  [a-z0-9_./-]+' SHA256SUMS)" = 8 ]
       # Pinned as above. (v4.2.2)
       - name: Have GitHub attest which workflow made the files
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6

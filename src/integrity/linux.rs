@@ -68,6 +68,20 @@ pub fn foreign(m: &Mapping, known: &[CodeRegion]) -> Option<String> {
     }
 }
 
+/// The libraries in Chatty that come from outside the system's folders.
+pub fn libraries_from_elsewhere() -> Vec<String> {
+    let own = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mut found: Vec<String> = parse_maps(&maps)
+        .into_iter()
+        .filter(|m| executable(m) && file_backed(m) && std::path::Path::new(&m.path) != own)
+        .filter(|m| !SYSTEM_LIBRARIES.iter().any(|dir| m.path.starts_with(dir)))
+        .map(|m| m.path)
+        .collect();
+    found.dedup();
+    found
+}
+
 pub fn foreign_code(known: &[CodeRegion]) -> Vec<String> {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
     parse_maps(&maps).iter().filter_map(|m| foreign(m, known)).collect()

@@ -71,13 +71,26 @@ everyone has to upgrade and
 [swap new invite codes once](connecting.md#if-you-used-a-relay-before). If you
 already chatted without a relay, nothing changes, and 0.5 can chat with 0.4.
 
+## Turning protection on
+
+The first time you open Chatty, one page says how it protects itself on this
+computer, and what stops working for that. Press Enter to agree, and all of it is on:
+
+- it [looks for spy tools and devices](memory-protection.md#3-watching-for-spy-tools-and-devices)
+  while it is open;
+- its program is [locked](#locking-the-program);
+- on Linux, its [kernel guard](memory-protection.md#4-the-kernel-guard-linux) loads at every start;
+- it has its place among your programs.
+
+Each time you open your chats, a line says "Protection: full", or what is missing
+and why. `chatty guard` shows the whole list, `chatty guard on` turns on what is
+off, and `chatty guard off` turns protection off, with your passphrase.
+
 ## Locking the program
 
 Chatty installs into a folder of yours, where malware running as you could swap
-it for a fake that asks for your passphrase. So the first time you open Chatty,
-it offers to move to a folder that only an administrator can change, and on
-Linux to load its [kernel guard](memory-protection.md#4-the-kernel-guard-linux).
-Press Enter to agree. Chatty asks this once. To change it later:
+it for a fake that asks for your passphrase. Locked, it is in a folder that only
+an administrator can change. The page above does that. To do only this:
 
 ```sh
 chatty guard lock          # move it where only an administrator can change it
@@ -88,6 +101,11 @@ It asks before it moves. Then your system asks for administrator rights: now,
 and each time you upgrade. On Windows, the question names "Windows Command
 Processor", because Windows' own tools copy the program, not Chatty itself. Your menu
 entry and the `chatty` command then start the locked program.
+
+A locked Chatty upgrades itself: the installer downloads the new version, and the
+Chatty you have checks it against its SHA-256 and puts it in its own place. The new
+one is never run from your folders. (One locked by 0.7 or older can't do that yet:
+the installer says which command to run once.)
 
 Malware can still change your shortcuts or PATH to start something else, and one
 with administrator rights can change anything.

@@ -19,6 +19,7 @@ fn chatty(home: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_chatty"));
     command.arg("--home").arg(home).args(args);
     command.env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME").env_remove("CHATTY_BRIDGES");
+    command.env_remove("LD_LIBRARY_PATH"); // cargo sets it for its tests; Chatty asks before it goes on with it
     command.env("HOME", home.parent().unwrap()).env("USERPROFILE", home.parent().unwrap());
     command
 }

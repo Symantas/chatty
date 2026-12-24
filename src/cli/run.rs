@@ -14,6 +14,7 @@ use crate::crypto::{Identity, PublicIdentity};
 use crate::files::{FileInbox, InboxLimits, SentLately};
 use crate::hardening::harden_process;
 use crate::keystore::{KeyStore, Relay};
+use crate::layers::{self, Shown};
 use crate::logging::Log;
 use crate::mesh::{self, Mesh, MeshConfig};
 use crate::profiles::{self, Open};
@@ -142,6 +143,7 @@ pub(super) async fn chat_direct(
         let home = store.home.clone();
         app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *identity.public()));
         app.erase_with(Arc::new(panic_erase(store.home.clone())));
+        app.look_after_itself(store.protection()?);
     }
     let mut locks = None; // for as long as there is a window
                           // The window is there at once, and says what it waits for; the other screens say it in words.
@@ -243,7 +245,7 @@ pub(super) async fn chat_direct_on(
         agreed,
         running: tokio::sync::Mutex::new(Running { service: Some(service), open }),
     });
-    let following = tokio::spawn(follow_erase_setting(store.clone()));
+    let following = tokio::spawn(follow_settings(store.clone(), app.clone()));
     let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
     let mut hello = vec![
         format!("chatting over Tor as {me}. Tor can take a few minutes to connect you with friends who are online"),
@@ -252,6 +254,15 @@ pub(super) async fn chat_direct_on(
     if app.is_some() {
         hello.extend(unanchored(&store)); // the command line said it before, but not the pages
     }
+    remember_own_tor(&store);
+    hello.extend(tor_bundle::note());
+    hello.extend(old_variables(|name| std::env::var_os(name).is_some()));
+    let shown = match &app {
+        Some(_) => Shown::Window,
+        None if interactive() => Shown::Lines,
+        None => Shown::Nowhere,
+    };
+    hello.push(layers::line(&layers::all(&store, shown)));
     let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, presence.clone()).await;
     watching.abort();
     following.abort();
@@ -362,9 +373,22 @@ impl Appear for Presence {
     }
 }
 
-/// 'chatty guard erase' in another terminal counts for the chat that runs here too.
-async fn follow_erase_setting(store: Arc<KeyStore>) {
+/// 'chatty guard erase', 'cover', 'lock-after' and 'clear-after' in another terminal count for the chat that runs here too.
+/// Variables of earlier versions, which any program could set: they count no more, so say where that went.
+fn old_variables(set: impl Fn(&str) -> bool) -> Option<String> {
+    let old =
+        [("CHATTY_COVER", "cover on|off"), ("CHATTY_LOCK_AFTER", "lock-after <minutes>"), ("CHATTY_CLEAR_AFTER", "clear-after <minutes>")];
+    let (names, instead): (Vec<_>, Vec<_>) =
+        old.iter().filter(|(name, _)| set(name)).map(|(name, now)| (*name, format!("chatty guard {now}"))).unzip();
+    (!names.is_empty())
+        .then(|| format!("{} no longer change anything. Choose it with your passphrase: {}", names.join(", "), instead.join(", ")))
+}
+
+async fn follow_settings(store: Arc<KeyStore>, app: Option<Arc<ChatApp>>) {
     loop {
+        if let (Some(app), Ok(chosen)) = (&app, store.protection()) {
+            app.look_after_itself(chosen);
+        }
         if let Ok(erase) = store.erase() {
             crate::integrity::erase_on_debugger(erase.then(|| store.home.clone()));
         }

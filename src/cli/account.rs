@@ -1,5 +1,6 @@
 //! Unlocking your identity, and what is checked and said on the way.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::crypto::{Identity, PublicIdentity};
@@ -29,7 +30,7 @@ pub(super) fn unlock(store: &KeyStore, quiet: bool) -> Result<Arc<Identity>> {
         warn_if_unanchored(store);
     } else if !store.rollback_protected() {
         // Short, but never silent: these commands change who you trust.
-        eprintln!("warning: rollback protection is off (no OS keyring found)");
+        eprintln!("warning: rollback protection is off ({})", no_keyring(store));
     }
     Ok(identity)
 }
@@ -49,12 +50,37 @@ pub(super) fn say_warnings(store: &KeyStore) {
 
 /// In your Chatty home while you do not let Chatty look at other programs: the
 /// signed setting can only be read once the store is unlocked, and nothing may
-/// be looked at before. It only ever puts the checks off until then.
+/// be looked at before. It only ever puts the checks off until then, and as any
+/// program could have put it there, you are asked before you type your passphrase.
 pub(super) const NOT_WATCHING: &str = "not-watching";
 
 pub(super) fn await_permission(store: &KeyStore) {
     if store.home.join(NOT_WATCHING).exists() {
         crate::integrity::watch_others(false);
+        BY_NOTE.store(true, Ordering::SeqCst);
+    }
+}
+
+/// You just said that Chatty may look, so the file that says it may not is out of date.
+pub(super) fn look_from_now_on(store: &KeyStore) {
+    let _ = std::fs::remove_file(store.home.join(NOT_WATCHING));
+}
+
+/// Only that file says not to look at other programs, so far.
+static BY_NOTE: AtomicBool = AtomicBool::new(false);
+
+/// Before your passphrase: whether it is really you who does not want Chatty to look for spy tools.
+pub(super) fn ask_about_note() -> Result<()> {
+    if !BY_NOTE.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    eprintln!("Warning: Chatty has not looked for spy tools yet, as a file in your Chatty folder ({NOT_WATCHING}) says that you don't want it to.");
+    eprintln!("If you never chose that, another program put it there, to read your passphrase: say no, and delete the file.");
+    eprintln!("To have Chatty look, and not be asked: chatty guard watch on");
+    if confirm("Go on without looking?")? {
+        Ok(())
+    } else {
+        fail("stopped: your keys stay locked")
     }
 }
 
@@ -70,12 +96,34 @@ pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
     crate::integrity::watch_others(watch);
     crate::bridges::follow(store);
     crate::integrity::erase_on_debugger(store.erase()?.then(|| store.home.clone()));
+    remember_what_is_here(store)?;
     let devices = store.devices()?;
     crate::hardware::watch(devices);
     if (watch || devices) && crate::integrity::watching() {
         crate::integrity::check_and_respond();
     }
     Ok(())
+}
+
+/// Write down, signed, what this Chatty has here: so that it is noticed when it is gone.
+fn remember_what_is_here(store: &KeyStore) -> Result<()> {
+    let known = store.protection()?;
+    crate::tor_bundle::expect_own(known.own_tor);
+    if store.rollback_protected() && !known.keyring {
+        store.change_protection(|chosen| chosen.keyring = true)?;
+    }
+    if let (Some(agreed), true) = (agreed(), known.agreed.is_none()) {
+        store.change_protection(|chosen| chosen.agreed = Some(agreed))?;
+    }
+    Ok(())
+}
+
+/// Once Chatty's own Tor ran: no other one takes its place unseen from then on.
+pub(super) fn remember_own_tor(store: &KeyStore) {
+    if crate::tor_bundle::used().is_some_and(|tor| tor.own) && store.protection().is_ok_and(|known| !known.own_tor) {
+        let _ = store.change_protection(|chosen| chosen.own_tor = true); // (next time, then)
+        crate::tor_bundle::expect_own(true);
+    }
 }
 
 pub(super) fn warn_if_unanchored(store: &KeyStore) {
@@ -87,11 +135,17 @@ pub(super) fn warn_if_unanchored(store: &KeyStore) {
 pub(super) fn unanchored(store: &KeyStore) -> Option<String> {
     (!store.rollback_protected()).then(|| {
         format!(
-            "warning: rollback protection is off (no OS keyring found). An old copy of store.json put back into {} \
+            "warning: rollback protection is off ({}). An old copy of store.json put back into {} \
              would not be noticed, and your passphrase alone protects your key. It turns on by itself where one runs (on Linux: GNOME Keyring or KWallet, as on most desktops).",
+            no_keyring(store),
             store.home.display()
         )
     })
+}
+
+/// Why no keyring is used.
+pub(super) fn no_keyring(store: &KeyStore) -> &'static str {
+    crate::layers::no_keyring(store.protection().is_ok_and(|known| known.keyring))
 }
 
 pub(super) fn confirm_safety_number(name: &str, key: &PublicIdentity, yes: bool) -> Result<()> {

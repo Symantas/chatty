@@ -273,7 +273,10 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    on your PATH) and otherwise asks first.
    Every time before its own Tor starts, Chatty checks each of its files
    against the SHA-256 built in, and that no other file is there; if
-   anything differs, it runs neither that Tor nor another in its place. A
+   anything differs, it runs neither that Tor nor another in its place. Once
+   its own Tor has run here, your signed contact list says so, and Chatty does
+   not use the one on your PATH if its own is gone. If it does use another Tor,
+   or `CHATTY_BRIDGES`, it names it. A
    Tor from elsewhere (and `CHATTY_TOR`) must be version 0.4.9.14 or newer: older ones lack
    fixes that protect you. (These checks stop a swapped or damaged Tor, not
    a program that already runs as you and changes files at the right moment.)

@@ -1,17 +1,24 @@
-//! What needs administrator rights is on by default too: opening Chatty the
-//! first time offers to lock its program (`chatty guard lock`) and, where the
-//! system can run it, to load the kernel guard at every start (`chatty guard
-//! install --boot`). Enter says yes, and your system asks for your password.
-//! That comes before your name and passphrase, so your keys are only ever in a
-//! Chatty that is protected.
+//! The one agreement that turns everything on. Opening Chatty the first time shows one page: what is
+//! protected, and what stops working for it. Enter says yes, and your system asks for your password:
+//! Chatty's program is locked (`chatty guard lock`) and, where the system can run it, its kernel guard
+//! loads at every start (`chatty guard install --boot`). It also covers what needs no administrator:
+//! looking for spy tools and devices, and Chatty's place among your programs. That comes before your
+//! name and passphrase, so your keys are only ever in a Chatty that is protected.
+//!
+//! What you answered is in your signed store once you have one. Until then a note keeps it, which any
+//! program of yours can write: so it only spares you the question, and turns nothing off.
 
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
+use crate::hardening::harden_process;
+use crate::keystore::Protection;
 use crate::{guard, install, lockdown};
 
 use super::*;
 
-/// What is not on yet, and can be.
+/// What is not on yet, and needs an administrator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Missing {
     Lock,
@@ -44,66 +51,228 @@ impl Missing {
     }
 }
 
-/// Here once you were asked: an answer counts from then on, also a no.
-fn asked() -> Option<PathBuf> {
+const PROTECTED: &str = "\
+Chatty protects itself on this computer. One yes turns all of it on:
+
+- It looks at the programs running on this computer for spy tools, and at the devices
+  connected to it, while it is open. What it sees stays here.";
+
+const LOCKED: &str = "\
+- Its program moves to a folder that only an administrator can change, so malware
+  can't swap it for a fake that asks for your passphrase.";
+
+const GUARDED: &str = "\
+- Its kernel guard loads now and at every start of this computer: no other program,
+  even an administrator's, can then debug Chatty or open its memory.";
+
+const INSTALLED: &str = "\
+- It has its place among your programs: you start it from the menu, or with: chatty";
+
+/// The page: what is protected, and what that costs.
+fn page(missing: Option<Missing>, install: bool) -> String {
+    let mut text = PROTECTED.to_owned();
+    for (line, shown) in [(LOCKED, missing.is_some()), (GUARDED, missing == Some(Missing::Guard)), (INSTALLED, install)] {
+        if shown {
+            text += "\n";
+            text += line;
+        }
+    }
+    text += "\n\nWhat stops working: next to a debugger or a memory tool, Chatty locks or closes.";
+    if missing == Some(Missing::Guard) {
+        text += "\nTools that profile every program at once (perf record -a -g) no longer run.";
+    }
+    if missing.is_some() {
+        text += "\n\nYour system asks for your password now, and again for each new version of Chatty.\nChatty never sees that password.";
+    }
+    text + "\n\n'chatty guard' shows what is on, and 'chatty guard off' turns it off.\n"
+}
+
+/// What you answered in this process.
+static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
+
+/// What you answered, if this Chatty or the one it was started from asked. A no only counts from this
+/// process: one in a file could be from any program of yours.
+pub(super) fn agreed() -> Option<bool> {
+    let answer = *ANSWER.lock().unwrap_or_else(|e| e.into_inner());
+    answer.or_else(|| (noted()? == "yes").then_some(true))
+}
+
+/// Here once you were asked. (Empty: by a Chatty before 0.8, which asked about less.)
+fn note() -> Option<PathBuf> {
     Some(install::data()?.join("protection-asked"))
 }
 
-/// Offer what is missing, once, to a person who opens Chatty. With a yes, Chatty goes on as the protected program.
-pub(super) fn offer_protection() {
-    let Some(note) = asked() else { return };
-    if !interactive() || is_root() || note.exists() {
+fn noted() -> Option<String> {
+    let note = note().filter(|note| note.exists())?;
+    let mut text = Vec::new();
+    if note.is_file() {
+        let _ = std::fs::File::open(note).and_then(|file| file.take(16).read_to_end(&mut text));
+    }
+    Some(String::from_utf8_lossy(&text).trim().to_owned())
+}
+
+fn answered(yes: bool) {
+    *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(yes);
+    // Without the note you are asked again the next time, which does no harm.
+    if let Some(note) = note() {
+        let _ = note.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&note, if yes { "yes\n" } else { "no\n" });
+    }
+}
+
+/// Whether to ask. One that is set up does once: what is missing, its chat says each time. A new one does
+/// unless you said yes and its program is locked: then whoever wrote that note, only an administrator can have
+/// done the rest. (Its kernel guard can fail to load. The chat says so; asking again would not help.)
+fn to_ask(set_up: bool, noted: Option<&str>, unlocked: bool) -> bool {
+    match noted {
+        None => true,
+        Some("yes") => !set_up && unlocked,
+        Some(_) => !set_up,
+    }
+}
+
+/// Ask a person who opens Chatty, once. With a yes, Chatty goes on as the protected program.
+pub(super) fn offer_protection(store: &KeyStore) {
+    let set_up = store.exists();
+    let missing = if is_root() { None } else { Missing::here() }; // (root's Chatty is not where a lock leads you to)
+    if !interactive() || !to_ask(set_up, noted().as_deref(), missing.is_some() && !lockdown::running_locked()) {
         return;
     }
-    let Some(missing) = Missing::here() else { return };
-    // Without the note you would be asked each time.
-    let noted = note.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok()) && std::fs::write(&note, b"").is_ok();
-    if !noted {
+    // Closed to your other programs before you see it: no one else answers it, or changes what it says.
+    crate::integrity::watch_others(false); // not before you agreed
+    harden_process();
+    println!("{}", page(missing, !install::installed()));
+    let yes = confirm_default_yes("Turn on protection?");
+    answered(yes);
+    println!();
+    if set_up {
+        crate::integrity::watch_others(true); // as your signed store says, once it is open
+    }
+    if !yes {
+        println!("Not now. To do it later: chatty guard on\n");
         return;
     }
-    println!("Chatty protects itself on this computer:\n");
-    println!("- Its program moves to a folder that only an administrator can change, so malware");
-    println!("  can't swap it for a fake that asks for your passphrase.");
-    if missing == Missing::Guard {
-        println!("- Its kernel guard loads now and at every start of this computer: no other program,");
-        println!("  even an administrator's, can then debug Chatty or open its memory. Tools that profile");
-        println!("  every program at once (perf record -a -g) will no longer work.");
-    }
-    println!("\nYour system asks for your password now, and again for each new version of Chatty.");
-    println!("Chatty never sees that password. 'chatty guard' shows what is on.\n");
-    if !confirm_default_yes("Protect Chatty?") {
-        println!("Not now. To do it later: chatty {}\n", missing.command(false)[..2].join(" "));
+    let Some(missing) = missing else { return };
+    if let Err(why) = protect(missing) {
+        println!("Chatty is not protected this way{why}. It goes on without. To try again: chatty guard on\n");
         return;
     }
-    let done = protect(missing);
+    go_on_locked(std::env::args_os().skip(1).collect());
+}
+
+/// Have the system's part done, with your password. The error says why not, to follow "not protected".
+fn protect(missing: Missing) -> std::result::Result<(), String> {
+    let done = run_guard(missing.command(std::path::Path::new("/run/systemd/system").exists()));
     let Some(locked) = lockdown::locked().filter(|_| done.is_ok() || !lockdown::running_locked()) else {
-        let why = done.err().map(|e| format!(" ({e})")).unwrap_or_default();
-        println!(
-            "Chatty is not protected this way{why}. It goes on without. To try again: chatty {}\n",
-            missing.command(false)[..2].join(" ")
-        );
-        return;
+        return Err(done.err().map(|e| format!(" ({e})")).unwrap_or_default());
     };
     if let Some(Err(e)) = install::Place::here().map(|place| place.lead_to(&locked)) {
         eprintln!("warning: {e}. The protected Chatty is {}", locked.display());
     }
     println!("Chatty is now {}, and only an administrator can change it.\n", locked.display());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let e = std::process::Command::new(&locked).args(std::env::args_os().skip(1)).exec(); // returns only if it failed
-        eprintln!("warning: cannot start it ({e}). It starts the next time you open Chatty");
+    if let (Missing::Guard, Err(e)) = (missing, done) {
+        eprintln!("warning: its kernel guard is not loaded ({e}). To try again: chatty guard on");
     }
+    Ok(())
 }
 
-/// In a process of its own, as nobody could have looked into it yet (see `go_on_in_fresh_memory`).
-fn protect(missing: Missing) -> Result<()> {
+/// Go on as the locked program, if this is not it. Returns if it can't be started.
+fn go_on_locked(arguments: Vec<std::ffi::OsString>) {
+    #[cfg(unix)]
+    if let Some(locked) = lockdown::locked().filter(|_| !lockdown::running_locked()) {
+        use std::os::unix::process::CommandExt;
+        let e = std::process::Command::new(&locked).args(arguments).exec(); // returns only if it failed
+        eprintln!("warning: cannot start it ({e}). It starts the next time you open Chatty");
+    }
+    #[cfg(not(unix))]
+    let _ = arguments;
+}
+
+/// Run a `chatty guard` command in a process of its own: it goes on in fresh memory, and ends there.
+fn run_guard(command: &[&str]) -> Result<()> {
     // On Linux this is the program that is running, whatever is in its file by now.
     let own = if cfg!(target_os = "linux") { PathBuf::from("/proc/self/exe") } else { std::env::current_exe()? };
-    let starts_services = std::path::Path::new("/run/systemd/system").exists();
     // Its questions and errors are shown; what it did is said here.
-    let status = std::process::Command::new(own).args(missing.command(starts_services)).stdout(std::process::Stdio::null()).status()?;
-    finished(status)
+    finished(std::process::Command::new(own).args(command).stdout(std::process::Stdio::null()).status()?)
+}
+
+/// `chatty guard on`: the same page, at any time, and everything on that is off.
+pub(super) fn cmd_guard_on(yes: bool, store: &Arc<KeyStore>) -> Result<()> {
+    harden_process();
+    let missing = if is_root() { None } else { Missing::here() };
+    if !yes {
+        println!("{}", page(missing, !install::installed()));
+        if !interactive() {
+            return fail("nothing was changed: without a terminal, agree with: chatty guard on --yes");
+        }
+        if !confirm_default_yes("Turn on protection?") {
+            println!("Nothing changed.");
+            return Ok(());
+        }
+    }
+    answered(true);
+    if let Some(missing) = missing {
+        match protect(missing) {
+            Ok(()) => go_on_locked(["guard", "on", "--yes"].map(Into::into).into_iter().chain(in_this_home(store)).collect()),
+            Err(why) if lockdown::running_locked() => eprintln!("warning: the kernel guard is not loaded{why}"),
+            Err(why) => eprintln!("warning: Chatty's program is not locked{why}"),
+        }
+    }
+    if store.exists() {
+        look_from_now_on(store);
+        unlock(store, true)?; // it is in your signed store: only your passphrase changes that
+        store.change_protection(|chosen| {
+            let usual = Protection::default();
+            (chosen.agreed, chosen.cover) = (Some(true), true);
+            // A time that you chose stays: it only must not be "never".
+            for (time, usual) in [(&mut chosen.lock_after, usual.lock_after), (&mut chosen.clear_after, usual.clear_after)] {
+                if *time == 0 {
+                    *time = usual;
+                }
+            }
+        })?;
+        store.set_watch(true)?;
+        store.set_devices(true)?;
+        follow_permission(store)?;
+    }
+    let off = crate::layers::missing(store);
+    if off.is_empty() {
+        println!("Protection: full. 'chatty guard' shows what is on.");
+    } else {
+        println!("What can be on without more from you is on. Still missing:");
+        off.iter().for_each(|layer| println!("- {layer}"));
+    }
+    Ok(())
+}
+
+/// What has another `chatty` use the same folder.
+fn in_this_home(store: &KeyStore) -> [std::ffi::OsString; 2] {
+    ["--home".into(), store.home.clone().into()]
+}
+
+/// `chatty guard off`: what the page turned on, off again.
+pub(super) fn cmd_guard_off(store: &Arc<KeyStore>) -> Result<()> {
+    println!("This turns off what 'chatty guard on' turns on: the locked program, the kernel guard, and the look at");
+    println!("other programs and devices. Malware on this computer can then reach your keys more easily.");
+    if store.exists() {
+        unlock(store, true)?;
+        store.change_protection(|chosen| chosen.agreed = Some(false))?;
+        store.set_watch(false)?;
+        store.set_devices(false)?;
+        follow_permission(store)?;
+    } else if !confirm("Turn protection off?")? {
+        println!("Nothing changed.");
+        return Ok(());
+    }
+    answered(false);
+    if guard::status().loaded() || std::path::Path::new(BOOT_UNIT).exists() {
+        run_guard(&["guard", "remove", "--yes"])?;
+    }
+    if lockdown::locked().is_some() {
+        run_guard(&["guard", "lock", "--undo", "--yes"])?;
+    }
+    println!("Protection is off. To turn it on again: chatty guard on");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -117,5 +286,42 @@ mod tests {
         assert_eq!(Missing::of(true, true, true), Some(Missing::Guard));
         assert_eq!(Missing::of(true, true, false), None);
         assert_eq!(Missing::of(true, false, true), None);
+    }
+
+    #[test]
+    fn a_new_chatty_asks_unless_you_said_yes_and_one_in_use_asks_once() {
+        for (set_up, noted, complete, incomplete) in [
+            (false, None, true, true),
+            (false, Some("yes"), false, true),
+            (false, Some("no"), true, true),
+            (false, Some(""), true, true),
+            (true, None, true, true),
+            (true, Some("yes"), false, false),
+            (true, Some("no"), false, false),
+            (true, Some(""), false, false),
+        ] {
+            assert_eq!(to_ask(set_up, noted, false), complete, "{set_up} {noted:?}");
+            assert_eq!(to_ask(set_up, noted, true), incomplete, "{set_up} {noted:?}");
+        }
+    }
+
+    #[test]
+    fn the_page_says_what_is_protected_and_what_stops_working() {
+        let all = page(Some(Missing::Guard), true);
+        for part in [
+            "spy tools",
+            "devices",
+            "administrator",
+            "kernel guard",
+            "among your programs",
+            "What stops working",
+            "perf",
+            "password now, and again for each new version",
+        ] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+        assert!(all.lines().all(|line| line.len() <= 95) && all.lines().count() < 24, "{all}");
+        let little = page(None, false);
+        assert!(!little.contains("password") && !little.contains("perf"), "{little}");
     }
 }

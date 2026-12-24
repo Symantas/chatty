@@ -54,7 +54,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
     let dir = tempfile::tempdir().unwrap();
     let (new, old) = (dir.path().join("new"), dir.path().join("old"));
     let opens = |home: &Path, passphrase: &str| run(home, &["contacts"], &format!("{passphrase}\n")).status.success();
-    let mut terminal = Terminal::start(&new, "setup");
+    let mut terminal = Terminal::set_up(&new);
     terminal.expect("for another): ");
     terminal.type_keys("alice\r");
     terminal.expect("Passphrase: ");
@@ -64,6 +64,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
     terminal.expect("Created your identity");
     assert!(!terminal.text().contains("horse"), "{}", terminal.text());
     drop(terminal);
+    std::fs::remove_file(new.join("not-watching")).unwrap(); // (with it, Chatty asks first)
     assert!(opens(&new, WHOLE));
     // Saved without them, by an older Chatty: it opens, and is saved in full.
     set_up(&old, "alice", "pss word horse");
@@ -412,6 +413,10 @@ fn a_real_tor_makes_the_same_address_each_time() {
     // The chat starts Tor again, and goes on only if its keys give the same address.
     let mut chat = start("chat");
     chat.expect("chatting over Tor as alice");
+    // It names what is missing, and that this is another Tor than its own.
+    let line = chat.expect("Protection: NOT full");
+    assert!(line.contains("CHATTY_NO_KEYRING") && line.contains("Chatty's own Tor"), "{line}");
+    chat.expect("CHATTY_TOR has Chatty use another Tor");
     chat.type_line("/invite");
     assert_eq!(chat.expect("chatty3."), code);
     // The same Tor without the address, and with it again.
@@ -907,7 +912,7 @@ fn setup_gives_no_real_name_and_takes_no_weak_passphrase() {
 #[test]
 fn setup_asks_again_and_can_make_a_passphrase() {
     let dir = tempfile::tempdir().unwrap();
-    let mut terminal = Terminal::start(&dir.path().join("alice"), "setup");
+    let mut terminal = Terminal::set_up(&dir.path().join("alice"));
     terminal.expect("for another): ");
     terminal.type_keys("\r");
     terminal.expect("Passphrase: ");

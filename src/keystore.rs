@@ -63,9 +63,9 @@ const STORE_FIELDS: [&str; 5] = ["username", "public_key", "contacts", "groups",
 /// that you have no key yet for finding friends' inboxes, no clients that no friend
 /// can find yours. A version of Chatty that does not know a field refuses the
 /// file, so an older Chatty never connects without Tor, through a relay, or
-/// without your bridges, by mistake.
-const NEWER_FIELDS: [&str; 11] =
-    ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges", "erase", "client_salt", "clients"];
+/// without your bridges, by mistake. No protection means what [`Protection`] is by default.
+const NEWER_FIELDS: [&str; 12] =
+    ["version", "relay", "tor", "inboxes", "direct", "watch", "devices", "bridges", "erase", "client_salt", "clients", "protection"];
 /// The longest list of bridges, in bytes: far more than anyone has.
 pub const MAX_BRIDGES_TEXT: usize = 32 * 1024;
 const IDENTITY: &str = "identity.key";
@@ -302,12 +302,87 @@ struct State {
     /// You want your keys erased from the disk once a debugger is found on an
     /// open Chatty (see `wipe`). In the file only as `true`.
     erase: bool,
+    /// Left out of the file while it is as by default.
+    protection: Protection,
     /// Incremented by every save.
     version: u64,
     /// Contacts whose inbox in the file cannot be right (see
     /// [`plausible_inboxes`]), so it is not in `inboxes`. Not in the file: the
     /// next save leaves those inboxes out of it.
     left_out: Vec<String>,
+}
+
+/// What you agreed to, and what only you may weaken: all in the signed store, as a
+/// variable or an unsigned file could be set by any program of yours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Protection {
+    /// Your answer to "Turn on protection?". None: you were not asked, or by an
+    /// earlier version, which did not write the answer down.
+    pub agreed: Option<bool>,
+    /// Cover the chats while another window is in front.
+    pub cover: bool,
+    /// Lock the chat window after so many minutes without a key or click. 0: only when told to.
+    pub lock_after: u32,
+    /// Forget a line so many minutes after you read it. 0: when you lock or leave.
+    pub clear_after: u32,
+    /// Chatty ran a Tor of its own here: another in its place is not used unseen.
+    pub own_tor: bool,
+    /// There was a keyring: that there is none any more is worth a warning.
+    pub keyring: bool,
+}
+
+impl Default for Protection {
+    fn default() -> Protection {
+        Protection { agreed: None, cover: true, lock_after: 10, clear_after: 60, own_tor: false, keyring: false }
+    }
+}
+
+impl Protection {
+    /// The longest time that makes sense, in minutes: a week.
+    pub const MOST_MINUTES: u32 = 7 * 24 * 60;
+
+    /// Only what is not as by default.
+    fn to_value(self) -> Value {
+        let usual = Protection::default();
+        let mut fields = Vec::new();
+        if let Some(agreed) = self.agreed {
+            fields.push(("agreed", Value::Bool(agreed)));
+        }
+        for (name, is, usual) in [("clear_after", self.clear_after, usual.clear_after), ("lock_after", self.lock_after, usual.lock_after)] {
+            if is != usual {
+                fields.push((name, Value::int(is)));
+            }
+        }
+        for (name, is, usual) in
+            [("cover", self.cover, usual.cover), ("keyring", self.keyring, usual.keyring), ("own_tor", self.own_tor, usual.own_tor)]
+        {
+            if is != usual {
+                fields.push((name, Value::Bool(is)));
+            }
+        }
+        Value::object(fields)
+    }
+
+    fn from_value(data: &Value) -> Option<Protection> {
+        let mut read = Protection::default();
+        for (name, value) in data.as_object().filter(|fields| !fields.is_empty())? {
+            let minutes = || match value {
+                Value::Int(minutes) => u32::try_from(*minutes).ok().filter(|minutes| *minutes <= Self::MOST_MINUTES),
+                _ => None,
+            };
+            let on = || if let Value::Bool(on) = value { Some(*on) } else { None };
+            match name.as_str() {
+                "agreed" => read.agreed = Some(on()?),
+                "clear_after" => read.clear_after = minutes()?,
+                "cover" => read.cover = on()?,
+                "keyring" => read.keyring = on()?,
+                "lock_after" => read.lock_after = minutes()?,
+                "own_tor" => read.own_tor = on()?,
+                _ => return None,
+            }
+        }
+        Some(read)
+    }
 }
 
 impl State {
@@ -328,6 +403,7 @@ impl State {
             client_salt: None,
             clients: BTreeMap::new(),
             erase: false,
+            protection: Protection::default(),
             version: 0,
             left_out: Vec::new(),
         }
@@ -368,6 +444,9 @@ impl State {
         }
         if self.erase {
             fields.push(("erase", Value::Bool(true)));
+        }
+        if self.protection != Protection::default() {
+            fields.push(("protection", self.protection.to_value()));
         }
         fields.push(("version", Value::int(self.version)));
         Value::object(fields)
@@ -465,6 +544,12 @@ impl State {
             Some(Value::Bool(true)) => true, // written only when on
             Some(_) => return err("store.json is corrupt: invalid erase setting"),
         };
+        let protection = match data.get("protection") {
+            None => Protection::default(),
+            Some(value) => {
+                Protection::from_value(value).ok_or_else(|| KeyStoreError::refused("store.json is corrupt: invalid protection setting"))?
+            }
+        };
         let public_key = parse_key(data.get("public_key").ok_or_else(corrupt)?)?;
         // Earlier versions saved any inbox. Refusing the whole file would take every contact away.
         let (inboxes, left_out) = plausible_inboxes(inboxes, direct.as_ref());
@@ -483,6 +568,7 @@ impl State {
             client_salt,
             clients,
             erase,
+            protection,
             version,
             left_out,
         })
@@ -719,7 +805,7 @@ fn anchor_name(home: &Path) -> String {
 /// otherwise a passing error would quietly switch rollback protection off,
 /// and an old store.json put back in that moment would be accepted.
 pub fn default_anchor(home: &Path) -> Box<dyn RollbackAnchor> {
-    if std::env::var_os("CHATTY_NO_KEYRING").is_some_and(|v| !v.is_empty()) {
+    if crate::vault::keyring_off() {
         return Box::new(NullAnchor);
     }
     // keyring's stand-in for platforms without a store keeps nothing: never an anchor.
@@ -789,6 +875,8 @@ pub struct Snapshot {
     pub clients: BTreeMap<String, ClientKey>,
     /// Your keys are erased once a debugger is found on an open Chatty.
     pub erase: bool,
+    /// What you agreed to, and how the chat window looks after itself.
+    pub protection: Protection,
     /// Counts the store's changes; only ever goes up.
     pub version: u64,
 }
@@ -810,6 +898,7 @@ impl Snapshot {
             client_salt: state.client_salt,
             clients: state.clients.clone(),
             erase: state.erase,
+            protection: state.protection,
             version: state.version,
         }
     }
@@ -1687,6 +1776,24 @@ impl KeyStore {
         self.save(state)
     }
 
+    // --- what you agreed to ------------------------------------------------------
+
+    pub fn protection(&self) -> Result<Protection, KeyStoreError> {
+        Ok(self.snapshot()?.protection)
+    }
+
+    /// Change some of it. Nothing is written if it stays as it is.
+    pub fn change_protection(&self, change: impl FnOnce(&mut Protection)) -> Result<(), KeyStoreError> {
+        let _lock = self.lock(true)?;
+        let mut state = self.load_locked()?;
+        let before = state.protection;
+        change(&mut state.protection);
+        if state.protection == before {
+            return Ok(());
+        }
+        self.save(state)
+    }
+
     // --- erasing -----------------------------------------------------------------
 
     /// The name of the secret that identity.key is tied to. None: it is tied to nothing, or not there.
@@ -2013,9 +2120,10 @@ fn relay_text(relay: &Relay) -> String {
 }
 
 /// Every setting of the store, by name, in words.
-fn settings(store: &Snapshot) -> [(&'static str, String); 9] {
+fn settings(store: &Snapshot) -> [(&'static str, String); 14] {
     let or_none = |relay: &Option<Relay>| relay.as_ref().map_or("none".to_owned(), relay_text);
     let on = |on: bool| if on { "on" } else { "off" }.to_owned();
+    let minutes = |minutes: u32| if minutes == 0 { "never".to_owned() } else { minutes.to_string() };
     [
         ("your name", store.username.clone()),
         ("your relay", or_none(&store.relay)),
@@ -2026,6 +2134,26 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 9] {
         ("looking for spy tools", on(store.watch)),
         ("looking at devices", on(store.devices)),
         ("erasing your keys when a debugger is found", on(store.erase)),
+        (
+            "your answer to turning on protection",
+            match store.protection.agreed {
+                None => "none".into(),
+                Some(yes) => if yes { "yes" } else { "no" }.into(),
+            },
+        ),
+        ("covering your chats behind another window", on(store.protection.cover)),
+        ("locking after minutes away", minutes(store.protection.lock_after)),
+        ("forgetting what you read after minutes", minutes(store.protection.clear_after)),
+        (
+            "seen on this computer before",
+            match (store.protection.own_tor, store.protection.keyring) {
+                (true, true) => "Chatty's own Tor and a keyring",
+                (true, false) => "Chatty's own Tor",
+                (false, true) => "a keyring",
+                (false, false) => "nothing",
+            }
+            .into(),
+        ),
     ]
 }
 
@@ -3319,6 +3447,38 @@ pub(crate) mod tests {
         // nobody else can switch it off
         edit_store(&store, |members| members.push(("watch".into(), Value::Bool(false))));
         assert!(reopen_fails(&store, &anchor));
+    }
+
+    #[test]
+    fn how_chatty_protects_itself_is_signed_and_in_the_file_only_when_chosen() {
+        let (_d, anchor, store) = setup();
+        let there = |store: &KeyStore| inner(store).0.iter().any(|(k, _)| k == "protection");
+        assert!(store.protection().unwrap() == Protection::default() && !there(&store));
+        let chosen = Protection { agreed: Some(true), cover: false, lock_after: 0, clear_after: 15, own_tor: true, keyring: true };
+        store.change_protection(|protection| *protection = chosen).unwrap();
+        assert_eq!(reopen(&store, &anchor).protection().unwrap(), chosen);
+        store.change_protection(|protection| *protection = Protection::default()).unwrap();
+        assert!(reopen(&store, &anchor).protection().unwrap() == Protection::default() && !there(&store));
+        // nobody else can turn anything off
+        edit_store(&store, |members| members.push(("protection".into(), Value::object([("cover", Value::Bool(false))]))));
+        assert!(reopen_fails(&store, &anchor));
+    }
+
+    #[test]
+    fn only_a_protection_that_makes_sense_is_read() {
+        let read = |fields: Vec<(&str, Value)>| Protection::from_value(&Value::object(fields));
+        assert_eq!(read(vec![("lock_after", Value::int(5))]), Some(Protection { lock_after: 5, ..Protection::default() }));
+        for wrong in [
+            vec![],
+            vec![("cover", Value::int(0))],
+            vec![("agreed", Value::int(1))],
+            vec![("lock_after", Value::Bool(false))],
+            vec![("lock_after", Value::Int(-1))],
+            vec![("clear_after", Value::int(Protection::MOST_MINUTES + 1))],
+            vec![("other", Value::Bool(true))],
+        ] {
+            assert_eq!(read(wrong.clone()), None, "{wrong:?}");
+        }
     }
 
     #[test]

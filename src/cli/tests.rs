@@ -766,12 +766,16 @@ fn a_typed_name_becomes_a_username_letter_by_letter() {
 #[cfg(unix)]
 fn a_sudo_that_others_can_change_is_passed_over() {
     let dir = tempfile::tempdir().unwrap(); // under /tmp, where anyone can write
-    std::fs::write(dir.path().join("sh"), "").unwrap();
-    std::os::unix::fs::symlink(dir.path().join("sh"), dir.path().join("linked")).unwrap();
-    let path = std::env::join_paths([dir.path(), Path::new("bin"), Path::new("/bin")]).unwrap();
-    assert_eq!(root_tool("sh", &path), Some("/bin/sh".into()));
+    std::fs::write(dir.path().join("su"), "").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("su"), dir.path().join("linked")).unwrap();
+    let own = dir.path().to_str().unwrap();
+    let path = format!("{own}:bin:/bin");
+    if Path::new("/bin/su").exists() {
+        assert_eq!(root_tool("su", &path), Some("/bin/su".into()));
+    }
+    assert_eq!(root_tool("sh", &path), None, "it does not run as root");
     assert_eq!(root_tool("linked", &path), None);
-    assert_eq!(root_tool("sh", dir.path().as_os_str()), None);
+    assert_eq!(root_tool("su", own), None);
 }
 
 /// Root runs, and keeps, only the program whose SHA-256 it was told.

@@ -5,7 +5,7 @@
 //! only when something is wrong.
 //!
 //! A cell of the terminal is also two square pixels, one above the other, drawn
-//! with a half block: that is what the rings (`rings`), the switches and the
+//! with a half block: that is what the rings (`rings`) and the
 //! large digits are made of. Everything is drawn in 24-bit colour and, at the
 //! end, brought down to what the terminal can show ([`Depth`]).
 
@@ -233,13 +233,6 @@ impl Canvas<'_> {
         let style = Style::default().fg(color(front)).bg(color(back));
         self.text(x + 3, y, text, if lit > 0.5 { style.add_modifier(Modifier::BOLD) } else { style });
         x + width
-    }
-
-    /// An on-off switch, and its state in words; `slid` is how far its knob is (1: on).
-    pub fn switch(&mut self, x: i32, y: i32, on: bool, slid: f32) {
-        self.block(x, y * 2, 5, 2, mix(SLATE, LIME, slid));
-        self.block(x + (slid * 3.0).round() as i32, y * 2, 2, 2, mix(ASH, BONE, slid));
-        self.text(x + 7, y, if on { "on" } else { "off" }, ink(if on { LIME } else { ASH }));
     }
 
     /// Hexadecimal digits, each 4 by 7 pixels: large enough to read out loud from.
