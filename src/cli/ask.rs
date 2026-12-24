@@ -121,12 +121,19 @@ impl Typed {
         }
     }
 
-    /// As an older Chatty heard it, and so saved it: on Windows it missed what AltGr types
-    /// (@ on many keyboards, digits on some) up to 0.3, and most emoji up to 0.7. None if it missed nothing.
-    fn before(&self) -> Option<Zeroizing<String>> {
-        let mut before = Zeroizing::new(String::with_capacity(self.text.len()));
-        before.extend(self.text.chars().filter(|c| !self.alt_gr.contains(*c)));
-        (before.len() < self.text.len()).then_some(before)
+    /// As older versions heard it, and so saved it, where that is something else: on Windows they
+    /// missed most emoji (up to 0.7), and what AltGr types too (up to 0.3; @ on many keyboards,
+    /// digits on some).
+    fn before(&self) -> impl Iterator<Item = Zeroizing<String>> + '_ {
+        let without = |missed: fn(char) -> bool| {
+            let mut before = Zeroizing::new(String::with_capacity(self.text.len()));
+            before.extend(self.text.chars().filter(|c| !(missed(*c) && self.alt_gr.contains(*c))));
+            before
+        };
+        let emoji = without(|c| c.len_utf16() == 2);
+        let all = without(|_| true);
+        let other = all.len() < emoji.len();
+        [(emoji.len() < self.text.len()).then_some(emoji), other.then_some(all)].into_iter().flatten()
     }
 
     /// Open `store` with it, by `open`. If it was saved with characters missing, it is saved in full first.
@@ -136,9 +143,13 @@ impl Typed {
         open: impl Fn(&[u8]) -> std::result::Result<T, KeyStoreError>,
     ) -> std::result::Result<T, KeyStoreError> {
         let text = self.text.as_bytes();
-        open(text).or_else(|wrong| match self.before() {
-            Some(before) if store.reseal(before.as_bytes(), text).is_ok() => open(text),
-            _ => Err(wrong),
+        open(text).or_else(|wrong| {
+            let resealed = self.before().any(|before| store.reseal(before.as_bytes(), text).is_ok());
+            if resealed {
+                open(text)
+            } else {
+                Err(wrong)
+            }
         })
     }
 }

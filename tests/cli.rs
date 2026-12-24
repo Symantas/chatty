@@ -569,14 +569,15 @@ fn the_simple_screen_keeps_your_line_below_the_chat() {
     a.expect("> labasą"); // drawn again, below it
     type_in(&mut a, &["\x7f", "\r"]);
     b.expect("alice: labas");
-    // Two lines at once, and something pasted: that is one line, and waits for its Enter.
-    a.type_keys("vienas\rdu\r");
-    b.expect("alice: vienas du");
+    // Two lines at once are two. Something pasted is one, and waits for its Enter.
+    a.type_keys("pirmas\rantras\r");
+    b.expect("alice: pirmas");
+    b.expect("alice: antras");
     a.type_keys("\x1b[200~trys\nketuri\x1b[201~");
     a.expect("trys keturi");
     type_in(&mut a, &["\r"]);
     b.expect("alice: trys keturi");
-    type_in(&mut a, &["\x1b[A", "\x1b[A", "\x1b[A", "\r"]);
+    type_in(&mut a, &["\x1b[A", "\x1b[A", "\x1b[A", "\x1b[A", "\r"]);
     b.expect("alice: labas");
     type_in(&mut a, &["/", "q", "u", "i", "t", "\r"]);
     let shown = a.finish();

@@ -362,7 +362,9 @@ fn read_typed(bottom: &Mutex<Bottom>, prompt: String, early: &mut VecDeque<Event
     while !matches!(last, Did::Entered | Did::Ended) {
         if early.is_empty() {
             let Ok(events) = crate::window::next_events(Duration::from_secs(1)) else { break };
-            *early = crate::window::gather(events).into(); // (and what was in it is freed, which wipes it)
+            // (Windows passes on a paste key by key. Elsewhere it comes as one, and each Enter is one.)
+            let events = if cfg!(windows) { crate::window::gather(events) } else { events };
+            *early = events.into(); // (and what was in it is freed, which wipes it)
         }
         let mut bottom = lock(bottom);
         if bottom.asked.is_none() {

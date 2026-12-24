@@ -1041,7 +1041,7 @@ impl Sheet<'_> {
     fn field(&mut self) -> i32 {
         let width = self.width.min(46);
         self.canvas.field(self.x, self.y, width);
-        width - 4
+        (width - 4).max(0)
     }
 
     /// A box with text in it, and the cursor if you are typing there.

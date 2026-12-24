@@ -134,6 +134,16 @@ impl Terminal {
 
     /// One record, which is there already.
     fn read(&mut self) -> io::Result<()> {
+        let mut waiting = 0;
+        // SAFETY: room for their number, which outlives the call.
+        if unsafe { GetNumberOfConsoleInputEvents(handle(STD_INPUT_HANDLE), &mut waiting) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if waiting == 0 {
+            // Taken by another program of this console: reading would wait for the next, however long.
+            std::thread::sleep(Duration::from_millis(1));
+            return Ok(());
+        }
         // SAFETY: a record of numbers only, for which zeros are fine.
         let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
         let mut read = 0;

@@ -39,6 +39,7 @@ pub(super) fn cmd_setup(store: &Arc<KeyStore>) -> Result<()> {
             store.discard_device(device);
         }
     })?;
+    drop(passphrase); // used: the chat that may follow goes on for hours
     say_warnings(store);
     allow_looking(store, agreed() != Some(false))?;
     follow_permission(store)?;
