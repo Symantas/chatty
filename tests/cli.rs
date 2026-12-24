@@ -6,227 +6,20 @@ mod common;
 #[cfg(unix)]
 #[path = "common/fake_tor.rs"]
 mod fake_tor;
+#[path = "common/program.rs"]
+mod program;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+#[cfg(any(unix, target_env = "msvc"))]
+use std::process::Command;
+use std::process::{Output, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use chatty::tor_auth::base32;
-
-const ALICE_PW: &str = "a tall green lamp sings";
-const BOB_PW: &str = "four boats under moss";
-const WAIT: Duration = Duration::from_secs(30);
-
-fn chatty(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_chatty"));
-    command.arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
-    command
-}
-
-/// Run `chatty --home home args...` with `input` typed in, to the end.
-fn run(home: &Path, args: &[&str], input: &str) -> Output {
-    let mut child = chatty(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // It may be done before it reads this (it refused at once): then nobody takes it.
-    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes()) {
-        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
-    }
-    child.wait_with_output().unwrap()
-}
-
-fn text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
-}
-
-/// Set up, and an invite code with an address on Tor that nobody is at.
-fn set_up(home: &Path, name: &str, passphrase: &str) -> String {
-    use chatty::{
-        invite::Invite,
-        keystore::{KeyStore, NullAnchor, Relay},
-    };
-    let output = run(home, &["setup"], &format!("{name}\n{passphrase}\n{passphrase}\n"));
-    assert!(output.status.success() && text(&output).contains("chatty direct on"), "{}", text(&output));
-    let identity = KeyStore::with_anchor(home, Box::new(NullAnchor)).unlock(passphrase.as_bytes()).unwrap();
-    let inbox = Relay::new("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion", 7878, Some([7; 32])).unwrap();
-    Invite::new(name, &identity, inbox, client(1)).encode()
-}
-
-/// A key to find an inbox with.
-fn client(byte: u8) -> chatty::tor_auth::ClientKey {
-    chatty::tor_auth::ClientSecret::new(|secret| *secret = [byte; 32]).public()
-}
-
-/// A program still running, whose output is read line by line as it comes.
-struct Running {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<String>,
-    seen: Vec<String>,
-}
-
-impl Running {
-    fn start(mut command: Command) -> Running {
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let (sender, lines) = channel();
-        for stream in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
-            let sender = sender.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines() {
-                    let Ok(line) = line else { break };
-                    if sender.send(line).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        Running { stdin: child.stdin.take(), child, lines, seen: vec![] }
-    }
-
-    fn type_line(&mut self, line: &str) {
-        let stdin = self.stdin.as_mut().unwrap();
-        stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
-        stdin.flush().unwrap();
-    }
-
-    /// Wait for a line containing `text`; returns it.
-    fn expect(&mut self, text: &str) -> String {
-        if let Some(line) = self.seen.iter().find(|l| l.contains(text)) {
-            return line.clone();
-        }
-        let deadline = Instant::now() + WAIT;
-        loop {
-            match self.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(line) => {
-                    self.seen.push(line.clone());
-                    if line.contains(text) {
-                        return line;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
-                    panic!("never saw {text:?}; saw:\n{}", self.seen.join("\n"))
-                }
-            }
-        }
-    }
-
-    /// Close its input and wait for it to end; its status.
-    fn finish(&mut self) -> std::process::ExitStatus {
-        self.stdin = None;
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "did not end:\n{}", self.seen.join("\n"));
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Copy a program to run it. Not by this process: a child that another test starts
-/// meanwhile would have the copy open for writing for a moment, and then it cannot run.
-#[cfg(unix)]
-fn copy_program(from: &str, to: &Path) {
-    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success());
-}
-
-/// A program at `path` that does nothing until it is killed: only its name counts.
-///
-/// It is a copy of the shell, waiting for a line that never comes. (Not of `sleep`: that is
-/// one program with many others on some systems, and does nothing under another name.)
-#[cfg(target_os = "linux")]
-fn idle_as(path: &Path) -> Child {
-    copy_program("/bin/sh", path);
-    Command::new(path).args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap()
-}
-
-/// The program at a terminal, which `script` (util-linux) makes for it.
-#[cfg(target_os = "linux")]
-struct Terminal {
-    child: Child,
-    keys: ChildStdin,
-    shown: Receiver<Vec<u8>>,
-    seen: Vec<u8>,
-}
-
-#[cfg(target_os = "linux")]
-impl Terminal {
-    fn start(home: &Path, args: &str) -> Terminal {
-        Self::start_with(home, args, "", |_| {})
-    }
-
-    /// `first` is run in the terminal before Chatty.
-    fn start_with(home: &Path, args: &str, first: &str, configure: impl FnOnce(&mut Command)) -> Terminal {
-        let command = format!("{first}'{}' --home '{}' {args}", env!("CARGO_BIN_EXE_chatty"), home.display());
-        let mut script = Command::new("script");
-        script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
-        // Asked already whether to move Chatty where only an administrator can change it.
-        let data = home.with_extension("data");
-        std::fs::create_dir_all(data.join("chatty")).unwrap();
-        std::fs::write(data.join("chatty/protection-asked"), "").unwrap();
-        script.env("XDG_DATA_HOME", &data).env("CHATTY_TOR", data.join("no-tor"));
-        configure(&mut script);
-        let mut child = script.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let (sender, shown) = channel();
-        let mut stream = child.stdout.take().unwrap();
-        std::thread::spawn(move || {
-            let mut part = [0; 1024];
-            while let Ok(count @ 1..) = stream.read(&mut part) {
-                if sender.send(part[..count].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        Terminal { keys: child.stdin.take().unwrap(), child, shown, seen: vec![] }
-    }
-
-    fn type_keys(&mut self, keys: &str) {
-        self.keys.write_all(keys.as_bytes()).unwrap();
-        self.keys.flush().unwrap();
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.seen).into_owned()
-    }
-
-    /// Wait until it shows `text`.
-    fn expect(&mut self, text: &str) {
-        let deadline = Instant::now() + WAIT; // (it may go on drawing without ever showing it)
-        while !self.text().contains(text) {
-            let more = self.shown.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-            self.seen.extend(more.unwrap_or_else(|_| panic!("no {text:?} in {}", self.text())));
-        }
-    }
-
-    /// Wait until the program ends; everything it showed.
-    fn finish(mut self) -> String {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            match self.shown.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(more) => self.seen.extend(more),
-                Err(RecvTimeoutError::Disconnected) => return self.text(),
-                Err(RecvTimeoutError::Timeout) => panic!("it goes on: {}", self.text()),
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use program::*;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -632,19 +425,6 @@ fn a_real_tor_makes_the_same_address_each_time() {
     hidden.expect("you appear offline");
     hidden.type_line("/quit");
     assert!(hidden.finish().success());
-}
-
-/// `chatty` with a stand-in `tor` program, whose onion address is `name`'s.
-#[cfg(unix)]
-fn chatty_on_tor(home: &Path, name: &str, tor: &fake_tor::FakeTor, args: &[&str]) -> Command {
-    let mut command = chatty(home);
-    command
-        .args(args)
-        .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
-        .env("CHATTY_TEST_ONION", fake_tor::onion(name))
-        .env("CHATTY_TEST_TOR", tor.folder.lock().unwrap().as_ref().unwrap())
-        .env("CHATTY_TEST_SOCKS", tor.address().port().to_string());
-    command
 }
 
 /// The program end to end: make addresses, exchange codes, chat.

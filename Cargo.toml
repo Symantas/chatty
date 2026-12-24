@@ -96,6 +96,15 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 
+# What the attacks in tests/attacks_windows.rs call besides: windows, their pictures, sessions.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps", # PrintWindow
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+] }
+
 [lints.rust]
 # unsafe code only where a module allows it (alloc, hardening, files::mark), each block justified.
 unsafe_code = "deny"

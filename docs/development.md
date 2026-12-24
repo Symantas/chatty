@@ -62,6 +62,58 @@ from, change the model with it: nothing checks that the two agree.
 - **Tests never touch your keyring.** One that starts the real program sets
   `CHATTY_NO_KEYRING=1` for it. CI sets it for all of them.
 
+## The attacks
+
+`tests/attacks_*.rs` attack a Chatty that the test starts itself, as another
+program of yours would (the ones on a locked chat: as an administrator). Each
+prints what it got. One that still works is marked
+with the phase of the hardening work that is to close it:
+
+```rust
+open_until("phase 2", the_attack()); // passes while the attack gets in
+closed(the_attack());                // passes while the attack is refused
+```
+
+Close a weakness, and its test fails until you change the mark. It then
+stays closed. To see what gets in today:
+
+```sh
+cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
+```
+
+| Attack | Linux | Windows |
+|---|---|---|
+| open Chatty's memory once it runs | refused | refused |
+| open it as Chatty starts, and read what comes later | gets in: phase 2 (a message) | gets in: phase 2 (a passphrase typed at setup) |
+| run code inside Chatty from such an opening | not tried | gets in: phase 2 |
+| have it run without a sandbox | gets in: phase 3 | not tried |
+| find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
+| read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
+| take a picture of the window | not tried | gets in: phase 5 (a friend's name) |
+| switch protections off with `CHATTY_` variables | gets in: phase 1 | gets in: phase 1 (two of them tried) |
+| have it start next to a program that looks into others, with a planted `not-watching` file | gets in: phase 1 | gets in: phase 1 |
+
+Without a test yet:
+
+- Network, files and keys share one process, so whoever takes over one has all
+  (phase 3). The test comes with the split, which decides what each may do.
+- An identity key stays in memory while the chat is locked (phase 4). Its test
+  comes with the fix.
+- Protections are split over an offer, setup switches and `chatty guard`
+  commands (phase 1). That is no attack: phase 1 tests what is on after setup.
+- What the timing of messages tells the network (phase 6), and that malware can
+  copy an unlocked identity key (phase 7), need the design of those phases first.
+- On Windows nothing chats in these tests, since the stand-in for Tor needs Unix.
+
+An attack that can't be tried says `SKIPPED` and why. With
+`CHATTY_ATTACKS_REQUIRED=1`, as in CI, it fails instead (but for the picture,
+where Windows has no desktop). On Linux they need `tmux`, `cc`, `sudo` without a
+passphrase (or root, and `setpriv`), and
+`kernel.yama.ptrace_scope=0`: otherwise the system refuses them, not Chatty.
+
+Found a new way in? Report it as [SECURITY.md](../SECURITY.md) says, and add
+its test with the fix, not before.
+
 ## What's in each file
 
 | File | What's in it |
@@ -101,7 +153,7 @@ from, change the model with it: nothing checks that the two agree.
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
 (`server.rs`), friends linked over Tor (`mesh.rs`), appearing offline (`offline.rs`), separate profiles (`profiles.rs`), Tor (`tor.rs`), damaged input
-(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew) and file speed (`throughput.rs`). Those that need a real Tor skip
+(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew), file speed (`throughput.rs`), and attacks (`attacks_*.rs`, see above). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
 own from torproject.org.
 
