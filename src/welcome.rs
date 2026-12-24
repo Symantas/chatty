@@ -20,9 +20,9 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use secret_input::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use zeroize::Zeroizing;
 
 use crate::cli::{address_ends, empty_secret, push_secret, Typed, MAX_SECRET_BYTES};
@@ -359,7 +359,7 @@ impl Pages {
             match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
                 Event::Mouse(mouse) => self.mouse(mouse),
-                Event::Paste(text) => self.paste(Zeroizing::new(text)),
+                Event::Paste(text) => self.paste(Zeroizing::new(text.to_string())),
                 _ => {}
             }
         }
@@ -1177,13 +1177,7 @@ fn run(pages: &mut Pages, window: &mut Window, gallery: &Gallery, ability: Abili
         }
         let wait = if changed || moving { FRAME.saturating_sub(last.elapsed()) } else { REST };
         changed = false;
-        let mut events = Vec::new();
-        while event::poll(if events.is_empty() { wait } else { Duration::from_millis(u64::from(events.len() > 3) * 5) })? {
-            events.push(event::read()?);
-            if events.len() >= 8192 {
-                break;
-            }
-        }
+        let events = window::next_events(wait)?;
         if events.is_empty() {
             continue;
         }

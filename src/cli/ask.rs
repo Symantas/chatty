@@ -1,9 +1,9 @@
 //! Asking at the terminal: questions, and passphrases that nobody sees.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
-use crossterm::event::KeyEvent;
+use secret_input::KeyEvent;
 use zeroize::Zeroizing;
 
 use crate::hardening::harden_process;
@@ -29,12 +29,11 @@ pub(super) fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// The longest answer accepted, in bytes (an invite code is far shorter).
+const MAX_ANSWER: usize = 1 << 20;
+
 pub(super) fn read_stdin_line() -> Option<String> {
-    let mut line = String::new();
-    match std::io::stdin().lock().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line.trim_end_matches(['\n', '\r']).to_owned()),
-    }
+    secret_input::read_line(MAX_ANSWER).ok().flatten().map(|line| line.trim_end_matches('\r').to_owned())
 }
 
 pub(super) fn ask(prompt: &str) -> Result<String> {
@@ -85,50 +84,45 @@ pub fn push_secret(secret: &mut String, text: &str) -> bool {
 }
 
 /// A passphrase read from `input`, one line, at most [`MAX_SECRET_BYTES`]: for scripts.
-pub fn read_secret_line<R: BufRead>(input: &mut R) -> Result<Zeroizing<String>> {
-    // +2 for the line ending; the buffer is never reallocated, so never left unwiped.
-    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES + 2));
-    let read = <&mut R as std::io::Read>::take(input, MAX_SECRET_BYTES as u64 + 2).read_until(b'\n', &mut bytes);
-    match read {
-        Ok(0) | Err(_) => return fail("stopped: no passphrase"),
-        Ok(_) => {}
-    }
-    let cut_off = bytes.last() != Some(&b'\n') && bytes.len() == MAX_SECRET_BYTES + 2;
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-        if bytes.last() == Some(&b'\r') {
-            bytes.pop();
+pub fn read_secret_line(input: &mut impl Read) -> Result<Zeroizing<String>> {
+    secret_line(secret_input::line_from(input, MAX_SECRET_BYTES))
+}
+
+fn secret_line(line: std::io::Result<Option<Zeroizing<String>>>) -> Result<Zeroizing<String>> {
+    match line {
+        Ok(Some(line)) => Ok(line),
+        Ok(None) => fail("stopped: no passphrase"),
+        Err(e) if e.get_ref().is_some_and(|e| e.is::<secret_input::TooLong>()) => {
+            fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => fail("the passphrase is not valid UTF-8 text"),
+        Err(_) => fail("stopped: no passphrase"),
     }
-    if cut_off || bytes.len() > MAX_SECRET_BYTES {
-        return fail(format!("passphrase too long: at most {MAX_SECRET_BYTES} bytes"));
-    }
-    let mut secret = Zeroizing::new(String::with_capacity(MAX_SECRET_BYTES + 2));
-    match std::str::from_utf8(&bytes) {
-        Ok(text) => secret.push_str(text),
-        Err(_) => return fail("the passphrase is not valid UTF-8 text"),
-    }
-    Ok(secret)
 }
 
 /// A passphrase as it was typed.
 #[derive(Default)]
 pub struct Typed {
     pub text: Zeroizing<String>,
-    /// The characters in it that AltGr typed.
+    /// The characters in it that an older Chatty would have missed.
     pub alt_gr: Zeroizing<String>,
 }
 
 impl Typed {
-    /// Remember what AltGr typed (once each; the buffer never grows, as with [`push_secret`]).
+    /// Remember what older versions missed: what AltGr typed, and on Windows characters that come in
+    /// two halves (once each; the buffer never grows, as with [`push_secret`]).
     pub fn heard(alt_gr: &mut String, key: &KeyEvent) {
-        if let Some(c) = window::alt_gr(key).filter(|c| !alt_gr.contains(*c)) {
+        let halves = match key.code {
+            secret_input::KeyCode::Char(c) if cfg!(windows) && c.len_utf16() == 2 => Some(c),
+            _ => None,
+        };
+        if let Some(c) = window::alt_gr(key).or(halves).filter(|c| !alt_gr.contains(*c)) {
             push_secret(alt_gr, c.encode_utf8(&mut [0; 4]));
         }
     }
 
-    /// As Chatty up to 0.3 heard it, and so saved it: on Windows it missed what
-    /// AltGr types (@ on many keyboards, digits on some). None if it missed nothing.
+    /// As an older Chatty heard it, and so saved it: on Windows it missed what AltGr types
+    /// (@ on many keyboards, digits on some) up to 0.3, and most emoji up to 0.7. None if it missed nothing.
     fn before(&self) -> Option<Zeroizing<String>> {
         let mut before = Zeroizing::new(String::with_capacity(self.text.len()));
         before.extend(self.text.chars().filter(|c| !self.alt_gr.contains(*c)));
@@ -153,13 +147,13 @@ impl Typed {
 pub(super) fn read_secret(prompt: &str) -> Result<Typed> {
     if !std::io::stdin().is_terminal() {
         eprint!("{prompt}");
-        let secret = read_secret_line(&mut std::io::stdin().lock());
+        let secret = secret_line(secret_input::read_line(MAX_SECRET_BYTES));
         if secret.is_ok() {
             eprintln!();
         }
         return secret.map(|text| Typed { text, ..Typed::default() });
     }
-    use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use secret_input::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
     // The terminal stops showing what you type before you are asked, not just after.
     crossterm::terminal::enable_raw_mode()?;
     eprint!("{prompt}");
@@ -191,7 +185,6 @@ pub(super) fn read_secret(prompt: &str) -> Result<Typed> {
                 _ => {}
             },
             Ok(Event::Paste(text)) => {
-                let text = Zeroizing::new(text); // the pasted copy is wiped too
                 if !push_secret(&mut secret, &text) {
                     break too_long();
                 }

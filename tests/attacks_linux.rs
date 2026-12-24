@@ -220,14 +220,9 @@ impl Window {
     }
 
     fn sign_in(&mut self, bob: &mut Running) {
-        // Each window first asks where the cursor is, which a real terminal answers.
-        self.terminal.expect("\x1b[6n");
-        self.terminal.type_keys("\x1b[1;1R");
         self.terminal.expect("Welcome back");
         self.terminal.seen.clear();
         self.unlock();
-        self.terminal.expect("\x1b[6n");
-        self.terminal.type_keys("\x1b[1;1R");
         bob.expect("alice is online");
     }
 

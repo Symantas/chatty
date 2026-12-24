@@ -15,13 +15,18 @@
 //! type), and shows them in colour. The full-screen app, with a list of chats,
 //! is in `app`.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use secret_input::{Did, Editor, Event};
 use tokio::sync::{mpsc, oneshot};
+use unicode_width::UnicodeWidthChar;
+use zeroize::Zeroizing;
 
 use crate::protocol::{is_blank, shown};
 
@@ -211,23 +216,18 @@ pub trait Screen: Send + Sync {
     }
 }
 
+/// The longest line accepted from standard input, in bytes: far more than a message may have.
+const MAX_LINE: usize = 1 << 20;
+
 /// Lines from standard input, read in a thread of their own (so they never
 /// block the chat); the channel ends at the end of input, or at unreadable input.
 pub fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
     let (sender, receiver) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        loop {
-            let mut line = String::new();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) | Err(_) => return, // the end, or not UTF-8: end as at EOF, not hang
-                Ok(_) => {
-                    let line = line.strip_suffix('\n').unwrap_or(&line);
-                    let line = line.strip_suffix('\r').unwrap_or(line);
-                    if sender.send(line.to_owned()).is_err() {
-                        return;
-                    }
-                }
+        // (an error, such as a line that is not UTF-8: end as at EOF, not hang)
+        while let Ok(Some(line)) = secret_input::read_line(MAX_LINE) {
+            if sender.send(line.to_string()).is_err() {
+                return;
             }
         }
     });
@@ -257,46 +257,157 @@ impl Screen for PlainScreen {
 
 type Request = (String, oneshot::Sender<Option<String>>);
 
+/// The most characters that a line can have as it is typed.
+const MAX_TYPED: usize = 1 << 16;
+
+/// The line at the bottom, as it is typed.
+struct Bottom {
+    editor: Editor,
+    /// While a line is asked for: its prompt, and the row of it that the cursor is on.
+    asked: Option<(String, usize)>,
+}
+
+impl Bottom {
+    /// The line goes from the screen; what comes next is written in its place.
+    fn erase(&mut self) -> String {
+        match &mut self.asked {
+            Some((_, row)) => match std::mem::take(row) {
+                0 => "\r\x1b[J".to_owned(),
+                up => format!("\x1b[{up}A\r\x1b[J"),
+            },
+            None => String::new(),
+        }
+    }
+
+    /// The line, with the cursor where it belongs: at the end of it, if it is `done`.
+    fn draw(&mut self, done: bool) -> Zeroizing<String> {
+        let Some((prompt, row)) = &mut self.asked else { return Zeroizing::default() };
+        let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let mut drawn = self.editor.draw(prompt, columns.into(), rows.into(), look);
+        let mut text = Zeroizing::new(String::with_capacity(drawn.text.len() + 32));
+        text.push_str(&drawn.text);
+        if done {
+            (drawn.row, *row) = (drawn.last_row, 0);
+            text.push_str("\r\n");
+            return text;
+        }
+        if drawn.last_row > drawn.row {
+            text.push_str(&format!("\x1b[{}A", drawn.last_row - drawn.row));
+        }
+        text.push('\r');
+        if drawn.column > 0 {
+            text.push_str(&format!("\x1b[{}C", drawn.column));
+        }
+        *row = drawn.row;
+        text
+    }
+}
+
+/// How a typed character is shown, and how many columns it takes.
+fn look(c: char) -> (char, usize) {
+    match c.width() {
+        Some(width) if !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => (c, width),
+        _ => (char::REPLACEMENT_CHARACTER, 1), // it would move the cursor, or turn the text around
+    }
+}
+
+fn write_out(parts: &[&str]) {
+    let mut out = std::io::stdout().lock();
+    for part in parts {
+        let _ = out.write_all(part.as_bytes());
+    }
+    let _ = out.flush();
+}
+
 /// A prompt at the bottom that shows who you talk to; incoming lines above it.
 pub struct SimpleScreen {
     requests: std::sync::mpsc::Sender<Request>,
-    printer: Mutex<Option<Box<dyn rustyline::ExternalPrinter + Send>>>,
+    bottom: Arc<Mutex<Bottom>>,
 }
 
-impl SimpleScreen {
-    pub fn new() -> Result<SimpleScreen, String> {
-        // In-memory history only (the up arrow): Chatty keeps no message history on disk.
-        let mut editor = rustyline::DefaultEditor::new().map_err(|e| e.to_string())?;
-        let printer = editor.create_external_printer().map_err(|e| e.to_string())?;
+impl Default for SimpleScreen {
+    fn default() -> SimpleScreen {
+        #[cfg(windows)]
+        let _ = crossterm::ansi_support::supports_ansi(); // (which has the console understand it)
+                                                          // In-memory history only (the up arrow): Chatty keeps no message history on disk.
+        let bottom = Arc::new(Mutex::new(Bottom { editor: Editor::new(MAX_TYPED), asked: None }));
         let (requests, waiting) = std::sync::mpsc::channel::<Request>();
+        let typed = bottom.clone();
         std::thread::spawn(move || {
+            let mut early = VecDeque::new();
             while let Ok((prompt, answer)) = waiting.recv() {
-                if prompt == YES_OR_NO && !crate::window::quiet() {
-                    let _ = answer.send(None);
-                    continue;
-                }
-                let line = match editor.readline(&prompt) {
-                    Ok(line) => {
-                        let _ = editor.add_history_entry(line.as_str());
-                        Some(line)
-                    }
-                    Err(_) => None, // Ctrl-D, Ctrl-C
-                };
-                let _ = answer.send(line);
+                let stopped = prompt == YES_OR_NO && !crate::window::quiet();
+                let _ = answer.send(if stopped { None } else { read_typed(&typed, prompt, &mut early) });
             }
         });
-        Ok(SimpleScreen { requests, printer: Mutex::new(Some(Box::new(printer))) })
+        SimpleScreen { requests, bottom }
+    }
+}
+
+fn lock(bottom: &Mutex<Bottom>) -> std::sync::MutexGuard<'_, Bottom> {
+    bottom.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A line typed after `prompt`; None after Ctrl-C or Ctrl-D, and without a terminal. `early`: what
+/// was typed before it was asked for, and then what came after its Enter.
+fn read_typed(bottom: &Mutex<Bottom>, prompt: String, early: &mut VecDeque<Event>) -> Option<String> {
+    {
+        let mut bottom = lock(bottom);
+        crossterm::terminal::enable_raw_mode().ok()?;
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+        bottom.asked = Some((prompt, 0));
+        write_out(&[&bottom.draw(false)]);
+    }
+    let mut last = Did::Nothing;
+    while !matches!(last, Did::Entered | Did::Ended) {
+        if early.is_empty() {
+            let Ok(events) = crate::window::next_events(Duration::from_secs(1)) else { break };
+            *early = crate::window::gather(events).into(); // (and what was in it is freed, which wipes it)
+        }
+        let mut bottom = lock(bottom);
+        if bottom.asked.is_none() {
+            break; // closed meanwhile
+        }
+        let mut changed = false;
+        while let Some(event) = early.pop_front() {
+            last = bottom.editor.handle(&event);
+            changed |= last == Did::Changed;
+            if matches!(last, Did::Entered | Did::Ended) {
+                break;
+            }
+        }
+        if changed {
+            write_out(&[&bottom.erase(), &bottom.draw(false)]);
+        }
+    }
+    if early.is_empty() {
+        *early = VecDeque::new();
+    }
+    let mut bottom = lock(bottom);
+    bottom.finish();
+    let line = bottom.editor.take();
+    (last == Did::Entered).then(|| line.to_string())
+}
+
+impl Bottom {
+    /// Leave the line on the screen, and give the terminal back.
+    fn finish(&mut self) {
+        if self.asked.is_some() {
+            write_out(&[&self.erase(), &self.draw(true)]);
+            self.asked = None;
+            let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
     }
 }
 
 impl Screen for SimpleScreen {
     fn show(&self, line: Line) {
         // Drawn above the prompt, which is then drawn again with what was typed so far.
-        let mut printer = self.printer.lock().unwrap();
-        let printed = printer.as_mut().map(|p| p.print(line.ansi()));
-        if !matches!(printed, Some(Ok(()))) {
-            println!("{}", line.ansi());
-        }
+        let mut bottom = lock(&self.bottom);
+        let erase = bottom.erase();
+        // (a terminal in raw mode goes back to the first column only if told)
+        write_out(&[&erase, &line.ansi().replace('\n', "\r\n"), "\r\n", &bottom.draw(false)]);
     }
 
     fn read_line(&self, prompt: String) -> BoxFuture<'_, Option<String>> {
@@ -305,6 +416,16 @@ impl Screen for SimpleScreen {
             self.requests.send((prompt, answer)).ok()?;
             line.await.ok().flatten()
         })
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async { lock(&self.bottom).finish() })
+    }
+}
+
+impl Drop for SimpleScreen {
+    fn drop(&mut self) {
+        lock(&self.bottom).finish();
     }
 }
 

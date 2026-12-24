@@ -548,3 +548,47 @@ fn key_files_and_recovery_codes() {
         }
     });
 }
+
+/// What a terminal sends, mutated: whatever it is, each byte is used once, and a paste holds no more than was sent.
+#[test]
+fn keys_from_a_terminal() {
+    use secret_input::{line_from, Event, KeyCode, Parser};
+    let seeds = [
+        "labas ą😀\r",
+        "\x1b[A\x1bOB\x1b[1;5C\x1b[3~\x1b[24;2~\x1b[27u",
+        "\x1b[<0;20;10M\x1b[<0;20;10m\x1b[32;30;40M\x1b[M !!\x1b[I\x1b[O",
+        "\x1b[200~pasted ž\r\n\x1b[A\x1b[201~after",
+        "\x1b\x1b[[A\x1b[12;40R\x1b[1;1:3A",
+    ];
+    fuzz("Parser", 15, seeds.map(|seed| seed.as_bytes().to_vec()).to_vec(), |data| {
+        let mut parser = Parser::new();
+        let (mut events, mut pasted) = (0, 0);
+        for bytes in data.chunks(data.len() / 3 + 1) {
+            parser.push(bytes);
+            while let Some(event) = parser.next_event().or_else(|| parser.take_esc()) {
+                events += 1;
+                if let Event::Paste(text) = event {
+                    pasted += text.chars().count();
+                }
+            }
+        }
+        assert!(events <= data.len() && pasted <= data.len(), "{events} events of {} bytes", data.len());
+        // Whatever came before, it still hears you (unless it is within a paste, which has to end first).
+        parser.push(b"\x1b[201~\x1b[201~");
+        parser.push(&[b'~'; 80]);
+        parser.push(b"\r");
+        let last = std::iter::from_fn(|| parser.next_event()).last();
+        assert!(matches!(last, Some(Event::Key(key)) if key.code == KeyCode::Enter), "{last:?}");
+    });
+    fuzz("line_from", 16, vec![b"a passphrase\r\nanother\n".to_vec(), "ą\n".repeat(20).into_bytes()], |mut data| {
+        let whole = data;
+        let line = line_from(&mut data, 16);
+        let first = whole.split(|byte| *byte == b'\n').next().unwrap();
+        let first = first.strip_suffix(b"\r").unwrap_or(first);
+        match line {
+            Ok(Some(line)) => assert!(line.as_bytes() == first && line.len() <= 16),
+            Ok(None) => assert!(whole.is_empty()),
+            Err(_) => assert!(first.len() > 16 || std::str::from_utf8(first).is_err()),
+        }
+    });
+}

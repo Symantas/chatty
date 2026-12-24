@@ -56,3 +56,26 @@ fn every_way_out_is_known() {
     let known: BTreeMap<_, _> = KNOWN.into_iter().map(|(file, way, times)| ((file.to_owned(), way), times)).collect();
     assert_eq!(found, known, "a connection or look-up that is new, or gone: is it to this computer only? Then add it here");
 }
+
+/// What you type is read by `secret_input`, which keeps no copy of it, and nowhere else: not by crossterm (which
+/// also reads when it is asked where the cursor is), nor through the buffer of `std::io::stdin`.
+#[test]
+fn only_one_place_reads_what_you_type() {
+    const READS: [&str; 7] =
+        ["event::read(", "event::poll(", "cursor::position", "ratatui::init", "ratatui::try_init", "stdin().lock", "stdin().read"];
+    fn look(folder: &Path) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                look(&path);
+            } else if path.extension().is_some_and(|ending| ending == "rs") && !path.ends_with("tests.rs") {
+                let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                let program = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+                for (number, line) in program.lines().enumerate().filter(|(_, line)| !line.trim_start().starts_with("//")) {
+                    assert!(!READS.iter().any(|way| line.contains(way)), "{}:{}: {line}", path.display(), number + 1);
+                }
+            }
+        }
+    }
+    look(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+}

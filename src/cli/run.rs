@@ -89,9 +89,7 @@ pub(super) fn open_screen(simple: bool, title: &str) -> (Arc<dyn Screen>, Option
         return (app.clone(), Some(app));
     }
     if terminal {
-        if let Ok(screen) = SimpleScreen::new() {
-            return (Arc::new(screen), None);
-        }
+        return (Arc::new(SimpleScreen::default()), None);
     }
     (Arc::new(PlainScreen::default()), None)
 }
