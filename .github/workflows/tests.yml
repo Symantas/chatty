@@ -28,6 +28,8 @@ jobs:
         rust: [stable, "1.89"]  # the newest, and the oldest Chatty supports (rust-version in Cargo.toml)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      CHATTY_ATTACKS_REQUIRED: "1"  # an attack that cannot be tried fails, instead of being skipped
     steps:
       # Pinned to a commit, not a tag: a tag can be moved to other code. (v4.2.2)
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -35,9 +37,13 @@ jobs:
           persist-credentials: false  # nothing here pushes: keep the token out of .git/config
       - name: Install Rust ${{ matrix.rust }}
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal && rustup default ${{ matrix.rust }}
-      - name: Install Tor (Linux), for the tests of onion services (skipped where there is no tor)
+      - name: Install Tor (Linux), for the tests of onion services (skipped where there is no tor), and tmux, for an attack
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y tor
+        run: sudo apt-get update && sudo apt-get install -y tor tmux
+      - name: Let programs read each other's memory, as many systems do (Linux), for the attacks in tests/attacks_linux.rs
+        # Otherwise Yama refuses them, not Chatty.
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.yama.ptrace_scope=0
       - name: Let everyone make namespaces (Linux), for the tests of programs that hide in one, and that nothing goes past Tor
         if: runner.os == 'Linux'
         run: |
@@ -49,6 +55,11 @@ jobs:
         run: cargo test --locked
       - name: Run the tests of the release build (overflow checks on, panics abort)
         run: cargo test --locked --release
+      - name: Show which attacks still get in, on the release build
+        shell: bash
+        run: |
+          cargo test --locked --release --test 'attacks_*' -- --nocapture 2>&1 | tee "$RUNNER_TEMP/attacks"
+          { echo '```'; grep '^attack: ' "$RUNNER_TEMP/attacks" | sort; echo '```'; } >"$GITHUB_STEP_SUMMARY"
 
   guard:
     # The kernel guard, for real: the runner's own kernel has no BPF LSM, so its test skips itself above.
