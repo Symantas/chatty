@@ -333,6 +333,7 @@ fn guard_asks_before_it_wants_administrator_rights_and_trusts_no_sudo_of_yours()
             .args(["guard", "remove"])
             .env("CHATTY_NO_KEYRING", "1")
             .env("PATH", dir.path()) // no other sudo: the test must not ask you for your password
+            .env_remove(LIBRARIES)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -413,10 +414,10 @@ fn a_real_tor_makes_the_same_address_each_time() {
     // The chat starts Tor again, and goes on only if its keys give the same address.
     let mut chat = start("chat");
     chat.expect("chatting over Tor as alice");
-    // It names what is missing, and that this is another Tor than its own.
+    // It names what is missing: also its own Tor, if this is another.
     let line = chat.expect("Protection: NOT full");
-    assert!(line.contains("CHATTY_NO_KEYRING") && line.contains("Chatty's own Tor"), "{line}");
-    chat.expect("CHATTY_TOR has Chatty use another Tor");
+    assert!(line.contains("CHATTY_NO_KEYRING"), "{line}");
+    assert_eq!(line.contains("Chatty's own Tor"), !own, "{line}");
     chat.type_line("/invite");
     assert_eq!(chat.expect("chatty3."), code);
     // The same Tor without the address, and with it again.
