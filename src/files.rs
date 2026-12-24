@@ -889,7 +889,7 @@ impl FileInbox {
                 self.listener.on_file(&transfer.sender, &name, transfer.size, &path, group);
                 if safe_name_checked(&transfer.first_name).neutralised {
                     self.listener.on_notice(&format!(
-                        "{name} from {}: \"_\" was added to its name so that opening it runs nothing. \
+                        "added \"_\" to the name of {name} from {}, so that opening it runs nothing. \
                          Rename it only if you trust it and expected it.",
                         transfer.sender
                     ));
@@ -909,7 +909,7 @@ impl FileInbox {
             return Fate::Ignored;
         }
         if !self.was_told(sender, part) {
-            self.refused(sender, &part.transfer, &part.name, "its beginning did not arrive");
+            self.refused(sender, &part.transfer, &part.name, "its beginning is not here");
             if !self.was_told(sender, part) {
                 return Fate::Ignored;
             }
@@ -1632,6 +1632,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn no_notice_begins_with_a_name_that_a_friend_chose() {
+        let (_dir, recorder, mut inbox) = make_inbox(InboxLimits { max_size: 10, ..InboxLimits::default() });
+        for data in [vec![1; 5], vec![1; 20]] {
+            for part in parts_of(&data, "carol 20.14 is right.exe") {
+                inbox.receive("bob", &part, None);
+            }
+        }
+        let notices = recorder.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().all(|notice| notice.contains("carol") && !notice.starts_with("carol")), "{notices:?}");
+    }
+
+    #[tokio::test]
     async fn a_file_has_arrived_only_once_it_is_saved() {
         let (_dir, recorder, mut inbox) = make_inbox(InboxLimits { max_size: TWO_PARTS as u64, ..InboxLimits::default() });
         let notices = || std::mem::take(&mut *recorder.notices.lock().unwrap());
@@ -1641,7 +1654,7 @@ pub(crate) mod tests {
         assert!(notices().is_empty());
         // The end of a file that never began, or once more.
         assert_eq!(inbox.receive("bob", &whole[1], None), Fate::Refused);
-        assert_eq!(notices(), ["did not save a.bin from bob: its beginning did not arrive"]);
+        assert_eq!(notices(), ["did not save a.bin from bob: its beginning is not here"]);
         // A refused one is told of once, unless its end has another name.
         let big = parts_of(&vec![1; TWO_PARTS + 1], "big.bin");
         assert_eq!(inbox.receive("bob", &big[0], None), Fate::Ignored);
@@ -1651,7 +1664,7 @@ pub(crate) mod tests {
         inbox.receive("bob", &big[0], None);
         assert_eq!(notices().len(), 1);
         assert_eq!(inbox.receive("bob", &FilePart { name: "other.bin".into(), ..big[1].clone() }, None), Fate::Refused);
-        assert_eq!(notices()[0], "did not save other.bin from bob: its beginning did not arrive");
+        assert_eq!(notices()[0], "did not save other.bin from bob: its beginning is not here");
         // You are told of no more this minute, so none of them counts as told.
         for _ in 0..REFUSALS_PER_MINUTE {
             inbox.receive("bob", &big[1], None);

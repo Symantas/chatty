@@ -190,7 +190,7 @@ impl GroupCheck {
     /// `file`: what became of the file it is a part of. One that is not saved has not arrived, whatever
     /// its last part says of it: the others are not told of it, and you are, unless you know already.
     pub fn received(&self, sender: &str, key: &PublicIdentity, body: &ChatBody, file: Option<Fate>, now: Instant) {
-        if file == Some(Fate::Ignored) || body.file.is_some() != file.is_some() {
+        if body.file.is_some() != file.is_some() || (file == Some(Fate::Ignored) && body.id.is_some()) {
             return;
         }
         let Some(group) = body.group.as_ref().filter(|_| !body.is_automatic()) else { return };
@@ -553,6 +553,13 @@ mod tests {
             data: vec![1, 2, 3],
         };
         let file = ChatBody { text: None, kind: crate::chats::Kind::File, file: Some(part), ..text("no text") };
+        // The rest of one you were told is refused holds up the notice, as that of any other does.
+        let s = carol();
+        s.check.told("bob", "friends", &[s.item("alice", &file)], s.start);
+        let earlier = ChatBody { id: None, ..file.clone() };
+        s.check.received("alice", &s.keys["alice"], &earlier, Some(Fate::Ignored), s.start + GRACE / 2);
+        s.check.overdue(s.start + GRACE);
+        assert!(s.notices().is_empty());
         // What becomes of it, whether bob's word on it is news, and whether bob is told of it.
         for (fate, missing, told) in [(Fate::Saved, false, true), (Fate::Refused, false, false), (Fate::Ignored, true, false)] {
             let s = carol();

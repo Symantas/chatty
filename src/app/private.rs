@@ -59,8 +59,36 @@ pub(super) struct Kept {
     pub gone: Option<Gone>,
 }
 
-/// None: Chatty itself.
-type Gone = BTreeMap<Option<String>, usize>;
+/// Whose a line is, where a full chat has to lose some.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Writer {
+    You,
+    Friend(String),
+    Notice,
+    Warning,
+}
+
+type Gone = BTreeMap<Writer, usize>;
+
+/// A chat holds no more: the oldest line goes of whoever has the most there, so that
+/// nobody can push out what others wrote. The first line then says so.
+pub(super) fn drop_one(lines: &mut Vec<Kept>) {
+    let Some(note) = lines.first().map(|line| line.gone.clone()) else { return };
+    let first = usize::from(note.is_some());
+    let writers: Vec<Writer> = lines[first..].iter().map(Kept::writer).collect();
+    let mut counts = Gone::new();
+    writers.iter().for_each(|writer| *counts.entry(writer.clone()).or_default() += 1);
+    let most = counts.values().max().copied();
+    let Some(index) = writers.iter().position(|writer| counts.get(writer).copied() == most) else { return };
+    let mut gone = note.unwrap_or_default();
+    *gone.entry(writers[index].clone()).or_default() += 1;
+    lines.remove(first + index);
+    let note = Kept::note_of(gone);
+    match first {
+        0 => lines.insert(0, note),
+        _ => lines[0] = note,
+    }
+}
 
 impl Kept {
     /// What you wrote yourself you have read.
@@ -71,20 +99,30 @@ impl Kept {
 
     /// Says that a chat held more than it can.
     pub fn note_of(gone: Gone) -> Kept {
-        let whose = |(name, count): (&Option<String>, &usize)| format!("{count} of {}", name.as_deref().unwrap_or("Chatty's own"));
+        let whose = |(writer, count): (&Writer, &usize)| match writer {
+            Writer::You => format!("{count} of your own"),
+            Writer::Friend(name) => format!("{count} of {name}"),
+            Writer::Notice => format!("{count} of Chatty's notices"),
+            Writer::Warning => format!("{count} of its warnings"),
+        };
         let whose = gone.iter().map(whose).collect::<Vec<_>>().join(", ");
         let text = format!("Chatty keeps {} lines of a chat. Older ones are gone: {whose}", super::KEEP_LINES);
         Kept { gone: Some(gone), ..Kept::new(notice(&text)) }
     }
 
-    /// Who wrote it; None: Chatty itself.
-    pub fn writer(&self) -> Option<&str> {
-        self.line.parts.iter().find(|(style, _)| matches!(style, Style::Sender | Style::Own)).map(|(_, name)| name.trim())
-    }
-
     /// Shown elsewhere too, where it waits for you to read it.
     pub fn copy(line: Line) -> Kept {
         Kept { read: Some(Instant::now()), ..Kept::new(line) }
+    }
+
+    fn writer(&self) -> Writer {
+        let friend = self.line.parts.iter().find(|(style, _)| *style == Style::Sender);
+        match friend {
+            Some((_, name)) => Writer::Friend(name.trim().to_owned()),
+            None if self.line.parts.iter().any(|(style, _)| *style == Style::Own) => Writer::You,
+            None if self.line.is_warning() => Writer::Warning,
+            None => Writer::Notice,
+        }
     }
 
     /// Whether it goes once read. Security warnings stay in Home until you clear it.

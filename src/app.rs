@@ -38,7 +38,7 @@
 mod private;
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -399,40 +399,13 @@ impl State {
         let open = self.open_key();
         let lines = self.lines.entry(chat.clone()).or_default();
         lines.push(line);
-        if lines.len() - usize::from(lines[0].gone.is_some()) > KEEP_LINES {
-            self.drop_one(&chat, chat == open);
+        // While you read back, what you read stays where it is: for so long a chat may hold twice as much.
+        let most = if chat == open && self.scrolled > 0 { 2 * KEEP_LINES } else { KEEP_LINES };
+        while lines.len() - usize::from(lines[0].gone.is_some()) > most {
+            private::drop_one(lines);
         }
         if chat == open {
             self.arrive();
-        }
-    }
-
-    /// A chat holds no more: the oldest line goes of whoever has the most there, so that
-    /// nobody can push out what others wrote. The first line then says so.
-    fn drop_one(&mut self, chat: &Option<String>, open: bool) {
-        let Some(lines) = self.lines.get_mut(chat) else { return };
-        let mut gone = lines[0].gone.clone().unwrap_or_default();
-        let first = usize::from(lines[0].gone.is_some());
-        let mut counts: BTreeMap<Option<&str>, usize> = BTreeMap::new();
-        lines[first..].iter().for_each(|line| *counts.entry(line.writer()).or_default() += 1);
-        let most = counts.values().max().copied();
-        let Some(index) = lines[first..].iter().position(|line| counts.get(&line.writer()).copied() == most) else { return };
-        let index = first + index;
-        let (width, _) = self.room;
-        if open && self.scrolled > 0 && width > 0 {
-            // Where you read back, the rows stay if what goes is below them.
-            let below = lay_out(&lines[index + 1..], width, usize::MAX, usize::MAX).len();
-            if below < self.scrolled {
-                let with_it = lay_out(&lines[index..], width, usize::MAX, usize::MAX).len();
-                self.scrolled = self.scrolled.saturating_sub(with_it - below);
-            }
-        }
-        *gone.entry(lines[index].writer().map(str::to_owned)).or_default() += 1;
-        lines.remove(index);
-        let note = Kept::note_of(gone);
-        match first {
-            0 => lines.insert(0, note),
-            _ => lines[0] = note,
         }
     }
 
@@ -2091,8 +2064,24 @@ pub(super) mod tests {
         (0..5).for_each(|n| app.show(at("20:16", "dave", &format!("d{n}."))));
         let mut state = app.state.lock().unwrap();
         assert!(here(&mut state).iter().any(|row| row.contains("the only one of carol")));
-        assert!(lines(&state)[0].ends_with(": 56 of bob"));
-        assert_eq!(lines(&state).iter().filter(|line| line.contains("dave")).count(), 5);
+        assert!(lines(&state)[0].ends_with(": 51 of bob"));
+        state.scroll(-(isize::MAX / 2));
+        drop(state);
+        app.show(at("20:16", "dave", "d5."));
+        let state = app.state.lock().unwrap();
+        assert_eq!(lines(&state).len(), KEEP_LINES + 1);
+        assert!(lines(&state)[0].ends_with(": 57 of bob"));
+        assert_eq!(lines(&state).iter().filter(|line| line.contains("dave")).count(), 6);
+    }
+
+    #[test]
+    fn a_friend_named_you_and_notices_push_out_neither_your_lines_nor_warnings() {
+        let mut lines = vec![Kept::new(notice("WARNING: look here")), Kept::new(Line::new(vec![(Style::Own, "you".into())]))];
+        (0..10).for_each(|_| lines.push(Kept::new(incoming("you", "hi"))));
+        (0..10).for_each(|_| lines.push(Kept::new(notice("saved"))));
+        (0..16).for_each(|_| private::drop_one(&mut lines));
+        assert!(lines[0].text().ends_with(": 8 of you, 8 of Chatty's notices"), "{}", lines[0].text());
+        assert!(lines[1].is_warning() && lines[2].parts[0].0 == Style::Own);
     }
 
     #[test]

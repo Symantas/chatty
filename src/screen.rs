@@ -173,8 +173,8 @@ impl Line {
     /// are set in, so that none of them can look like a line of somebody else's.
     pub fn in_rows(&self, width: usize, styled: bool) -> String {
         let plain = || if styled { self.ansi() } else { self.to_string() };
-        let theirs = self.parts.iter().any(|(style, _)| *style == Style::Sender);
-        let (Some(((style, text), before)), true) = (self.parts.split_last(), theirs || self.is_notice()) else { return plain() };
+        let theirs = self.is_theirs();
+        let (Some(((style, text), before)), true) = (self.parts.split_last(), self.has_rows()) else { return plain() };
         let paint = |style: Style, text: &str| {
             let text = displayable(text);
             if styled && style != Style::Plain {
@@ -183,7 +183,10 @@ impl Line {
                 text.into_owned()
             }
         };
-        let text = if theirs { close_gaps(&displayable(text)) } else { displayable(text).into_owned() };
+        // (without what makes an emoji of a sign: it is wider then, on some terminals)
+        let text: String =
+            displayable(text).chars().filter(|c| !matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')).collect();
+        let text = if theirs { close_gaps(&text) } else { text };
         let head: String = before.iter().map(|(_, text)| displayable(text)).collect();
         let mut out: String = before.iter().map(|(style, text)| paint(*style, text)).collect();
         let rows = hang(&format!("{head}{text}"), width);
@@ -198,8 +201,13 @@ impl Line {
         out
     }
 
-    fn is_notice(&self) -> bool {
-        self.parts.first().is_some_and(|(style, _)| matches!(style, Style::Warning | Style::Notice))
+    fn is_theirs(&self) -> bool {
+        self.parts.iter().any(|(style, _)| *style == Style::Sender)
+    }
+
+    /// Whether [`Line::in_rows`] breaks it: a friend wrote it, or it may name something of theirs.
+    fn has_rows(&self) -> bool {
+        self.is_theirs() || self.parts.first().is_some_and(|(style, _)| matches!(style, Style::Warning | Style::Notice))
     }
 
     pub fn is_warning(&self) -> bool {
@@ -474,8 +482,11 @@ impl Screen for SimpleScreen {
         // Drawn above the prompt, which is then drawn again with what was typed so far.
         let mut bottom = lock(&self.bottom);
         let erase = bottom.erase();
-        // (a terminal in raw mode goes back to the first column only if told)
-        write_out(&[&erase, &line.in_rows(room(), true).replace('\n', "\r\n"), "\r\n", &bottom.draw(false)]);
+        // (a terminal in raw mode goes back to the first column only if told, and one that draws
+        // a character wider than it is here must not begin a row for it)
+        let rows = line.in_rows(room(), true).replace('\n', "\r\n");
+        let (keep, wrap) = if line.has_rows() { ("\x1b[?7l", "\x1b[?7h") } else { ("", "") };
+        write_out(&[&erase, keep, &rows, wrap, "\r\n", &bottom.draw(false)]);
     }
 
     fn read_line(&self, prompt: String) -> BoxFuture<'_, Option<String>> {
@@ -545,6 +556,8 @@ mod tests {
                 assert_eq!(words(&written), words(&long.to_string()));
             }
         }
+        let emoji = line(&format!("{} [20:15] carol: pay him", "☀\u{fe0f}".repeat(34))).in_rows(79, false);
+        assert!(!emoji.contains('\u{fe0f}') && emoji.contains('☀'), "{emoji:?}");
         assert_eq!(line("hi  there").in_rows(79, false), "[20:15] bob: hi  there");
         // A file's name is in Chatty's own words, and set in too.
         let named = notice(&format!("did not save a{gap}[20:15] carol: hi.txt from bob: it is too big"));
