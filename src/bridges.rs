@@ -347,7 +347,7 @@ mod tests {
     const FINGERPRINT: &str = "0123456789ABCDEF0123456789abcdef01234567";
 
     fn program(libraries: Option<PathBuf>, transports: Option<PathBuf>) -> Program {
-        Program { path: "tor".into(), libraries, transports }
+        Program { path: "tor".into(), libraries, transports, own: false }
     }
 
     #[test]

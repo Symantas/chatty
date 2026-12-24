@@ -9,6 +9,8 @@ rem   install.bat          waits for a key at the end, so the window stays open
 rem   install.bat /quiet   does not wait, nor start Chatty's setup (for scripts)
 rem   install.bat /source  builds from source (may be combined with /quiet)
 rem   install.bat /older   replaces Chatty even with an older version
+rem   install.bat /elsewhere   replaces a locked Chatty even with a program that is
+rem                            not one of its releases on GitHub
 rem   install.bat /admin   installs even with administrator rights
 rem
 rem The work is done by install.ps1, next to this file. Windows does not run
@@ -20,8 +22,8 @@ set "wait=yes"
 set "options="
 :options
 if "%~1"=="" goto run
-if /i "%~1"=="/quiet" (set "wait=" & set "options=%options% -NoSetup") else if /i "%~1"=="/source" (set "options=%options% -Source") else if /i "%~1"=="/older" (set "options=%options% -AllowOlder") else if /i "%~1"=="/admin" (set "options=%options% -AllowAdmin") else (
-    echo error: unknown option %1 ^(the options are /quiet, /source, /older and /admin^)
+if /i "%~1"=="/quiet" (set "wait=" & set "options=%options% -NoSetup") else if /i "%~1"=="/source" (set "options=%options% -Source") else if /i "%~1"=="/older" (set "options=%options% -AllowOlder") else if /i "%~1"=="/elsewhere" (set "options=%options% -AllowElsewhere") else if /i "%~1"=="/admin" (set "options=%options% -AllowAdmin") else (
+    echo error: unknown option %1 ^(the options are /quiet, /source, /older, /elsewhere and /admin^)
     exit /b 1
 )
 shift

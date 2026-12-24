@@ -10,6 +10,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::hardening::harden_process;
@@ -90,11 +91,53 @@ fn page(missing: Option<Missing>, install: bool) -> String {
 /// What you answered in this process.
 static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
 
-/// What you answered, if this Chatty or the one it was started from asked. A no only counts from this
-/// process: one in a file could be from any program of yours.
+/// What you answered, if this Chatty or the one that started it asked. Not what the note says: any
+/// program of yours can have written that.
 pub(super) fn agreed() -> Option<bool> {
-    let answer = *ANSWER.lock().unwrap_or_else(|e| e.into_inner());
-    answer.or_else(|| (noted()? == "yes").then_some(true))
+    *ANSWER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a Chatty that you said yes to starts the locked one with, before anything else.
+const AGREED: &str = "--agreed";
+
+/// Take [`AGREED`] off what Chatty was started with.
+pub(super) fn hear_answer(arguments: &mut Vec<String>) {
+    if arguments.first().is_some_and(|first| first == AGREED) {
+        arguments.remove(0);
+        *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
+    }
+}
+
+/// Do what you just answered, in your (unlocked) signed store. Once: what you choose after that stays.
+pub(super) fn follow_answer(store: &KeyStore) -> Result<()> {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    match agreed() {
+        Some(true) if !DONE.swap(true, Ordering::SeqCst) => turn_on(store),
+        // (What was on in a Chatty you use already stays on: a no is to more, not to that.)
+        Some(false) if store.protection()?.agreed != Some(false) => Ok(store.change_protection(|chosen| chosen.agreed = Some(false))?),
+        _ => Ok(()),
+    }
+}
+
+/// All that the page promises and your store decides.
+fn turn_on(store: &KeyStore) -> Result<()> {
+    store.change_protection(|chosen| {
+        let usual = Protection::default();
+        (chosen.agreed, chosen.cover) = (Some(true), true);
+        // A time that you chose stays: it only must not be "never".
+        for (time, usual) in [(&mut chosen.lock_after, usual.lock_after), (&mut chosen.clear_after, usual.clear_after)] {
+            if *time == 0 {
+                *time = usual;
+            }
+        }
+    })?;
+    if !store.watch()? {
+        store.set_watch(true)?;
+    }
+    if !store.devices()? {
+        store.set_devices(true)?;
+    }
+    Ok(())
 }
 
 /// Here once you were asked. (Empty: by a Chatty before 0.8, which asked about less.)
@@ -116,7 +159,8 @@ fn answered(yes: bool) {
     // Without the note you are asked again the next time, which does no harm.
     if let Some(note) = note() {
         let _ = note.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(&note, if yes { "yes\n" } else { "no\n" });
+        // (put in its place: whatever is there now, such as a pipe that nobody reads, is not opened)
+        let _ = crate::keystore::write_private(&note, if yes { b"yes\n" } else { b"no\n" });
     }
 }
 
@@ -146,6 +190,9 @@ pub(super) fn offer_protection(store: &KeyStore) {
     answered(yes);
     println!();
     if set_up {
+        if yes {
+            look_from_now_on(store);
+        }
         crate::integrity::watch_others(true); // as your signed store says, once it is open
     }
     if !yes {
@@ -154,7 +201,8 @@ pub(super) fn offer_protection(store: &KeyStore) {
     }
     let Some(missing) = missing else { return };
     if let Err(why) = protect(missing) {
-        println!("Chatty is not protected this way{why}. It goes on without. To try again: chatty guard on\n");
+        let what = if lockdown::running_locked() { "Its kernel guard is not loaded" } else { "Chatty's program is not locked" };
+        println!("{what}{why}. Chatty goes on without. To try again: chatty guard on\n");
         return;
     }
     go_on_locked(std::env::args_os().skip(1).collect());
@@ -176,12 +224,12 @@ fn protect(missing: Missing) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Go on as the locked program, if this is not it. Returns if it can't be started.
+/// Go on as the locked program, if this is not it, which hears of your yes. Returns if it can't be started.
 fn go_on_locked(arguments: Vec<std::ffi::OsString>) {
     #[cfg(unix)]
     if let Some(locked) = lockdown::locked().filter(|_| !lockdown::running_locked()) {
         use std::os::unix::process::CommandExt;
-        let e = std::process::Command::new(&locked).args(arguments).exec(); // returns only if it failed
+        let e = std::process::Command::new(&locked).arg(AGREED).args(arguments).exec(); // returns only if it failed
         eprintln!("warning: cannot start it ({e}). It starts the next time you open Chatty");
     }
     #[cfg(not(unix))]
@@ -213,7 +261,7 @@ pub(super) fn cmd_guard_on(yes: bool, store: &Arc<KeyStore>) -> Result<()> {
     answered(true);
     if let Some(missing) = missing {
         match protect(missing) {
-            Ok(()) => go_on_locked(["guard", "on", "--yes"].map(Into::into).into_iter().chain(in_this_home(store)).collect()),
+            Ok(()) => go_on_locked(in_this_home(store).into_iter().chain(["guard", "on", "--yes"].map(Into::into)).collect()),
             Err(why) if lockdown::running_locked() => eprintln!("warning: the kernel guard is not loaded{why}"),
             Err(why) => eprintln!("warning: Chatty's program is not locked{why}"),
         }
@@ -221,19 +269,6 @@ pub(super) fn cmd_guard_on(yes: bool, store: &Arc<KeyStore>) -> Result<()> {
     if store.exists() {
         look_from_now_on(store);
         unlock(store, true)?; // it is in your signed store: only your passphrase changes that
-        store.change_protection(|chosen| {
-            let usual = Protection::default();
-            (chosen.agreed, chosen.cover) = (Some(true), true);
-            // A time that you chose stays: it only must not be "never".
-            for (time, usual) in [(&mut chosen.lock_after, usual.lock_after), (&mut chosen.clear_after, usual.clear_after)] {
-                if *time == 0 {
-                    *time = usual;
-                }
-            }
-        })?;
-        store.set_watch(true)?;
-        store.set_devices(true)?;
-        follow_permission(store)?;
     }
     let off = crate::layers::missing(store);
     if off.is_empty() {
@@ -264,13 +299,13 @@ pub(super) fn cmd_guard_off(store: &Arc<KeyStore>) -> Result<()> {
         println!("Nothing changed.");
         return Ok(());
     }
-    answered(false);
     if guard::status().loaded() || std::path::Path::new(BOOT_UNIT).exists() {
         run_guard(&["guard", "remove", "--yes"])?;
     }
     if lockdown::locked().is_some() {
         run_guard(&["guard", "lock", "--undo", "--yes"])?;
     }
+    answered(false);
     println!("Protection is off. To turn it on again: chatty guard on");
     Ok(())
 }

@@ -503,7 +503,7 @@ fn bridges() {
     ];
     fuzz("bridges", 14, seeds, |data| {
         let Ok(text) = std::str::from_utf8(data) else { return };
-        let program = Program { path: "tor".into(), libraries: None, transports: Some("/lyrebird".into()) };
+        let program = Program { path: "tor".into(), libraries: None, transports: Some("/lyrebird".into()), own: false };
         let Ok(bridges) = Bridges::parse(text) else { return };
         // Whatever is accepted gives these settings only.
         let Ok(settings) = bridges.settings(&program, &mut std::process::Command::new("tor")) else { return };

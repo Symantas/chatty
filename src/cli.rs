@@ -107,6 +107,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     }
     crate::hardening::require_watchdog();
     let mut argv = argv;
+    hear_answer(&mut argv);
     if matches!(argv.first().map(String::as_str), Some("help" | "/help")) {
         // how people ask, as in the chat: same as --help
         argv.remove(0);

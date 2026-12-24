@@ -86,6 +86,7 @@ pub(super) fn ask_about_note() -> Result<()> {
 
 /// Look at other programs for spy tools, and at devices, or do not, as your (unlocked) store says.
 pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
+    follow_answer(store)?;
     let watch = store.watch()?;
     let note = store.home.join(NOT_WATCHING);
     if watch {
@@ -111,9 +112,6 @@ fn remember_what_is_here(store: &KeyStore) -> Result<()> {
     crate::tor_bundle::expect_own(known.own_tor);
     if store.rollback_protected() && !known.keyring {
         store.change_protection(|chosen| chosen.keyring = true)?;
-    }
-    if let (Some(agreed), true) = (agreed(), known.agreed.is_none()) {
-        store.change_protection(|chosen| chosen.agreed = Some(agreed))?;
     }
     Ok(())
 }

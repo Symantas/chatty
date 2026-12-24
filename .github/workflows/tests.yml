@@ -219,10 +219,12 @@ jobs:
           Check 'it says so' ((& $locked guard) -match 'Program file: locked')
           # Another program than the one agreed to, and then one that a byte more makes new.
           $archive = Join-Path $env:RUNNER_TEMP 'chatty-x86_64-pc-windows-msvc'
-          & $locked guard upgrade "$env:SystemRoot\System32\whoami.exe" $agreed
+          & $locked guard upgrade --allow-elsewhere --allow-older "$env:SystemRoot\System32\whoami.exe" $agreed
           Check 'another program is refused' ($LASTEXITCODE -ne 0 -and (Get-FileHash $locked).Hash -eq $agreed)
           Add-Content -NoNewline -Path (Join-Path $archive 'chatty.exe') -Value 'x'
           & (Join-Path $archive 'install.bat') /quiet /admin
+          Check 'one that no release lists is refused' ($LASTEXITCODE -ne 0 -and (Get-FileHash $locked).Hash -eq $agreed)
+          & (Join-Path $archive 'install.bat') /quiet /admin /elsewhere
           Check 'an upgrade succeeds' ($LASTEXITCODE -eq 0)
           Check 'and upgrades the locked one' ((Get-FileHash $locked).Hash -eq (Get-FileHash (Join-Path $archive 'chatty.exe')).Hash)
           Check 'which is locked still' ((& $locked guard) -match 'Program file: locked')
@@ -325,11 +327,15 @@ jobs:
           if touch $locked; then exit 1; fi
           $chatty guard | grep "Program file: locked"
           # Another program than the one agreed to, and then one that a byte more makes new.
-          if $chatty guard upgrade "$RUNNER_TEMP/other" "$(sha256sum <$locked | cut -d' ' -f1)"; then exit 1; fi
+          if $chatty guard upgrade --allow-elsewhere --allow-older "$RUNNER_TEMP/other" "$(sha256sum <$locked | cut -d' ' -f1)"; then exit 1; fi
           cmp "$RUNNER_TEMP/agreed" $locked
           archive=$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl
           echo >>"$archive/chatty"
-          sh "$archive/install.sh"
+          if sh "$archive/install.sh"; then exit 1; fi # no release lists it
+          cmp "$RUNNER_TEMP/agreed" $locked
+          rm $chatty && install "$RUNNER_TEMP/other" $chatty # something took the place of the link
+          sh "$archive/install.sh" --allow-elsewhere
+          test ! -e "$RUNNER_TEMP/ran"
           cmp "$archive/chatty" $locked
           test "$(readlink $chatty)" = $locked
           $chatty guard | grep "Program file: locked"

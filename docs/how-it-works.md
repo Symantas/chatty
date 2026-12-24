@@ -284,8 +284,10 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    the same address and SOCKS port.
    **Nothing outside Tor.** Chatty itself connects only to this computer: to its
    own inbox, and to Tor's SOCKS port. Any other address is refused in the code
-   that connects, and names are never looked up. The one exception is the first
-   download of Tor. A test runs a whole chat where there is no network, and fails
+   that connects, and names are never looked up. There are two exceptions: the first
+   download of Tor, and the list of a release, which a
+   [locked Chatty](installing.md#locking-the-program) gets from GitHub when you
+   upgrade it. A test runs a whole chat where there is no network, and fails
    if anything tried to leave.
    **Bridges.** With [bridges](connecting.md#where-tor-is-blocked-bridges) set,
    every Tor that Chatty starts reaches the network only through them,

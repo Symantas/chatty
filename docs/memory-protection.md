@@ -106,7 +106,8 @@ kept in your signed contact list, so another program can't change it there.
 Chatty can't read that list before you type your passphrase. So if you turned
 the first one off, a file named `not-watching` next to the list says so until then.
 Any program could have put that file there, so Chatty asks you before you type
-your passphrase.
+your passphrase, each time. A script has to answer that, too: `y` on a line before
+the passphrase.
 
 **Programs.** Chatty looks for:
 

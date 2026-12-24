@@ -11,13 +11,15 @@
 # downloaded, which needs Rust. Then it puts chatty.exe on your PATH and, the
 # first time, starts Chatty's setup. It never replaces Chatty with an older
 # version unless you ask. A locked Chatty ('chatty guard on') upgrades itself, with
-# your permission: the new program is not run from your folders, where another
-# program could have changed it, but checked against its SHA-256 and put in its place.
+# your permission: it asks GitHub which SHA-256 the new program must have, and puts it
+# in its place. The new one is not run from your folders, where another program
+# could have changed it.
 #
 #   install.ps1 -Source    build from source
 #   install.ps1 -NoSetup   do not start Chatty afterwards
 #   install.ps1 -AllowOlder   replace Chatty even with an older version
-#   install.ps1 -AllowElsewhere   upgrade a locked Chatty from elsewhere than its own releases
+#   install.ps1 -AllowElsewhere   replace a locked Chatty even with a program that is not one
+#                                 of its releases on GitHub (also: when it can't ask GitHub)
 #   install.ps1 -AllowAdmin   install even from an administrator's window
 #
 # $env:CHATTY_VERSION = 'v0.3.0' installs that release instead of the latest.
@@ -232,7 +234,7 @@ if ($env:CHATTY_RELEASE_URL) { $elsewhere = "the variable CHATTY_RELEASE_URL has
 if ($elsewhere) {
     if ($isLocked -and -not $AllowElsewhere) {
         Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
-        Fail "$elsewhere, in place of your locked one. If you did not set that, unset it. If you did, add -AllowElsewhere"
+        Fail "$elsewhere, in place of your locked one. If you did not set that, unset it. If you did, add -AllowElsewhere (install.bat /elsewhere)"
     }
     Say "warning: $elsewhere. If you did not set that, stop this and unset it"
 }
@@ -277,7 +279,10 @@ try {
     }
     $moved = $false
     if ($upgradesItself) {
-        & $locked guard upgrade $new $programSum
+        $allowed = @()
+        if ($AllowElsewhere -or $Source) { $allowed += '--allow-elsewhere' } # (what you built here is in no release)
+        if ($AllowOlder) { $allowed += '--allow-older' }
+        & $locked guard upgrade @allowed $new $programSum
         if ($LASTEXITCODE -ne 0) { Fail 'the locked Chatty is still the old version (see above). If Chatty is running, close it and try again.' }
         $moved = $true
     }

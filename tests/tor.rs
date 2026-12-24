@@ -448,7 +448,7 @@ exec sleep 300
     let mut shell = std::process::Command::new("sh");
     shell.args(["-c", r#"printf %s "$1" > "$2" && chmod 700 "$2""#, "sh", &script]).arg(&program);
     assert!(shell.status().unwrap().success());
-    Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None }))
+    Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None, own: false }))
 }
 
 #[cfg(unix)]
@@ -672,7 +672,8 @@ fn a_tor_behind_a_script_ends_with_the_service() {
     shell.args(["-c", r#"printf '#!/bin/sh\n"%s/idle-tor" "$@"\nexit 1\n' "$1" > "$2" && chmod 700 "$2""#, "sh"]);
     assert!(shell.arg(dir.path()).arg(&script).status().unwrap().success());
     drop(tor);
-    let around: FindTor = Arc::new(move || Ok(Program { path: script.clone().into_os_string(), libraries: None, transports: None }));
+    let around: FindTor =
+        Arc::new(move || Ok(Program { path: script.clone().into_os_string(), libraries: None, transports: None, own: false }));
     let running = service(&around, &dir.path().join("inbox"), false, logging::silent()).unwrap();
     let real = pid(dir.path());
     let start = std::time::Instant::now();
@@ -708,7 +709,7 @@ fn a_way_out_offers_no_service_and_leaves_nothing() {
         );
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        Program { path: path.into_os_string(), libraries: None, transports: None }
+        Program { path: path.into_os_string(), libraries: None, transports: None, own: false }
     };
     let way = WayOut::start(tor("sleep 1; echo '[notice] Bootstrapped 100% (done): Done'; exec sleep 300"), &folder).unwrap();
     assert_eq!(way.socks, "127.0.0.1:9".parse().unwrap());

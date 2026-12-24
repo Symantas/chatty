@@ -37,7 +37,7 @@ concurrency: # one at a time, so that two runs never work on the same release
 
 jobs:
   check:
-    # Only what is on main, or tagged: a run by hand can start from any branch.
+    # Only what is on main: a run by hand can start from any branch, and a tag can be on any (see below).
     if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -50,6 +50,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0 # to see whether a tag is on main
       - name: Find the version to release, unless it is out already
         id: version
         env:
@@ -58,6 +59,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             tag=$GITHUB_REF_NAME
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$tag is not on main"; exit 1; }
             [ "$tag" = "v$version" ] || { echo "tag $tag, but Cargo.toml says version $version"; exit 1; }
           else
             tag=v$version

@@ -219,8 +219,14 @@ pub(super) enum GuardAction {
     Upgrade {
         /// The new program
         file: PathBuf,
-        /// Its SHA-256, as you know it from elsewhere than from that file's folder
+        /// Its SHA-256
         sha256: String,
+        /// Also one that is not among Chatty's releases on GitHub, such as one you built
+        #[arg(long)]
+        allow_elsewhere: bool,
+        /// Also an older version than this one
+        #[arg(long)]
+        allow_older: bool,
     },
     /// Unload the kernel guard (and its start-up service)
     Remove {

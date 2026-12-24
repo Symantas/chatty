@@ -21,11 +21,13 @@ const WAYS: [&str; 10] = [
 
 /// Where that is right: the file, what it uses, and how often.
 const KNOWN: [(&str, &str, usize); 5] = [
-    ("download.rs", "Route::Open", 1),        // the first download of Tor, which is asked for
-    ("download.rs", "TcpStream::connect", 1), // for that
-    ("download.rs", "to_socket_addrs", 1),    // for that
+    // The first download of Tor, which is asked for; and the list of a release, when a locked Chatty
+    // upgrades itself: the installer that starts that has just got the release itself, as openly.
+    ("download.rs", "Route::Open", 2),
+    ("download.rs", "TcpStream::connect", 1), // for these
+    ("download.rs", "to_socket_addrs", 1),    // for these
     ("tor.rs", "TcpStream::connect", 1),      // `dial_here`: to this computer only
-    ("tor_bundle.rs", "Route::Open", 1),      // that download
+    ("tor_bundle.rs", "Route::Open", 1),      // the first download of Tor
 ];
 
 fn count(folder: &Path, root: &Path, found: &mut BTreeMap<(String, &str), usize>) {

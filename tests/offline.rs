@@ -199,7 +199,7 @@ fn a_tor_without_your_inbox_is_told_nothing_of_it() {
     );
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let find = Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None }));
+    let find = Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None, own: false }));
     let inbox = dir.path().join("inbox");
     let secret = Arc::new(chatty::tor_auth::ClientSecret::new(|secret| *secret = [7; 32]));
     let (friends, inboxes) = ([secret.public()].into(), [format!("{}.onion", "a".repeat(56))].into());

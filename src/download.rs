@@ -1,7 +1,8 @@
-//! Downloading a file over HTTPS: Tor, for `tor_bundle`.
+//! Downloading a file over HTTPS: Tor, for `tor_bundle`, and the list of a release of Chatty.
 //!
 //! The server is checked by the system's certificate authorities, and is not
-//! told that it is Chatty that asks. Redirects are never followed. Through Tor
+//! told that it is Chatty that asks. Redirects are not followed, but
+//! for that list: from GitHub to its own servers for files. Through Tor
 //! ([`Route::Tor`]) nothing else leaves this computer, not even the look-up of the
 //! server's name. This blocks: call it from a blocking task.
 
@@ -30,6 +31,30 @@ pub fn download(url: &str, route: Route, max: usize, timeout: Duration, progress
     download_trusting(url, route, max, timeout, progress, crate::tls::system_config)
 }
 
+/// Download a small file of a release from GitHub, which leads to where it keeps those: once, and only there.
+pub fn download_from_github(url: &str, max: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+    let get = |url: &str| answer(url, Route::Open, max, timeout, &|_| (), crate::tls::system_config);
+    match get(url)? {
+        Answer::File(file) => Ok(file),
+        Answer::Elsewhere(place) if is_githubs(&place) => match get(&place)? {
+            Answer::File(file) => Ok(file),
+            Answer::Elsewhere(_) => Err("it leads from place to place".into()),
+        },
+        Answer::Elsewhere(_) => Err("it leads somewhere else than to GitHub".into()),
+    }
+}
+
+/// Whether `url` is on GitHub's own servers for files.
+fn is_githubs(url: &str) -> bool {
+    request(url).is_ok_and(|(host, port, _)| host.ends_with(".githubusercontent.com") && port == 443)
+}
+
+enum Answer {
+    File(Vec<u8>),
+    /// A redirect, to this address.
+    Elsewhere(String),
+}
+
 /// As `download`, with the certificate checked by `trust` (the system's authorities, but for tests).
 fn download_trusting(
     url: &str,
@@ -39,6 +64,20 @@ fn download_trusting(
     progress: &dyn Fn(usize),
     trust: impl FnOnce() -> Arc<rustls::ClientConfig>,
 ) -> Result<Vec<u8>, String> {
+    match answer(url, route, max, timeout, progress, trust)? {
+        Answer::File(file) => Ok(file),
+        Answer::Elsewhere(_) => Err("it leads somewhere else".into()),
+    }
+}
+
+fn answer(
+    url: &str,
+    route: Route,
+    max: usize,
+    timeout: Duration,
+    progress: &dyn Fn(usize),
+    trust: impl FnOnce() -> Arc<rustls::ClientConfig>,
+) -> Result<Answer, String> {
     let deadline = Instant::now() + timeout;
     let (host, port, request) = request(url)?;
     let tcp = match route {
@@ -52,6 +91,9 @@ fn download_trusting(
     stream.write_all(&request).and_then(|()| stream.flush()).map_err(failed)?;
     let (head, mut file) = read_head(&mut stream)?;
     let (status, length) = parse_head(&head)?;
+    if let (301 | 302 | 303 | 307 | 308, Some(place)) = (status, location(&head)) {
+        return Ok(Answer::Elsewhere(place));
+    }
     if status != 200 {
         return Err(format!("status {status}"));
     }
@@ -73,7 +115,7 @@ fn download_trusting(
             progress(percent);
         }
     }
-    Ok(file)
+    Ok(Answer::File(file))
 }
 
 /// The host, the port and the request for `url`: a plain `https://host/path`, with nothing in it that would break out of its line.
@@ -204,6 +246,12 @@ fn parse_head(head: &str) -> Result<(u16, Option<usize>), String> {
     Ok((status, length))
 }
 
+/// Where a redirect leads.
+fn location(head: &str) -> Option<String> {
+    let mut named = head.split("\r\n").skip(1).filter_map(|line| line.split_once(':'));
+    named.find(|(name, _)| name.eq_ignore_ascii_case("location")).map(|(_, value)| value.trim().to_owned())
+}
+
 /// The status line and headers, up to the blank line after them, and what came of the file with them.
 fn read_head(stream: &mut impl Read) -> Result<(String, Vec<u8>), String> {
     let mut buffer = Vec::new();
@@ -290,6 +338,7 @@ mod tests {
             (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n12", "broke off"),
             (b"HTTP/1.1 200 OK\r\n\r\n1234", "how long"),
             (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "404"),
+            (b"HTTP/1.1 302 Found\r\nLocation: https://a.org/x\r\nContent-Length: 0\r\n\r\n", "somewhere else"),
         ] {
             let error = get(answer, 4).unwrap_err();
             assert!(error.contains(why), "{error}");
@@ -361,6 +410,25 @@ mod tests {
         for bad in ["http://a.org/x", "https://a.org", "https:///x", "https://me@a.org/x", "https://a.org/x\r\nY: z", "https://a.org:x/"] {
             assert!(request(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn github_leads_only_to_its_own_servers() {
+        let head = "HTTP/1.1 302 Found\r\nServer: x\r\nlocation: https://release-assets.githubusercontent.com/a?b=c%2F";
+        let place = location(head).unwrap();
+        assert!(is_githubs(&place), "{place}");
+        for other in [
+            "https://githubusercontent.com.a.org/x",
+            "https://a.org/.githubusercontent.com/x",
+            "https://agithubusercontent.com/x",
+            "http://x.githubusercontent.com/x",
+            "https://x.githubusercontent.com:444/x",
+            "https://a.org\\@x.githubusercontent.com/x",
+            "",
+        ] {
+            assert!(!is_githubs(other), "{other}");
+        }
+        assert_eq!(location("HTTP/1.1 302 Found\r\nServer: x"), None);
     }
 
     #[test]

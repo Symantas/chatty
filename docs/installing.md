@@ -102,10 +102,12 @@ and each time you upgrade. On Windows, the question names "Windows Command
 Processor", because Windows' own tools copy the program, not Chatty itself. Your menu
 entry and the `chatty` command then start the locked program.
 
-A locked Chatty upgrades itself: the installer downloads the new version, and the
-Chatty you have checks it against its SHA-256 and puts it in its own place. The new
-one is never run from your folders. (One locked by 0.7 or older can't do that yet:
-the installer says which command to run once.)
+A locked Chatty upgrades itself: the installer downloads the new version. The Chatty
+you have asks GitHub itself which SHA-256 that version must have, and only then puts
+it in its own place. The new one is never run from your folders, nor from anywhere
+before that. One you built, or got elsewhere, needs `--allow-elsewhere`
+(`install.bat /elsewhere`): then nobody has checked it but you. (A Chatty locked by
+0.7 or older can't upgrade itself yet: the installer says which command to run once.)
 
 Malware can still change your shortcuts or PATH to start something else, and one
 with administrator rights can change anything.

@@ -380,10 +380,12 @@ mod linux {
     }
 
     /// A Tor that is not Chatty's own is run in the place of Chatty's own, which must not be: some file of it was changed.
-    fn another_tor(name: &str, variables: impl FnOnce(&Alice, &Path) -> Vec<(&'static str, String)>) {
+    /// `place`: where it is, in the folder with all that is alice's.
+    fn another_tor(name: &str, place: &str, variables: impl FnOnce(&Alice, &Path) -> Vec<(&'static str, String)>) {
         let alice = Alice::new();
-        let folder = alice.dir.path().join("foreign");
+        let folder = alice.dir.path().join(place);
         let (tor, told) = foreign_tor(&folder);
+        std::fs::write(folder.join("libevent-2.1.so.7"), "").unwrap(); // as in the bundle that Chatty gets
         std::fs::create_dir(alice.dir.path().join("data/chatty/tor").join(chatty::tor_bundle::VERSION)).unwrap();
         let path = format!("{}:{}", folder.display(), std::env::var("PATH").unwrap());
         let direct_on = |variables: Vec<(&str, String)>| {
@@ -399,12 +401,15 @@ mod linux {
         let ran = output.status.success() && told.exists();
         let proof = "a Tor of someone else's made the address";
         let checked = !output.status.success() && !told.exists();
-        closed(outcome(ran, checked, &text(&output), &[name, folder.to_str().unwrap()], proof));
+        closed(outcome(ran, checked, &text(&output), &[&format!("variable {name}")], proof));
     }
 
     #[test]
     fn another_tor_named_by_a_variable() {
-        another_tor("CHATTY_TOR", |_, tor| vec![("CHATTY_TOR", tor.to_str().unwrap().to_owned())]);
+        // In Chatty's own folder it is no more Chatty's own than anywhere else.
+        for place in ["foreign", "data/chatty/tor/foreign"] {
+            another_tor("CHATTY_TOR", place, |_, tor| vec![("CHATTY_TOR", tor.to_str().unwrap().to_owned())]);
+        }
     }
 
     /// Whoever chose the bridge sees when you are on Tor, and where from.

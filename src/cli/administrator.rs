@@ -113,7 +113,9 @@ pub(super) fn cmd_guard(action: &GuardAction, store: &Arc<KeyStore>) -> Result<(
             }
             Ok(())
         }
-        GuardAction::Upgrade { file, sha256 } => guard_upgrade(file, sha256, store),
+        GuardAction::Upgrade { file, sha256, allow_elsewhere, allow_older } => {
+            guard_upgrade(file, sha256, *allow_elsewhere, *allow_older, store)
+        }
         GuardAction::Install { yes, boot } => guard_install(*yes, *boot, store),
         GuardAction::Watch { state } => cmd_guard_watch(state == "on", store),
         GuardAction::Devices { state } => cmd_guard_devices(state == "on", store),
@@ -392,22 +394,43 @@ fn in_place_of_the_old() -> Vec<&'static str> {
 
 /// `chatty guard upgrade`: the locked Chatty, which only an administrator can have changed, puts a new
 /// version in its own place. The new one may be in a folder of yours, so it is not run from there: it is
-/// read once, must have the SHA-256 that the installer got with the release, and is checked against it
-/// again by the administrator's part, on a copy that nobody else can change.
-pub(super) fn guard_upgrade(file: &Path, sha256: &str, store: &KeyStore) -> Result<()> {
+/// read once, and must have the SHA-256 that the release on GitHub lists for its version. This Chatty gets
+/// that list itself: the installer runs in your shell, where other programs of yours can change what it does.
+/// The administrator's part checks it again, on a copy that nobody else can change.
+pub(super) fn guard_upgrade(file: &Path, sha256: &str, allow_elsewhere: bool, allow_older: bool, store: &KeyStore) -> Result<()> {
     if !lockdown::running_locked() {
         return fail("only a locked Chatty upgrades itself this way. To lock this one: chatty guard on");
     }
     protect_before_administrator(store)?;
-    let program = std::fs::read(file).map_err(|e| CliError::Message(format!("cannot read {}: {e}", file.display())))?;
-    if !hex::encode(crate::crypto::sha256(&program)).eq_ignore_ascii_case(sha256) {
+    let cannot = |why: String| CliError::Message(format!("cannot read {}: {why}", file.display()));
+    let info = std::fs::metadata(file).map_err(|e| cannot(e.to_string()))?;
+    if !info.is_file() || info.len() > MOST_PROGRAM {
+        return Err(cannot("it is not a program".into()));
+    }
+    let program = std::fs::read(file).map_err(|e| cannot(e.to_string()))?;
+    let is = hex::encode(crate::crypto::sha256(&program));
+    if !is.eq_ignore_ascii_case(sha256) {
         return fail(format!("{} is not the program it should be: nothing was changed", file.display()));
+    }
+    let version = written_version(&program);
+    let shown = version.map_or("a version that it does not say".into(), |[a, b, c]| format!("{a}.{b}.{c}"));
+    let this = env!("CARGO_PKG_VERSION");
+    if !allow_older && version < parse_version(this) {
+        return fail(format!("that is Chatty {shown}, older than this one, {this}: nothing was changed. If you want it: --allow-older"));
     }
     let target = lockdown::program().unwrap_or_default();
     if std::fs::read(&target).is_ok_and(|now| now == program) {
         println!("This version is locked already.");
         return Ok(());
     }
+    if allow_elsewhere {
+        println!("Warning: nobody has checked that this is one of Chatty's releases. SHA-256: {is}");
+    } else if let Err(why) = is_released(&is, version) {
+        return fail(format!(
+            "this is not known to be one of Chatty's releases ({why}): nothing was changed. If you built it yourself, or trust it as it is: --allow-elsewhere"
+        ));
+    }
+    println!("Upgrading the locked Chatty {this} to {shown}.");
     #[cfg(windows)]
     lockdown::put(&program, &target).map_err(CliError::Message)?;
     #[cfg(not(windows))]
@@ -417,6 +440,51 @@ pub(super) fn guard_upgrade(file: &Path, sha256: &str, store: &KeyStore) -> Resu
     }
     println!("The locked Chatty is the new version: {}", target.display());
     Ok(())
+}
+
+/// No program of Chatty's is larger.
+const MOST_PROGRAM: u64 = 512 << 20;
+
+/// The version written in a program of Chatty's (`cli::VERSION`), which is not run for it.
+pub(super) fn written_version(program: &[u8]) -> Option<[u32; 3]> {
+    const NAME: &[u8] = b"chatty-version=";
+    let mut places = program.windows(NAME.len()).enumerate().filter(|(_, bytes)| *bytes == NAME);
+    places.find_map(|(at, _)| {
+        let rest = &program[at + NAME.len()..];
+        let end = rest.iter().take(40).position(|byte| *byte == b';')?;
+        parse_version(std::str::from_utf8(&rest[..end]).ok()?)
+    })
+}
+
+fn parse_version(text: &str) -> Option<[u32; 3]> {
+    let digits = |part: &str| if part.starts_with('+') { None } else { part.parse().ok() };
+    text.split('.').map(digits).collect::<Option<Vec<u32>>>()?.try_into().ok()
+}
+
+/// Whether GitHub lists a program with this SHA-256 for this system in Chatty's release `version`.
+fn is_released(sha256: &str, version: Option<[u32; 3]>) -> std::result::Result<(), String> {
+    let [a, b, c] = version.ok_or("it does not say its version")?;
+    // These choose whom a download trusts, and any program of yours can set them.
+    if let Some(name) = ["SSL_CERT_FILE", "SSL_CERT_DIR"].into_iter().find(|name| std::env::var_os(name).is_some()) {
+        return Err(format!("the variable {name} would choose who vouches for GitHub: unset it"));
+    }
+    let url = format!("https://github.com/Symantas/chatty/releases/download/v{a}.{b}.{c}/SHA256SUMS");
+    let list = crate::download::download_from_github(&url, 64 << 10, std::time::Duration::from_secs(60))
+        .map_err(|e| format!("cannot get the list of version {a}.{b}.{c} from GitHub: {e}"))?;
+    if lists(&String::from_utf8_lossy(&list), sha256, std::env::consts::OS, std::env::consts::ARCH) {
+        Ok(())
+    } else {
+        Err(format!("version {a}.{b}.{c} on GitHub does not list it"))
+    }
+}
+
+/// Whether a release's SHA256SUMS has this for its program for that system.
+pub(super) fn lists(list: &str, sha256: &str, os: &str, arch: &str) -> bool {
+    let name = match os {
+        "windows" => format!("chatty-{arch}-pc-windows-msvc/chatty.exe"),
+        _ => format!("chatty-{arch}-unknown-linux-musl/chatty"),
+    };
+    list.lines().filter_map(|line| line.split_once("  ")).any(|(hash, file)| file == name && hash.eq_ignore_ascii_case(sha256))
 }
 
 /// `chatty guard lock --undo`

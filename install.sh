@@ -15,15 +15,16 @@
 # first time, starts Chatty's setup. Nothing outside your home directory is
 # touched. It never replaces Chatty with an older version unless you ask.
 #
-# A locked Chatty ('chatty guard on') is upgraded by itself, with your password: it
-# puts the new program in its place, checked against its SHA-256. The new one is
-# never run from your folders, where another program could have changed it.
+# A locked Chatty ('chatty guard on') upgrades itself, with your password: it asks
+# GitHub which SHA-256 the new program must have, and puts it in its place. The new one
+# is never run from your folders, where another program could have changed it.
 #
 #   --source           build from source
 #   --no-modify-path   leave your shell's startup file alone
 #   --no-setup         do not start Chatty afterwards
 #   --allow-older      replace Chatty even with an older version
-#   --allow-elsewhere  upgrade a locked Chatty from elsewhere than its own releases
+#   --allow-elsewhere  replace a locked Chatty even with a program that is not one of its
+#                      releases on GitHub (also: when it can't ask GitHub)
 #
 # Environment: CHATTY_VERSION=v0.3.0 installs that release instead of the
 # latest. For a private copy of the repository, log in with GitHub's `gh`
@@ -110,6 +111,8 @@ target() {
 
 # The version written in the program $1, such as 0.8.0 (nothing before that): read, not run.
 written_version() {
+    # (grep is quick; one that knows no -a or -o leaves it to the others)
+    if LC_ALL=C grep -aoE 'chatty-version=[0-9]+[.][0-9]+[.][0-9]+;' "$1" 2>/dev/null | head -n 1 | sed 's/.*=//; s/;$//' | grep .; then return; fi
     LC_ALL=C tr -c '0-9a-z.=;-' '\n' <"$1" | LC_ALL=C sed -n 's/^.*chatty-version=\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\);.*$/\1/p' | head -n 1
 }
 
@@ -205,12 +208,18 @@ if [ "$(uname -s)" = Darwin ] && [ -n "$source_only" ]; then
     say "warning: macOS is deprecated. Chatty is not tested on it; this builds it as it stands, without fixes for macOS."
 fi
 
-# Locked: what starts Chatty leads to a program that only an administrator can change.
+# Locked: there is a program that only an administrator can change, and what starts Chatty leads to it.
 locked=/usr/local/bin/chatty
-[ "$(readlink "$bin/chatty" 2>/dev/null)" = "$locked" ] || locked=
-if [ -n "$locked" ] && [ ! -f "$locked" ]; then
-    say "warning: Chatty was locked here, but its locked program $locked is gone. To lock this one, run once it is installed: chatty guard on"
+if [ ! -f "$locked" ]; then
+    [ "$(readlink "$bin/chatty" 2>/dev/null)" != "$locked" ] ||
+        say "warning: Chatty was locked here, but its locked program $locked is gone. To lock this one, run once it is installed: chatty guard on"
     locked=
+elif [ "$(readlink "$bin/chatty" 2>/dev/null)" != "$locked" ]; then
+    if [ -z "$(written_version "$locked")" ]; then
+        locked= # from before 0.8, or no Chatty at all: what you start is another one
+    elif [ -e "$bin/chatty" ]; then
+        say "warning: there is a locked Chatty, $locked, but $bin/chatty was another program. If you did not put it there, something on this computer replaced it. This makes it lead to the locked one again"
+    fi
 fi
 
 # Any program of yours can set these two, and the checksums come from there too.
@@ -245,8 +254,9 @@ else
     version_new=$(version_of "$new")
 fi
 installed=
-if [ -e "$bin/chatty" ]; then
-    installed=$(version_of "$bin/chatty")
+start=${locked:-$bin/chatty}
+if [ -e "$start" ]; then
+    installed=$(version_of "$start")
     [ -n "$installed" ] || say "the Chatty you have does not say its version, so this may be an older one: $version_new"
 fi
 if [ -n "$installed" ] && [ -z "$allow_older" ] && older "$version_new" "$installed"; then
@@ -255,7 +265,14 @@ fi
 
 rm -rf "$data/venv" # Chatty 0.1's Python environment, if there is one
 if [ -n "$locked" ] && "$locked" guard upgrade --help >/dev/null 2>&1 </dev/null; then
-    "$locked" guard upgrade "$new" "$program_sum" </dev/null || fail "the locked Chatty is still the old version (see above)"
+    # (what you built here is in no release)
+    [ -z "$source_only" ] || allow_elsewhere=yes
+    "$locked" guard upgrade ${allow_elsewhere:+--allow-elsewhere} ${allow_older:+--allow-older} "$new" "$program_sum" </dev/null ||
+        fail "the locked Chatty is still the old version (see above)"
+    if [ "$(readlink "$bin/chatty" 2>/dev/null)" != "$locked" ]; then
+        rm -f "$bin/chatty"
+        ln -s "$locked" "$bin/chatty"
+    fi
     say "installed $("$locked" --version) as $locked"
 else
     # Replace the program in one step, never writing through an old link (Chatty
