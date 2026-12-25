@@ -84,7 +84,7 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | Attack | Linux | Windows |
 |---|---|---|
 | open Chatty's memory once it runs | refused | refused |
-| open it as Chatty starts, and read what comes later | gets in: phase 2 (a message) | gets in: phase 2 (a passphrase typed at setup) |
+| open it as Chatty starts, and read what comes later | refused, once its program is locked | gets in: phase 2 (a passphrase typed at setup) |
 | run code inside Chatty from such an opening | not tried | gets in: phase 2 |
 | have it run without a sandbox | gets in: phase 3 | not tried |
 | find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
@@ -141,7 +141,7 @@ its test with the fix, not before.
 | `src/app/private.rs` | covering and locking the chat window, forgetting what was read |
 | `src/clipboard.rs` | copying invite codes, and taking them off the clipboard again |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
-| `src/lockdown.rs`, `build.rs` | the program where only an administrator can change it; how Windows loads its DLLs |
+| `src/lockdown.rs`, `src/lockdown/sums.rs`, `build.rs` | the program where only an administrator can change it, or (on Linux) read it; how Windows loads its DLLs |
 | `src/words.rs`, `src/words.txt` | random names and passphrases, and how strong a passphrase is |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `secret-input/` | reading keys, pastes and lines, without keeping a copy: a package of its own that knows nothing of Chatty |

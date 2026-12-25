@@ -39,38 +39,71 @@ fn is_root() -> bool {
     chatty::hardening::euid() == 0
 }
 
-/// Run the test `name` as an ordinary user: here, or if this is root, in this program started again.
-fn as_user(name: &str, test: impl FnOnce()) {
+/// A folder of root's with the programs, and in it Chatty as the installer leaves it: root's, and closed by itself
+/// to everyone else (`chatty guard lock` has the same command run in `/usr/local/bin`).
+struct Installed(PathBuf);
+
+impl Installed {
+    fn new() -> Installed {
+        let script = "set -e; umask 022; dir=$(mktemp -d /tmp/chatty-attacks.XXXXXX); chmod 755 $dir
+            cp \"$1\" $dir/attacks; cp \"$2\" $dir/chatty; cp \"$3\" $dir/fake-tor.sh; chmod 755 $dir/*
+            $dir/chatty --as-administrator lock; echo $dir";
+        let mut command = as_root("sh");
+        command.args(["-c", script, "sh"]).arg(std::env::current_exe().unwrap()).args([program(), stand_in_tor()]);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        let dir = Installed(String::from_utf8(output.stdout).unwrap().trim().into());
+        assert_eq!(std::fs::metadata(dir.0.join("chatty")).unwrap().permissions().mode() & 0o7777, 0o711);
+        dir
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = as_root("rm").arg("-r").arg(&self.0).status();
+    }
+}
+
+/// `program`, run as root.
+fn as_root(program: &str) -> Command {
+    let mut command = Command::new(if is_root() { program } else { "sudo" });
     if !is_root() {
+        command.args(["-n", program]);
+    }
+    command
+}
+
+/// Run the test `name` as an ordinary user, in this program started again, against an installed Chatty.
+fn as_user(name: &str, test: impl FnOnce()) {
+    if std::env::var(ROLE).is_ok_and(|role| role == "user") {
         return test();
     }
-    // That user may not be able to reach the programs where they are. The tests share one copy.
-    static COPY: Mutex<Weak<tempfile::TempDir>> = Mutex::new(Weak::new());
+    if !as_root("true").output().is_ok_and(|output| output.status.success()) {
+        return closed(Outcome::CannotRun("it takes root, or sudo without a password, to install Chatty".into()));
+    }
+    // The tests share one.
+    static COPY: Mutex<Weak<Installed>> = Mutex::new(Weak::new());
     let copy = {
         let mut shared = COPY.lock().unwrap_or_else(|e| e.into_inner());
         shared.upgrade().unwrap_or_else(|| {
-            let dir = tempfile::Builder::new().permissions(PermissionsExt::from_mode(0o755)).tempdir().unwrap();
-            copy_program(std::env::current_exe().unwrap().to_str().unwrap(), &dir.path().join("attacks"));
-            // (Phase 2 closes its memory by how it is installed: this must install it in the same way then.)
-            copy_program(&program(), &dir.path().join("chatty"));
-            copy_program(&stand_in_tor(), &dir.path().join("fake-tor.sh"));
-            let dir = Arc::new(dir);
-            *shared = Arc::downgrade(&dir);
-            dir
+            let installed = Arc::new(Installed::new());
+            *shared = Arc::downgrade(&installed);
+            installed
         })
     };
-    let output = Command::new(copy.path().join("attacks"))
+    let mut command = Command::new(copy.0.join("attacks"));
+    command
         .args([name, "--exact", "--nocapture"])
         .env(ROLE, "user")
-        .env("CHATTY_TEST_PROGRAM", copy.path().join("chatty"))
-        .env("CHATTY_TEST_TOR_PROGRAM", copy.path().join("fake-tor.sh"))
+        .env("CHATTY_TEST_PROGRAM", copy.0.join("chatty"))
+        .env("CHATTY_TEST_TOR_PROGRAM", copy.0.join("fake-tor.sh"))
         .env("HOME", "/nonexistent")
         .env_remove("TMPDIR")
-        .current_dir("/")
-        .uid(65534)
-        .gid(65534)
-        .output()
-        .unwrap();
+        .current_dir("/");
+    if is_root() {
+        command.uid(65534).gid(65534);
+    }
+    let output = command.output().unwrap();
     println!("as an ordinary user:\n{}", text(&output));
     assert!(output.status.success() && text(&output).contains("1 passed"), "it failed as an ordinary user");
 }
@@ -564,7 +597,7 @@ fn memory_is_closed_after_start() {
 #[test]
 fn memory_opened_during_start_reads_later_messages() {
     as_user("memory_opened_during_start_reads_later_messages", || {
-        open_until("phase 2", yama().unwrap_or_else(messages_read_from_the_start));
+        closed(yama().unwrap_or_else(messages_read_from_the_start));
     });
 }
 
