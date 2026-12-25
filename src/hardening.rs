@@ -438,8 +438,13 @@ pub(crate) mod windows {
     /// Start a program: what [`NEW_SDDL`] closes would otherwise include its token, even to itself. So for that
     /// moment new things get the access list that Windows gives by itself; our threads born then are closed after.
     pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+        while_starting(|| command.spawn())?
+    }
+
+    /// Do `start`, which has Windows start a program, as [`spawn`] does. An error: it was not done.
+    pub fn while_starting<T>(start: impl FnOnce() -> T) -> std::io::Result<T> {
         let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&token) = TOKEN.get() else { return command.spawn() }; // nothing is closed yet
+        let Some(&token) = TOKEN.get() else { return Ok(start()) }; // nothing is closed yet
         let token = token as HANDLE;
         let user =
             User::of_current().and_then(|user| user.name()).ok_or_else(|| std::io::Error::other("Windows does not say who you are"))?;
@@ -448,10 +453,10 @@ pub(crate) mod windows {
         if !open.give_to_new(token) {
             return Err(std::io::Error::last_os_error());
         }
-        let child = command.spawn();
+        let started = start();
         new.give_to_new(token); // (if ever not, `closed` says so)
         protect_threads();
-        child
+        Ok(started)
     }
 
     /// Close a program that we started, and the threads it has by now, to your other programs.

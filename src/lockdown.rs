@@ -218,12 +218,20 @@ mod windows {
             hkeyClass: programs.0,
             ..Default::default()
         };
-        // SAFETY: the strings and the key live until the call returns; the process handle is ours, and closed by Owned.
-        unsafe {
-            if ShellExecuteExW(&mut info) == 0 {
-                return Err(format!("Windows did not give administrator rights: {}", std::io::Error::last_os_error()));
+        let refused = |why: std::io::Error| format!("Windows did not give administrator rights: {why}");
+        crate::hardening::windows::while_starting(|| {
+            // SAFETY: the strings and the key live until the call returns.
+            if unsafe { ShellExecuteExW(&mut info) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
             }
-            drop(asking);
+        })
+        .and_then(|started| started)
+        .map_err(refused)?;
+        drop(asking);
+        // SAFETY: the process handle is ours, and closed by Owned.
+        unsafe {
             let process = Owned(info.hProcess);
             let mut code = 1;
             if !process.is_open() || WaitForSingleObject(process.0, INFINITE) != 0 || GetExitCodeProcess(process.0, &mut code) == 0 {
