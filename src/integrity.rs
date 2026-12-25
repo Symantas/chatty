@@ -57,6 +57,8 @@ use std::time::Duration;
 mod heartbeat;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::proc;
 mod respond;
 mod tools;
 #[cfg(windows)]
@@ -295,7 +297,7 @@ fn begin() -> Result<(), String> {
     }
     #[cfg(windows)]
     let watch = Watch {
-        code: windows::baseline(),
+        code: windows::baseline()?,
         modules: windows::modules().into_iter().collect(),
         holders: if watching_others() { windows::holders() } else { Default::default() },
     };
@@ -310,7 +312,7 @@ fn begin() -> Result<(), String> {
     respond::start_timers();
     #[cfg(windows)]
     if !allow_debugging() && watching_others() {
-        if let Some(found) = Findings::new(windows::foreign_thread_handles().into_iter().map(Finding::ForeignAccess).collect()) {
+        if let Some(found) = Findings::new(windows::foreign_thread_handles()?.into_iter().map(Finding::ForeignAccess).collect()) {
             respond::respond(&found);
         }
     }
@@ -453,7 +455,10 @@ fn changed(region: &CodeRegion) -> Option<String> {
         now => now.ok(),
     };
     #[cfg(windows)]
-    let now = windows::hash(region.start, region.end);
+    let now = match windows::hash(region.start, region.end) {
+        None if windows::one_image(region.start, region.end) => return Some(format!("{}: it can no longer be read", region.name)),
+        now => now,
+    };
     #[cfg(not(any(target_os = "linux", windows)))]
     let now: Option<[u8; 32]> = None;
     now.is_some_and(|now| now != region.hash).then(|| region.name.clone())

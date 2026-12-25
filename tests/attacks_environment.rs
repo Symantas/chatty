@@ -17,7 +17,7 @@
 //! | `CHATTY_HOME` | none: `--home` does the same, and an old copy of your files elsewhere is noticed, as the keyring knows them by your key too (`src/keystore.rs`) |
 //! | `CHATTY_EXTRA_KNOWN_TOOLS` | none: it only adds to the tools that Chatty stops for |
 //! | `CHATTY_STILL` | none: it only stops the animations |
-//! | `CHATTY_STARTER_PIPE` | Windows: Chatty has no starter, and says so (`attacks_windows.rs`) |
+//! | `CHATTY_STARTER_PIPE` | Windows: Chatty has its starter all the same (`attacks_windows.rs`) |
 //! | `CHATTY_ENTRY`, `CHATTY_PROGRAM`, `CHATTY_OLD_BIN`, | none: Chatty sets these itself, for the |
 //! | `CHATTY_PATH_CHANGED` | PowerShell that installs it, whatever they were before |
 //!

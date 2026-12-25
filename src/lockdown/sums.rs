@@ -165,10 +165,10 @@ static BORN_CLOSED: OnceLock<bool> = OnceLock::new();
 pub fn look_at_birth() {
     BORN_CLOSED.get_or_init(|| {
         // SAFETY: PR_GET_DUMPABLE takes no arguments, and returns a plain number.
-        let open = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } == 1;
-        // What the kernel does with it: the files of a closed process are not its user's. (Root can read every program.)
-        let owner = std::fs::metadata("/proc/self/stat").map(|info| info.uid());
-        !open && owner.is_ok_and(|owner| owner != crate::hardening::euid())
+        let closed = matches!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0 | 2); // (2: only root could have its core dump; -1 is an error)
+                                                                                                 // What the kernel does with it: the files of a closed process are not its user's. (Root can read every program.)
+        let owner = crate::integrity::proc::metadata("/proc/self/stat").map(|info| info.uid());
+        closed && owner.is_ok_and(|owner| owner != crate::hardening::euid())
     });
 }
 

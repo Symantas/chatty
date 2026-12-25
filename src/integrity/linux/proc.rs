@@ -5,10 +5,13 @@
 //! here, and what it could not read, though it should have, is kept for [`unseen`].
 
 use super::lock;
+use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result};
-use std::path::Path;
-use std::sync::Mutex;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long one look tries again in all, where the system may only be short of something for a moment.
@@ -24,10 +27,7 @@ static LIMITS: Mutex<Option<[libc::rlim_t; 2]>> = Mutex::new(None);
 pub fn read(path: impl AsRef<Path>) -> Result<String> {
     let path = path.as_ref();
     noted(path, || {
-        let mut file = File::open(path)?;
-        if of_this_process(path) && !in_proc(&file)? {
-            return Err(Error::new(ErrorKind::InvalidData, "something else is in its place"));
-        }
+        let mut file = open(path, libc::O_RDONLY)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned()) // (a path in it may be any bytes)
@@ -37,7 +37,109 @@ pub fn read(path: impl AsRef<Path>) -> Result<String> {
 /// The names in a folder of /proc.
 pub fn list(path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
-    noted(path, || std::fs::read_dir(path)?.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned())).collect())
+    noted(path, || names(open(path, libc::O_RDONLY | libc::O_DIRECTORY)?))
+}
+
+/// Where a link in /proc leads. One like /proc/self/exe is not followed, only asked.
+#[allow(unsafe_code)]
+pub fn read_link(path: impl AsRef<Path>) -> Result<PathBuf> {
+    let link = open(path.as_ref(), libc::O_PATH | libc::O_NOFOLLOW)?;
+    let mut leads_to = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: the empty name means the link that is open here; the call writes at most the length given.
+    let length = unsafe { libc::readlinkat(link.as_raw_fd(), c"".as_ptr(), leads_to.as_mut_ptr().cast(), leads_to.len()) };
+    leads_to.truncate(usize::try_from(length).map_err(|_| Error::last_os_error())?);
+    Ok(OsString::from_vec(leads_to).into())
+}
+
+/// Whose a file in /proc is, and which: for a link, the link itself.
+pub fn metadata(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
+    open(path.as_ref(), libc::O_PATH | libc::O_NOFOLLOW)?.metadata()
+}
+
+/// Open what is in /proc, and nothing that someone put in its place there: whoever made the part of
+/// the system that Chatty runs in can mount anything over any of it, also other files of /proc.
+#[allow(unsafe_code)]
+pub fn open(path: &Path, flags: libc::c_int) -> Result<File> {
+    // (The one in the C library's bindings can't be made: it may grow.)
+    #[repr(C)]
+    struct How {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    static ROOT: OnceLock<File> = OnceLock::new();
+    let instead = || Error::new(ErrorKind::InvalidData, "something else is in its place");
+    let root = match ROOT.get() {
+        Some(root) => root,
+        None => {
+            let root = by_name(Path::new("/proc"), libc::O_PATH | libc::O_DIRECTORY)?;
+            // 1 is the number of the folder /proc itself, and of no other in it.
+            if !in_proc(&root)? || std::os::unix::fs::MetadataExt::ino(&root.metadata()?) != 1 {
+                return Err(instead());
+            }
+            ROOT.get_or_init(|| root)
+        }
+    };
+    let inside = path.strip_prefix("/proc").map_err(|_| Error::from(ErrorKind::InvalidInput))?;
+    let inside = if inside.as_os_str().is_empty() { Path::new(".") } else { inside };
+    let name = CString::new(inside.as_os_str().as_bytes())?;
+    let how = How { flags: (flags | libc::O_CLOEXEC) as u64, mode: 0, resolve: libc::RESOLVE_NO_XDEV };
+    // SAFETY: `name` ends in a zero byte, and `how` is of the size given; both outlive the call.
+    let opened = unsafe { libc::syscall(libc::SYS_openat2, root.as_raw_fd(), name.as_ptr(), &how, size_of::<How>()) };
+    if opened >= 0 {
+        // SAFETY: a file that was just opened, and is nobody else's.
+        return Ok(unsafe { File::from_raw_fd(opened as libc::c_int) });
+    }
+    let error = Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EXDEV) => Err(instead()),
+        // Before Linux 5.6, or where a container's filter does not know the call: then only what kind of file it is can be told.
+        Some(libc::ENOSYS | libc::EPERM) => {
+            let file = by_name(path, flags)?;
+            if of_this_process(path) && !in_proc(&file)? {
+                return Err(instead());
+            }
+            Ok(file)
+        }
+        _ => Err(error),
+    }
+}
+
+/// Open a file by its path, whatever is there.
+fn by_name(path: &Path, flags: libc::c_int) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)
+}
+
+/// The names in an open folder.
+#[allow(unsafe_code)]
+fn names(folder: File) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    // SAFETY: the open folder becomes the stream's, which is closed once, at the end. Each entry is read before
+    // the next is asked for, which is as long as it lasts, and its name ends in a zero byte.
+    unsafe {
+        let stream = libc::fdopendir(folder.as_raw_fd());
+        if stream.is_null() {
+            return Err(Error::last_os_error());
+        }
+        let _ = folder.into_raw_fd();
+        let end = loop {
+            *libc::__errno_location() = 0;
+            let entry = libc::readdir(stream);
+            if entry.is_null() {
+                break Error::last_os_error();
+            }
+            let name = CStr::from_ptr((*entry).d_name.as_ptr()).to_string_lossy();
+            if name != "." && name != ".." {
+                names.push(name.into_owned());
+            }
+        };
+        libc::closedir(stream);
+        match end.raw_os_error() {
+            Some(0) => Ok(names),
+            _ => Err(end),
+        }
+    }
 }
 
 /// Do `read`, again if it may work a moment later, and keep it for [`unseen`] if it still fails and should not.
@@ -55,6 +157,11 @@ fn noted<T>(path: &Path, read: impl Fn() -> Result<T>) -> Result<T> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Keep for [`unseen`] what else could not be looked at.
+pub fn blind(why: String) {
+    lock(&UNSEEN).get_or_insert(why);
 }
 
 fn of_this_process(path: &Path) -> bool {
@@ -104,7 +211,7 @@ pub fn remember_limits() {
 pub fn unseen() -> Vec<String> {
     let mut found: Vec<String> = lock(&UNSEEN).take().into_iter().collect();
     // /proc may be there and tell of other programs than those Chatty runs among: then its number there is another.
-    let here = std::fs::read_link("/proc/self");
+    let here = read_link("/proc/self");
     if here.is_ok_and(|number| number.to_str() != Some(&std::process::id().to_string())) {
         found.push("/proc shows other programs than those that run beside Chatty".into());
     }

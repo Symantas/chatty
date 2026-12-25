@@ -21,10 +21,12 @@
 //! Linux closes a locked Chatty by the mode of its file, from the first instruction (see `lockdown::sums`),
 //! but not one that isn't locked. And who starts Chatty under a debugger can still have it do as they
 //! like, so also open itself, and let go. So the starter only closes itself, and has Chatty go on in a
-//! child, with memory that was never open to anyone. Whoever opened the starter's has nothing in it.
+//! child, with memory that was never open to anyone. Whoever opened the starter's to read has nothing
+//! in it. What they changed in the starter before is in the child too: so a locked Chatty that was
+//! opened as it started keeps your keys locked (`hardening::closed_from_start`).
 //!
-//! What this leaves: a debugger that follows into the child, and forges what Chatty hears from the
-//! system. No program can find that out from inside. The kernel guard doesn't let it begin.
+//! What this leaves: who starts a program controls it until its first instruction, and no program can
+//! always tell that from inside. The kernel guard doesn't let it begin.
 //!
 //! Elsewhere there is no starter.
 
@@ -51,6 +53,14 @@ pub fn closed_from_start() -> Option<Result<(), String>> {
     None
 }
 
+/// Why the starter could not close Chatty before its first instruction, if it tried and could not.
+pub fn failed() -> Option<String> {
+    #[cfg(windows)]
+    return windows::failed();
+    #[cfg(not(windows))]
+    None
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux {
@@ -63,9 +73,11 @@ mod linux {
         [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2, libc::SIGWINCH, libc::SIGCONT];
 
     pub fn run(arguments: &[String]) -> Option<i32> {
-        // `--wait-for` waits for a child of the very process it is run in, and does nothing else.
+        // `wipe --wait-for` (cli/wipe.rs) waits for a child of the very process it is run in, and does nothing else.
+        let waits = matches!(arguments, [_, _, wipe, wait, pid] if wipe == "wipe" && wait == "--wait-for" && pid.parse::<u32>().is_ok())
+            && arguments[0] == "--home";
         let as_it_is = crate::integrity::allow_debugging() || crate::cli::for_administrator(arguments);
-        if as_it_is || arguments.iter().any(|argument| argument == "--wait-for") {
+        if as_it_is || waits {
             return None;
         }
         crate::lockdown::sums::look_at_birth(); // before this process closes itself
@@ -168,7 +180,7 @@ mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
     use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::Environment::GetCommandLineW;
     use windows_sys::Win32::System::Threading::*;
@@ -177,24 +189,35 @@ mod windows {
     /// was closed from the start is asked of Windows.
     const PIPE: &str = "CHATTY_STARTER_PIPE";
 
+    /// Before that number, where the variable was set already when the starter began.
+    const AGAIN: &str = "again ";
+
     static CLOSED_FROM_START: OnceLock<Result<(), String>> = OnceLock::new();
 
     pub fn closed_from_start() -> Result<(), String> {
         CLOSED_FROM_START.get().cloned().unwrap_or_else(|| Err("nothing closed it".into()))
     }
 
+    pub fn failed() -> Option<String> {
+        CLOSED_FROM_START.get()?.clone().err()
+    }
+
     pub fn run(arguments: &[String]) -> Option<i32> {
         if crate::integrity::allow_debugging() || crate::cli::for_administrator(arguments) {
             return None;
         }
-        let begun = match std::env::var(PIPE) {
-            Ok(pipe) => {
-                std::env::remove_var(PIPE); // not for the programs that Chatty starts
-                begin(&pipe)
-            }
-            Err(_) => match start() {
+        // (as it is: what is no text was not set by the starter either)
+        let set = std::env::var_os(PIPE).map(|pipe| pipe.to_string_lossy().into_owned());
+        std::env::remove_var(PIPE); // not for the programs that Chatty starts
+                                    // Whoever starts Chatty can set any variable, to have it do without the starter. Then this process is
+                                    // open. It is the starter all the same, but once: if the one it makes is open too, that one says so.
+        let open = closed::still_open().is_none_or(|open| open.process);
+        let again = set.as_ref().is_some_and(|pipe| pipe.starts_with(AGAIN));
+        let begun = match set {
+            Some(pipe) if !open => begin(pipe.trim_start_matches(AGAIN)),
+            Some(_) if again => Err(format!("the variable {PIPE} was set, or Windows did not close it")),
+            set => match start(set.is_some()) {
                 Ok(code) => return Some(code),
-                // Then as before there was a starter. The line in the chat says so.
                 Err(why) => Err(format!("its starter could not make it so ({why})")),
             },
         };
@@ -206,10 +229,6 @@ mod windows {
 
     /// Hear from the starter, and end when it ends: whoever closes the one means the other.
     fn begin(pipe: &str) -> Result<(), String> {
-        // Asked first: whoever starts Chatty can set any variable, to have it do without the starter.
-        if closed::still_open().is_none_or(|open| open.process) {
-            return Err(format!("the variable {PIPE} was set, so there was no starter"));
-        }
         let bad = || "its starter said nothing it understands".to_owned();
         let pipe = pipe.parse::<usize>().ok().filter(|&pipe| pipe != 0).ok_or_else(bad)?;
         // SAFETY: the starter put this handle here for us alone, and we close it once. Were it another's,
@@ -238,7 +257,7 @@ mod windows {
     }
 
     /// Create Chatty, closed, and wait for how it ends. An error: it never ran.
-    fn start() -> Result<i32, String> {
+    fn start(again: bool) -> Result<i32, String> {
         closed::restrict_access();
         closed::protect_threads();
         let failed = |what: &str| format!("{what}: {}", Error::last_os_error());
@@ -270,9 +289,12 @@ mod windows {
         let given: Vec<HANDLE> = handles.iter().map(|handle| handle.0).collect();
         // SAFETY: a function of ours that stays where it is.
         unsafe { SetConsoleCtrlHandler(Some(leave_it_to_chatty), 1) };
-        std::env::set_var(PIPE, (pipe as usize).to_string());
+        std::env::set_var(PIPE, format!("{}{}", if again { AGAIN } else { "" }, pipe as usize));
         // An older Windows may not know all of these rules: Chatty sets them itself, too, and looks whether they hold.
-        let made = create(&mut info, &given, Some(RULES)).or_else(|_| create(&mut info, &given, None));
+        let made = create(&mut info, &given, Some(RULES)).or_else(|(why, code)| match code {
+            Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => create(&mut info, &given, None).map_err(|(why, _)| why),
+            _ => Err(why),
+        });
         std::env::remove_var(PIPE);
         let made = made.and_then(|(process, thread)| close_and_run(process, thread, &mut ours)).inspect_err(|_| {
             // SAFETY: only takes back the function given above.
@@ -310,9 +332,13 @@ mod windows {
         | 1 << 60; // IMAGE_LOAD_PREFER_SYSTEM32
 
     /// This program again, closed, and halted before its first instruction: the process and its thread.
-    fn create(info: &mut STARTUPINFOEXW, handles: &[HANDLE], rules: Option<u64>) -> Result<(Owned, Owned), String> {
-        let failed = |what: &str| format!("{what}: {}", Error::last_os_error());
-        let program = std::env::current_exe().map_err(|e| format!("its program: {e}"))?;
+    /// An error comes with its number, if it is Windows'.
+    fn create(info: &mut STARTUPINFOEXW, handles: &[HANDLE], rules: Option<u64>) -> Result<(Owned, Owned), (String, Option<u32>)> {
+        let failed = |what: &str| {
+            let error = Error::last_os_error();
+            (format!("{what}: {error}"), error.raw_os_error().map(|code| code as u32))
+        };
+        let program = std::env::current_exe().map_err(|e| (format!("its program: {e}"), None))?;
         let program: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: Windows' own copy of the command line, which ends with a zero; read into one that may be changed.
         let mut line: Vec<u16> = unsafe {

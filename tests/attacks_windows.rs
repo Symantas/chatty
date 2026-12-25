@@ -730,7 +730,7 @@ fn chatty_ends_with_its_starter() {
     assert_eq!(waited, WAIT_OBJECT_0, "Chatty goes on without its starter");
 }
 
-/// The variable by which Chatty finds its starter, set by someone else: then there is none, and Chatty says so.
+/// The variable by which Chatty finds its starter, set by someone else: it has one all the same, or your keys stay locked.
 #[test]
 fn a_variable_does_not_do_away_with_the_starter_unnoticed() {
     let dir = tempfile::tempdir().unwrap();
@@ -741,13 +741,23 @@ fn a_variable_does_not_do_away_with_the_starter_unnoticed() {
     };
     let usual = says(None);
     assert!(usual.trim_end().ends_with(": on"), "{usual}");
-    for planted in ["8", "", "x"] {
+    for planted in ["8", "", "x", "again 8"] {
         let line = says(Some(planted));
-        closed(match line.contains("MISSING") {
+        // The last is what the starter itself says to one that it had to make again: no third one is made then.
+        let as_usual = line == usual && planted != "again 8";
+        closed(match as_usual || line.contains("MISSING") {
             true => Outcome::Refused(line),
             false => Outcome::GotIn(line),
         });
+        assert!(as_usual || planted == "again 8", "{planted}: there is no starter");
     }
+    // Without it, your keys stay locked.
+    let home = dir.path().join("home");
+    program::set_up(&home, "alice", program::ALICE_PW);
+    let mut command = chatty(&home);
+    let output = command.arg("contacts").env("CHATTY_STARTER_PIPE", "again 8").stdin(Stdio::null()).output().unwrap();
+    let said = program::text(&output);
+    assert!(!output.status.success() && said.contains("Your keys stay locked") && !said.contains("Passphrase"), "{said}");
 }
 
 /// One console window at a time.

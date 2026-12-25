@@ -213,6 +213,7 @@ pub(super) fn read_secret(prompt: &str) -> Result<Typed> {
 /// the passphrase as it is typed and the keys once unlocked. Say so and ask,
 /// once per run, before unlocking anything.
 pub(super) fn check_startup_risks() -> Result<()> {
+    crate::hardening::closed_from_start().map_err(CliError::Message)?;
     ask_about_note()?;
     ask_about(crate::integrity::startup_risks(), "Unlock your keys anyway?", "stopped: your keys stay locked")
 }

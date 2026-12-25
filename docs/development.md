@@ -87,10 +87,10 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | Attack | Linux | Windows |
 |---|---|---|
 | open Chatty's memory once it runs | refused | refused |
-| open it as Chatty starts, and read what comes later | refused, once its program is locked | refused |
+| open it as Chatty starts, and read what comes later | refused, once its program is locked (not to one that starts Chatty itself) | refused |
 | run code inside Chatty from such an opening | not tried | refused |
 | have it run without a sandbox | gets in: phase 3 | not tried |
-| have it start without its starter, with a planted variable | no such variable | named |
+| have it start without its starter, with a planted variable | no such variable | refused |
 | find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
 | read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
 | take a picture of the window | not tried | gets in: phase 5 (a friend's name) |

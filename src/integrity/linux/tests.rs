@@ -460,10 +460,38 @@ fn a_part_of_the_system_that_another_program_made_is_named() {
     assert!(judge_namespace(FIRST_USERS).is_none() && judge_namespace(4_026_532_000).is_some());
     let first = namespace_risk().is_none();
     assert!(!first || this_program(NAME).status().unwrap().success());
-    let own = this_program(NAME);
-    let mut apart = Command::new("unshare");
-    apart.arg("-Ur").arg(own.get_program()).args(own.get_args()).env(ROLE, "apart");
-    if Command::new("unshare").args(["-Ur", "true"]).status().is_ok_and(|status| status.success()) {
-        assert!(apart.status().unwrap().success());
+    if !Command::new("unshare").args(["-Urm", "true"]).status().is_ok_and(|status| status.success()) {
+        return eprintln!("skipped: this system does not let everyone make namespaces");
     }
+    // The program that made it may also put the file of the system's first one in the place where Chatty looks.
+    let covered = "mount -t tmpfs none /proc/$$/ns; : > /proc/$$/ns/user; mount --bind /proc/self/fd/9 /proc/$$/ns/user;";
+    let own = this_program(NAME);
+    for cover in ["", covered] {
+        let mut apart = Command::new("sh");
+        let script = format!("exec 9</proc/self/ns/user; exec unshare -Urm sh -ec '{cover} exec \"$@\"' sh \"$@\"");
+        apart.args(["-ec", &script, "sh"]).arg(own.get_program()).args(own.get_args()).env(ROLE, "apart");
+        assert!(apart.status().unwrap().success(), "{cover}");
+    }
+}
+
+/// Another process' files in the place of Chatty's own are in /proc too.
+#[test]
+fn what_is_put_over_chattys_files_in_proc_is_not_read() {
+    if is_helper() {
+        for file in ["/proc/self/status", "/proc/self/maps"] {
+            assert_eq!(proc::read(file).unwrap_err().kind(), io::ErrorKind::InvalidData, "{file}");
+        }
+        assert!(proc::list("/proc/self/task").unwrap().contains(&std::process::id().to_string()));
+        assert!(!unseen().is_empty());
+        assert!(crate::hardening::tracer().is_err());
+        return;
+    }
+    if !Command::new("unshare").args(["-Urm", "true"]).status().is_ok_and(|status| status.success()) {
+        return eprintln!("skipped: this system does not let everyone make namespaces");
+    }
+    let own = this_program("what_is_put_over_chattys_files_in_proc_is_not_read");
+    let script = "sleep 60 & for file in status maps; do mount --bind /proc/$!/$file /proc/$$/$file; done; exec \"$@\"";
+    let mut apart = Command::new("unshare");
+    apart.args(["-Urm", "sh", "-ec", script, "sh"]).arg(own.get_program()).args(own.get_args()).env(ROLE, "covered");
+    assert!(apart.status().unwrap().success());
 }

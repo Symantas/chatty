@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-mod proc;
+pub mod proc;
 pub use proc::{remember_limits, unseen};
 
 /// One line of /proc/<pid>/maps.
@@ -76,7 +76,7 @@ pub fn foreign(m: &Mapping, known: &[CodeRegion]) -> Option<String> {
 
 /// The libraries in Chatty that come from outside the system's folders.
 pub fn libraries_from_elsewhere() -> Vec<String> {
-    let own = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+    let own = proc::read_link("/proc/self/exe").unwrap_or_default();
     let maps = proc::read("/proc/self/maps").unwrap_or_default();
     let mut found: Vec<String> = parse_maps(&maps)
         .into_iter()
@@ -153,9 +153,12 @@ pub fn matches_file(m: &Mapping) -> io::Result<bool> {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             // Another file in the program's place is not the one that runs.
-            let own = std::fs::read_link("/proc/self/exe")?;
-            if own == Path::new(&m.path) && file_id(&m.path) != file_id("/proc/self/exe") {
-                return Ok(false);
+            let own = proc::read_link("/proc/self/exe")?;
+            if own == Path::new(&m.path) {
+                let running = file_id("/proc/self/exe").ok_or_else(|| io::Error::other("the system doesn't say which file runs"))?;
+                if file_id(&m.path) != Some(running) {
+                    return Ok(false);
+                }
             }
             let untouched = untouched(&proc::read("/proc/self/smaps")?, m);
             if untouched == Some(false) {
@@ -216,7 +219,7 @@ pub fn untouched(smaps: &str, m: &Mapping) -> Option<bool> {
 
 /// Where Chatty's own code is in its program file, and how much room each part has in memory.
 pub fn own_code() -> Vec<(u64, u64)> {
-    let own = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+    let own = proc::read_link("/proc/self/exe").unwrap_or_default();
     let maps = proc::read("/proc/self/maps").unwrap_or_default();
     let maps = parse_maps(&maps).into_iter().filter(|m| executable(m) && file_backed(m) && Path::new(&m.path) == own);
     maps.map(|m| (m.offset, m.end - m.start)).collect()
@@ -224,7 +227,7 @@ pub fn own_code() -> Vec<(u64, u64)> {
 
 /// Whether there is something to compare Chatty's own code with: its program file, or what root wrote down about it.
 pub fn can_compare() -> Result<(), String> {
-    let own = std::fs::read_link("/proc/self/exe").map_err(|e| format!("it cannot find Chatty's program: {e}"))?;
+    let own = proc::read_link("/proc/self/exe").map_err(|e| format!("it cannot find Chatty's program: {e}"))?;
     match std::fs::File::open(&own) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Sums::of(&own).map(drop).map_err(|why| {
             format!("only root can read Chatty's program, {}, but {why}. To correct that: chatty guard lock", own.display())
@@ -287,12 +290,18 @@ pub struct FileId {
 /// itself would hold up the watchdog for ever.
 #[allow(unsafe_code)]
 pub fn file_id(path: &str) -> Option<FileId> {
-    let path = std::ffi::CString::new(path).ok()?;
+    let (mut folder, mut name) = (None, path);
+    if let Some((parent, last)) = path.rsplit_once('/').filter(|(parent, _)| parent.starts_with("/proc")) {
+        proc::metadata(path).ok()?; // whether it is /proc's own
+        (folder, name) = (Some(proc::open(Path::new(parent), libc::O_PATH).ok()?), last);
+    }
+    let within = folder.as_ref().map_or(libc::AT_FDCWD, std::os::fd::AsRawFd::as_raw_fd);
+    let path = std::ffi::CString::new(name).ok()?;
     let wanted = libc::STATX_INO | libc::STATX_UID;
     // SAFETY: all zeros is a valid value of this plain struct of numbers.
     let mut found: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` ends in a zero byte, and `found` is writable and of the type the call fills in.
-    let failed = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), libc::AT_STATX_DONT_SYNC, wanted, &mut found) };
+    // SAFETY: `within` is open, `path` ends in a zero byte, and `found` is writable and of the type the call fills in.
+    let failed = unsafe { libc::statx(within, path.as_ptr(), libc::AT_STATX_DONT_SYNC, wanted, &mut found) };
     (failed == 0).then_some(FileId { device: (found.stx_dev_major, found.stx_dev_minor), inode: found.stx_ino, owner: found.stx_uid })
 }
 
@@ -304,11 +313,18 @@ pub const FIRST_USERS: u64 = 0xEFFF_FFFD;
 /// file in any place, also in that of Chatty's program.
 pub fn namespace_risk() -> Option<String> {
     let path = "/proc/self/ns/user";
-    match std::fs::metadata(path) {
-        Ok(info) => judge_namespace(std::os::unix::fs::MetadataExt::ino(&info)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && Path::new("/proc/self/ns").is_dir() => None, // a Linux without them
-        Err(e) => Some(format!("Chatty can't tell whether it runs in a part of this system that another program made ({path}: {e})")),
-    }
+    // (what the link says, not the file it leads to: that one can be shown in another place)
+    let number = |link: &Path| link.to_str()?.strip_prefix("user:[")?.strip_suffix(']')?.parse().ok();
+    let why = match proc::read_link(path) {
+        Ok(link) => match number(&link) {
+            Some(users) => return judge_namespace(users),
+            None => link.display().to_string(),
+        },
+        // a Linux without them
+        Err(e) if e.kind() == io::ErrorKind::NotFound && proc::metadata("/proc/self/ns").is_ok() => return None,
+        Err(e) => e.to_string(),
+    };
+    Some(format!("Chatty can't tell whether it runs in a part of this system that another program made ({path}: {why})"))
 }
 
 pub fn judge_namespace(users: u64) -> Option<String> {
@@ -347,7 +363,7 @@ pub fn processes() -> Vec<Process> {
         .map(|pid| Process {
             pid,
             name: name_of(pid),
-            program: std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|exe| exe.to_string_lossy().into_owned()),
+            program: proc::read_link(format!("/proc/{pid}/exe")).ok().map(|exe| exe.to_string_lossy().into_owned()),
         })
         .collect()
 }
@@ -375,7 +391,7 @@ fn our_memory() -> Vec<FileId> {
 /// it, by what it mounts where.
 fn is_open_in(pid: u32, fd: &str, memory: &[FileId]) -> bool {
     let link = format!("/proc/{pid}/fd/{fd}");
-    let Ok(name) = std::fs::read_link(&link) else { return false };
+    let Ok(name) = proc::read_link(&link) else { return false };
     let name = name.to_string_lossy();
     if !name.starts_with('/') {
         return false; // a socket, a pipe: most of what is open
@@ -406,6 +422,10 @@ pub fn inode_in(fdinfo: &str) -> Option<u64> {
 pub fn memory_holders() -> Vec<String> {
     let own = std::process::id();
     let memory = our_memory();
+    if memory.is_empty() {
+        proc::blind("which file is Chatty's memory can't be told, so neither who has it open".into());
+        return Vec::new();
+    }
     let holds = |pid: u32| {
         let fds = proc::list(format!("/proc/{pid}/fd")).ok()?;
         fds.iter()

@@ -60,9 +60,9 @@ fn image_code(base: u64, module: &str) -> Vec<CodeRegion> {
                 size => size,
             };
             let end = start + size as u64;
-            if let Some(hash) = hash(start, end) {
-                regions.push(CodeRegion { start, end, inode: 0, name: format!("{module} {name}"), hash, pristine: true });
-            }
+            // One that can't be read is not as it was loaded.
+            let (hash, pristine) = hash(start, end).map_or(([0; 32], false), |hash| (hash, true));
+            regions.push(CodeRegion { start, end, inode: 0, name: format!("{module} {name}"), hash, pristine });
         }
         Some(regions)
     };
@@ -89,7 +89,7 @@ fn as_loaded(start: u64, end: u64) -> bool {
 }
 
 /// Whether `start..end` is all committed memory of one loaded image.
-fn one_image(start: u64, end: u64) -> bool {
+pub fn one_image(start: u64, end: u64) -> bool {
     let mut at = start;
     let mut image = None;
     while at < end {
@@ -160,16 +160,21 @@ pub fn modules() -> Vec<String> {
 /// The code of Chatty and of every DLL loaded now (ntdll, kernel32, ...):
 /// a hook in any of them changes its hash. Chatty's own must not have been changed before, either.
 /// (In Windows' DLLs, security software may do that to every program there is.)
-pub fn baseline() -> Vec<CodeRegion> {
+/// An error: Chatty's own code can't be found, so neither whether it changes.
+pub fn baseline() -> Result<Vec<CodeRegion>, String> {
     let mut code = Vec::new();
     for (at, (base, path)) in module_list().into_iter().enumerate() {
         let mut regions = image_code(base, path.rsplit('\\').next().unwrap_or(&path));
         if at == 0 {
-            regions.iter_mut().for_each(|region| region.pristine = as_loaded(region.start, region.end));
+            if regions.is_empty() {
+                return Err("it cannot read Chatty's own code in memory".into());
+            }
+            regions.iter_mut().for_each(|region| region.pristine &= as_loaded(region.start, region.end));
         }
-        code.extend(regions);
+        // (a DLL may keep some of its own closed, as a few do to protect it)
+        code.extend(regions.into_iter().filter(|region| at == 0 || region.pristine));
     }
-    code
+    Ok(code)
 }
 
 pub fn debugger() -> Option<String> {
@@ -642,19 +647,24 @@ pub fn foreign_handles(known: &HashSet<Holder>) -> Vec<String> {
         .collect()
 }
 
+/// The programs that could not be asked whether they hold one of Chatty's threads.
+static THREADS_UNSEEN: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+
 /// The programs that got hold of one of Chatty's threads as the starter made it. Looked for once,
 /// as the watch begins: later nobody gets one, as all threads are born closed, and the look takes
 /// longer than the one above (every program has handles to threads of its own).
-pub fn foreign_thread_handles() -> Vec<String> {
+///
+/// An error: that can't be told. Programs that can't be looked into are among those of [`not_inspected`].
+pub fn foreign_thread_handles() -> Result<Vec<String>, String> {
     if crate::starter::closed_from_start() != Some(Ok(())) {
-        return Vec::new(); // as with `holders`
+        return Ok(Vec::new()); // as with `holders`
     }
     let own = std::process::id();
     // SAFETY: a thread of ours, opened only to be asked, and closed by Owned.
     let mine = Owned(unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) });
-    let table = handle_table().unwrap_or_default();
+    let table = handle_table().ok_or("Windows does not show which programs hold a handle to Chatty's threads")?;
     let Some(kind) = table.iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == mine.0 as usize) else {
-        return Vec::new();
+        return Err("Windows does not show Chatty's own handles".into());
     };
     let mut candidates: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for e in &table {
@@ -674,7 +684,13 @@ pub fn foreign_thread_handles() -> Vec<String> {
     for (pid, handles) in candidates {
         // SAFETY: opened only to copy handles from it, and closed by Owned.
         let holder = Owned(unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
-        if holder.is_open() && handles.iter().any(|&value| ours(holder.0, value)) && !opens_everything(holder.0) {
+        if !holder.is_open() {
+            if let Some((_, names)) = processes().into_iter().find(|(other, _)| *other == pid) {
+                lock(&THREADS_UNSEEN).insert(pid, names.into_iter().next().unwrap_or_default());
+            }
+            continue;
+        }
+        if handles.iter().any(|&value| ours(holder.0, value)) && !opens_everything(holder.0) {
             let name = processes().into_iter().find(|(other, _)| *other == pid).and_then(|(_, names)| names.into_iter().next());
             found.push(format!(
                 "{} (process {pid}) holds a handle that can take over one of Chatty's threads",
@@ -682,7 +698,7 @@ pub fn foreign_thread_handles() -> Vec<String> {
             ));
         }
     }
-    found
+    Ok(found)
 }
 
 /// What the look at other programs' handles did not cover, as a sentence without its full stop.
@@ -691,7 +707,9 @@ pub fn not_inspected() -> Option<String> {
     if let Some(why) = holders.blind {
         return Some(format!("which programs hold a handle to Chatty could not be checked: {why}"));
     }
-    unseen_programs(holders.unseen.into_values().collect())
+    let mut unseen = holders.unseen;
+    unseen.extend(lock(&THREADS_UNSEEN).clone());
+    unseen_programs(unseen.into_values().collect())
 }
 
 fn unseen_programs(mut names: Vec<String>) -> Option<String> {

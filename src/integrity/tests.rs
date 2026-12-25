@@ -447,7 +447,7 @@ mod windows_only {
         // Not code of a loaded image: never compared (it may be a reused range).
         assert_eq!(windows::hash(start, end), None);
         assert!(!windows::modules().is_empty());
-        assert!(!windows::baseline().is_empty(), "no code regions found");
+        assert!(!windows::baseline().unwrap().is_empty(), "no code regions found");
         assert!(windows::processes().iter().any(|(pid, _)| *pid == std::process::id()));
     }
 }
@@ -503,7 +503,7 @@ mod linux_only {
         assert_eq!(in_child("linux_only::injected_code_stops_chatty").code(), Some(TAMPER_EXIT));
     }
 
-    /// With no file to be had, the list of what is in memory can't be read either.
+    /// With no file to be had, nothing can be compared.
     #[test]
     #[allow(unsafe_code)]
     fn keys_stay_locked_if_the_watchdog_cannot_start() {
@@ -522,7 +522,7 @@ mod linux_only {
             }
             assert!(!watching());
             let refused = store.unlock(b"passphrase").map(drop).unwrap_err().to_string();
-            assert!(refused.contains("/proc/self/maps") && refused.contains("Your keys stay locked"), "{refused}");
+            assert!(refused.contains("Too many open files") && refused.contains("Your keys stay locked"), "{refused}");
             return;
         }
         assert!(in_child("linux_only::keys_stay_locked_if_the_watchdog_cannot_start").success());

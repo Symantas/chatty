@@ -155,7 +155,7 @@ fn code_written_to_before_the_watch_began_is_noticed() {
         let program = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
         code.into_iter().filter(|region| region.name.starts_with(&program)).collect::<Vec<_>>()
     };
-    let before = own(baseline());
+    let before = own(baseline().unwrap());
     assert!(!before.is_empty() && before.iter().all(|region| region.pristine), "{before:?}");
     let at = tools_that_copy_memory_are_known as fn() as *mut u8;
     let mut was = 0;
@@ -165,7 +165,7 @@ fn code_written_to_before_the_watch_began_is_noticed() {
         at.write_volatile(at.read_volatile());
         VirtualProtect(at.cast(), 1, was, &mut was);
     }
-    let after = own(baseline());
+    let after = own(baseline().unwrap());
     assert_eq!(after.iter().filter(|region| !region.pristine).count(), 1, "{after:?}");
     assert!(before.iter().zip(&after).all(|(a, b)| a.hash == b.hash));
 }

@@ -295,7 +295,8 @@ pub(super) fn protect_before_administrator(store: &KeyStore) -> Result<()> {
     }
     await_permission(store);
     harden_process();
-    if let Some(pid) = crate::hardening::tracer() {
+    crate::hardening::closed_from_start().map_err(CliError::Message)?;
+    if let Some(pid) = crate::hardening::tracer().map_err(CliError::Message)? {
         return fail(format!("another program (process {pid}) is tracing Chatty, so it does not ask for administrator rights"));
     }
     let mut risks = crate::integrity::startup_risks();

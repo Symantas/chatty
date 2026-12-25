@@ -842,6 +842,17 @@ fn the_two_processes_of_chatty_end_and_stop_together() {
             until("Chatty goes on without its starter", &mut || matches!(state(chatty), None | Some('Z')));
         }
     }
+    // Only `wipe` itself has a use for one process: no word in another command makes it so.
+    let home = dir.path().join("alice");
+    set_up(&home, "alice", ALICE_PW);
+    let mut command = chatty(&home);
+    command.args(["remove-contact", "--", "--wait-for"]);
+    let named = Running::start(command);
+    until("it is one process", &mut || {
+        let starter = named.child.id();
+        std::fs::read_to_string(format!("/proc/{starter}/task/{starter}/children")).unwrap().trim().parse::<u32>().is_ok()
+    });
+
     let (mut asks, starter, chatty) = start();
     send(chatty, libc::SIGSTOP);
     until("its starter goes on", &mut || state(starter) == Some('T'));

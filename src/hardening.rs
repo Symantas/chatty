@@ -113,10 +113,11 @@ pub fn refuse_debugger() -> Result<(), String> {
     if debugger_allowed() {
         return Ok(());
     }
-    if let Some(pid) = tracer() {
+    if let Some(pid) = tracer()? {
         return Err(format!("another program (process {pid}) is tracing Chatty and could read your keys; not unlocking"));
     }
     if WATCHDOG_NEEDED.load(Ordering::SeqCst) {
+        closed_from_start()?;
         crate::integrity::working().map_err(|why| {
             format!(
                 "Chatty's watchdog, which notices programs that go for your keys, does not work: {why}. Your keys stay locked. \
@@ -141,18 +142,48 @@ pub fn closed() -> Result<(), String> {
     return windows::closed(debugger_allowed());
 }
 
+/// Whether nobody could get into this Chatty as it started, or how it was open. Where its layers can't
+/// say (a program that isn't locked, on Linux), that is no error: `chatty guard` names the missing one.
+pub fn closed_from_start() -> Result<(), String> {
+    if debugger_allowed() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if euid() != 0 && crate::lockdown::running_locked() && !crate::lockdown::sums::born_closed() {
+        // Linux closes a program that its user can't read. One that was locked by an older Chatty can still be read.
+        let locked = crate::lockdown::program();
+        if locked.is_some_and(|program| crate::lockdown::sums::check(&program).is_ok()) {
+            return Err("another program opened Chatty as it started, and may have changed it. Your keys stay locked. \
+                        Close Chatty and open it again"
+                .into());
+        }
+    }
+    if let Some(why) = crate::starter::failed() {
+        return Err(format!("Chatty was open to other programs as it started: {why}. Your keys stay locked"));
+    }
+    Ok(())
+}
+
 /// The process tracing this one, if any (Linux: `TracerPid` of each thread, as
 /// a debugger attaches to threads one by one, and one is enough to read all memory).
-pub fn tracer() -> Option<u32> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn tracer() -> Result<Option<u32>, String> {
+    #[cfg(target_os = "linux")]
     {
-        // A thread that ends meanwhile has no status to read any more: on to the next.
-        let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten().map(|thread| thread.path().join("status"));
-        threads.chain(["/proc/self/status".into()]).find_map(|status| tracer_in_status(&std::fs::read_to_string(status).ok()?))
+        use crate::integrity::proc;
+        let cannot = |e: std::io::Error| format!("Chatty can't tell whether another program is tracing it ({e})");
+        let status = proc::read("/proc/self/status").map_err(cannot)?;
+        let threads = proc::list("/proc/self/task").map_err(cannot)?.into_iter();
+        // (A thread that ends meanwhile has no status to read any more.)
+        let others = threads.filter_map(|thread| proc::read(format!("/proc/self/task/{thread}/status")).ok());
+        Ok(std::iter::once(status).chain(others).find_map(|status| tracer_in_status(&status)))
+    }
+    #[cfg(target_os = "android")]
+    {
+        Ok(tracer_in_status(&std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        None
+        Ok(None)
     }
 }
 
@@ -222,7 +253,11 @@ mod unix {
             // SAFETY: PR_GET_DUMPABLE takes no arguments, and returns a plain number.
             let open = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0;
             // What the kernel does with it: the files of a closed process are not its user's. Unknown counts as open.
-            let owner = std::fs::metadata("/proc/self/stat").map(|info| std::os::unix::fs::MetadataExt::uid(&info));
+            #[cfg(target_os = "linux")]
+            let about = crate::integrity::proc::metadata("/proc/self/stat");
+            #[cfg(target_os = "android")]
+            let about = std::fs::metadata("/proc/self/stat");
+            let owner = about.map(|info| std::os::unix::fs::MetadataExt::uid(&info));
             if open || (euid() != 0 && owner.map_or(true, |owner| owner == euid())) {
                 return Err("the system did not close it".into());
             }
@@ -707,7 +742,7 @@ mod tests {
             return;
         }
         // These tests normally run untraced: the check must then let them through.
-        if super::tracer().is_none() && !super::debugger_allowed() {
+        if super::tracer() == Ok(None) && !super::debugger_allowed() {
             assert!(super::refuse_debugger().is_ok());
         }
         // Not strace: it is a known tool (`integrity`), and every Chatty hardening
@@ -765,7 +800,7 @@ mod tests {
             assert!(status.success());
             return;
         }
-        assert_eq!(super::tracer(), None);
+        assert_eq!(super::tracer(), Ok(None));
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // SAFETY: gettid has no side effects; the second call lets any process trace this one (Yama).
@@ -806,9 +841,9 @@ mod tests {
             eprintln!("skipped: no ptrace here");
             return;
         }
-        assert_eq!(found, Some(tracer as u32));
+        assert_eq!(found, Ok(Some(tracer as u32)));
         assert!(refused.is_err());
-        assert_eq!(super::tracer(), None);
+        assert_eq!(super::tracer(), Ok(None));
     }
 
     #[test]

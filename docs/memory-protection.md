@@ -35,8 +35,10 @@ the simple screen, Chatty stops instead.
   Once its program is [locked](installing.md#locking-the-program), nobody but root
   can read the program file, and Linux closes Chatty like this from its first
   instruction. Chatty is also two processes: a small starter closes itself, then
-  goes on in a second process and only waits for that. So whoever opened the first
-  one's memory finds nothing in it. End one, and the other ends too. If you don't
+  goes on in a second process and only waits for that. So whoever only opened the
+  first one's memory to read finds nothing in it; what they changed there would go
+  along. If a locked Chatty was opened as it started all the same, your keys stay
+  locked. End one of the two, and the other ends too. If you don't
   lock the program, there is still a moment as Chatty starts when another program
   of yours can change what the starter does, and `chatty guard` names the locked
   program as missing.
@@ -51,7 +53,8 @@ the simple screen, Chatty stops instead.
   A program can only close itself once it runs, so on Windows `chatty.exe` is
   two processes: a small starter creates the real Chatty, closed from its first
   instruction, and then only waits for it. End one, and the other ends too.
-  `chatty guard` says whether that worked ("closed from the start").
+  `chatty guard` says whether that worked ("closed from the start"). If it didn't,
+  your keys stay locked.
 
 **Your keys.** Your identity key, the two current keys of each chat and the key
 to your contact list each have a page of memory to themselves:
@@ -127,7 +130,8 @@ Before you type your passphrase, Chatty also names code that was loaded into it
 from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`; on Windows, DLLs from
 outside Windows' folders). On Linux it says too if it runs in a user namespace: a
 part of the system where the program that made it has an administrator's rights, as
-in some containers and sandboxes. It then asks whether to go on.
+in some containers and sandboxes. (It says nothing of a process namespace alone: only
+an administrator can make one.) It then asks whether to go on.
 
 **No watchdog, no keys.** Chatty doesn't unlock your keys if this watching could
 not start, or has stopped looking, and says why. While it's open, a second thread
@@ -291,9 +295,9 @@ A debugger you attach yourself sets it off too: use [a build for debugging](#deb
 - **Something that was there first.** On Linux, if the program isn't
   [locked](installing.md#locking-the-program): in the first moments, before
   Chatty's starter closes itself, a program that runs as you can change what it
-  does. Locked or not, a program that starts Chatty itself and stays in control
-  of it can't always be noticed from inside: only the kernel guard, which works
-  from the first instruction, refuses that. On Windows
+  does. Locked or not, a program that starts Chatty itself controls it until its
+  first instruction and can hide that it did: only the kernel guard, which works
+  from that instruction, refuses it. On Windows
   the real Chatty is never open, but its starter is for a moment, like any program. One
   that gets into the starter in that moment, or that starts Chatty itself, can still get
   into Chatty. If it keeps its access, Chatty notices as it starts to watch, and stops;
