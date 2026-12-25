@@ -122,7 +122,10 @@ fn program() -> State {
         return locked_program();
     }
     match lockdown::locked() {
-        Some(locked) => State::Missing(format!("this is another copy than the locked one, {}", locked.display())),
+        Some(locked) => State::Missing(format!(
+            "this is another copy than the locked one, {}: other programs of yours can replace it, and get in as it starts",
+            locked.display()
+        )),
         None => State::Missing(format!("other programs of yours can replace it, and get in as it starts; {ON}")),
     }
 }
