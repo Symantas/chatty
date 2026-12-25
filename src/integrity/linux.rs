@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::BTreeSet;
+use std::io;
 use std::os::unix::fs::FileExt;
 
 mod proc;
@@ -90,55 +91,130 @@ pub fn foreign_code(known: &[CodeRegion]) -> Vec<String> {
     parse_maps(&maps).iter().filter_map(|m| foreign(m, known)).collect()
 }
 
-pub fn hash(mem: &std::fs::File, start: u64, end: u64) -> Option<[u8; 32]> {
+/// Copy this process's own memory at `start` into `into`. Unlike `/proc/self/mem`, this needs no file: none
+/// that a closed process may not open, and none that a child of Chatty holds a copy of. And unlike a
+/// pointer, it gives an error for memory that is gone.
+///
+/// Whoever starts a program can have another one answer its system calls (seccomp). That one can say "done",
+/// but not write here. So each call also copies a mark, and it counts only if the mark arrived.
+#[allow(unsafe_code)]
+fn read_own(start: u64, into: &mut [u8]) -> io::Result<()> {
+    const MARK: [u8; 16] = *b"copied by Linux.";
+    let (mark, mut arrived) = (MARK, [0u8; 16]);
+    let part = |base: *mut u8, len: usize| libc::iovec { iov_base: base.cast(), iov_len: len };
+    let whole = into.len() + MARK.len();
+    let from = [part(start as *mut u8, into.len()), part(mark.as_ptr().cast_mut(), MARK.len())];
+    let to = [part(into.as_mut_ptr(), into.len()), part(arrived.as_mut_ptr(), MARK.len())];
+    // SAFETY: the kernel writes only to `to`: two buffers borrowed or owned here, of the lengths given. It checks
+    // the addresses in `from` itself, and only reads there.
+    let copied = unsafe { libc::process_vm_readv(std::process::id() as libc::pid_t, to.as_ptr(), 2, from.as_ptr(), 2, 0) };
+    if copied < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // (the compiler can't see that the call changed `arrived`: it must read it again)
+    if copied as usize != whole || std::hint::black_box(arrived) != MARK {
+        return Err(io::Error::other("the system did not copy all of it"));
+    }
+    Ok(())
+}
+
+pub fn hash(start: u64, end: u64) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut at = start;
     while at < end {
         let n = ((end - at) as usize).min(buffer.len());
-        mem.read_exact_at(&mut buffer[..n], at).ok()?;
+        read_own(at, &mut buffer[..n])?;
         digest(&buffer[..n], &mut hasher);
         at += n as u64;
     }
-    Some(hasher.finalize().into())
+    Ok(hasher.finalize().into())
+}
+
+/// Whether the code of `region` is still in Chatty. A library may be unloaded; code that is there but can't be
+/// read is another matter. Unknown counts as yes.
+pub fn still_there(region: &CodeRegion) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return true };
+    parse_maps(&maps).iter().any(|m| executable(m) && m.inode == region.inode && m.start < region.end && region.start < m.end)
 }
 
 /// Whether the region `m` of memory still holds exactly what its file on
 /// disk has there. Code needs no relocation once loaded (no text
 /// relocations in PIE programs and shared libraries), so any difference
-/// is a hook put in before the watch began. Unknown counts as yes.
-pub fn matches_file(mem: &std::fs::File, m: &Mapping) -> bool {
-    let Ok(file) = std::fs::File::open(&m.path) else { return true };
-    let Ok(size) = file.metadata().map(|meta| meta.len()) else { return true };
-    let len = (m.end - m.start).min(size.saturating_sub(m.offset)); // past the end of the file is zeros
+/// is a hook put in before the watch began. An error says why it can't be told.
+///
+/// The locked program can't be read, not even by itself. For it, the kernel's
+/// own account of the pages decides (see `untouched`).
+pub fn matches_file(m: &Mapping) -> io::Result<bool> {
+    let file = match std::fs::File::open(&m.path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Another file in the program's place is not the one that runs.
+            let own = std::fs::read_link("/proc/self/exe")?;
+            if own == std::path::Path::new(&m.path) && file_id(&m.path) != file_id("/proc/self/exe") {
+                return Ok(false);
+            }
+            return untouched(&std::fs::read_to_string("/proc/self/smaps")?, m)
+                .ok_or_else(|| io::Error::other("its file can't be read, and the system doesn't say whether it was changed"));
+        }
+        Err(e) => return Err(e),
+    };
+    let len = (m.end - m.start).min(file.metadata()?.len().saturating_sub(m.offset)); // past the end of the file is zeros
     let (mut on_disk, mut in_memory) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     let mut done = 0;
     while done < len {
         let n = ((len - done) as usize).min(on_disk.len());
-        if file.read_exact_at(&mut on_disk[..n], m.offset + done).is_err()
-            || mem.read_exact_at(&mut in_memory[..n], m.start + done).is_err()
-        {
-            return true;
-        }
+        file.read_exact_at(&mut on_disk[..n], m.offset + done)?;
+        read_own(m.start + done, &mut in_memory[..n])?;
         if on_disk[..n] != in_memory[..n] {
-            return false;
+            return Ok(false);
         }
         done += n as u64;
     }
-    true
+    Ok(true)
 }
 
-/// Every file-backed executable region now: Chatty and its libraries.
-pub fn baseline(mem: &std::fs::File) -> Vec<CodeRegion> {
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return Vec::new() };
+/// Whether every page of `m` is still the file's own, from the text of
+/// /proc/self/smaps. Whoever writes to code (a debugger, a hook), even to put
+/// the old bytes back, makes the kernel give the process a copy of that page,
+/// which no longer belongs to the file: it counts as anonymous, or as swapped
+/// out. None if the text doesn't say so for all of `m`.
+pub fn untouched(smaps: &str, m: &Mapping) -> Option<bool> {
+    let (mut covered, mut copied) = (0, 0);
+    let mut lines = smaps.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(part) = parse_maps(line).pop() else { continue };
+        let (mut anonymous, mut swapped) = (None, None);
+        while let Some(field) = lines.next_if(|line| parse_maps(line).is_empty()) {
+            let kilobytes = |name| field.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok();
+            anonymous = anonymous.or_else(|| kilobytes("Anonymous:"));
+            // (not "Swap:", which also counts a file in memory, tmpfs, that is itself swapped out)
+            swapped = swapped.or_else(|| kilobytes("SwapPss:"));
+        }
+        if part.start < m.end && m.start < part.end {
+            if part.inode != m.inode {
+                return Some(false);
+            }
+            covered += part.end.min(m.end) - part.start.max(m.start);
+            copied += anonymous?.saturating_add(swapped?);
+        }
+    }
+    (covered == m.end - m.start).then_some(copied == 0)
+}
+
+/// Every file-backed executable region now: Chatty and its libraries. An error
+/// says which can't be checked: then the watch does not begin.
+pub fn baseline() -> Result<Vec<CodeRegion>, String> {
+    let maps =
+        std::fs::read_to_string("/proc/self/maps").map_err(|e| format!("it cannot list Chatty's own code (/proc/self/maps: {e})"))?;
     parse_maps(&maps)
         .into_iter()
         .filter(|m| executable(m) && file_backed(m))
-        .filter_map(|m| {
-            let hash = hash(mem, m.start, m.end)?;
+        .map(|m| {
             let name = m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
-            let pristine = matches_file(mem, &m);
-            Some(CodeRegion { start: m.start, end: m.end, inode: m.inode, name, hash, pristine })
+            let hash = hash(m.start, m.end).map_err(|e| format!("it cannot read Chatty's own code in memory ({name}: {e})"))?;
+            let pristine = matches_file(&m).map_err(|e| format!("it cannot compare Chatty's code with its file ({name}: {e})"))?;
+            Ok(CodeRegion { start: m.start, end: m.end, inode: m.inode, name, hash, pristine })
         })
         .collect()
 }

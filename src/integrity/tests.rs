@@ -503,7 +503,7 @@ mod linux_only {
         assert_eq!(in_child("linux_only::injected_code_stops_chatty").code(), Some(TAMPER_EXIT));
     }
 
-    /// With no file to be had, /proc/self/mem can't be opened either.
+    /// With no file to be had, the list of what is in memory can't be read either.
     #[test]
     #[allow(unsafe_code)]
     fn keys_stay_locked_if_the_watchdog_cannot_start() {
@@ -522,7 +522,7 @@ mod linux_only {
             }
             assert!(!watching());
             let refused = store.unlock(b"passphrase").map(drop).unwrap_err().to_string();
-            assert!(refused.contains("/proc/self/mem") && refused.contains("Your keys stay locked"), "{refused}");
+            assert!(refused.contains("/proc/self/maps") && refused.contains("Your keys stay locked"), "{refused}");
             return;
         }
         assert!(in_child("linux_only::keys_stay_locked_if_the_watchdog_cannot_start").success());
@@ -730,6 +730,88 @@ mod linux_only {
             std::process::exit(1);
         }
         assert_eq!(in_child("linux_only::code_patched_before_the_watch_began_stops_chatty").code(), Some(TAMPER_EXIT));
+    }
+
+    /// Change a byte of `function`, and put it back if `back`, as a debugger's breakpoint does.
+    #[allow(unsafe_code)]
+    fn hook(function: fn() -> u32, back: bool) {
+        let address = function as usize;
+        let start = (address & !4095) as *mut libc::c_void;
+        // SAFETY: the pages are our own code, stay executable, and nobody calls `function` meanwhile or again.
+        unsafe {
+            assert_eq!(libc::mprotect(start, 8192, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC), 0);
+            *(address as *mut u8) ^= 0xff;
+            if back {
+                *(address as *mut u8) ^= 0xff;
+            }
+            assert_eq!(libc::mprotect(start, 8192, libc::PROT_READ | libc::PROT_EXEC), 0);
+        }
+    }
+
+    /// The locked program: nobody but root can read its file, and Linux closes
+    /// the process from its first instruction, to files of its own too.
+    #[test]
+    fn a_program_that_cannot_be_read_is_watched_all_the_same() {
+        const NAME: &str = "linux_only::a_program_that_cannot_be_read_is_watched_all_the_same";
+        if is_child() {
+            let refused = |file: &str| std::fs::File::open(file).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            assert!(refused("/proc/self/exe") && refused("/proc/self/mem"), "this is no test of a closed program");
+            let role = std::env::var(CHILD).unwrap();
+            match role.as_str() {
+                "changed before" => hook(patched_early, false),
+                "changed before, and back" => hook(patched_early, true),
+                _ => {}
+            }
+            crate::hardening::harden_process(); // stops the process if it was changed before
+            assert_eq!(heartbeat::working(), Ok(()));
+            assert_eq!(found_now(), []);
+            // A child would hold a copy of an open memory file until it is another program, and pass for a spy.
+            let open = std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
+            assert!(!open.into_iter().any(|file| file.ends_with("mem")), "Chatty holds its own memory open");
+            assert!(refused("/proc/self/mem"), "the process was opened");
+            if role == "changed later" {
+                hook(patched_later, false);
+                wait_for_the_watchdog();
+            }
+            return;
+        }
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("chatty-test");
+        // (cp, as a file open for writing here could be inherited by a child of another test: then it can't be run)
+        assert!(Command::new("cp").arg(std::env::current_exe().unwrap()).arg(&program).status().unwrap().success());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o111)).unwrap();
+        for (role, code) in [
+            ("unchanged", Some(0)),
+            ("changed before", Some(TAMPER_EXIT)),
+            ("changed before, and back", Some(TAMPER_EXIT)),
+            ("changed later", Some(TAMPER_EXIT)),
+        ] {
+            let mut command = Command::new(&program);
+            command.args(["--exact", &format!("integrity::tests::{NAME}"), "--nocapture", "--test-threads=1"]);
+            command.env(CHILD, role).env_remove(ALLOW_DEBUGGING).current_dir("/");
+            if crate::hardening::euid() == 0 {
+                command.uid(65534).gid(65534); // root can read any file
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), code, "{role}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    /// Code that is still there but can't be read any more is not taken for unchanged.
+    #[test]
+    #[allow(unsafe_code)]
+    fn code_hidden_from_the_watchdog_stops_chatty() {
+        if is_child() {
+            crate::hardening::harden_process();
+            let start = (patched_later as fn() -> u32 as usize & !4095) as *mut libc::c_void;
+            // SAFETY: a page of our own code, which stays executable.
+            assert_eq!(unsafe { libc::mprotect(start, 4096, libc::PROT_EXEC) }, 0);
+            assert!(matches!(&found_now()[..], [Finding::CodeModified(what)] if what.contains("no longer be read")), "{:?}", found_now());
+            wait_for_the_watchdog();
+        }
+        assert_eq!(in_child("linux_only::code_hidden_from_the_watchdog_stops_chatty").code(), Some(TAMPER_EXIT));
     }
 
     /// Two pieces of executable memory that no file backs, as shellcode

@@ -43,7 +43,6 @@ pub const ALLOW_DEBUGGER: &str = crate::integrity::ALLOW_DEBUGGING;
 pub fn harden_process() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        crate::integrity::prepare(); // before the process becomes undumpable
         #[cfg(unix)]
         unix::harden(debugger_allowed());
         #[cfg(windows)]

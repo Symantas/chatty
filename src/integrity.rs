@@ -262,8 +262,6 @@ struct CodeRegion {
 
 struct Watch {
     code: Vec<CodeRegion>,
-    #[cfg(target_os = "linux")]
-    mem: std::fs::File,
     /// Modules loaded when the watch began (lower-case paths).
     #[cfg(windows)]
     modules: std::collections::HashSet<String>,
@@ -274,17 +272,6 @@ struct Watch {
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
-#[cfg(target_os = "linux")]
-static MEM: Mutex<Option<std::fs::File>> = Mutex::new(None);
-
-/// Before `hardening` makes the process undumpable: open what reading our own
-/// code needs (on Linux, /proc/self/mem is closed to us afterwards).
-pub(crate) fn prepare() {
-    #[cfg(target_os = "linux")]
-    if let Ok(file) = std::fs::File::open("/proc/self/mem") {
-        *lock(&MEM) = Some(file);
-    }
-}
 
 /// Take the code baseline, check once, and start the watchdog. If that cannot
 /// be done, [`working`] says why from then on, and no keys are unlocked.
@@ -294,10 +281,7 @@ pub(crate) fn start() {
 
 fn begin() -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    let watch = {
-        let mem = lock(&MEM).take().ok_or("it cannot read Chatty's own memory (/proc/self/mem)")?;
-        Watch { code: linux::baseline(&mem), mem }
-    };
+    let watch = Watch { code: linux::baseline()? };
     #[cfg(windows)]
     let watch = Watch {
         code: windows::baseline(),
@@ -428,7 +412,7 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
         #[cfg(windows)]
         windows::foreign_code(&watch.modules).into_iter().map(Finding::ForeignCode).for_each(&mut *report);
         if !debugging {
-            watch.code.iter().filter_map(|region| changed(watch, region)).map(Finding::CodeModified).for_each(&mut *report);
+            watch.code.iter().filter_map(changed).map(Finding::CodeModified).for_each(&mut *report);
         }
     }
     #[cfg(target_os = "linux")]
@@ -442,13 +426,15 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
 }
 
 /// Which code it is, if `region` is no longer (or never was) what was loaded.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn changed(watch: &Watch, region: &CodeRegion) -> Option<String> {
+fn changed(region: &CodeRegion) -> Option<String> {
     if !region.pristine {
         return Some(format!("{}, already before Chatty started watching", region.name));
     }
     #[cfg(target_os = "linux")]
-    let now = linux::hash(&watch.mem, region.start, region.end);
+    let now = match linux::hash(region.start, region.end) {
+        Err(e) if linux::still_there(region) => return Some(format!("{}: it can no longer be read, {e}", region.name)),
+        now => now.ok(),
+    };
     #[cfg(windows)]
     let now = windows::hash(region.start, region.end);
     #[cfg(not(any(target_os = "linux", windows)))]

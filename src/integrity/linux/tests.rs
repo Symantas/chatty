@@ -275,3 +275,74 @@ fn stand_in_that_is_closed() {
         ready_and_wait();
     }
 }
+
+#[test]
+fn pages_that_are_no_longer_the_files_are_seen() {
+    let code = &parse_maps("1000-3000 r-xp 00001000 08:01 7 /usr/local/bin/chatty")[0];
+    let part = |range: &str, inode: u32, fields: &str| format!("{range} r-xp 00001000 08:01 {inode} /usr/local/bin/chatty\n{fields}");
+    let clean = "Rss: 8 kB\nAnonymous:             0 kB\nSwap: 4 kB\nSwapPss:               0 kB\nVmFlags: rd ex mr\n";
+    let judged = |smaps: String| untouched(&smaps, code);
+    let other = part("5000-6000", 9, "Anonymous: 4 kB\nSwapPss: 0 kB\n");
+    assert_eq!(judged(part("1000-3000", 7, clean) + &other), Some(true));
+    assert_eq!(judged(part("1000-2000", 7, clean) + &part("2000-3000", 7, clean)), Some(true));
+    assert_eq!(judged(part("1000-2000", 7, clean) + &part("2000-3000", 7, "Anonymous: 4 kB\nSwapPss: 0 kB\n")), Some(false));
+    assert_eq!(judged(part("1000-3000", 7, "Anonymous: 0 kB\nSwapPss: 4 kB\n")), Some(false));
+    assert_eq!(judged(part("1000-3000", 8, clean)), Some(false), "another file's");
+    // What isn't said is not taken for a yes.
+    assert_eq!(judged(part("1000-2000", 7, clean)), None);
+    assert_eq!(judged(part("1000-3000", 7, "Anonymous: 0 kB\n")), None);
+    assert_eq!(judged(part("1000-3000", 7, "SwapPss: 0 kB\n")), None);
+    assert_eq!(judged(String::new()), None);
+}
+
+#[test]
+fn own_memory_is_read_without_a_file() {
+    let secret = [7u8; 5000];
+    let mut copy = [0u8; 5000];
+    read_own(secret.as_ptr() as u64, &mut copy).unwrap();
+    assert_eq!(copy, secret);
+    assert!(read_own(0, &mut copy).is_err(), "nothing is there");
+}
+
+/// The one who starts Chatty can answer its system calls in the kernel's place: "done", though nothing was copied.
+#[test]
+#[allow(unsafe_code)]
+fn a_made_up_answer_is_not_taken_for_a_copy() {
+    let (listener, supervisor) = std::sync::mpsc::channel();
+    let asking = std::thread::spawn(move || {
+        let step = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
+        let mut filter = [
+            step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0), // the number of the call
+            step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, libc::SYS_process_vm_readv as u32),
+            step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_USER_NOTIF),
+            step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+        // SAFETY: both calls change only this thread, which ends with the test; `program` is valid while they run.
+        let fd = unsafe {
+            assert_eq!(
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong),
+                0
+            );
+            libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, libc::SECCOMP_FILTER_FLAG_NEW_LISTENER, &program)
+        };
+        listener.send(fd as libc::c_int).unwrap();
+        (fd >= 0).then(|| read_own([7u8; 64].as_ptr() as u64, &mut [0u8; 64]))
+    });
+    let fd = supervisor.recv().unwrap();
+    if fd >= 0 {
+        // SAFETY: plain structs of numbers, for which zeros are valid; the kernel fills in and reads what the calls name.
+        unsafe {
+            let mut asked: libc::seccomp_notif = std::mem::zeroed();
+            assert_eq!(libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_RECV as _, &mut asked), 0);
+            let mut answer: libc::seccomp_notif_resp = std::mem::zeroed();
+            (answer.id, answer.val) = (asked.id, 64 + 16);
+            assert_eq!(libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND as _, &mut answer), 0);
+            libc::close(fd);
+        }
+    }
+    match asking.join().unwrap() {
+        Some(read) => assert!(read.is_err(), "a made-up answer was believed"),
+        None => eprintln!("skipped: no seccomp listener here"),
+    }
+}

@@ -75,7 +75,9 @@ Chatty checks itself as it starts, and then every two seconds:
 - **Is a debugger attached,** to any of its threads?
 - **Is the code still the same?** Chatty hashes its own code and that of every
   library it loaded, and compares. On Linux it also compares them with the files
-  on disk at the start, so a change made before that shows too.
+  on disk at the start, so a change made before that shows too. Where Chatty
+  may not read its own program file, it asks Linux instead whether every page
+  of its code is still the file's own. Code it can't check keeps the keys locked.
 - **Is there code that doesn't belong?** That is executable memory that no file
   backs, or a library from outside the system's folders. On Linux also code
   from a deleted file and kernel probes (uprobes), on Windows also threads that
