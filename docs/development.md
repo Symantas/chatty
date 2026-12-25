@@ -59,6 +59,9 @@ from, change the model with it: nothing checks that the two agree.
   yours there. `CHATTY_FUZZ_ROUNDS=300000` makes it run longer.
 - **Rust 1.89 must be able to build it** (`rust-version` in `Cargo.toml`),
   without nightly features.
+- **What also runs on Windows starts programs with `hardening::spawn`,** not with
+  `Command`'s own `spawn`, `status` or `output`. There, what Chatty makes is closed from birth, and
+  that would include the new program's own token: it couldn't even ask who runs it.
 - **Tests never touch your keyring.** One that starts the real program sets
   `CHATTY_NO_KEYRING=1` for it. CI sets it for all of them.
 
@@ -84,9 +87,10 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | Attack | Linux | Windows |
 |---|---|---|
 | open Chatty's memory once it runs | refused | refused |
-| open it as Chatty starts, and read what comes later | gets in: phase 2 (a message) | gets in: phase 2 (a passphrase typed at setup) |
-| run code inside Chatty from such an opening | not tried | gets in: phase 2 |
+| open it as Chatty starts, and read what comes later | refused, once its program is locked (not to one that starts Chatty itself) | refused |
+| run code inside Chatty from such an opening | not tried | refused |
 | have it run without a sandbox | gets in: phase 3 | not tried |
+| have it start without its starter, with a planted variable | no such variable | refused |
 | find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
 | read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
 | take a picture of the window | not tried | gets in: phase 5 (a friend's name) |
@@ -101,6 +105,8 @@ Without a test yet:
   comes with the fix.
 - What the timing of messages tells the network (phase 6), and that malware can
   copy an unlocked identity key (phase 7), need the design of those phases first.
+- On Windows, a program that gets into Chatty's starter in the moment it is open:
+  [memory-protection.md](memory-protection.md#what-this-cant-stop) says what that means.
 - On Windows nothing chats in these tests, since the stand-in for Tor needs Unix.
 
 An attack that can't be tried says `SKIPPED` and why. With
@@ -123,6 +129,7 @@ its test with the fix, not before.
 | `src/server.rs`, `src/logging.rs` | the server in an inbox (called a relay in the code), and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_auth.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, who can find yours, getting Tor, linking up with friends |
+| `src/sealed.rs` | running Tor and lyrebird from a copy in memory that nobody can read (Linux) |
 | `src/bridges.rs` | bridges, for where Tor is blocked |
 | `src/group_check.rs` | whether everyone in a group got the same message |
 | `src/profiles.rs`, `src/cli/profiles.rs` | separate profiles: where they are, and that they share nothing |
@@ -141,11 +148,12 @@ its test with the fix, not before.
 | `src/app/private.rs` | covering and locking the chat window, forgetting what was read |
 | `src/clipboard.rs` | copying invite codes, and taking them off the clipboard again |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
-| `src/lockdown.rs`, `build.rs` | the program where only an administrator can change it; how Windows loads its DLLs |
+| `src/lockdown.rs`, `src/lockdown/sums.rs`, `build.rs` | the program where only an administrator can change it, or (on Linux) read it; how Windows loads its DLLs |
 | `src/words.rs`, `src/words.txt` | random names and passphrases, and how strong a passphrase is |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `secret-input/` | reading keys, pastes and lines, without keeping a copy: a package of its own that knows nothing of Chatty |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
+| `src/starter.rs` | the small process that creates the real Chatty, which is closed from its first instruction (Windows, Linux) |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
 | `src/integrity.rs`, `src/integrity/`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |

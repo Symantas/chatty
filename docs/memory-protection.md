@@ -15,7 +15,7 @@ What Chatty does when layer 2 or 3 finds something depends on how much it proves
 
 | Chatty | when it finds | why |
 |---|---|---|
-| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted | something reached Chatty, or can |
+| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted, or kept from seeing | something reached Chatty, or can |
 | **locks its chat window** | a known memory tool that is running, but leaves Chatty alone | it may be there for something else, and Chatty is closed to it. If it does reach for Chatty, Chatty stops |
 | **tells you** | a new keyboard, or a new device that isn't known to reach Chatty's memory; on Linux, a program that only has the name of a memory tool | it is probably yours, or proves nothing |
 
@@ -32,11 +32,29 @@ the simple screen, Chatty stops instead.
 - **Linux:** no core dumps, and other programs of yours can't attach a debugger
   or read its memory (`PR_SET_DUMPABLE` 0, as `ssh-agent` does). Chatty doesn't
   unlock your keys while a debugger is attached.
+  Once its program is [locked](installing.md#locking-the-program), nobody but root
+  can read the program file, and Linux closes Chatty like this from its first
+  instruction. Chatty is also two processes: a small starter closes itself, then
+  goes on in a second process and only waits for that. So whoever only opened the
+  first one's memory to read finds nothing in it; what they changed there would go
+  along. If a locked Chatty was opened as it started all the same, your keys stay
+  locked. End one of the two, and the other ends too. If you don't
+  lock the program, there is still a moment as Chatty starts when another program
+  of yours can change what the starter does, and `chatty guard` names the locked
+  program as missing.
 - **Windows:** other programs of yours may only see Chatty, wait for it and end
-  it, as with KeePassXC; the same goes for its threads. No code is generated at
+  it, as with KeePassXC. Its threads they may only see and wait for, from the
+  moment each one starts. Tor, which Chatty starts, is closed right after its
+  start, but not the program Tor uses for bridges. No code is generated at
   run time (Arbitrary Code Guard), and no hook DLLs or DLLs from network shares
   are loaded. Once Chatty has started, only DLLs signed by Microsoft load.
   Crash reports are asked to leave out the heap.
+
+  A program can only close itself once it runs, so on Windows `chatty.exe` is
+  two processes: a small starter creates the real Chatty, closed from its first
+  instruction, and then only waits for it. End one, and the other ends too.
+  `chatty guard` says whether that worked ("closed from the start"). If it didn't,
+  your keys stay locked.
 
 **Your keys.** Your identity key, the two current keys of each chat and the key
 to your contact list each have a page of memory to themselves:
@@ -52,14 +70,35 @@ to your contact list each have a page of memory to themselves:
   change behind Chatty's back shows;
 - on Linux 5.14 or later, where `memfd_secret` is enabled, taken out of the
   kernel's own map of memory. The computer then doesn't hibernate while Chatty
-  is open. Where a program may lock little memory (`ulimit -l`), only the first
-  keys get this, and `chatty guard` says how many;
+  is open. Chatty has 64 such pages ready before it asks for your passphrase.
+  Where it can't get them, because a program may lock little memory
+  (`ulimit -l`), your keys stay locked, and Chatty says why. In a very large
+  chat, keys past those 64 get such a page only while the limit allows;
+  `chatty guard` says so if one didn't. Where the kernel doesn't offer such
+  memory at all, Chatty goes on without it, and `chatty guard` names that too;
 - on Windows, encrypted between uses with a key that only the Windows kernel
   has.
 
 A key for a single message lives in ordinary memory while it's in use. The
 keys that Chatty works out ahead when messages go missing are guarded like the
 others, except while it works them out; normally there are none.
+
+**Tor.** Chatty's Tor holds the key of your address and the addresses of your
+friends, and lyrebird your [bridges](connecting.md#where-tor-is-blocked-bridges).
+On Linux, Chatty copies both programs into memory, seals the copy so that
+nobody can change it, and allows it to be run but not read. Linux then closes
+them to your other programs from their first instruction. After each start Chatty
+tries to read them itself, as another program would, and ends them if it can.
+
+- A script that `CHATTY_TOR` names can't be started this way, nor can any
+  program where the system forbids programs in memory (`vm.memfd_noexec=2`).
+  Tor then runs as it is, and the line on your protection says that its memory
+  is open.
+- If you run Chatty as root, only root's programs could read Tor anyway, and
+  Chatty can't tell whether it's closed.
+- On Windows Chatty closes Tor right after its start, so your other programs can
+  open it in between. On macOS Chatty doesn't close Tor's memory. The line on
+  your protection says so on both.
 
 **Everything else.** Every block of memory that Chatty frees is overwritten with
 zeros first, also the copies that libraries make.
@@ -71,21 +110,36 @@ Chatty checks itself as it starts, and then every two seconds:
 - **Is a debugger attached,** to any of its threads?
 - **Is the code still the same?** Chatty hashes its own code and that of every
   library it loaded, and compares. On Linux it also compares them with the files
-  on disk at the start, so a change made before that shows too.
+  on disk at the start, so a change made before that shows too. A locked program
+  can't be read, so it is compared with the hashes that root wrote down when it was
+  installed (`chatty.sums`, next to it), and Linux says whether every page of its code
+  is still the file's own. On Windows it asks then whether anyone wrote to Chatty's own
+  code since it was loaded. Code it can't check keeps the keys locked.
 - **Is there code that doesn't belong?** That is executable memory that no file
   backs, or a library from outside the system's folders. On Linux also code
   from a deleted file and kernel probes (uprobes), on Windows also threads that
   started outside every program file.
 - **Are your keys unchanged?**
+- **Can it still see?** On Linux, another program of yours could lower how many
+  files Chatty may open, so that it finds nothing because it reads nothing. Or
+  whoever starts Chatty could put something else in place of `/proc`, where it
+  looks. A look that couldn't read what it needs counts as a sign of tampering,
+  and so does a lowered limit.
 
 Before you type your passphrase, Chatty also names code that was loaded into it
-from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`), and asks whether
-to go on.
+from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`; on Windows, DLLs from
+outside Windows' folders). On Linux it says too if it runs in a user namespace: a
+part of the system where the program that made it has an administrator's rights, as
+in some containers and sandboxes. (It says nothing of a process namespace alone: only
+an administrator can make one.) It then asks whether to go on.
 
 **No watchdog, no keys.** Chatty doesn't unlock your keys if this watching could
 not start, or has stopped looking, and says why. While it's open, a second thread
-checks that the first still looks. If that was halted, Chatty stops: after about
-five seconds if a debugger did it, otherwise after half a minute.
+checks that the first still looks, and so does the chat itself, in case both were
+halted or get no time from the processor. They go by the clock. If there was no
+look, Chatty stops: after about five seconds if a debugger did it, otherwise after
+half a minute. Time in which all of Chatty was halted, as with Ctrl-Z or while the
+computer sleeps, doesn't count.
 
 ## 3. Watching for spy tools and devices
 
@@ -117,9 +171,10 @@ the passphrase.
   ProcDump, AVML and others (`KNOWN_TOOLS` in `integrity/tools.rs`). Add your
   own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
 - **a program of yours that holds Chatty's memory open.** Chatty stops: `/proc/<pid>/mem` on
-  Linux, a handle with access to memory on Windows. On Windows, programs that
-  already had one when Chatty started, like the one that started it, are
-  allowed. `chatty guard` names programs that Chatty could not look into: Windows'
+  Linux, a handle with access to memory on Windows. On Windows that counts from
+  the start, as nobody gets one in the usual way. Only if the starter didn't work
+  are programs allowed that had one when Chatty started, like the one that started
+  it. So are an administrator's that may debug every program. `chatty guard` names programs that Chatty could not look into: Windows'
   own, and those of an administrator.
 
 On Linux, Chatty tells a real tool from a program that only has its name. It
@@ -155,7 +210,9 @@ Layers 1 to 3 run as you, so root can get past them. The kernel guard is a small
 eBPF program that runs inside the kernel. While it's on, the kernel refuses
 every other process, root's included, that wants to debug or profile Chatty or
 open its memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`, `perf` and the
-like).
+like). It also refuses to let them lower Chatty's limits (`prlimit`), choose when
+its threads run (`sched_setscheduler`) or halt it (`kill -STOP`), which could keep
+its watchdog from looking. Ctrl-Z still works, and so does ending Chatty.
 
 It's on by default where your system can run it: Chatty offers it the first time
 you open it, together with [locking the program](installing.md#locking-the-program).
@@ -235,10 +292,17 @@ A debugger you attach yourself sets it off too: use [a build for debugging](#deb
   what such tools do.
 - **Something quick.** Chatty checks every two seconds, so it may miss a tool
   that reads and leaves in between.
-- **Something that was there first.** In the first moments, before Chatty closes
-  itself to other programs, one that runs as you can open its memory, hide from
-  the check, and go on reading ordinary memory: your messages, not your keys.
-  Only the kernel guard, which works from the first instruction, stops this.
+- **Something that was there first.** On Linux, if the program isn't
+  [locked](installing.md#locking-the-program): in the first moments, before
+  Chatty's starter closes itself, a program that runs as you can change what it
+  does. Locked or not, a program that starts Chatty itself controls it until its
+  first instruction and can hide that it did: only the kernel guard, which works
+  from that instruction, refuses it. On Windows
+  the real Chatty is never open, but its starter is for a moment, like any program. One
+  that gets into the starter in that moment, or that starts Chatty itself, can still get
+  into Chatty. If it keeps its access, Chatty notices as it starts to watch, and stops;
+  one that is done and gone by then, or hides from the check, gets away with it. So this
+  is a race at each start, no longer a way in for as long as Chatty is open.
 - **An administrator.** On Windows they can read Chatty's memory. On Linux the
   kernel guard is in their way, but not if they load kernel code of their own,
   use kernel probes, or were profiling the whole computer before the guard was

@@ -109,6 +109,12 @@ before that. One you built, or got elsewhere, needs `--allow-elsewhere`
 (`install.bat /elsewhere`): then nobody has checked it but you. (A Chatty locked by
 0.7 or older can't upgrade itself yet: the installer says which command to run once.)
 
+On Linux, nobody but an administrator can read the locked program either (mode
+711). Linux then [closes Chatty to your other programs](memory-protection.md#1-closed-to-other-programs)
+from its first instruction. Chatty can't read its own file then, so root writes
+its hashes next to it, in `chatty.sums`. If someone changes either, Chatty says so,
+and `chatty guard lock` corrects it.
+
 Malware can still change your shortcuts or PATH to start something else, and one
 with administrator rights can change anything.
 
@@ -118,6 +124,7 @@ with administrator rights can change anything.
 |---|---|---|
 | program | `%LOCALAPPDATA%\chatty\bin\chatty.exe` | `~/.local/bin/chatty` |
 | program, once locked | `C:\Program Files\Chatty\chatty.exe` | `/usr/local/bin/chatty` |
+| its hashes, once locked | | `/usr/local/bin/chatty.sums` |
 | menu entry | `Chatty` in your Start menu | `~/.local/share/applications/chatty.desktop` |
 | Tor, if Chatty got it | `%LOCALAPPDATA%\chatty\tor` | `~/.local/share/chatty/tor` |
 | source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
