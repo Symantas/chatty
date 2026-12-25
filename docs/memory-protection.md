@@ -38,10 +38,17 @@ the simple screen, Chatty stops instead.
   another program of yours can get in, and `chatty guard` names the locked
   program as missing.
 - **Windows:** other programs of yours may only see Chatty, wait for it and end
-  it, as with KeePassXC; the same goes for its threads. No code is generated at
+  it, as with KeePassXC. Its threads they may only see and wait for, from the
+  moment each one starts. Tor, which Chatty starts, is closed right after its
+  start, but not the program Tor uses for bridges. No code is generated at
   run time (Arbitrary Code Guard), and no hook DLLs or DLLs from network shares
   are loaded. Once Chatty has started, only DLLs signed by Microsoft load.
   Crash reports are asked to leave out the heap.
+
+  A program can only close itself once it runs, so on Windows `chatty.exe` is
+  two processes: a small starter creates the real Chatty, closed from its first
+  instruction, and then only waits for it. End one, and the other ends too.
+  `chatty guard` says whether that worked ("closed from the start").
 
 **Your keys.** Your identity key, the two current keys of each chat and the key
 to your contact list each have a page of memory to themselves:
@@ -99,7 +106,8 @@ Chatty checks itself as it starts, and then every two seconds:
   on disk at the start, so a change made before that shows too. A locked program
   can't be read, so it is compared with the hashes that root wrote down when it was
   installed (`chatty.sums`, next to it), and Linux says whether every page of its code
-  is still the file's own. Code it can't check keeps the keys locked.
+  is still the file's own. On Windows it asks then whether anyone wrote to Chatty's own
+  code since it was loaded. Code it can't check keeps the keys locked.
 - **Is there code that doesn't belong?** That is executable memory that no file
   backs, or a library from outside the system's folders. On Linux also code
   from a deleted file and kernel probes (uprobes), on Windows also threads that
@@ -112,8 +120,8 @@ Chatty checks itself as it starts, and then every two seconds:
   and so does a lowered limit.
 
 Before you type your passphrase, Chatty also names code that was loaded into it
-from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`), and asks whether
-to go on.
+from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`; on Windows, DLLs from
+outside Windows' folders), and asks whether to go on.
 
 **No watchdog, no keys.** Chatty doesn't unlock your keys if this watching could
 not start, or has stopped looking, and says why. While it's open, a second thread
@@ -153,9 +161,10 @@ the passphrase.
   ProcDump, AVML and others (`KNOWN_TOOLS` in `integrity/tools.rs`). Add your
   own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
 - **a program of yours that holds Chatty's memory open.** Chatty stops: `/proc/<pid>/mem` on
-  Linux, a handle with access to memory on Windows. On Windows, programs that
-  already had one when Chatty started, like the one that started it, are
-  allowed. `chatty guard` names programs that Chatty could not look into: Windows'
+  Linux, a handle with access to memory on Windows. On Windows that counts from
+  the start, as nobody gets one in the usual way. Only if the starter didn't work
+  are programs allowed that had one when Chatty started, like the one that started
+  it. So are an administrator's that may debug every program. `chatty guard` names programs that Chatty could not look into: Windows'
   own, and those of an administrator.
 
 On Linux, Chatty tells a real tool from a program that only has its name. It
@@ -273,11 +282,16 @@ A debugger you attach yourself sets it off too: use [a build for debugging](#deb
   what such tools do.
 - **Something quick.** Chatty checks every two seconds, so it may miss a tool
   that reads and leaves in between.
-- **Something that was there first.** In the first moments, before Chatty closes
-  itself to other programs, one that runs as you can open its memory, hide from
-  the check, and go on reading ordinary memory: your messages, and also your keys
-  where the kernel has no hidden memory for them (`memfd_secret`, above).
-  Only the kernel guard, which works from the first instruction, stops this.
+- **Something that was there first.** On Linux, if the program isn't
+  [locked](installing.md#locking-the-program): in the first moments, before
+  Chatty closes itself to other programs, one that runs as you can open its memory,
+  hide from the check, and go on reading ordinary memory: your messages, and also your
+  keys where the kernel has no hidden memory for them (`memfd_secret`, above). On Windows
+  the real Chatty is never open, but its starter is for a moment, like any program. One
+  that gets into the starter in that moment, or that starts Chatty itself, can still get
+  into Chatty. If it keeps its access, Chatty notices as it starts to watch, and stops;
+  one that is done and gone by then, or hides from the check, gets away with it. So this
+  is a race at each start, no longer a way in for as long as Chatty is open.
 - **An administrator.** On Windows they can read Chatty's memory. On Linux the
   kernel guard is in their way, but not if they load kernel code of their own,
   use kernel probes, or were profiling the whole computer before the guard was

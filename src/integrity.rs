@@ -265,8 +265,7 @@ struct Watch {
     /// Modules loaded when the watch began (lower-case paths).
     #[cfg(windows)]
     modules: std::collections::HashSet<String>,
-    /// Processes holding a handle to Chatty with memory access when the watch
-    /// began: the program that started it, its console.
+    /// Processes whose handles to Chatty with memory access are no finding (`windows::holders`).
     #[cfg(windows)]
     holders: std::collections::HashSet<windows::Holder>,
 }
@@ -291,6 +290,10 @@ fn begin() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let watch = Watch { code: linux::baseline()? };
     #[cfg(windows)]
+    if !windows::sees_threads() {
+        return Err("Windows does not show Chatty's own threads".into());
+    }
+    #[cfg(windows)]
     let watch = Watch {
         code: windows::baseline(),
         modules: windows::modules().into_iter().collect(),
@@ -305,6 +308,12 @@ fn begin() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     linux::remember_limits();
     respond::start_timers();
+    #[cfg(windows)]
+    if !allow_debugging() && watching_others() {
+        if let Some(found) = Findings::new(windows::foreign_thread_handles().into_iter().map(Finding::ForeignAccess).collect()) {
+            respond::respond(&found);
+        }
+    }
     check_and_respond();
     heartbeat::beat();
     let watchdog = std::thread::Builder::new().name("chatty-watchdog".into()).spawn(|| loop {
@@ -490,6 +499,10 @@ pub fn startup_risks() -> Vec<String> {
     risks.extend(
         linux::libraries_from_elsewhere().iter().map(|path| format!("a library from outside the system's folders is in Chatty: {path}")),
     );
+    // Those that come later are a finding of the watchdog.
+    #[cfg(windows)]
+    risks
+        .extend(windows::libraries_from_elsewhere().iter().map(|path| format!("a DLL from outside Windows' folders is in Chatty: {path}")));
     #[cfg(target_os = "linux")]
     if let Ok(text) = std::fs::read_to_string("/etc/ld.so.preload") {
         let libraries: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();

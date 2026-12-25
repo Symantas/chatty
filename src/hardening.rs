@@ -32,8 +32,9 @@ pub const ALLOW_DEBUGGER: &str = crate::integrity::ALLOW_DEBUGGING;
 ///   low-integrity files, and DLLs come from System32 first. From then on only
 ///   DLLs signed by Microsoft load (a rule Windows checks by itself; skipped
 ///   with `CHATTY_ALLOW_DEBUGGING=1`), and Chatty's threads are closed to other
-///   programs like the process ([`protect_threads`]). A crash report
-///   (Windows Error Reporting) is asked to leave out Chatty's heap.
+///   programs like the process, new ones from the moment they start. A crash report
+///   (Windows Error Reporting) is asked to leave out Chatty's heap. Most of this
+///   is so from the first instruction, if the starter made this process ([`crate::starter`]).
 /// * macOS `ptrace(PT_DENY_ATTACH)`: debuggers can no longer attach (skipped
 ///   with `CHATTY_ALLOW_DEBUGGING=1`).
 ///
@@ -59,14 +60,33 @@ pub fn harden_process() {
 
 /// Close Chatty's threads to other programs of yours: without this, one could
 /// stop a thread and make it run something else (`SetThreadContext`), although
-/// the process itself is closed to it. Windows gives each new thread an open
-/// access list, so the watchdog calls this every time it looks. Does nothing
-/// on other systems, where threads are not opened separately.
+/// the process itself is closed to it. New threads are born closed once Chatty is
+/// hardened; this is for those from before, and the watchdog calls it every time it
+/// looks, in case one was not. Does nothing on other systems, where threads are not
+/// opened separately.
 pub(crate) fn protect_threads() {
     #[cfg(windows)]
     if !debugger_allowed() {
         windows::protect_threads();
     }
+}
+
+/// Start a program. What also runs on Windows does it in no other way (`Command::spawn`, `status`, `output`): there
+/// that would close the program's own token to it, along with what Chatty makes for itself.
+pub(crate) fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    return windows::spawn(command);
+    #[cfg(not(windows))]
+    command.spawn()
+}
+
+/// Start a program that gets secrets of yours, Tor: on Windows your other programs can open it for a
+/// moment, and then no more. (Not what it starts in turn.) Elsewhere this is [`spawn`].
+pub(crate) fn spawn_closed(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let child = spawn(command)?;
+    #[cfg(windows)]
+    windows::close_child(&child);
+    Ok(child)
 }
 
 fn debugger_allowed() -> bool {
@@ -212,22 +232,169 @@ mod unix {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-mod windows {
+pub(crate) mod windows {
     use crate::winapi::*;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Child, Command};
     use std::ptr::{null, null_mut};
+    use std::sync::mpsc::channel;
+    use std::sync::{Mutex, OnceLock};
 
     /// Everyone, the owner included (OW limits the owner's implicit rights,
     /// WRITE_DAC among them, so it cannot undo this): SYNCHRONIZE,
     /// PROCESS_QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE only.
     /// SYSTEM keeps full access. Protected: no inherited entries.
-    const PROCESS_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x101001;;;OW)(A;;0x101001;;;WD)";
+    pub const PROCESS_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x101001;;;OW)(A;;0x101001;;;WD)";
 
-    /// The same for a thread: SYNCHRONIZE, THREAD_QUERY_INFORMATION (the
-    /// watchdog asks where each thread started) and its LIMITED form.
-    const THREAD_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x100840;;;OW)(A;;0x100840;;;WD)";
+    /// The same for a thread: SYNCHRONIZE, THREAD_QUERY_INFORMATION and its LIMITED form.
+    pub const THREAD_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x100840;;;OW)(A;;0x100840;;;WD)";
+
+    /// For whatever is made without an access list of its own, as threads are: "generic execute" only.
+    /// For a thread that is to see it and wait for it, for a process also to end it. (Not numbers: Windows
+    /// gives this list to things of every kind, and what lets one look at a thread copies a process's handles.)
+    const NEW_SDDL: &str = "D:(A;;GA;;;SY)(A;;GX;;;OW)(A;;GX;;;WD)";
+
+    /// Our token: others may ask who we are, and we may also copy it. Nobody may change the list above in it.
+    const TOKEN_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x2000e;;;OW)(A;;0x20008;;;WD)";
+
+    /// What we do with our own token, by a handle from before it was closed.
+    const TOKEN_USED: u32 = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT;
+
+    /// An access list, from its text.
+    pub struct AccessList(PSECURITY_DESCRIPTOR);
+
+    impl AccessList {
+        pub fn new(sddl: &str) -> Option<AccessList> {
+            let (sddl, mut descriptor) = (wide(sddl), null_mut());
+            // SAFETY: a NUL-terminated SDDL string in; a LocalAlloc'd descriptor out, which `drop` frees.
+            let made = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut())
+            };
+            (made != 0).then_some(AccessList(descriptor))
+        }
+
+        /// For making something that has it from the first moment. Valid as long as this list is.
+        pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: self.0, bInheritHandle: 0 }
+        }
+
+        /// Give it to what `object` opens, in place of the one that has.
+        fn give(&self, object: HANDLE) -> bool {
+            // SAFETY: our own valid descriptor; a handle that lacks the right for this makes it fail.
+            unsafe { SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, self.0) != 0 }
+        }
+
+        /// Have whatever is made by the process with this token, and has none of its own, get it.
+        fn give_to_new(&self, token: HANDLE) -> bool {
+            let (mut present, mut defaulted, mut list) = (0, 0, TOKEN_DEFAULT_DACL::default());
+            // SAFETY: the list points into our own valid descriptor, and Windows copies it into the token.
+            unsafe {
+                GetSecurityDescriptorDacl(self.0, &mut present, &mut list.DefaultDacl, &mut defaulted) != 0
+                    && present != 0
+                    && SetTokenInformation(token, TokenDefaultDacl, (&raw const list).cast(), size_of_val(&list) as u32) != 0
+            }
+        }
+    }
+
+    impl Drop for AccessList {
+        fn drop(&mut self) {
+            // SAFETY: ours, and freed once.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    /// Our own token, good for [`TOKEN_USED`], as a number. It stays open.
+    static TOKEN: OnceLock<usize> = OnceLock::new();
+
+    /// Use this handle to it: the starter opened it, and then closed the token.
+    pub fn adopt_token(handle: usize) {
+        let _ = TOKEN.set(handle);
+    }
+
+    fn token() -> Option<HANDLE> {
+        if TOKEN.get().is_none() {
+            let mut token = null_mut();
+            // SAFETY: `token` receives a handle to our own token, which stays open for as long as we run.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_USED, &mut token) } != 0 {
+                let _ = TOKEN.set(token as usize);
+            }
+        }
+        TOKEN.get().map(|&token| token as HANDLE)
+    }
+
+    /// Have all threads of ours be born closed, and nobody change that.
+    fn close_new_threads() {
+        let Some(token) = token() else { return };
+        let lists = (AccessList::new(NEW_SDDL), AccessList::new(TOKEN_SDDL));
+        if let (Some(new), Some(own)) = lists {
+            let mut closed = null_mut();
+            // SAFETY: opens our own token again, only to change its access list. One closed earlier refuses that.
+            if new.give_to_new(token) && unsafe { OpenProcessToken(GetCurrentProcess(), WRITE_DAC, &mut closed) } != 0 {
+                own.give(Owned(closed).0);
+            }
+        }
+    }
+
+    /// The same for the process that `child` opens, before it runs: its threads are born closed from the
+    /// first one Windows makes in it. Then a handle to its token, in it, is all that can change that.
+    pub fn close_token_of(child: HANDLE) -> Result<usize, String> {
+        let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+        let (mut token, mut theirs) = (null_mut(), null_mut());
+        // SAFETY: a process that we made and have every right to; the token's handle here is closed by Owned.
+        unsafe {
+            if OpenProcessToken(child, TOKEN_USED | WRITE_DAC, &mut token) == 0 {
+                return Err(failed("its token"));
+            }
+            let token = Owned(token);
+            let (Some(new), Some(own)) = (AccessList::new(NEW_SDDL), AccessList::new(TOKEN_SDDL)) else {
+                return Err(failed("an access list"));
+            };
+            if !new.give_to_new(token.0) || !own.give(token.0) {
+                return Err(failed("closing its token"));
+            }
+            if DuplicateHandle(GetCurrentProcess(), token.0, child, &mut theirs, TOKEN_USED, 0, 0) == 0 {
+                return Err(failed("a handle for it"));
+            }
+        }
+        Ok(theirs as usize)
+    }
+
+    /// Held while a program is started, and while someone looks whether threads are born closed.
+    static STARTING: Mutex<()> = Mutex::new(());
+
+    /// Start a program: what [`NEW_SDDL`] closes would otherwise include its token, even to itself. So for that
+    /// moment new things get the access list that Windows gives by itself; our threads born then are closed after.
+    pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+        let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&token) = TOKEN.get() else { return command.spawn() }; // nothing is closed yet
+        let token = token as HANDLE;
+        let user =
+            User::of_current().and_then(|user| user.name()).ok_or_else(|| std::io::Error::other("Windows does not say who you are"))?;
+        let (open, new) = (AccessList::new(&format!("D:(A;;GA;;;{user})(A;;GA;;;BA)(A;;GA;;;SY)")), AccessList::new(NEW_SDDL));
+        let (Some(open), Some(new)) = (open, new) else { return Err(std::io::Error::last_os_error()) };
+        if !open.give_to_new(token) {
+            return Err(std::io::Error::last_os_error());
+        }
+        let child = command.spawn();
+        new.give_to_new(token); // (if ever not, `closed` says so)
+        protect_threads();
+        child
+    }
+
+    /// Close a program that we started, and the threads it has by now, to your other programs.
+    pub fn close_child(child: &Child) {
+        if let Some(list) = AccessList::new(PROCESS_SDDL) {
+            list.give(child.as_raw_handle());
+        }
+        close_threads(child.id());
+    }
 
     pub fn harden(debugger_allowed: bool) {
         restrict_access();
+        if !debugger_allowed {
+            close_new_threads(); // before others are closed: none may be born open meanwhile
+            protect_threads();
+        }
         // SAFETY: plain flags; both only change what Windows does if Chatty crashes.
         unsafe {
             SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -244,9 +411,6 @@ mod windows {
                 // MicrosoftSignedOnly. DLLs already loaded stay; Chatty itself needs no signature.
                 SetProcessMitigationPolicy(ProcessSignaturePolicy, (&on as *const u32).cast(), 4);
             }
-        }
-        if !debugger_allowed {
-            protect_threads();
         }
     }
 
@@ -267,35 +431,65 @@ mod windows {
                 return Err(format!("Windows does not keep {what} out"));
             }
         }
-        if opens_as_another_program() {
-            return Err("other programs may still open it".into());
+        match still_open() {
+            None => Err("the system refuses the look at it a thread".into()),
+            Some(open) if open.process => Err("other programs may still open it".into()),
+            Some(open) if open.token && !debugger_allowed => Err("other programs may still change its token".into()),
+            Some(open) if open.new_threads && !debugger_allowed => Err("other programs may still open its new threads".into()),
+            Some(_) => Ok(()),
         }
-        Ok(())
     }
 
-    /// Whether an ordinary program of yours can open this process to read it: the access list counts for
-    /// Chatty itself, too. Tried without the rights that lead past every access list, which an
-    /// administrator's terminal may have turned on, and only on this thread.
-    fn opens_as_another_program() -> bool {
-        let mut token = null_mut();
-        // SAFETY: this thread gets a copy of our own token, whose rights are turned off, and gives it back;
-        // the process is opened by its id, and both handles are closed.
+    /// What an ordinary program of yours can still open.
+    pub struct Open {
+        /// This process, to read it.
+        pub process: bool,
+        /// Its token, to have its threads born open.
+        token: bool,
+        /// A thread that starts now, to make it run something else.
+        new_threads: bool,
+    }
+
+    /// Ask by trying: access lists count for Chatty itself, too. None if there is no thread for it.
+    ///
+    /// Tried without the rights that lead past every access list, which an administrator's terminal may have
+    /// turned on, and so on a thread of its own. This one gives it a token: a thread that was born
+    /// closed may not be able to give itself one, but whoever starts a thread may do anything with it.
+    pub fn still_open() -> Option<Open> {
+        let _none_starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        let (go, wait) = channel::<()>();
+        let look = std::thread::Builder::new().spawn(move || {
+            let _ = wait.recv();
+            let mut token = null_mut();
+            // SAFETY: opened by their ids, and closed again; `token` receives a handle.
+            unsafe {
+                Open {
+                    process: Owned(OpenProcess(PROCESS_VM_READ, 0, std::process::id())).is_open(),
+                    token: OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token) != 0 && Owned(token).is_open(),
+                    new_threads: Owned(OpenThread(THREAD_SET_CONTEXT, 0, GetCurrentThreadId())).is_open(),
+                }
+            }
+        });
+        let look = look.ok()?;
+        let (mut own, mut copy) = (null_mut(), null_mut());
+        // SAFETY: a copy of our own token, whose rights are turned off, for that thread alone; Owned closes our handles.
         unsafe {
-            let alone = ImpersonateSelf(SecurityImpersonation) != 0;
-            if alone && OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, 1, &mut token) != 0 {
-                AdjustTokenPrivileges(Owned(token).0, 1, null(), 0, null_mut(), null_mut());
+            let used = TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_PRIVILEGES;
+            // (What `TOKEN_SDDL` still allows, so this works before a token is adopted, too.)
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut own) != 0
+                && DuplicateTokenEx(Owned(own).0, used, null(), SecurityImpersonation, TokenImpersonation, &mut copy) != 0
+            {
+                let copy = Owned(copy);
+                AdjustTokenPrivileges(copy.0, 1, null(), 0, null_mut(), null_mut());
+                SetThreadToken(&look.as_raw_handle(), copy.0);
             }
-            let opens = Owned(OpenProcess(PROCESS_VM_READ, 0, std::process::id())).is_open();
-            if alone {
-                RevertToSelf();
-            }
-            opens
         }
+        let _ = go.send(());
+        look.join().ok()
     }
 
-    /// Our threads, by id.
-    pub fn threads() -> Vec<u32> {
-        let own = std::process::id();
+    /// The threads of a process, by id.
+    pub fn threads(process: u32) -> Vec<u32> {
         let mut found = Vec::new();
         // SAFETY: a thread snapshot, walked with a correctly sized entry.
         unsafe {
@@ -303,10 +497,10 @@ mod windows {
             if !snapshot.is_open() {
                 return found;
             }
-            let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
             let mut more = Thread32First(snapshot.0, &mut entry);
             while more != 0 {
-                if entry.th32OwnerProcessID == own {
+                if entry.th32OwnerProcessID == process {
                     found.push(entry.th32ThreadID);
                 }
                 more = Thread32Next(snapshot.0, &mut entry);
@@ -316,46 +510,24 @@ mod windows {
     }
 
     pub fn protect_threads() {
-        let sddl = wide(THREAD_SDDL);
-        let mut descriptor = null_mut();
-        // SAFETY: a NUL-terminated SDDL string in, a LocalAlloc'd descriptor out, freed
-        // below; each thread of ours is opened only to set its access list, then closed.
-        // One closed earlier refuses WRITE_DAC, and needs nothing.
-        unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
-                return;
+        close_threads(std::process::id());
+    }
+
+    fn close_threads(process: u32) {
+        let Some(list) = AccessList::new(THREAD_SDDL) else { return };
+        for id in threads(process) {
+            // SAFETY: opened only to set its access list, then closed. One closed earlier refuses this, and needs nothing.
+            let thread = Owned(unsafe { OpenThread(WRITE_DAC, 0, id) });
+            if thread.is_open() {
+                list.give(thread.0);
             }
-            for id in threads() {
-                let thread = Owned(OpenThread(WRITE_DAC, 0, id));
-                if thread.is_open() {
-                    SetKernelObjectSecurity(thread.0, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
-                }
-            }
-            LocalFree(descriptor);
         }
     }
 
-    fn restrict_access() {
-        let sddl = wide(PROCESS_SDDL);
-        let mut descriptor = null_mut();
-        // SAFETY: a NUL-terminated SDDL string in; a LocalAlloc'd descriptor out, freed below.
-        unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
-                return;
-            }
-            let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
-            if GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) != 0 && present != 0 {
-                SetSecurityInfo(
-                    GetCurrentProcess(),
-                    SE_KERNEL_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    dacl,
-                    null_mut(),
-                );
-            }
-            LocalFree(descriptor);
+    pub fn restrict_access() {
+        if let Some(list) = AccessList::new(PROCESS_SDDL) {
+            // SAFETY: a handle that is always valid, to this process.
+            list.give(unsafe { GetCurrentProcess() });
         }
     }
 }
@@ -400,20 +572,12 @@ mod tests {
         assert!(status.success());
     }
 
-    #[test]
+    /// Give up the right that lets an administrator past every access list: from here on as an ordinary program.
     #[cfg(windows)]
     #[allow(unsafe_code)]
-    fn other_programs_cannot_take_over_chattys_threads() {
+    fn without_privileges() {
         use crate::winapi::*;
         use std::ptr::{null, null_mut};
-        use windows_sys::Win32::Security::{AdjustTokenPrivileges, TOKEN_ADJUST_PRIVILEGES};
-        use windows_sys::Win32::System::Threading::THREAD_SET_CONTEXT;
-        if std::env::var_os("CHATTY_HARDENING_CHILD").is_none() {
-            return in_child("other_programs_cannot_take_over_chattys_threads");
-        }
-        // SAFETY: opens one of our threads and closes it again.
-        let opens = |id: u32, access: u32| Owned(unsafe { OpenThread(access, 0, id) }).is_open();
-        // Without the right that lets an administrator past every access list, as an ordinary program.
         let mut token = null_mut();
         // SAFETY: our own token, with all privileges turned off, then closed.
         unsafe {
@@ -421,15 +585,73 @@ mod tests {
             let token = Owned(token);
             assert_ne!(AdjustTokenPrivileges(token.0, 1, null(), 0, null_mut(), null_mut()), 0);
         }
-        assert!(super::windows::threads().iter().all(|&id| opens(id, THREAD_SET_CONTEXT)), "open to begin with");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn other_programs_cannot_take_over_chattys_threads() {
+        use crate::winapi::*;
+        use windows_sys::Win32::System::Threading::THREAD_SET_CONTEXT;
+        if std::env::var_os("CHATTY_HARDENING_CHILD").is_none() {
+            return in_child("other_programs_cannot_take_over_chattys_threads");
+        }
+        // SAFETY: opens one of our threads and closes it again.
+        let opens = |id: u32, access: u32| Owned(unsafe { OpenThread(access, 0, id) }).is_open();
+        without_privileges();
+        assert!(super::windows::threads(std::process::id()).iter().all(|&id| opens(id, THREAD_SET_CONTEXT)), "open to begin with");
         super::harden_process();
         super::protect_threads(); // the watchdog's own thread, too
-        let threads = super::windows::threads();
+        let threads = super::windows::threads(std::process::id());
         assert!(threads.len() >= 2);
         for id in threads {
             assert!(!opens(id, THREAD_SET_CONTEXT) && !opens(id, WRITE_DAC), "thread {id} can be taken over");
-            assert!(opens(id, THREAD_QUERY_INFORMATION), "the watchdog cannot look at thread {id}");
         }
+        // One that starts later, before anything looks again.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let later = std::thread::spawn(move || {
+            // SAFETY: a plain number.
+            tell.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = wait.recv();
+        });
+        let id = told.recv().unwrap();
+        assert!(opens(id, THREAD_QUERY_LIMITED_INFORMATION), "it is there");
+        assert!(!opens(id, THREAD_SET_CONTEXT) && !opens(id, WRITE_DAC), "a new thread can be taken over");
+        drop(go);
+        later.join().unwrap();
+        let mut token = std::ptr::null_mut();
+        // SAFETY: asks for a handle, which this must not get.
+        let changes = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut token) } != 0;
+        assert!(!changes, "new threads can be had open again");
+        assert_eq!(super::closed(), Ok(()));
+    }
+
+    /// What Chatty starts can open its own token, as any program can, and threads are born closed again after.
+    #[test]
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn a_program_that_chatty_starts_is_not_closed_to_itself() {
+        use crate::winapi::*;
+        const STARTED: &str = "CHATTY_STARTED_CHILD";
+        if std::env::var_os(STARTED).is_some() {
+            assert!(User::of_current().is_some_and(|user| user.name().is_some()), "it cannot ask who it is");
+            return;
+        }
+        if std::env::var_os("CHATTY_HARDENING_CHILD").is_none() {
+            return in_child("a_program_that_chatty_starts_is_not_closed_to_itself");
+        }
+        without_privileges();
+        super::harden_process();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "hardening::tests::a_program_that_chatty_starts_is_not_closed_to_itself"]).env(STARTED, "1");
+        assert!(super::spawn(&mut command).unwrap().wait().unwrap().success());
+        assert_eq!(super::closed(), Ok(()));
+        let child = super::spawn_closed(command.env_remove(STARTED).arg("--list")).unwrap();
+        // SAFETY: opens it, if that works, and closes it again.
+        let opens = Owned(unsafe { OpenProcess(PROCESS_VM_READ, 0, child.id()) }).is_open();
+        assert!(!opens, "Tor would be open");
+        assert!(child.wait_with_output().unwrap().status.success());
     }
 
     #[test]

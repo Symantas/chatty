@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::LazyLock;
+use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
 
 /// Read our own memory without crashing if it is gone (a module unloaded).
 fn read_own(address: u64, buffer: &mut [u8]) -> bool {
@@ -66,6 +67,25 @@ fn image_code(base: u64, module: &str) -> Vec<CodeRegion> {
         Some(regions)
     };
     sections().unwrap_or_default()
+}
+
+/// Whether the code at `start..end`, which was just read, is as it was loaded from its file. Windows
+/// has one copy of a program's pages for all who run it; whoever writes to one gets a copy of it alone.
+fn as_loaded(start: u64, end: u64) -> bool {
+    const PAGE: u64 = 4096;
+    let mut pages: Vec<_> = (start & !(PAGE - 1)..end)
+        .step_by(PAGE as usize)
+        .map(|at| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: at as *mut c_void, ..Default::default() })
+        .collect();
+    let size = size_of_val(&pages[..]) as u32;
+    // SAFETY: asks about our own pages; the answers go to the same list, of the size given.
+    if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), size) } == 0 {
+        return false;
+    }
+    // Bit 0: in memory, so that the others count. Bit 15: shared. (One that is not in memory any more was not
+    // written to: that copy would have to go to the swap file, moments after it was read.)
+    // SAFETY: both views of the answer are plain numbers.
+    pages.iter().map(|page| unsafe { page.VirtualAttributes.Flags }).all(|flags| flags & 1 == 0 || flags & (1 << 15) != 0)
 }
 
 /// Whether `start..end` is all committed memory of one loaded image.
@@ -138,9 +158,18 @@ pub fn modules() -> Vec<String> {
 }
 
 /// The code of Chatty and of every DLL loaded now (ntdll, kernel32, ...):
-/// a hook in any of them changes its hash.
+/// a hook in any of them changes its hash. Chatty's own must not have been changed before, either.
+/// (In Windows' DLLs, security software may do that to every program there is.)
 pub fn baseline() -> Vec<CodeRegion> {
-    module_list().into_iter().flat_map(|(base, path)| image_code(base, path.rsplit('\\').next().unwrap_or(&path))).collect()
+    let mut code = Vec::new();
+    for (at, (base, path)) in module_list().into_iter().enumerate() {
+        let mut regions = image_code(base, path.rsplit('\\').next().unwrap_or(&path));
+        if at == 0 {
+            regions.iter_mut().for_each(|region| region.pristine = as_loaded(region.start, region.end));
+        }
+        code.extend(regions);
+    }
+    code
 }
 
 pub fn debugger() -> Option<String> {
@@ -199,48 +228,92 @@ fn executable_unbacked_memory() -> Vec<String> {
     }
 }
 
+/// What Windows writes for each process (SYSTEM_PROCESS_INFORMATION, of which windows-sys leaves the
+/// number unnamed), and right after it for each of its threads (SYSTEM_EXTENDED_THREAD_INFORMATION, missing there).
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessEntry {
+    NextEntryOffset: u32,
+    NumberOfThreads: u32,
+    Times: [i64; 6],
+    ImageName: [usize; 2],
+    BasePriority: i32,
+    UniqueProcessId: usize,
+    InheritedFromUniqueProcessId: usize,
+    HandleCount: u32,
+    SessionId: u32,
+    UniqueProcessKey: usize,
+    Memory: [usize; 12],
+    Transfers: [i64; 6],
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ThreadEntry {
+    Times: [i64; 3],
+    WaitTime: u32,
+    StartAddress: usize,
+    UniqueProcess: usize,
+    UniqueThread: usize,
+    State: [u32; 5],
+    StackBase: usize,
+    StackLimit: usize,
+    Win32StartAddress: usize,
+    TebBase: usize,
+    Reserved: [usize; 3],
+}
+
+/// Our threads: the number of each, and where it started. Asked for all processes at once, so no
+/// thread has to be opened: whoever makes one in Chatty also chooses its access list.
+fn thread_starts() -> Option<Vec<(usize, usize)>> {
+    const EXTENDED_PROCESSES: SYSTEM_INFORMATION_CLASS = 57; // SystemExtendedProcessInformation
+    let table = system_table(EXTENDED_PROCESSES, 1 << 20)?;
+    let size = size_of_val(&table[..]);
+    let mut at = 0;
+    while at + size_of::<ProcessEntry>() <= size {
+        // SAFETY: an entry that lies within the table, of plain numbers.
+        let process = unsafe { table.as_ptr().cast::<u8>().add(at).cast::<ProcessEntry>().read_unaligned() };
+        if process.UniqueProcessId == std::process::id() as usize {
+            let threads = at + size_of::<ProcessEntry>();
+            let count = (process.NumberOfThreads as usize).min((size - threads) / size_of::<ThreadEntry>());
+            return Some(
+                (0..count)
+                    .map(|i| {
+                        // SAFETY: `count` such entries of plain numbers fit into the table after the process.
+                        let thread = unsafe { table.as_ptr().cast::<u8>().add(threads).cast::<ThreadEntry>().add(i).read_unaligned() };
+                        (thread.UniqueThread, thread.Win32StartAddress)
+                    })
+                    .collect(),
+            );
+        }
+        if process.NextEntryOffset == 0 {
+            break;
+        }
+        at += process.NextEntryOffset as usize;
+    }
+    None
+}
+
+/// Whether Windows says where our threads started.
+pub fn sees_threads() -> bool {
+    thread_starts().is_some_and(|threads| !threads.is_empty())
+}
+
 /// Threads of ours that started outside every program file: those another
 /// process created in Chatty (CreateRemoteThread into shellcode).
 fn injected_threads() -> Vec<String> {
-    let mut found = Vec::new();
-    let own = std::process::id();
-    // SAFETY: a thread snapshot walked with a correctly sized entry; each
-    // thread opened only to ask where it started, then closed.
-    unsafe {
-        let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-        if !snapshot.is_open() {
-            return found;
-        }
-        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut more = Thread32First(snapshot.0, &mut entry);
-        while more != 0 {
-            if entry.th32OwnerProcessID == own {
-                let thread = Owned(OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID));
-                let mut start: usize = 0;
-                if thread.is_open()
-                    && NtQueryInformationThread(
-                        thread.0,
-                        ThreadQuerySetWin32StartAddress,
-                        (&mut start as *mut usize).cast(),
-                        size_of::<usize>() as u32,
-                        null_mut(),
-                    ) == 0
-                    && start != 0
-                {
-                    let mut info = MEMORY_BASIC_INFORMATION::default();
-                    if VirtualQuery(start as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0 && info.Type != MEM_IMAGE
-                    {
-                        found.push(format!(
-                            "thread {} started at {start:#x}, outside every program file (put there by another process?)",
-                            entry.th32ThreadID
-                        ));
-                    }
-                }
-            }
-            more = Thread32Next(snapshot.0, &mut entry);
-        }
-    }
-    found
+    let outside = |start: usize| {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: VirtualQuery only describes our address space, into a struct we own.
+        let answered = unsafe { VirtualQuery(start as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        start != 0 && answered && info.Type != MEM_IMAGE
+    };
+    let threads = thread_starts().unwrap_or_default().into_iter().filter(|(_, start)| outside(*start));
+    threads
+        .map(|(id, start)| format!("thread {id} started at {start:#x}, outside every program file (put there by another process?)"))
+        .collect()
 }
 
 /// Folders within Windows' own that ordinary users can write to, lower case.
@@ -335,14 +408,33 @@ fn new_modules(known: &HashSet<String>) -> Vec<String> {
     foreign.into_iter().map(|path| format!("a DLL loaded from {path}, outside Windows' own folders")).collect()
 }
 
+/// DLLs in Chatty now that are neither Windows' own nor Chatty itself.
+pub fn libraries_from_elsewhere() -> Vec<String> {
+    let windows = windows_folder().map(|folder| folder.to_string_lossy().to_lowercase());
+    // (The program itself comes first.)
+    modules().into_iter().skip(1).filter(|path| !windows.as_ref().is_some_and(|w| windows_own(path, w))).collect()
+}
+
 pub fn foreign_code(known: &HashSet<String>) -> Vec<String> {
     [executable_unbacked_memory(), injected_threads(), new_modules(known)].concat()
 }
 
 // --- handles to Chatty -----------------------------------------------------
 
-/// Access that reads or changes a process's memory, or gets it some other way.
-const MEMORY_ACCESS: u32 = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE;
+/// Access that reads or changes a process's memory, or gets it some other way: by a copy of the
+/// process, or by a new access list for it.
+const MEMORY_ACCESS: u32 = PROCESS_VM_READ
+    | PROCESS_VM_WRITE
+    | PROCESS_VM_OPERATION
+    | PROCESS_CREATE_THREAD
+    | PROCESS_DUP_HANDLE
+    | PROCESS_CREATE_PROCESS
+    | WRITE_DAC
+    | WRITE_OWNER;
+
+/// Access that makes a thread run something else, or tells what it works with.
+const THREAD_ACCESS: u32 =
+    THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SET_THREAD_TOKEN | THREAD_DIRECT_IMPERSONATION | WRITE_DAC | WRITE_OWNER;
 
 /// What Windows writes for each open handle on the system
 /// (SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX, missing in windows-sys).
@@ -360,32 +452,34 @@ struct HandleEntry {
     Reserved: u32,
 }
 
-/// Every open handle on the system.
-fn handle_table() -> Option<Vec<HandleEntry>> {
-    const EXTENDED_HANDLES: SYSTEM_INFORMATION_CLASS = 64; // SystemExtendedHandleInformation
-    let mut size: usize = 4 << 20;
+/// One of Windows' own tables, whole, in memory aligned for its entries.
+fn system_table(class: SYSTEM_INFORMATION_CLASS, mut size: usize) -> Option<Vec<u64>> {
     loop {
-        let mut buffer = vec![0u64; size / 8]; // 8-byte aligned
+        let mut buffer = vec![0u64; size / 8];
         let mut needed = 0u32;
         // SAFETY: the buffer is `size` bytes; the call writes at most that.
-        let status = unsafe { NtQuerySystemInformation(EXTENDED_HANDLES, buffer.as_mut_ptr().cast(), size as u32, &mut needed) };
+        let status = unsafe { NtQuerySystemInformation(class, buffer.as_mut_ptr().cast(), size as u32, &mut needed) };
         if status == STATUS_INFO_LENGTH_MISMATCH {
-            size = (needed as usize).max(size * 2) + (1 << 16);
+            size = ((needed as usize).max(size * 2) + (1 << 16)) & !7;
             if size > 1 << 30 {
                 return None;
             }
             continue;
         }
-        if status < 0 {
-            return None;
-        }
-        // SYSTEM_HANDLE_INFORMATION_EX: count, reserved, then the entries.
-        let count = buffer[0] as usize;
-        let room = (size - 16) / size_of::<HandleEntry>();
-        // SAFETY: the entries start 16 bytes in, and `room` of them fit.
-        let entries = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(16).cast::<HandleEntry>(), count.min(room)) };
-        return Some(entries.to_vec());
+        return (status >= 0).then_some(buffer);
     }
+}
+
+/// Every open handle on the system.
+fn handle_table() -> Option<Vec<HandleEntry>> {
+    const EXTENDED_HANDLES: SYSTEM_INFORMATION_CLASS = 64; // SystemExtendedHandleInformation
+    let buffer = system_table(EXTENDED_HANDLES, 4 << 20)?;
+    // SYSTEM_HANDLE_INFORMATION_EX: count, reserved, then the entries.
+    let count = buffer[0] as usize;
+    let room = (size_of_val(&buffer[..]) - 16) / size_of::<HandleEntry>();
+    // SAFETY: the entries start 16 bytes in, and `room` of them fit.
+    let entries = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(16).cast::<HandleEntry>(), count.min(room)) };
+    Some(entries.to_vec())
 }
 
 /// A process, told apart from a later one that Windows gave the same number.
@@ -406,12 +500,20 @@ impl Holder {
     }
 }
 
+/// A process of the same user that holds a handle to this one with memory access.
+#[derive(Debug)]
+pub struct Found {
+    holder: Holder,
+    name: String,
+    /// It can open any process at any time, by a right that only an administrator's programs have.
+    opens_everything: bool,
+}
+
 /// What a look at the open handles found.
 #[derive(Debug, Default)]
 pub struct Holders {
-    /// Processes of the same user, other than this one, holding a handle to
-    /// this process with memory access, and their names.
-    pub found: BTreeMap<u32, (Holder, String)>,
+    /// Those processes, other than this one, by number.
+    pub found: BTreeMap<u32, Found>,
     /// Processes that may hold one, but could not be looked into, by name.
     pub unseen: BTreeMap<u32, String>,
     /// Why nothing could be looked at, if so.
@@ -503,7 +605,7 @@ pub fn memory_handle_holders() -> Holders {
                 (false, false) => vec![None],
             };
             if answers.contains(&Some(true)) {
-                holders.found.insert(pid, (process, name));
+                holders.found.insert(pid, Found { holder: process, name, opens_everything: opens_everything(holder.0) });
             } else if answers.contains(&None) {
                 holders.unseen.insert(pid, name);
             }
@@ -512,26 +614,75 @@ pub fn memory_handle_holders() -> Holders {
     holders
 }
 
-/// Who held such a handle when the watch began: the program that started
-/// Chatty (from creating it), its console host. They are trusted, by process
-/// id and start time, rather than the parent being singled out: these handles
-/// were opened before Chatty narrowed its access list, every program
-/// started gets them, and whoever held them then could already have
-/// changed Chatty before the watch began. Only handles that appear later
-/// count as interference.
+/// The programs whose handles are no finding, by process id and start time,
+/// as the watch begins.
+///
+/// Where the starter made this Chatty, nobody could open it, and the starter gave its own
+/// handle up: any there is was taken from it in that moment, and is a finding.
+/// Only of an administrator's program that has turned on the right to debug all others it proves
+/// nothing: that gets past every access list at any time (Process Explorer opens every process there is).
+///
+/// Otherwise all of them: these handles were opened before Chatty narrowed its access list, every
+/// program started gets them (the one that started Chatty has one, and its console host), and whoever
+/// held them then could already have changed Chatty before the watch began. Only handles that
+/// appear later count as interference. `layers` names what is missing then.
 pub fn holders() -> HashSet<Holder> {
-    memory_handle_holders().found.into_values().map(|(holder, _)| holder).collect()
+    let all = crate::starter::closed_from_start() != Some(Ok(()));
+    memory_handle_holders().found.into_values().filter(|found| all || found.opens_everything).map(|found| found.holder).collect()
 }
 
-/// The processes that got such a handle since: e.g. by copying it out of one of
+/// The processes that have such a handle and are not known: e.g. by copying it out of one of
 /// those, which Chatty's narrowed access list cannot stop.
 pub fn foreign_handles(known: &HashSet<Holder>) -> Vec<String> {
     memory_handle_holders()
         .found
         .into_values()
-        .filter(|(holder, _)| !known.contains(holder))
-        .map(|(holder, name)| format!("{name} (process {}) holds a handle that can read or change Chatty's memory", holder.pid))
+        .filter(|found| !known.contains(&found.holder))
+        .map(|Found { holder, name, .. }| format!("{name} (process {}) holds a handle that can read or change Chatty's memory", holder.pid))
         .collect()
+}
+
+/// The programs that got hold of one of Chatty's threads as the starter made it. Looked for once,
+/// as the watch begins: later nobody gets one, as all threads are born closed, and the look takes
+/// longer than the one above (every program has handles to threads of its own).
+pub fn foreign_thread_handles() -> Vec<String> {
+    if crate::starter::closed_from_start() != Some(Ok(())) {
+        return Vec::new(); // as with `holders`
+    }
+    let own = std::process::id();
+    // SAFETY: a thread of ours, opened only to be asked, and closed by Owned.
+    let mine = Owned(unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) });
+    let table = handle_table().unwrap_or_default();
+    let Some(kind) = table.iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == mine.0 as usize) else {
+        return Vec::new();
+    };
+    let mut candidates: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for e in &table {
+        if e.ObjectTypeIndex == kind.ObjectTypeIndex && e.UniqueProcessId != own as usize && e.GrantedAccess & THREAD_ACCESS != 0 {
+            candidates.entry(e.UniqueProcessId as u32).or_default().push(e.HandleValue);
+        }
+    }
+    let ours = |holder: HANDLE, value: usize| {
+        let mut copy = null_mut();
+        // SAFETY: the copy can only ask questions, and is closed by Owned.
+        unsafe {
+            DuplicateHandle(holder, value as HANDLE, GetCurrentProcess(), &mut copy, THREAD_QUERY_LIMITED_INFORMATION, 0, 0) != 0
+                && GetProcessIdOfThread(Owned(copy).0) == own
+        }
+    };
+    let mut found = Vec::new();
+    for (pid, handles) in candidates {
+        // SAFETY: opened only to copy handles from it, and closed by Owned.
+        let holder = Owned(unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+        if holder.is_open() && handles.iter().any(|&value| ours(holder.0, value)) && !opens_everything(holder.0) {
+            let name = processes().into_iter().find(|(other, _)| *other == pid).and_then(|(_, names)| names.into_iter().next());
+            found.push(format!(
+                "{} (process {pid}) holds a handle that can take over one of Chatty's threads",
+                name.unwrap_or_else(|| "?".into())
+            ));
+        }
+    }
+    found
 }
 
 /// What the look at other programs' handles did not cover, as a sentence without its full stop.

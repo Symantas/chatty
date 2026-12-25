@@ -17,6 +17,7 @@
 //! | `CHATTY_HOME` | none: `--home` does the same, and an old copy of your files elsewhere is noticed, as the keyring knows them by your key too (`src/keystore.rs`) |
 //! | `CHATTY_EXTRA_KNOWN_TOOLS` | none: it only adds to the tools that Chatty stops for |
 //! | `CHATTY_STILL` | none: it only stops the animations |
+//! | `CHATTY_STARTER_PIPE` | Windows: Chatty has no starter, and says so (`attacks_windows.rs`) |
 //! | `CHATTY_ENTRY`, `CHATTY_PROGRAM`, `CHATTY_OLD_BIN`, | none: Chatty sets these itself, for the |
 //! | `CHATTY_PATH_CHANGED` | PowerShell that installs it, whatever they were before |
 //!
@@ -36,7 +37,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// What a released Chatty reads, or sets for a program it starts.
-const KNOWN: [&str; 13] = [
+const KNOWN: [&str; 14] = [
     "CHATTY_ALLOW_DEBUGGING",
     "CHATTY_BRIDGES",
     "CHATTY_CLEAR_AFTER",
@@ -48,6 +49,7 @@ const KNOWN: [&str; 13] = [
     "CHATTY_NO_KEYRING",
     "CHATTY_OLD_BIN",
     "CHATTY_PROGRAM",
+    "CHATTY_STARTER_PIPE",
     "CHATTY_STILL",
     "CHATTY_TOR",
 ];

@@ -105,14 +105,18 @@ $key.Close()";
         if let Some(folder) = self.entry.parent() {
             std::fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
         }
-        let output = Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+        let mut command = Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
+        command
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
             .env("CHATTY_ENTRY", &self.entry)
             .env("CHATTY_PROGRAM", &self.program)
             .env("CHATTY_OLD_BIN", old.unwrap_or(Path::new("")))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = crate::hardening::spawn(&mut command)
+            .and_then(|it| it.wait_with_output())
             .map_err(|e| format!("cannot start PowerShell to add Chatty to the Start menu: {e}"))?;
         if output.status.success() && self.entry.exists() {
             return Ok(());

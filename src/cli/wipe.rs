@@ -213,7 +213,7 @@ pub(crate) fn count_down(home: &Path) {
     let mut counting = command(&["--countdown"]);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut counting, 0x10); // CREATE_NEW_CONSOLE
-    let child = match counting.spawn() {
+    let child = match crate::hardening::spawn(&mut counting) {
         Ok(child) => child,
         Err(e) => return say(&format!("Your key was not erased from the disk: {e}")),
     };

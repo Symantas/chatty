@@ -172,7 +172,8 @@ mod windows {
     fn as_administrator(program: &Path, parameters: &str) -> Result<i32, String> {
         let system = system()?;
         if is_administrator() {
-            let status = Command::new(program).raw_arg(parameters).current_dir(system).status();
+            let status =
+                crate::hardening::spawn(Command::new(program).raw_arg(parameters).current_dir(system)).and_then(|mut it| it.wait());
             return Ok(status.map_err(|e| format!("cannot start {}: {e}", program.display()))?.code().unwrap_or(1));
         }
         println!("This needs administrator rights; Windows asks you now.");

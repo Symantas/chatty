@@ -243,7 +243,8 @@ fn run_guard(command: &[&str]) -> Result<()> {
     // On Linux this is the program that is running, whatever is in its file by now.
     let own = if cfg!(target_os = "linux") { PathBuf::from("/proc/self/exe") } else { std::env::current_exe()? };
     // Its questions and errors are shown; what it did is said here.
-    finished(std::process::Command::new(own).args(command).stdout(std::process::Stdio::null()).status()?)
+    let mut chatty = std::process::Command::new(own);
+    finished(crate::hardening::spawn(chatty.args(command).stdout(std::process::Stdio::null()))?.wait()?)
 }
 
 /// `chatty guard on`: the same page, at any time, and everything on that is off.

@@ -5,12 +5,11 @@
 
 use std::iter::once;
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 pub(crate) use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemCodeIntegrityInformation, SYSTEM_INFORMATION_CLASS,
 };
-pub(crate) use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
 pub(crate) use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW, CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_ENUMERATOR,
     CM_GETIDLIST_FILTER_PRESENT, CR_BUFFER_SMALL, CR_SUCCESS,
@@ -20,15 +19,17 @@ pub(crate) use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
 };
 pub(crate) use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 pub(crate) use windows_sys::Win32::Security::Cryptography::{CryptProtectMemory, CryptUnprotectMemory};
 pub(crate) use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, ImpersonateSelf, RevertToSelf, SecurityImpersonation,
-    SetKernelObjectSecurity, TokenUser, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_QUERY, TOKEN_USER,
+    AdjustTokenPrivileges, DuplicateTokenEx, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, LookupPrivilegeValueW,
+    PrivilegeCheck, SecurityImpersonation, SetKernelObjectSecurity, SetTokenInformation, TokenDefaultDacl, TokenImpersonation, TokenUser,
+    DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SE_DEBUG_NAME, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+    TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER,
 };
-pub(crate) use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+pub(crate) use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
 pub(crate) use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, SetConsoleCtrlHandler, STD_INPUT_HANDLE};
 pub(crate) use windows_sys::Win32::System::Diagnostics::Debug::{
     CheckRemoteDebuggerPresent, IsDebuggerPresent, ReadProcessMemory, SetErrorMode, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE,
@@ -46,10 +47,11 @@ pub(crate) use windows_sys::Win32::System::Memory::{
 };
 pub(crate) use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 pub(crate) use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessId, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess, OpenProcessToken,
-    OpenThread, OpenThreadToken, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
-    ProcessSignaturePolicy, SetProcessMitigationPolicy, TerminateProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_QUERY_INFORMATION,
+    GetCurrentProcess, GetCurrentThreadId, GetProcessId, GetProcessIdOfThread, GetProcessMitigationPolicy, GetProcessTimes, OpenProcess,
+    OpenProcessToken, OpenThread, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+    ProcessSignaturePolicy, SetProcessMitigationPolicy, SetThreadToken, TerminateProcess, PROCESS_CREATE_PROCESS, PROCESS_CREATE_THREAD,
+    PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    THREAD_DIRECT_IMPERSONATION, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT, THREAD_SET_THREAD_TOKEN,
 };
 
 /// A NUL-terminated UTF-16 string.
@@ -121,10 +123,49 @@ impl User {
         answered.then_some(User(buffer))
     }
 
+    /// Who runs this process.
+    pub fn of_current() -> Option<User> {
+        // SAFETY: a handle that is always valid, to this process.
+        User::of(unsafe { GetCurrentProcess() })
+    }
+
+    /// As Windows writes it in access lists: `S-1-5-21-...`.
+    pub fn name(&self) -> Option<String> {
+        let mut text = null_mut();
+        // SAFETY: our own valid SID in; a LocalAlloc'd text out that ends with a zero, read up to that and freed.
+        unsafe {
+            if ConvertSidToStringSidW(self.sid(), &mut text) == 0 {
+                return None;
+            }
+            let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            Some(name)
+        }
+    }
+
     /// Points into this User: valid as long as it is.
     pub fn sid(&self) -> PSID {
         // SAFETY: `of` had the buffer, aligned for it, filled with a TOKEN_USER.
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+/// Whether the program that `process` opens gets past every access list: it has turned on the right to debug
+/// all programs, which only an administrator's can. No, if Windows does not say.
+pub fn opens_everything(process: HANDLE) -> bool {
+    let (mut token, mut right, mut on) = (null_mut(), LUID_AND_ATTRIBUTES::default(), 0);
+    // SAFETY: its token, opened for query and closed by Owned; the rest is written to structures of our own.
+    unsafe {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let token = Owned(token);
+        if LookupPrivilegeValueW(null(), SE_DEBUG_NAME, &mut right.Luid) == 0 {
+            return false;
+        }
+        let mut asked = PRIVILEGE_SET { PrivilegeCount: 1, Control: 0, Privilege: [right] };
+        PrivilegeCheck(token.0, &mut asked, &mut on) != 0 && on != 0
     }
 }
 

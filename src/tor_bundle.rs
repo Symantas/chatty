@@ -527,7 +527,8 @@ fn version_line(program: &Program) -> Result<String, String> {
         _ => format!("cannot start {name}: {e}"),
     };
     let mut command = program.command();
-    let mut child = command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
+    command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = crate::hardening::spawn(&mut command).map_err(failed)?;
     let (send, receive) = std::sync::mpsc::channel();
     if let Some(out) = child.stdout.take() {
         std::thread::spawn(move || {
@@ -642,15 +643,15 @@ fn unpack(bundle: &[u8], home: &Path, files: &[File]) -> Result<(), String> {
     };
     #[cfg(not(windows))]
     let mut tar = Command::new("tar");
-    let output = tar
-        .arg("-xzf")
+    tar.arg("-xzf")
         .arg(archive.path())
         .arg("-C")
         .arg(work.path())
         .arg("tor") // the rest (a map of countries, notes, a debug build) is not needed
         .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot unpack Tor: {e}"))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = crate::hardening::spawn(&mut tar).and_then(|tar| tar.wait_with_output()).map_err(|e| format!("cannot unpack Tor: {e}"))?;
     if !output.status.success() || !work.path().join("tor").is_dir() {
         let said = crate::protocol::printable(String::from_utf8_lossy(&output.stderr).trim(), 200);
         return Err(format!("cannot unpack Tor: {said}"));

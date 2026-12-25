@@ -6,7 +6,7 @@
 use std::fmt;
 
 use crate::keystore::{KeyStore, Protection};
-use crate::{guard, hardening, hardware, integrity, lockdown, locked, tor, tor_bundle, vault};
+use crate::{guard, hardening, hardware, integrity, lockdown, locked, starter, tor, tor_bundle, vault};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -71,6 +71,9 @@ pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
     ];
     #[cfg(target_os = "linux")]
     layers.insert(6, Layer { name: "hidden keys", state: hidden() });
+    if let Some(closed) = starter::closed_from_start() {
+        layers.insert(3, Layer { name: "closed from the start", state: closed.map_or_else(State::Missing, |()| State::On) });
+    }
     let Ok(chosen) = store.protection() else { return layers };
     let devices = if hardware::supported() {
         on_or(hardware::watching(), ON)
