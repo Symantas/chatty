@@ -35,6 +35,8 @@ use std::time::Duration;
 use crate::crypto::sha256;
 use crate::download::{download, Route};
 use crate::install;
+#[cfg(target_os = "linux")]
+use crate::sealed::{Cannot, Sealed};
 use crate::tor::WayOut;
 
 /// The Tor Browser release the bundle belongs to.
@@ -170,7 +172,12 @@ const KEPT: [&str; 14] = [
 impl Program {
     /// A command that runs this Tor, with nothing around it that would have it load other code.
     pub fn command(&self) -> Command {
-        let mut command = Command::new(&self.path);
+        self.command_for(&self.path)
+    }
+
+    /// The same for `path`: a copy of it, or another program that comes with it.
+    pub(crate) fn command_for(&self, path: &std::ffi::OsStr) -> Command {
+        let mut command = Command::new(path);
         if self.own {
             command.env_clear();
             command.envs(KEPT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
@@ -209,6 +216,73 @@ impl Program {
         }
         command
     }
+}
+
+/// A program to be run from a copy in memory that nobody can read or change ([`crate::sealed`]).
+#[cfg(target_os = "linux")]
+pub struct Copy {
+    pub command: Command,
+    /// The copies: they have to be there until it was started.
+    _files: Vec<Sealed>,
+}
+
+#[cfg(target_os = "linux")]
+impl Program {
+    /// This Tor and its own libraries. Of Chatty's own Tor, what is copied is checked once more:
+    /// another program may have changed the files since they were found.
+    pub fn sealed(&self) -> Result<Copy, Cannot> {
+        let tor = Sealed::program("tor", &self.read(Path::new(&self.path), "tor")?)?;
+        let mut command = self.command_for(tor.path().as_os_str());
+        std::os::unix::process::CommandExt::arg0(&mut command, "tor");
+        let mut files = vec![tor];
+        if let Some(folder) = &self.libraries {
+            // (another Tor than Chatty's own may bring only some of them)
+            for name in LIBRARIES.into_iter().filter(|name| self.own || folder.join(name).is_file()) {
+                files.push(Sealed::library(name, &self.read(&folder.join(name), name)?)?);
+            }
+            // By their names inside, these are the libraries that Tor asks for: no others are looked for.
+            let paths: Vec<String> = files[1..].iter().map(|file| file.path().display().to_string()).collect();
+            command.env("LD_PRELOAD", paths.join(":"));
+            if self.own {
+                command.env_remove("LD_LIBRARY_PATH");
+            }
+        }
+        Ok(Copy { command, _files: files })
+    }
+
+    /// The program that disguises connections to bridges, if there is one.
+    pub fn sealed_transports(&self) -> Option<Result<Copy, Cannot>> {
+        let path = self.transports.as_ref()?;
+        let copy = || {
+            let lyrebird = Sealed::program("lyrebird", &self.read(path, &format!("{TRANSPORTS}/lyrebird"))?)?;
+            let mut command = self.command_for(lyrebird.path().as_os_str());
+            command.env_remove("LD_LIBRARY_PATH");
+            std::os::unix::process::CommandExt::arg0(&mut command, "lyrebird");
+            Ok(Copy { command, _files: vec![lyrebird] })
+        };
+        Some(copy())
+    }
+
+    /// The file at `path`: if this is Chatty's own Tor, only as it is pinned for `name`.
+    fn read(&self, path: &Path, name: &str) -> Result<Vec<u8>, Cannot> {
+        let bytes = std::fs::read(path).map_err(|e| Cannot::Now(format!("cannot read {}: {e}", path.display())))?;
+        if self.own && !pinned(name, &hex::encode(sha256(&bytes))) {
+            return Err(Cannot::Now(format!("{name} of Chatty's own Tor was changed just now")));
+        }
+        Ok(bytes)
+    }
+}
+
+/// The libraries that come with a bundle's Tor, those that others need first.
+#[cfg(target_os = "linux")]
+const LIBRARIES: [&str; 3] = ["libcrypto.so.3", "libssl.so.3", "libevent-2.1.so.7"];
+
+/// Whether a file with this hash is `name` in a bundle for this computer.
+#[cfg(target_os = "linux")]
+fn pinned(name: &str, hash: &str) -> bool {
+    let here = (std::env::consts::OS, std::env::consts::ARCH);
+    let earlier = EARLIER.iter().filter(|e| (e.os, e.arch) == here).map(|e| e.files);
+    bundle().map(|b| b.files).into_iter().chain(earlier).flatten().any(|file| *file == (name, hash))
 }
 
 const MISSING: &str = "Tor is not installed: 'chatty direct on' in a terminal can get it for you. Or install it (the 'tor' \
@@ -608,6 +682,24 @@ fn unpack(bundle: &[u8], home: &Path, files: &[File]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_copied_is_what_was_checked() {
+        for bundle in BUNDLES.iter().filter(|b| b.os == "linux") {
+            let libraries = bundle.files.iter().filter(|(name, _)| name.contains(".so"));
+            assert_eq!(libraries.filter(|(name, _)| LIBRARIES.contains(name)).count(), LIBRARIES.len(), "all of them");
+            assert_eq!(bundle.files.iter().filter(|(name, _)| name.contains(".so")).count(), LIBRARIES.len());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tor");
+        std::fs::write(&path, b"\x7fELF, but not Tor").unwrap();
+        let program = |own| Program { path: path.clone().into(), libraries: None, transports: Some(path.clone()), own };
+        // As if another program had changed it after it was found.
+        assert!(matches!(program(true).sealed(), Err(Cannot::Now(why)) if why.contains("changed")));
+        assert!(matches!(program(true).sealed_transports(), Some(Err(Cannot::Now(why))) if why.contains("changed")));
+        assert!(program(false).sealed().is_ok() && program(false).sealed_transports().unwrap().is_ok());
+    }
 
     #[test]
     fn the_pinned_files_are_well_formed() {

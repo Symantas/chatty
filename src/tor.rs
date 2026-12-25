@@ -16,7 +16,9 @@ use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
@@ -25,7 +27,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use crate::bridges::Bridges;
+#[cfg(target_os = "linux")]
+use crate::bridges::Said as Heard;
+use crate::bridges::{Bridges, Ports};
 use crate::logging::{Level, Log};
 use crate::tor_auth::{Access, Files, FindAccess};
 use crate::tor_bundle::Program;
@@ -321,6 +325,9 @@ struct Process {
 #[derive(Default)]
 struct State {
     child: Option<Child>,
+    /// The lyrebird it reaches its bridges through, if Chatty started that. It ends when
+    /// Chatty does: its input closes then.
+    lyrebird: Option<Child>,
     /// Tor is to end, and not to be started again.
     stopping: bool,
 }
@@ -337,10 +344,72 @@ pub fn stop_all() {
     for process in running.iter().filter_map(Weak::upgrade) {
         if let Some(mut state) = patiently(&process.state) {
             state.stopping = true;
-            if let Some(child) = &mut state.child {
-                end(child);
-            }
+            let State { child, lyrebird, .. } = &mut *state;
+            child.iter_mut().chain(lyrebird).for_each(end);
         };
+    }
+}
+
+/// Whether other programs of yours can read the memory of the Tor started last, and of its lyrebird.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Memory {
+    Closed,
+    /// They can: why Chatty could not close it.
+    Open(String),
+    /// Chatty cannot close it on this system, or as this user.
+    NotHere(String),
+}
+
+static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+/// None: Chatty started no Tor yet.
+pub fn memory() -> Option<Memory> {
+    MEMORY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
+
+/// Start a program from its sealed copy in memory, which other programs of yours cannot read, and
+/// look whether they really cannot: if they can, it is ended, and that is an error. Where there can be
+/// no such copy, `usual` starts it as it is. `prepare` adds the arguments, and what it reads and writes.
+#[cfg(target_os = "linux")]
+fn launch(
+    name: &str,
+    copy: Result<crate::tor_bundle::Copy, crate::sealed::Cannot>,
+    usual: impl FnOnce() -> Command,
+    prepare: impl Fn(&mut Command),
+) -> Result<(Child, Memory), String> {
+    use crate::sealed::Cannot;
+    let failed = |e: io::Error| format!("cannot start {name}: {e}");
+    let why = match copy {
+        Ok(mut copy) => {
+            prepare(&mut copy.command);
+            match copy.command.spawn() {
+                Ok(mut child) => match closed(name, &child) {
+                    Ok(memory) => return Ok((child, memory)),
+                    Err(why) => {
+                        end(&mut child);
+                        let _ = child.wait();
+                        return Err(why);
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => format!("this system runs no programs from memory ({e})"),
+                Err(e) => return Err(failed(e)),
+            }
+        }
+        Err(Cannot::Ever(why)) => why,
+        Err(Cannot::Now(why)) => return Err(why),
+    };
+    let mut command = usual();
+    prepare(&mut command);
+    Ok((command.spawn().map_err(failed)?, Memory::Open(why)))
+}
+
+/// Whether the memory of `child`, started from a sealed copy, is closed. An error if it is open.
+#[cfg(target_os = "linux")]
+fn closed(name: &str, child: &Child) -> Result<Memory, String> {
+    match crate::sealed::look(child.id()) {
+        crate::sealed::Memory::Closed => Ok(Memory::Closed),
+        crate::sealed::Memory::Unknown(why) => Ok(Memory::NotHere(why)),
+        crate::sealed::Memory::Open(why) => Err(format!("other programs could read the memory of {name} ({why}), so it was ended")),
     }
 }
 
@@ -401,19 +470,35 @@ impl Process {
         waited.unwrap_or_else(|poisoned| poisoned.into_inner()).0.stopping
     }
 
-    /// How Tor ended, if it did.
+    /// How Tor ended, if it did, or its lyrebird: without that it reaches no bridge any more.
     fn ended(&self) -> Option<String> {
-        match self.lock().child.as_mut()?.try_wait() {
+        let how = |child: &mut Child| match child.try_wait() {
             Ok(None) => None,
             Ok(Some(status)) => Some(status.to_string()),
             Err(e) => Some(e.to_string()),
+        };
+        let mut state = self.lock();
+        let tor = state.child.as_mut().and_then(how);
+        tor.or_else(|| Some(format!("its lyrebird, for your bridges: {}", how(state.lyrebird.as_mut()?)?)))
+    }
+
+    /// Keep a program that `start` starts, unless Tor is to end: with the lock held, so that
+    /// [`stop_all`] finds every one.
+    fn hold<T>(&self, start: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
+        let mut state = self.lock();
+        if state.stopping {
+            return Err("Chatty is ending".into());
         }
+        start(&mut state)
     }
 
     /// End the Tor running now, if one is.
     fn kill(&self) {
-        let child = self.lock().child.take();
-        if let Some(mut child) = child {
+        let (tor, lyrebird) = {
+            let mut state = self.lock();
+            (state.child.take(), state.lyrebird.take())
+        };
+        for mut child in tor.into_iter().chain(lyrebird) {
             end(&mut child);
             let _ = child.wait();
         }
@@ -679,10 +764,14 @@ impl Setup {
         let access = self.access();
         // Proof of work against floods of introductions needs a Tor built with
         // it; without it, Tor's older defence alone.
-        match self.try_start(process, &program, bridges.as_ref(), socks, &access, true) {
-            Err(why) if why.contains("PoW") => self.try_start(process, &program, bridges.as_ref(), socks, &access, false),
-            result => result,
+        let mut result = self.try_start(process, &program, bridges.as_ref(), socks, &access, true);
+        if result.as_ref().is_err_and(|why| why.contains("PoW")) {
+            result = self.try_start(process, &program, bridges.as_ref(), socks, &access, false);
         }
+        if result.is_err() {
+            process.kill();
+        }
+        result
     }
 
     /// Who has access now. Without an onion service, there is nothing for friends to find.
@@ -712,7 +801,8 @@ impl Setup {
         access: &Access,
         proof_of_work: bool,
     ) -> Result<Started, String> {
-        let mut command = program.command();
+        // (its arguments: which program it is comes last)
+        let mut command = Command::new("tor");
         // Settings of its own only: never the system's torrc (whose SocksPort
         // the system's Tor already uses), nor one that somebody put in the data
         // folder. What Tor reads as a file comes from here (its standard
@@ -754,24 +844,41 @@ impl Setup {
         command.arg("--__OwningControllerProcess").arg(std::process::id().to_string());
         // Bridges are for you alone: others on this computer can see a program's arguments.
         let mut settings = String::new();
+        let mut memory = Memory::Closed;
         if let Some(bridges) = bridges {
-            settings = bridges.settings(program, &mut command)?;
+            let ports = self.start_lyrebird(process, program, bridges, &mut memory)?;
+            settings = bridges.settings_with(program, &mut command, ports.as_ref())?;
             (self.log)(Level::Info, &format!("Tor connects only through your bridges ({})", bridges.len()));
         }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let (stdin, streams) = {
-            let mut state = process.lock();
-            if state.stopping {
-                return Err("Chatty is ending".into());
+        let prepare = |tor: &mut Command| {
+            tor.args(command.get_args());
+            if let Some(folder) = command.get_current_dir() {
+                tor.current_dir(folder);
             }
-            let mut child = command.spawn().map_err(|e| format!("cannot start tor: {e}"))?;
+            tor.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        };
+
+        // (before the lock: copying takes a moment, and `stop_all` doesn't wait)
+        #[cfg(target_os = "linux")]
+        let copy = program.sealed();
+        let (stdin, streams) = process.hold(|state| {
+            #[cfg(target_os = "linux")]
+            let (mut child, tors) = launch("Tor", copy, || program.command(), prepare)?;
+            #[cfg(not(target_os = "linux"))]
+            let (mut child, tors) = {
+                let mut tor = program.command();
+                prepare(&mut tor);
+                (tor.spawn().map_err(|e| format!("cannot start tor: {e}"))?, Memory::NotHere("Chatty closes it only on Linux".into()))
+            };
+            if memory == Memory::Closed {
+                memory = tors;
+            }
             let streams =
                 [child.stdout.take().map(|s| Box::new(s) as Box<dyn io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as _)];
             let stdin = child.stdin.take();
             state.child = Some(child);
-            (stdin, streams)
-        };
+            Ok((stdin, streams))
+        })?;
         // (If Tor died already, that is found below.)
         if let Some(mut stdin) = stdin {
             std::thread::spawn(move || stdin.write_all(settings.as_bytes()));
@@ -797,6 +904,24 @@ impl Setup {
 
         let result = self.wait_until_set_up(process, &said, &output, socks);
         drop(keys);
+        // Once more, now that it runs: a program can open its own memory.
+        #[cfg(target_os = "linux")]
+        let result = result.and_then(|set_up| {
+            if memory == Memory::Closed {
+                let state = process.lock();
+                for (name, child) in [("Tor", &state.child), ("lyrebird", &state.lyrebird)] {
+                    child.as_ref().map_or(Ok(Memory::Closed), |child| closed(name, child))?;
+                }
+            }
+            Ok(set_up)
+        });
+        if result.is_ok() {
+            let last = MEMORY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).replace(memory.clone());
+            // (what was so from the start is in the line on your protection)
+            if let (Some(Memory::Closed), Memory::Open(why)) = (last, &memory) {
+                (self.log)(Level::Warning, &format!("other programs of yours can read the memory of Tor now: {why}"));
+            }
+        }
         match result {
             Ok((address, socks)) => Ok(Started { address, socks, bridged: bridges.is_some(), access: access.clone(), said }),
             Err(why) => {
@@ -804,6 +929,81 @@ impl Setup {
                 Err(why)
             }
         }
+    }
+
+    /// Start the lyrebird that `bridges` need, and wait until it takes connections: where. None: they
+    /// need none, or Tor has to start it, as Chatty can't start it closed to other programs.
+    ///
+    /// Tor would start it from its file, which any program of yours can read, and so its memory too.
+    #[cfg(target_os = "linux")]
+    fn start_lyrebird(
+        &self,
+        process: &Process,
+        program: &Program,
+        bridges: &Bridges,
+        memory: &mut Memory,
+    ) -> Result<Option<Ports>, String> {
+        use crate::sealed::Cannot;
+        let disguises = bridges.disguises(program)?;
+        if disguises.is_empty() {
+            return Ok(None);
+        }
+        let copy = match program.sealed_transports() {
+            None => return Ok(None), // (`settings_with` says what is missing)
+            Some(Err(Cannot::Ever(why))) => {
+                *memory = Memory::Open(why);
+                return Ok(None);
+            }
+            Some(copy) => copy,
+        };
+        let prepare = |command: &mut Command| {
+            command.env("TOR_PT_MANAGED_TRANSPORT_VER", "1").env("TOR_PT_EXIT_ON_STDIN_CLOSE", "1");
+            command.env("TOR_PT_CLIENT_TRANSPORTS", disguises.join(","));
+            command.env("TOR_PT_STATE_LOCATION", self.data_dir().join("pt_state")); // (where Tor has it)
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        };
+        let output = process.hold(|state| {
+            let usual = || program.command_for(program.transports.as_deref().unwrap_or(Path::new("lyrebird")).as_os_str());
+            let (mut child, how) = launch("lyrebird", copy, usual, prepare)?;
+            let output = child.stdout.take().ok_or("lyrebird has no output");
+            // (one that is there already was for a Tor that did not start)
+            if let Some(mut last) = state.lyrebird.replace(child) {
+                end(&mut last);
+                let _ = last.wait();
+            }
+            *memory = how;
+            Ok(output?)
+        })?;
+        let (send, lines) = channel();
+        std::thread::spawn(move || {
+            // Read to its end, as it must always find somebody reading.
+            let (mut output, mut line) = (io::BufReader::new(output), Vec::new());
+            while output.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+                let _ = send.send(crate::bridges::hear(&String::from_utf8_lossy(&line)));
+                line.clear();
+            }
+        });
+        const FAILED: &str = "lyrebird, which your bridges need, did not start";
+        let (mut ports, deadline) = (Ports::new(), Instant::now() + ONION_START_TIMEOUT);
+        loop {
+            match lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(Heard::Port(name, port)) => _ = ports.insert(name, port),
+                Ok(Heard::Done) if disguises.iter().all(|name| ports.contains_key(name)) => return Ok(Some(ports)),
+                Ok(Heard::Done | Heard::Failed) | Err(RecvTimeoutError::Disconnected) => return Err(FAILED.into()),
+                Ok(Heard::Other) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            if process.stopping() {
+                return Err("Chatty is ending".into());
+            }
+            if Instant::now() >= deadline {
+                return Err(FAILED.into());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_lyrebird(&self, _: &Process, _: &Program, _: &Bridges, _: &mut Memory) -> Result<Option<Ports>, String> {
+        Ok(None) // Tor starts it
     }
 
     /// Wait until the keys are loaded, Tor took its settings (it started bootstrapping),

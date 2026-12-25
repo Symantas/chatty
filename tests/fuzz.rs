@@ -494,6 +494,24 @@ fn tor_proxy_answers() {
 }
 
 #[test]
+fn what_lyrebird_says() {
+    let seeds = [
+        "VERSION 1",
+        "CMETHOD obfs4 socks5 127.0.0.1:4242",
+        "CMETHOD snowflake socks5 [::1]:1 ARGS=a",
+        "CMETHOD-ERROR webtunnel no",
+        "CMETHODS DONE",
+    ];
+    fuzz("lyrebird", 15, seeds.map(|line| line.as_bytes().to_vec()).to_vec(), |data| {
+        // What is taken from it ends up in Tor's settings: no more than a known name, and a port on this computer.
+        if let chatty::bridges::Said::Port(name, address) = chatty::bridges::hear(&String::from_utf8_lossy(data)) {
+            assert!(["obfs4", "webtunnel", "snowflake", "meek_lite"].contains(&name.as_str()), "{name:?}");
+            assert!(address.ip().is_loopback() && address.port() != 0, "{address}");
+        }
+    });
+}
+
+#[test]
 fn bridges() {
     let print = "0123456789ABCDEF0123456789ABCDEF01234567";
     let seeds = vec![

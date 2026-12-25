@@ -70,6 +70,22 @@ A key for a single message lives in ordinary memory while it's in use. The
 keys that Chatty works out ahead when messages go missing are guarded like the
 others, except while it works them out; normally there are none.
 
+**Tor.** Chatty's Tor holds the key of your address and the addresses of your
+friends, and lyrebird your [bridges](connecting.md#where-tor-is-blocked-bridges).
+On Linux, Chatty copies both programs into memory, seals the copy so that
+nobody can change it, and allows it to be run but not read. Linux then closes
+them to your other programs from their first instruction. After each start Chatty
+tries to read them itself, as another program would, and ends them if it can.
+
+- A script that `CHATTY_TOR` names can't be started this way, nor can any
+  program where the system forbids programs in memory (`vm.memfd_noexec=2`).
+  Tor then runs as it is, and the line on your protection says that its memory
+  is open.
+- If you run Chatty as root, only root's programs could read Tor anyway, and
+  Chatty can't tell whether it's closed.
+- On Windows and macOS Chatty doesn't close Tor's memory, and the line on your
+  protection says so.
+
 **Everything else.** Every block of memory that Chatty frees is overwritten with
 zeros first, also the copies that libraries make.
 
