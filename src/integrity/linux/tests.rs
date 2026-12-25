@@ -454,6 +454,9 @@ fn a_program_that_only_root_can_read_is_compared_with_what_root_wrote_down() {
 fn a_part_of_the_system_that_another_program_made_is_named() {
     if is_helper() {
         assert_eq!(namespace_risk().is_some(), std::env::var(ROLE).unwrap() == "apart");
+        // Whoever started it can have the question refused: then it can't tell, and says so.
+        refuse_openat2();
+        assert!(namespace_risk().is_some());
         return;
     }
     const NAME: &str = "a_part_of_the_system_that_another_program_made_is_named";
@@ -494,4 +497,23 @@ fn what_is_put_over_chattys_files_in_proc_is_not_read() {
     let mut apart = Command::new("unshare");
     apart.args(["-Urm", "sh", "-ec", script, "sh"]).arg(own.get_program()).args(own.get_args()).env(ROLE, "covered");
     assert!(apart.status().unwrap().success());
+}
+
+/// Have Linux answer openat2 in this thread as one that doesn't know it.
+#[allow(unsafe_code)]
+fn refuse_openat2() {
+    let step = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
+    let mut filter = [
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0), // the number of the call
+        step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, libc::SYS_openat2 as u32),
+        step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+        step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+    // SAFETY: both calls change only this thread, of a process that ends with the test; `program` is valid while they run.
+    unsafe {
+        let zero = 0 as libc::c_ulong;
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, zero, zero, zero), 0);
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER as libc::c_ulong, &program), 0);
+    }
 }

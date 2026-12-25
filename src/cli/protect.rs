@@ -226,10 +226,11 @@ fn protect(missing: Missing) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Go on as the locked program, if this is not it, which hears of your yes. Returns if it can't be started.
+/// Go on as the locked program, if this is not it, or was still open as it started. It hears of your yes.
+/// Returns if it can't be started.
 fn go_on_locked(arguments: Vec<std::ffi::OsString>) {
     #[cfg(unix)]
-    if let Some(locked) = lockdown::locked().filter(|_| !lockdown::running_locked()) {
+    if let Some(locked) = lockdown::locked().filter(|_| !lockdown::running_locked() || crate::hardening::closed_from_start().is_err()) {
         use std::os::unix::process::CommandExt;
         let e = std::process::Command::new(&locked).arg(AGREED).args(arguments).exec(); // returns only if it failed
         eprintln!("warning: cannot start it ({e}). It starts the next time you open Chatty");

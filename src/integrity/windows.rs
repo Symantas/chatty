@@ -680,21 +680,28 @@ pub fn foreign_thread_handles() -> Result<Vec<String>, String> {
                 && GetProcessIdOfThread(Owned(copy).0) == own
         }
     };
+    // SAFETY: a handle that is always valid, to this process.
+    let own_user = User::of(unsafe { GetCurrentProcess() });
+    let names: BTreeMap<u32, String> =
+        processes().into_iter().map(|(pid, names)| (pid, names.into_iter().next().unwrap_or_default())).collect();
     let mut found = Vec::new();
     for (pid, handles) in candidates {
         // SAFETY: opened only to copy handles from it, and closed by Owned.
         let holder = Owned(unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
         if !holder.is_open() {
-            if let Some((_, names)) = processes().into_iter().find(|(other, _)| *other == pid) {
-                lock(&THREADS_UNSEEN).insert(pid, names.into_iter().next().unwrap_or_default());
+            // Another user's is not looked into, as with the handles to its memory; one that ended needs no look.
+            // SAFETY: opened only to ask whose it is, and closed by Owned.
+            let holder = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+            let others = holder.is_open() && User::of(holder.0).is_some_and(|user| Some(user) != own_user);
+            if let Some(name) = names.get(&pid).filter(|_| !others) {
+                lock(&THREADS_UNSEEN).insert(pid, name.clone());
             }
             continue;
         }
         if handles.iter().any(|&value| ours(holder.0, value)) && !opens_everything(holder.0) {
-            let name = processes().into_iter().find(|(other, _)| *other == pid).and_then(|(_, names)| names.into_iter().next());
             found.push(format!(
                 "{} (process {pid}) holds a handle that can take over one of Chatty's threads",
-                name.unwrap_or_else(|| "?".into())
+                names.get(&pid).map_or("?", String::as_str)
             ));
         }
     }

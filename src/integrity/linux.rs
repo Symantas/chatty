@@ -317,12 +317,11 @@ pub fn namespace_risk() -> Option<String> {
     let number = |link: &Path| link.to_str()?.strip_prefix("user:[")?.strip_suffix(']')?.parse().ok();
     let why = match proc::read_link(path) {
         Ok(link) => match number(&link) {
-            Some(users) => return judge_namespace(users),
+            Some(users) if proc::sure() || users != FIRST_USERS => return judge_namespace(users),
+            Some(_) => "it runs on Linux before 5.6, or something refuses it the call openat2".into(),
             None => link.display().to_string(),
         },
-        // a Linux without them
-        Err(e) if e.kind() == io::ErrorKind::NotFound && proc::metadata("/proc/self/ns").is_ok() => return None,
-        Err(e) => e.to_string(),
+        Err(e) => e.to_string(), // (also on a Linux that was built without them, where nothing else is to be had)
     };
     Some(format!("Chatty can't tell whether it runs in a part of this system that another program made ({path}: {why})"))
 }
@@ -447,7 +446,8 @@ pub fn of_the_kernel(stat: &str) -> bool {
 /// can't tell whether they have its memory open.
 fn closed() -> usize {
     let refused = |pid: &u32| {
-        std::fs::read_dir(format!("/proc/{pid}/fd")).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        let folder = proc::open(Path::new(&format!("/proc/{pid}/fd")), libc::O_RDONLY | libc::O_DIRECTORY);
+        folder.is_err_and(|e| matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData))
             && !of_the_kernel(&std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default())
     };
     pids().filter(refused).count()

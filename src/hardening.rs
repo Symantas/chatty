@@ -142,6 +142,30 @@ pub fn closed() -> Result<(), String> {
     return windows::closed(debugger_allowed());
 }
 
+/// Whether the starter closed this process before its first instruction.
+#[cfg(target_os = "linux")]
+static CLOSED_BY_STARTER: AtomicBool = AtomicBool::new(false);
+/// Whether it was open all the same when Chatty closed it once more. Chatty itself never opens it.
+#[cfg(target_os = "linux")]
+static OPENED: AtomicBool = AtomicBool::new(false);
+
+/// The starter closed this process before its first instruction: see whether it stays so.
+#[cfg(target_os = "linux")]
+pub(crate) fn closed_by_starter() {
+    CLOSED_BY_STARTER.store(true, Ordering::SeqCst);
+    look_whether_opened();
+}
+
+/// To be called before Chatty closes itself again, which would hide it.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn look_whether_opened() {
+    // SAFETY: PR_GET_DUMPABLE takes no arguments, and returns a plain number.
+    if CLOSED_BY_STARTER.load(Ordering::SeqCst) && unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        OPENED.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Whether nobody could get into this Chatty as it started, or how it was open. Where its layers can't
 /// say (a program that isn't locked, on Linux), that is no error: `chatty guard` names the missing one.
 pub fn closed_from_start() -> Result<(), String> {
@@ -153,13 +177,24 @@ pub fn closed_from_start() -> Result<(), String> {
         // Linux closes a program that its user can't read. One that was locked by an older Chatty can still be read.
         let locked = crate::lockdown::program();
         if locked.is_some_and(|program| crate::lockdown::sums::check(&program).is_ok()) {
-            return Err("another program opened Chatty as it started, and may have changed it. Your keys stay locked. \
-                        Close Chatty and open it again"
-                .into());
+            // Set to 1, a setting for debugging, Linux closes no program from the start.
+            let setting = std::fs::read_to_string("/proc/sys/fs/suid_dumpable").unwrap_or_default();
+            let what_to_do = match setting.trim() {
+                "1" => "This system is set to leave programs open (fs.suid_dumpable is 1). To correct that: sudo sysctl fs.suid_dumpable=0",
+                _ => "That happens if it was locked only since, or if something unusual started it. Close Chatty and open it again",
+            };
+            return Err(format!("Chatty was open to your other programs as it started. Your keys stay locked. {what_to_do}"));
         }
     }
+    #[cfg(target_os = "linux")]
+    if OPENED.load(Ordering::SeqCst) {
+        return Err("another program opened Chatty as it started. Your keys stay locked. Close Chatty and open it again".into());
+    }
     if let Some(why) = crate::starter::failed() {
-        return Err(format!("Chatty was open to other programs as it started: {why}. Your keys stay locked"));
+        return Err(format!(
+            "Chatty was open to other programs as it started: {why}. Your keys stay locked. Close Chatty and open it again; \
+             if that does not help, a security program may be keeping Chatty from starting its second process"
+        ));
     }
     Ok(())
 }
@@ -222,6 +257,8 @@ mod unix {
     }
 
     pub fn harden(debugger_allowed: bool) {
+        #[cfg(target_os = "linux")]
+        super::look_whether_opened();
         let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         // SAFETY: setrlimit reads a valid, initialised rlimit; failure is ignored.
         unsafe {
@@ -719,6 +756,36 @@ mod tests {
         super::harden_process();
         assert!(!loads(&after), "an unsigned DLL was loaded into Chatty");
         assert!(loads(&system.join("msimg32.dll")), "Windows' own DLLs no longer load");
+    }
+
+    /// In a process of its own, as it stays so.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn a_process_that_was_opened_again_is_noticed() {
+        const CHILD: &str = "CHATTY_OPENED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hardening::tests::a_process_that_was_opened_again_is_noticed"])
+                .env(CHILD, "1")
+                .env_remove(super::ALLOW_DEBUGGER)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let set = |open: libc::c_ulong| {
+            let zero = 0 as libc::c_ulong;
+            // SAFETY: PR_SET_DUMPABLE takes plain numbers.
+            assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, open, zero, zero, zero) }, 0);
+        };
+        set(0);
+        super::closed_by_starter();
+        super::unix::harden(false);
+        assert_eq!(super::closed_from_start(), Ok(()));
+        set(1);
+        super::unix::harden(false);
+        assert!(super::closed_from_start().unwrap_err().contains("Your keys stay locked"));
     }
 
     #[test]

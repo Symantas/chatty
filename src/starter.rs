@@ -114,6 +114,7 @@ mod linux {
                         return Err("it would outlive its starter".into());
                     }
                     libc::sigprocmask(libc::SIG_SETMASK, &before, null_mut());
+                    crate::hardening::closed_by_starter();
                     Ok(None)
                 }
                 chatty => wait(chatty, &waited_for).map(Some),

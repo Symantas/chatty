@@ -11,6 +11,7 @@ use std::io::{Error, ErrorKind, Read, Result};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,14 @@ pub fn metadata(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
     open(path.as_ref(), libc::O_PATH | libc::O_NOFOLLOW)?.metadata()
 }
 
+/// The system refused to say whether something is mounted over what Chatty reads in /proc.
+static CANT_TELL: AtomicBool = AtomicBool::new(false);
+
+/// Whether what Chatty read in /proc so far is sure to be /proc's own.
+pub fn sure() -> bool {
+    !CANT_TELL.load(Ordering::SeqCst)
+}
+
 /// Open what is in /proc, and nothing that someone put in its place there: whoever made the part of
 /// the system that Chatty runs in can mount anything over any of it, also other files of /proc.
 #[allow(unsafe_code)]
@@ -94,7 +103,9 @@ pub fn open(path: &Path, flags: libc::c_int) -> Result<File> {
     match error.raw_os_error() {
         Some(libc::EXDEV) => Err(instead()),
         // Before Linux 5.6, or where a container's filter does not know the call: then only what kind of file it is can be told.
+        // Whoever started Chatty can have the call refused, too: so `namespace_risk` asks you then.
         Some(libc::ENOSYS | libc::EPERM) => {
+            CANT_TELL.store(true, Ordering::SeqCst);
             let file = by_name(path, flags)?;
             if of_this_process(path) && !in_proc(&file)? {
                 return Err(instead());
@@ -175,7 +186,8 @@ fn ordinary(path: &Path, error: &Error) -> bool {
     if of_this_process(path) {
         return gone && path.components().any(|part| part.as_os_str() == "task") && !path.ends_with("task");
     }
-    path != Path::new("/proc") && (gone || error.kind() == ErrorKind::PermissionDenied)
+    // (Something may be mounted over what is theirs: that hides them, not Chatty.)
+    path != Path::new("/proc") && (gone || matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::InvalidData))
 }
 
 /// Whether the kernel itself answers for `file`, as part of /proc.
