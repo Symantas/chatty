@@ -176,12 +176,12 @@ mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
 
-    /// `cat`, that waits for its input, from its file or from a sealed copy.
-    fn cat(sealed: bool) -> Child {
-        let file = ["/bin/cat", "/usr/bin/cat"].into_iter().find(|path| std::path::Path::new(path).is_file()).unwrap();
-        let copy = Sealed::program("cat", &std::fs::read(file).unwrap()).unwrap();
-        let mut command = if sealed { Command::new(copy.path()) } else { Command::new(file) };
-        std::os::unix::process::CommandExt::arg0(&mut command, "cat"); // (some are many programs in one)
+    /// A shell that waits for a line and says it, from its file or from a sealed copy.
+    /// (Not `cat`: that is one of many programs in one file on some systems, which may not run from elsewhere.)
+    fn shell(sealed: bool) -> Child {
+        let copy = Sealed::program("sh", &std::fs::read("/bin/sh").unwrap()).unwrap();
+        let mut command = if sealed { Command::new(copy.path()) } else { Command::new("/bin/sh") };
+        command.args(["-c", "read -r line; echo \"$line\""]);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
     }
 
@@ -196,14 +196,14 @@ mod tests {
         assert!((&copy.0).write_all(b"x").is_err() && copy.0.set_len(1).is_err() && copy.0.set_len(100).is_err());
         assert_eq!(std::fs::read(copy.path()).unwrap(), b"\x7fELF and more");
         assert!(matches!(Sealed::program("some", b"#!/bin/sh\n"), Err(Cannot::Ever(_))));
-        let mut child = cat(true);
-        child.stdin.take().unwrap().write_all(b"it runs").unwrap();
-        assert_eq!(child.wait_with_output().unwrap().stdout, b"it runs");
+        let mut child = shell(true);
+        child.stdin.take().unwrap().write_all(b"it runs\n").unwrap();
+        assert_eq!(child.wait_with_output().unwrap().stdout, b"it runs\n");
     }
 
     #[test]
     fn only_a_program_from_a_sealed_copy_is_closed() {
-        let (open, sealed) = (cat(false), cat(true));
+        let (open, sealed) = (shell(false), shell(true));
         let (saw_open, saw_sealed) = (look(open.id()), look(sealed.id()));
         end(open);
         end(sealed);
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn one_that_ended_is_not_called_open() {
-        let mut child = cat(true);
+        let mut child = shell(true);
         child.kill().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200)); // it ended, and nobody asked yet how
         let seen = look(child.id());
