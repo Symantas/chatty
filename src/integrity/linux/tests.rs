@@ -357,7 +357,7 @@ pub fn as_root(program: &std::path::Path) -> Option<Command> {
     assert!(sudo || std::env::var_os("CI").is_none(), "CI has a sudo that asks for no password");
     sudo.then(|| {
         let mut command = Command::new("sudo");
-        command.args(["-n", "--preserve-env"]).arg(program);
+        command.arg("-n").arg(program); // (it hands on no variables)
         command
     })
 }
@@ -375,8 +375,11 @@ impl Installed {
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let installed = Installed(String::from_utf8(made.stdout).unwrap().trim().into());
         let close = this_program("this_program_closes_itself_as_root_when_asked");
-        let output = as_root(&installed.0.join("chatty"))?.args(close.get_args()).env(ROLE, "install").current_dir("/").output().unwrap();
+        let mut closes = as_root("env".as_ref())?;
+        closes.arg(format!("{ROLE}=install")).arg(installed.0.join("chatty")).args(close.get_args()).current_dir("/");
+        let output = closes.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        crate::lockdown::sums::check(&installed.0.join("chatty")).expect("it closed itself");
         Some(installed)
     }
 

@@ -44,12 +44,6 @@ jobs:
         # Otherwise Yama refuses them, not Chatty.
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.yama.ptrace_scope=0
-      - name: Have Linux close programs that their user can't read, as it does unless set otherwise, for the tests of a locked Chatty
-        if: runner.os == 'Linux'
-        run: |
-          sysctl fs.suid_dumpable
-          grep -rs suid_dumpable /etc/sysctl.conf /etc/sysctl.d /usr/lib/sysctl.d /run/sysctl.d /etc/default/apport /usr/share/apport || true
-          sudo sysctl -w fs.suid_dumpable=0
       - name: Let everyone make namespaces (Linux), for the tests of programs that hide in one, and that nothing goes past Tor
         if: runner.os == 'Linux'
         run: |
