@@ -58,6 +58,7 @@ fn what_alt_gr_types_is_in_your_passphrase() {
     terminal.expect("for another): ");
     terminal.type_keys("alice\r");
     terminal.expect("Passphrase: ");
+    terminal.seen.clear(); // (the name that it proposed can have a horse in it, too)
     terminal.type_keys(TYPED);
     terminal.expect("Repeat passphrase: ");
     terminal.type_keys(TYPED);
