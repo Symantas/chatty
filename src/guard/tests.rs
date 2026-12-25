@@ -262,6 +262,31 @@ mod linux {
         profile(bystander as i32, -1, STACK_USER, false).expect("an unprotected process can still be profiled");
     }
 
+    /// Nor may root blind, starve or halt it. Each call would change nothing, or be undone at once.
+    fn control_is_refused(pid: u32, bystander: u32) {
+        let try_all = |pid: u32| {
+            let pid = pid as libc::pid_t;
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let param = libc::sched_param { sched_priority: 0 };
+            let done = |result: i32| if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+            // SAFETY: the limits and the priority are valid, and outlive the calls, on processes that this test started.
+            unsafe {
+                done(libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &mut limit)).expect("anyone may read the limits");
+                [
+                    done(libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut())),
+                    done(libc::sched_setscheduler(pid, libc::SCHED_OTHER, &param)),
+                    done(libc::kill(pid, libc::SIGSTOP)),
+                ]
+            }
+        };
+        assert!(try_all(pid).into_iter().all(refused), "root controls a protected process");
+        assert!(try_all(bystander).iter().all(Result::is_ok), "an unprotected process can still be controlled");
+        for pid in [pid, bystander] {
+            // SAFETY: no pointers; it lets a halted process go on.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) }, 0, "a signal that does not halt it");
+        }
+    }
+
     /// What gets in between the check and the start, while the kernel works on
     /// it, ends Chatty before it runs. Leaving the check out makes that certain.
     fn a_late_profiler_ends_chatty_before_it_runs() {
@@ -420,6 +445,7 @@ mod linux {
         assert!(attach(pid).is_err(), "a debugger attached to a protected process");
         read_memory(bystander.id(), address).expect("an unprotected process is still readable");
         profiling_is_refused(pid, bystander.id());
+        control_is_refused(pid, bystander.id());
         capture_prepared_before_the_start_is_refused();
         no_profiler_gets_in_during_the_start();
 
