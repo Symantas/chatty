@@ -112,12 +112,27 @@ pub fn line(layers: &[Layer]) -> String {
 
 fn program() -> State {
     if lockdown::running_locked() {
-        return State::On;
+        return locked_program();
     }
     match lockdown::locked() {
         Some(locked) => State::Missing(format!("this is another copy than the locked one, {}", locked.display())),
-        None => State::Missing(format!("other programs of yours can replace it; {ON}")),
+        None => State::Missing(format!("other programs of yours can replace it, and get in as it starts; {ON}")),
     }
+}
+
+/// Whether the locked program, which is this one, was closed to your other programs from its first instruction.
+fn locked_program() -> State {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(why) = lockdown::program().map_or(Ok(()), |program| lockdown::sums::check(&program)) {
+            return State::Missing(format!("{why}; to correct that: chatty guard lock"));
+        }
+        // (Root can read every program, and so can what runs as root.)
+        if hardening::euid() != 0 && !lockdown::sums::born_closed() {
+            return State::Missing("your other programs could get in as this one started: close Chatty and open it again".into());
+        }
+    }
+    State::On
 }
 
 fn kernel_guard(status: guard::Status, unsupported: Option<String>) -> State {

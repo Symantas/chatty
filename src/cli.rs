@@ -105,6 +105,8 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().is_some_and(|first| first == AS_ADMINISTRATOR) {
         return as_administrator(&argv[1..]); // before anything of yours is looked at
     }
+    #[cfg(target_os = "linux")]
+    crate::lockdown::sums::look_at_birth();
     crate::hardening::require_watchdog();
     let mut argv = argv;
     hear_answer(&mut argv);

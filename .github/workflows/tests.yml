@@ -321,26 +321,44 @@ jobs:
           wait $!
           exec 3>&-
           test ! -e "$RUNNER_TEMP/ran"
-          cmp "$RUNNER_TEMP/agreed" $locked
+          sudo cmp "$RUNNER_TEMP/agreed" $locked
           test "$(readlink $chatty)" = $locked
-          test "$(stat -c '%U %a' $locked)" = "root 755"
+          # Only root can read it, so Linux closes it to other programs from its first instruction.
+          closed() {
+            test "$(stat -c '%U %a' $locked)" = "root 711"
+            test "$(stat -c '%U %a' $locked.sums)" = "root 644"
+            if cat $locked >/dev/null; then exit 1; fi
+            $chatty guard | grep "locked program: on"
+          }
+          closed
           if touch $locked; then exit 1; fi
+          # Opened again by someone, or without its hashes: Chatty says so, and corrects it.
+          sudo chmod 755 $locked
+          $chatty guard | grep "locked program: MISSING, everyone can read it"
+          $chatty guard lock --yes
+          closed
+          sudo rm $locked.sums
+          $chatty guard | grep "watchdog: MISSING, only root can read"
+          $chatty guard lock --yes
+          closed
           $chatty guard | grep "Program file: locked"
           # Another program than the one agreed to, and then one that a byte more makes new.
-          if $chatty guard upgrade --allow-elsewhere --allow-older "$RUNNER_TEMP/other" "$(sha256sum <$locked | cut -d' ' -f1)"; then exit 1; fi
-          cmp "$RUNNER_TEMP/agreed" $locked
+          if $chatty guard upgrade --allow-elsewhere --allow-older "$RUNNER_TEMP/other" "$(sha256sum <"$RUNNER_TEMP/agreed" | cut -d' ' -f1)"; then exit 1; fi
+          sudo cmp "$RUNNER_TEMP/agreed" $locked
           archive=$RUNNER_TEMP/chatty-x86_64-unknown-linux-musl
           echo >>"$archive/chatty"
           if sh "$archive/install.sh"; then exit 1; fi # no release lists it
-          cmp "$RUNNER_TEMP/agreed" $locked
+          sudo cmp "$RUNNER_TEMP/agreed" $locked
           rm $chatty && install "$RUNNER_TEMP/other" $chatty # something took the place of the link
           sh "$archive/install.sh" --allow-elsewhere
           test ! -e "$RUNNER_TEMP/ran"
-          cmp "$archive/chatty" $locked
+          sudo cmp "$archive/chatty" $locked
           test "$(readlink $chatty)" = $locked
+          closed
           $chatty guard | grep "Program file: locked"
           $chatty guard lock --undo --yes
-          test ! -L $chatty && test ! -e $locked
+          test ! -L $chatty && test ! -e $locked && test ! -e $locked.sums
+          cmp "$archive/chatty" $chatty
           $chatty --version
       - name: install.sh downloads the latest release, even with a login to GitHub that no longer works
         run: |

@@ -141,7 +141,10 @@ pub(super) const AS_ADMINISTRATOR: &str = "--as-administrator";
 pub(super) fn as_administrator(args: &[String]) -> i32 {
     let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         _ if cfg!(unix) && !is_root() => fail("only an administrator can do this. Chatty asks for these rights itself: chatty guard on"),
-        ["lock"] => Ok(()), // the copy that runs this is in its place already
+        // The copy that runs this is in its place already.
+        ["lock"] => {
+            guard::current_exe().map_err(|e| CliError::Message(e.0)).and_then(|exe| lockdown::close(&exe).map_err(CliError::Message))
+        }
         ["install"] => load_guard(false),
         ["install", "--boot"] => load_guard(true),
         ["remove"] => unload_guard(),
@@ -352,6 +355,17 @@ pub(super) fn refuse_root_in_your_folders(place: &install::Place) -> Result<()> 
 /// `chatty guard lock`: see `lockdown`.
 pub(super) fn guard_lock(yes: bool, store: &KeyStore) -> Result<()> {
     let target = lockdown::program().ok_or_else(|| CliError::Message("this system does not say where programs go".into()))?;
+    if lockdown::running_locked() && !lockdown::closed(&target) {
+        // Locked by an older Chatty, or someone changed it since.
+        protect_before_administrator(store)?;
+        #[cfg(target_os = "linux")]
+        if let Err(why) = lockdown::sums::check(&target) {
+            println!("Chatty's program is locked, but {why}.");
+        }
+        elevate(&target, &["lock"], false)?;
+        println!("That is corrected. Close this Chatty and open it again.");
+        return Ok(());
+    }
     if lockdown::running_locked() {
         println!("Chatty is locked: only an administrator can change {}", target.display());
         return Ok(());
@@ -361,7 +375,7 @@ pub(super) fn guard_lock(yes: bool, store: &KeyStore) -> Result<()> {
     let program = running_program()?;
     let place = install::Place::here().ok_or_else(|| CliError::Message("this system does not say where your programs go".into()))?;
     refuse_root_in_your_folders(&place)?;
-    let locked = || lockdown::locked().and_then(|locked| std::fs::read(locked).ok()).is_some_and(|bytes| bytes == program);
+    let locked = || lockdown::locked().is_some_and(|locked| lockdown::holds(&locked, &program) && lockdown::closed(&locked));
     if !locked() {
         if !yes {
             println!("{LOCK_EXPLANATION}\n");
@@ -422,7 +436,7 @@ pub(super) fn guard_upgrade(file: &Path, sha256: &str, allow_elsewhere: bool, al
         return fail(format!("that is Chatty {shown}, older than this one, {this}: nothing was changed. If you want it: --allow-older"));
     }
     let target = lockdown::program().unwrap_or_default();
-    if std::fs::read(&target).is_ok_and(|now| now == program) {
+    if lockdown::holds(&target, &program) && lockdown::closed(&target) {
         println!("This version is locked already.");
         return Ok(());
     }
@@ -440,14 +454,14 @@ pub(super) fn guard_upgrade(file: &Path, sha256: &str, allow_elsewhere: bool, al
     let done = run_copy_as_root(&program, &in_place_of_the_old(), true);
     #[cfg(windows)]
     let done: Result<()> = Ok(());
-    if !std::fs::read(&target).is_ok_and(|now| now == program) {
+    if !lockdown::holds(&target, &program) {
         done?;
         return fail(format!("{} is not the new version", target.display()));
     }
     println!("The locked Chatty is the new version: {}", target.display());
-    // The program is moved first, and its kernel guard loaded then.
+    // The program is moved first. Then it closes itself to your other programs, and loads its kernel guard.
     if let Err(why) = done {
-        eprintln!("warning: but its kernel guard is not loaded ({why}). To try again: chatty guard on");
+        eprintln!("warning: but it is not fully protected yet ({why}). To try again: chatty guard on");
     }
     Ok(())
 }
@@ -513,17 +527,64 @@ pub(super) fn guard_unlock(yes: bool, store: &KeyStore) -> Result<()> {
         println!("Nothing changed.");
         return Ok(());
     }
-    place.lead_back(&target).map_err(CliError::Message)?;
     #[cfg(windows)]
-    lockdown::remove_as_administrator(&target).map_err(CliError::Message)?;
+    {
+        let program = std::fs::read(&target).map_err(|e| CliError::Message(format!("cannot read {}: {e}", target.display())))?;
+        place.lead_back(&program, &target).map_err(CliError::Message)?;
+        lockdown::remove_as_administrator(&target).map_err(CliError::Message)?;
+    }
     #[cfg(not(windows))]
     {
-        let rm = Path::new("/bin/rm");
-        let mut command = if is_root() { std::process::Command::new(rm) } else { ask_for_root(rm, &format!("rm {}", target.display()))? };
-        finished(command.arg("-f").arg(&target).status()?)?;
+        let sh = Path::new("/bin/sh");
+        let command = if is_root() { std::process::Command::new(sh) } else { ask_for_root(sh, "chatty guard lock --undo")? };
+        give_back(command, &target, |program| place.lead_back(program, &target).map_err(CliError::Message))?;
     }
     println!("Chatty is in your own folder again: {}", place.program.display());
     Ok(())
+}
+
+/// Hands over the program at $1, which only root may read: its size on a line, then the program. Removes it,
+/// and its hashes, once it is told that the program arrived.
+#[cfg(not(windows))]
+pub(super) const GIVE_BACK: &str = r#"set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+wc -c < "$1"
+cat "$1"
+answer=
+read -r answer || :
+[ "$answer" = arrived ] || { echo "error: $1 stays: it was not copied" >&2; exit 1; }
+rm -f "$1" "$1.sums""#;
+
+/// Have root's `shell` hand over the locked program `target`, `keep` it, and only then have it removed.
+#[cfg(not(windows))]
+pub(super) fn give_back(mut shell: std::process::Command, target: &Path, keep: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
+    use std::io::{BufRead, Read};
+    use std::process::Stdio;
+    let cannot = |why: String| CliError::Message(format!("cannot copy {}: {why}", target.display()));
+    let command = shell.args(["-c", GIVE_BACK, "chatty"]).arg(target);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| cannot(e.to_string()))?;
+    let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else { return Err(cannot("no pipe".into())) };
+    let mut output = std::io::BufReader::new(output);
+    let mut receive = || -> Result<Vec<u8>> {
+        let (mut size, mut program) = (String::new(), Vec::new());
+        (&mut output).take(40).read_line(&mut size).map_err(|e| cannot(e.to_string()))?;
+        let size = size.trim().parse().ok().filter(|size| (1..=MOST_PROGRAM).contains(size));
+        let size = size.ok_or_else(|| cannot("administrator rights were refused, or it is no program".into()))?;
+        (&mut output).take(size).read_to_end(&mut program).map_err(|e| cannot(e.to_string()))?;
+        if program.len() as u64 != size || !lockdown::holds(target, &program) {
+            return Err(cannot("not all of it arrived".into()));
+        }
+        Ok(program)
+    };
+    let kept = receive().and_then(|program| keep(&program));
+    if kept.is_ok() {
+        // An error here means that it ended early, and it says why.
+        let _ = input.write_all(b"arrived\n");
+    }
+    drop(input);
+    let status = child.wait().map_err(|e| cannot(e.to_string()))?;
+    kept?;
+    finished(status)
 }
 
 pub(super) fn guard_install(yes: bool, boot: bool, store: &KeyStore) -> Result<()> {
@@ -569,6 +630,8 @@ fn load_guard(boot: bool) -> Result<()> {
     if lockdown::changeable_by_others(&exe)?.is_some() {
         return fail(format!("{} can be changed by others, so it is not protected", exe.display()));
     }
+    // If this fails, the guard still loads: it protects Chatty from the start as well.
+    let closed = if lockdown::running_locked() { lockdown::close(&exe) } else { Ok(()) };
     guard::install(Path::new(guard::PIN_DIR)).map_err(|e| CliError::Message(e.0))?;
     println!("Kernel guard: {}", guard::status());
     if boot {
@@ -576,7 +639,7 @@ fn load_guard(boot: bool) -> Result<()> {
         println!("It loads again at every start-up ({BOOT_UNIT}).");
     }
     println!("Chatty programs started from {} are protected from their first instruction.", exe.display());
-    Ok(())
+    closed.map_err(CliError::Message)
 }
 
 pub(super) fn guard_remove(yes: bool, store: &KeyStore) -> Result<()> {
@@ -714,6 +777,8 @@ pub(super) fn finished(status: std::process::ExitStatus) -> Result<()> {
 /// Puts the program on its input at $2, owned by root, and runs it with the
 /// other arguments; if $2 is empty, runs it and leaves no copy. But only if its
 /// SHA-256 is $1, checked on the copy, where nobody but root can change it.
+/// Everyone may read it until the program itself changes that (`lockdown::close`), as an older version
+/// put here with --allow-older could not start otherwise.
 pub(super) const COPY_AND_RUN: &str = r#"set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 hash=$1 to=$2

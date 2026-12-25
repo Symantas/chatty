@@ -346,3 +346,81 @@ fn a_made_up_answer_is_not_taken_for_a_copy() {
         None => eprintln!("skipped: no seccomp listener here"),
     }
 }
+
+/// A command that runs `program` as root; None where that is not possible without a password.
+fn as_root(program: &std::path::Path) -> Option<Command> {
+    if crate::hardening::euid() == 0 {
+        return Some(Command::new(program));
+    }
+    let sudo = Command::new("sudo").args(["-n", "true"]).output().is_ok_and(|output| output.status.success());
+    assert!(sudo || std::env::var_os("CI").is_none(), "CI has a sudo that asks for no password");
+    sudo.then(|| {
+        let mut command = Command::new("sudo");
+        command.args(["-n", "--preserve-env"]).arg(program);
+        command
+    })
+}
+
+/// Chatty as it is installed: root's, and closed to everyone else. It was taken for unchanged without a look.
+#[test]
+fn a_program_that_only_root_can_read_is_compared_with_what_root_wrote_down() {
+    use crate::lockdown::sums;
+    use std::os::unix::process::CommandExt;
+    const NAME: &str = "a_program_that_only_root_can_read_is_compared_with_what_root_wrote_down";
+    let own = std::env::current_exe().unwrap();
+    match std::env::var(ROLE).as_deref() {
+        // The installed program, as root.
+        Ok("install") => crate::lockdown::close(&own).unwrap(),
+        // The same, as its user.
+        Ok(copy) => {
+            sums::look_at_birth();
+            assert!(sums::born_closed());
+            assert_eq!(std::fs::read(&own).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+            can_compare().unwrap();
+            let original = std::fs::read(copy).unwrap();
+            assert!(crate::lockdown::holds(&own, &original) && !crate::lockdown::holds(&own, &original[1..]));
+            let mut code = parse_maps(&std::fs::read_to_string("/proc/self/maps").unwrap());
+            code.retain(|m| executable(m) && std::path::Path::new(&m.path) == own);
+            assert!(!code.is_empty());
+            for m in &mut code {
+                assert!(matches_file(m).unwrap());
+                // The same code elsewhere in memory: right by what root wrote down, but not the file's own pages.
+                let (length, expected) = Sums::of(&own).unwrap().code(m.offset, m.end - m.start).unwrap();
+                let mut copy = original[m.offset as usize..(m.offset + length) as usize].to_vec();
+                copy.resize((m.end - m.start) as usize, 0);
+                let at = copy.as_ptr() as u64;
+                assert_eq!(hash(at, at + length).unwrap(), expected);
+                (m.start, m.end) = (at, at + (m.end - m.start));
+                assert!(!matches_file(m).unwrap());
+                copy[length as usize - 1] ^= 1;
+                assert_ne!(hash(at, at + length).unwrap(), expected, "one byte of its code is another");
+                assert!(!matches_file(m).unwrap());
+                m.path += ".gone";
+                assert!(matches_file(m).is_err(), "nothing to compare it with");
+            }
+        }
+        Err(_) => {
+            // Everything in it is root's, so that only root can change it: made by root's own tools.
+            let Some(mut make) = as_root("sh".as_ref()) else { return println!("skipped: it needs root") };
+            let script = "set -e; umask 022; d=$(mktemp -d); chmod 755 $d; cp \"$1\" $d/chatty; cp \"$1\" $d/copy; chmod 755 $d/*; echo $d";
+            let made = make.args(["-c", script, "sh"]).arg(&own).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let dir = std::path::PathBuf::from(String::from_utf8(made.stdout).unwrap().trim());
+            let program = dir.join("chatty");
+            let arguments: Vec<_> = this_program(NAME).get_args().map(ToOwned::to_owned).collect();
+            let run =
+                |mut command: Command, role: &std::ffi::OsStr| command.args(&arguments).env(ROLE, role).current_dir("/").output().unwrap();
+            let installed = run(as_root(&program).unwrap(), "install".as_ref());
+            let mut user = Command::new(&program);
+            if crate::hardening::euid() == 0 {
+                user.uid(65534).gid(65534);
+            }
+            let checked = run(user, dir.join("copy").as_os_str());
+            assert!(as_root("rm".as_ref()).unwrap().arg("-r").arg(&dir).status().unwrap().success());
+            for output in [installed, checked] {
+                let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success() && said.contains("1 passed"), "{said}");
+            }
+        }
+    }
+}

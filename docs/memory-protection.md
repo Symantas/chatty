@@ -32,6 +32,11 @@ the simple screen, Chatty stops instead.
 - **Linux:** no core dumps, and other programs of yours can't attach a debugger
   or read its memory (`PR_SET_DUMPABLE` 0, as `ssh-agent` does). Chatty doesn't
   unlock your keys while a debugger is attached.
+  Once its program is [locked](installing.md#locking-the-program), nobody but root
+  can read the program file, and Linux closes Chatty like this from its first
+  instruction. If you don't lock it, there is a moment as Chatty starts when
+  another program of yours can get in, and `chatty guard` names the locked
+  program as missing.
 - **Windows:** other programs of yours may only see Chatty, wait for it and end
   it, as with KeePassXC; the same goes for its threads. No code is generated at
   run time (Arbitrary Code Guard), and no hook DLLs or DLLs from network shares
@@ -75,9 +80,10 @@ Chatty checks itself as it starts, and then every two seconds:
 - **Is a debugger attached,** to any of its threads?
 - **Is the code still the same?** Chatty hashes its own code and that of every
   library it loaded, and compares. On Linux it also compares them with the files
-  on disk at the start, so a change made before that shows too. Where Chatty
-  may not read its own program file, it asks Linux instead whether every page
-  of its code is still the file's own. Code it can't check keeps the keys locked.
+  on disk at the start, so a change made before that shows too. A locked program
+  can't be read, so it is compared with the hashes that root wrote down when it was
+  installed (`chatty.sums`, next to it), and Linux says whether every page of its code
+  is still the file's own. Code it can't check keeps the keys locked.
 - **Is there code that doesn't belong?** That is executable memory that no file
   backs, or a library from outside the system's folders. On Linux also code
   from a deleted file and kernel probes (uprobes), on Windows also threads that

@@ -279,7 +279,15 @@ pub(crate) fn start() {
     heartbeat::set(begin());
 }
 
+/// Where Chatty's own code is in its program file, and how much room each part has in memory.
+#[cfg(target_os = "linux")]
+pub(crate) fn own_code() -> Vec<(u64, u64)> {
+    linux::own_code()
+}
+
 fn begin() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    linux::can_compare()?;
     #[cfg(target_os = "linux")]
     let watch = Watch { code: linux::baseline()? };
     #[cfg(windows)]

@@ -1,6 +1,7 @@
 //! What the watchdog looks at on Linux, mostly through /proc.
 
 use super::*;
+use crate::lockdown::sums::Sums;
 use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -143,8 +144,9 @@ pub fn still_there(region: &CodeRegion) -> bool {
 /// relocations in PIE programs and shared libraries), so any difference
 /// is a hook put in before the watch began. An error says why it can't be told.
 ///
-/// The locked program can't be read, not even by itself. For it, the kernel's
-/// own account of the pages decides (see `untouched`).
+/// The locked program can't be read, not even by itself. It is compared with
+/// what root wrote down about it (`lockdown::sums`), and the kernel must say that
+/// every page is still the file's own (see `untouched`).
 pub fn matches_file(m: &Mapping) -> io::Result<bool> {
     let file = match std::fs::File::open(&m.path) {
         Ok(file) => file,
@@ -154,7 +156,12 @@ pub fn matches_file(m: &Mapping) -> io::Result<bool> {
             if own == std::path::Path::new(&m.path) && file_id(&m.path) != file_id("/proc/self/exe") {
                 return Ok(false);
             }
-            return untouched(&std::fs::read_to_string("/proc/self/smaps")?, m)
+            let sums = Sums::of(Path::new(&m.path)).map_err(io::Error::other)?;
+            let (length, expected) = sums.code(m.offset, m.end - m.start).ok_or_else(|| io::Error::other("root wrote down nothing about it"))?;
+            if hash(m.start, m.start + length)? != expected {
+                return Ok(false);
+            }
+            return untouched(&proc::read("/proc/self/smaps")?, m)
                 .ok_or_else(|| io::Error::other("its file can't be read, and the system doesn't say whether it was changed"));
         }
         Err(e) => return Err(e),
@@ -200,6 +207,25 @@ pub fn untouched(smaps: &str, m: &Mapping) -> Option<bool> {
         }
     }
     (covered == m.end - m.start).then_some(copied == 0)
+}
+
+/// Where Chatty's own code is in its program file, and how much room each part has in memory.
+pub fn own_code() -> Vec<(u64, u64)> {
+    let own = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let maps = parse_maps(&maps).into_iter().filter(|m| executable(m) && file_backed(m) && std::path::Path::new(&m.path) == own);
+    maps.map(|m| (m.offset, m.end - m.start)).collect()
+}
+
+/// Whether there is something to compare Chatty's own code with: its program file, or what root wrote down about it.
+pub fn can_compare() -> Result<(), String> {
+    let own = std::fs::read_link("/proc/self/exe").map_err(|e| format!("it cannot find Chatty's program: {e}"))?;
+    match std::fs::File::open(&own) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Sums::of(&own).map(drop).map_err(|why| {
+            format!("only root can read Chatty's program, {}, but {why}. To correct that: chatty guard lock", own.display())
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Every file-backed executable region now: Chatty and its libraries. An error

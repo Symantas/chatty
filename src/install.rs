@@ -68,14 +68,11 @@ impl Place {
         Place { program: locked.to_path_buf(), entry: self.entry.clone() }.add_entry_instead_of(Some(folder))
     }
 
-    /// Undo `lead_to`: this program again, copied from the locked one.
-    pub fn lead_back(&self, locked: &Path) -> Result<(), String> {
+    /// Undo `lead_to`: this program again, with the bytes of the locked one.
+    pub fn lead_back(&self, program: &[u8], locked: &Path) -> Result<(), String> {
         let folder = self.program.parent().ok_or("no folder to install to")?;
-        std::fs::read(locked)
-            .and_then(|bytes| {
-                std::fs::create_dir_all(folder)?;
-                put(&bytes, folder, &self.program)
-            })
+        std::fs::create_dir_all(folder)
+            .and_then(|()| put(program, folder, &self.program))
             .map_err(|e| format!("cannot write {}: {e}", self.program.display()))?;
         self.add_entry_instead_of(locked.parent())
     }

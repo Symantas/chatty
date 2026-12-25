@@ -123,6 +123,9 @@ version_of() {
     else "$1" --version 2>/dev/null </dev/null | sed -n 's/^chatty \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p'; fi
 }
 
+# The version of the locked program $1. Only root may read it (since 0.8), so it is asked: only root can have changed it.
+locked_version() { if [ -r "$1" ]; then written_version "$1"; else version_of "$1"; fi; }
+
 older() { # whether version $1 is older than version $2
     awk -v a="$1" -v b="$2" 'BEGIN {
         split(a, x, "."); split(b, y, ".")
@@ -215,7 +218,7 @@ if [ ! -f "$locked" ]; then
         say "warning: Chatty was locked here, but its locked program $locked is gone. To lock this one, run once it is installed: chatty guard on"
     locked=
 elif [ "$(readlink "$bin/chatty" 2>/dev/null)" != "$locked" ]; then
-    if [ -z "$(written_version "$locked")" ]; then
+    if [ -z "$(locked_version "$locked")" ]; then
         locked= # from before 0.8, or no Chatty at all: what you start is another one
     elif [ -e "$bin/chatty" ]; then
         say "warning: there is a locked Chatty, $locked, but $bin/chatty was another program. If you did not put it there, something on this computer replaced it. This makes it lead to the locked one again"

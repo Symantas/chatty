@@ -30,15 +30,17 @@ enum Missing {
 impl Missing {
     fn here() -> Option<Missing> {
         let guard_can_run = guard::unsupported_reason().is_none() && guard::status() == guard::Status::Off;
-        Self::of(lockdown::locked().is_some(), lockdown::running_locked(), guard_can_run)
+        let locked = lockdown::locked();
+        let closed = locked.as_deref().is_some_and(lockdown::closed);
+        Self::of(locked.is_some(), lockdown::running_locked(), closed, guard_can_run)
     }
 
-    fn of(locked: bool, running_locked: bool, guard_can_run: bool) -> Option<Missing> {
+    fn of(locked: bool, running_locked: bool, closed: bool, guard_can_run: bool) -> Option<Missing> {
         match (locked, running_locked) {
             // Some other copy than the locked one: what is locked stays as it is.
             (true, false) => None,
             _ if guard_can_run => Some(Missing::Guard),
-            (true, true) => None,
+            (true, true) if closed => None,
             _ => Some(Missing::Lock),
         }
     }
@@ -60,7 +62,7 @@ Chatty protects itself on this computer. One yes turns all of it on:
 
 const LOCKED: &str = "\
 - Its program moves to a folder that only an administrator can change, so malware
-  can't swap it for a fake that asks for your passphrase.";
+  can't swap it for a fake that asks for your passphrase, or get into it as it starts.";
 
 const GUARDED: &str = "\
 - Its kernel guard loads now and at every start of this computer: no other program,
@@ -316,11 +318,12 @@ mod tests {
 
     #[test]
     fn what_can_be_on_is_offered_and_another_copy_is_left_alone() {
-        assert_eq!(Missing::of(false, false, true), Some(Missing::Guard));
-        assert_eq!(Missing::of(false, false, false), Some(Missing::Lock));
-        assert_eq!(Missing::of(true, true, true), Some(Missing::Guard));
-        assert_eq!(Missing::of(true, true, false), None);
-        assert_eq!(Missing::of(true, false, true), None);
+        assert_eq!(Missing::of(false, false, false, true), Some(Missing::Guard));
+        assert_eq!(Missing::of(false, false, false, false), Some(Missing::Lock));
+        assert_eq!(Missing::of(true, true, true, true), Some(Missing::Guard));
+        assert_eq!(Missing::of(true, true, true, false), None);
+        assert_eq!(Missing::of(true, true, false, false), Some(Missing::Lock), "everyone can read it");
+        assert_eq!(Missing::of(true, false, true, true), None);
     }
 
     #[test]

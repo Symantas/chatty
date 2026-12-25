@@ -12,6 +12,9 @@
 //! with, not from its file, and check the SHA-256 of the copy before it takes
 //! its place or runs.
 //!
+//! On Linux nobody but root can read it either (`sums`): the system then closes Chatty to your other
+//! programs from its first instruction.
+//!
 //! What it does not stop: a program of yours can still change what *leads* to
 //! Chatty (your shortcuts, your PATH), and an administrator can change anything.
 #![cfg_attr(windows, allow(unsafe_code))]
@@ -25,6 +28,41 @@ pub fn program() -> Option<PathBuf> {
     return Some(windows::program_files()?.join("Chatty").join("chatty.exe"));
     #[cfg(not(windows))]
     Some(PathBuf::from("/usr/local/bin/chatty"))
+}
+
+#[cfg(target_os = "linux")]
+pub mod sums;
+
+/// Whether `program` is closed to your other programs from the moment it starts: nobody but root can read it.
+/// (True where the system knows no such thing: there is nothing more to do.)
+pub fn closed(program: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return sums::check(program).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = program;
+        true
+    }
+}
+
+/// As root, in the program itself where it is installed: see [`closed`].
+pub fn close(program: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    sums::close(program, &crate::integrity::own_code())
+        .map_err(|e| format!("cannot make {} readable by root only: {e}", program.display()))?;
+    let _ = program;
+    Ok(())
+}
+
+/// Whether the installed `program` is these bytes: by what root wrote down about it, if it can't be read.
+pub fn holds(program: &Path, bytes: &[u8]) -> bool {
+    match std::fs::read(program) {
+        Ok(now) => now == bytes,
+        #[cfg(target_os = "linux")]
+        Err(_) => sums::Sums::of(program).is_ok_and(|sums| sums.is(bytes)),
+        #[cfg(not(target_os = "linux"))]
+        Err(_) => false,
+    }
 }
 
 /// The locked program, if there is one.

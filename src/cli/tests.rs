@@ -841,6 +841,28 @@ fn root_runs_only_the_program_that_was_agreed_to() {
     assert_eq!(std::fs::read_to_string(&ran).unwrap(), "good guard a b\ngood guard a b\n");
 }
 
+/// The locked program is removed only once all of it has arrived, and was kept.
+#[test]
+#[cfg(unix)]
+fn the_locked_program_is_given_back_before_it_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, sums) = (dir.path().join("chatty"), dir.path().join("chatty.sums"));
+    let program: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect(); // more than a pipe holds
+    std::fs::write(&target, &program).unwrap();
+    std::fs::write(&sums, "hashes").unwrap();
+    let shell = || std::process::Command::new("/bin/sh");
+    assert!(give_back(shell(), &target, |_| fail("no room for it")).unwrap_err().to_string().contains("no room for it"));
+    assert!(target.exists() && sums.exists());
+    let mut kept = Vec::new();
+    give_back(shell(), &target, |bytes| {
+        kept = bytes.to_vec();
+        Ok(())
+    })
+    .unwrap();
+    assert!(kept == program && !target.exists() && !sums.exists());
+    assert!(give_back(shell(), &target, |_| panic!("there is nothing")).is_err());
+}
+
 #[test]
 fn commands_for_relays_say_what_there_is_now() {
     let gone = |words: &[&str]| args::gone(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>()).is_some();
