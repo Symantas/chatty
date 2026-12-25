@@ -15,7 +15,7 @@ What Chatty does when layer 2 or 3 finds something depends on how much it proves
 
 | Chatty | when it finds | why |
 |---|---|---|
-| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted | something reached Chatty, or can |
+| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted, or kept from seeing | something reached Chatty, or can |
 | **locks its chat window** | a known memory tool that is running, but leaves Chatty alone | it may be there for something else, and Chatty is closed to it. If it does reach for Chatty, Chatty stops |
 | **tells you** | a new keyboard, or a new device that isn't known to reach Chatty's memory; on Linux, a program that only has the name of a memory tool | it is probably yours, or proves nothing |
 
@@ -52,8 +52,12 @@ to your contact list each have a page of memory to themselves:
   change behind Chatty's back shows;
 - on Linux 5.14 or later, where `memfd_secret` is enabled, taken out of the
   kernel's own map of memory. The computer then doesn't hibernate while Chatty
-  is open. Where a program may lock little memory (`ulimit -l`), only the first
-  keys get this, and `chatty guard` says how many;
+  is open. Chatty has 64 such pages ready before it asks for your passphrase.
+  Where it can't get them, because a program may lock little memory
+  (`ulimit -l`), your keys stay locked, and Chatty says why. In a very large
+  chat, keys past those 64 get such a page only while the limit allows;
+  `chatty guard` says so if one didn't. Where the kernel doesn't offer such
+  memory at all, Chatty goes on without it, and `chatty guard` names that too;
 - on Windows, encrypted between uses with a key that only the Windows kernel
   has.
 
@@ -77,6 +81,11 @@ Chatty checks itself as it starts, and then every two seconds:
   from a deleted file and kernel probes (uprobes), on Windows also threads that
   started outside every program file.
 - **Are your keys unchanged?**
+- **Can it still see?** On Linux, another program of yours could lower how many
+  files Chatty may open, so that it finds nothing because it reads nothing. Or
+  whoever starts Chatty could put something else in place of `/proc`, where it
+  looks. A look that couldn't read what it needs counts as a sign of tampering,
+  and so does a lowered limit.
 
 Before you type your passphrase, Chatty also names code that was loaded into it
 from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`), and asks whether
@@ -84,8 +93,11 @@ to go on.
 
 **No watchdog, no keys.** Chatty doesn't unlock your keys if this watching could
 not start, or has stopped looking, and says why. While it's open, a second thread
-checks that the first still looks. If that was halted, Chatty stops: after about
-five seconds if a debugger did it, otherwise after half a minute.
+checks that the first still looks, and so does the chat itself, in case both were
+halted or get no time from the processor. They go by the clock. If there was no
+look, Chatty stops: after about five seconds if a debugger did it, otherwise after
+half a minute. Time in which all of Chatty was halted, as with Ctrl-Z or while the
+computer sleeps, doesn't count.
 
 ## 3. Watching for spy tools and devices
 
@@ -155,7 +167,9 @@ Layers 1 to 3 run as you, so root can get past them. The kernel guard is a small
 eBPF program that runs inside the kernel. While it's on, the kernel refuses
 every other process, root's included, that wants to debug or profile Chatty or
 open its memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`, `perf` and the
-like).
+like). It also refuses to let them lower Chatty's limits (`prlimit`), choose when
+its threads run (`sched_setscheduler`) or halt it (`kill -STOP`), which could keep
+its watchdog from looking. Ctrl-Z still works, and so does ending Chatty.
 
 It's on by default where your system can run it: Chatty offers it the first time
 you open it, together with [locking the program](installing.md#locking-the-program).
@@ -237,7 +251,8 @@ A debugger you attach yourself sets it off too: use [a build for debugging](#deb
   that reads and leaves in between.
 - **Something that was there first.** In the first moments, before Chatty closes
   itself to other programs, one that runs as you can open its memory, hide from
-  the check, and go on reading ordinary memory: your messages, not your keys.
+  the check, and go on reading ordinary memory: your messages, and also your keys
+  where the kernel has no hidden memory for them (`memfd_secret`, above).
   Only the kernel guard, which works from the first instruction, stops this.
 - **An administrator.** On Windows they can read Chatty's memory. On Linux the
   kernel guard is in their way, but not if they load kernel code of their own,
