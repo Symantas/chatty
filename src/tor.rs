@@ -330,6 +330,8 @@ struct State {
     lyrebird: Option<Child>,
     /// Tor is to end, and not to be started again.
     stopping: bool,
+    /// Whether the memory of the last one that ran was closed.
+    memory: Option<Memory>,
 }
 
 /// Every onion service of this program, for [`stop_all`].
@@ -919,7 +921,8 @@ impl Setup {
             Ok(set_up)
         });
         if result.is_ok() {
-            let last = MEMORY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).replace(memory.clone());
+            *MEMORY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(memory.clone());
+            let last = process.lock().memory.replace(memory.clone());
             // (what was so from the start is in the line on your protection)
             if let (Some(Memory::Closed), Memory::Open(why)) = (last, &memory) {
                 (self.log)(Level::Warning, &format!("other programs of yours can read the memory of Tor now: {why}"));
