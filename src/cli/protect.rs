@@ -205,7 +205,9 @@ pub(super) fn offer_protection(store: &KeyStore) {
     if let Err(why) = protect(missing) {
         let what = if lockdown::running_locked() { "Its kernel guard is not loaded" } else { "Chatty's program is not locked" };
         println!("{what}{why}. Chatty goes on without. To try again: chatty guard on\n");
-        return;
+        if !lockdown::running_locked() {
+            return;
+        }
     }
     go_on_locked(std::env::args_os().skip(1).collect());
 }
@@ -264,9 +266,13 @@ pub(super) fn cmd_guard_on(yes: bool, store: &Arc<KeyStore>) -> Result<()> {
     }
     answered(true);
     if let Some(missing) = missing {
+        let again = || in_this_home(store).into_iter().chain(["guard", "on", "--yes"].map(Into::into)).collect();
         match protect(missing) {
-            Ok(()) => go_on_locked(in_this_home(store).into_iter().chain(["guard", "on", "--yes"].map(Into::into)).collect()),
-            Err(why) if lockdown::running_locked() => eprintln!("warning: the kernel guard is not loaded{why}"),
+            Ok(()) => go_on_locked(again()),
+            Err(why) if lockdown::running_locked() => {
+                eprintln!("warning: the kernel guard is not loaded{why}");
+                go_on_locked(again()); // where its program was only closed now
+            }
             Err(why) => eprintln!("warning: Chatty's program is not locked{why}"),
         }
     }
