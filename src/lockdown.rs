@@ -12,6 +12,9 @@
 //! with, not from its file, and check the SHA-256 of the copy before it takes
 //! its place or runs.
 //!
+//! On Linux nobody but root can read it either (`sums`): the system then closes Chatty to your other
+//! programs from its first instruction.
+//!
 //! What it does not stop: a program of yours can still change what *leads* to
 //! Chatty (your shortcuts, your PATH), and an administrator can change anything.
 #![cfg_attr(windows, allow(unsafe_code))]
@@ -25,6 +28,41 @@ pub fn program() -> Option<PathBuf> {
     return Some(windows::program_files()?.join("Chatty").join("chatty.exe"));
     #[cfg(not(windows))]
     Some(PathBuf::from("/usr/local/bin/chatty"))
+}
+
+#[cfg(target_os = "linux")]
+pub mod sums;
+
+/// Whether `program` is closed to your other programs from the moment it starts: nobody but root can read it.
+/// (True where the system knows no such thing: there is nothing more to do.)
+pub fn closed(program: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return sums::check(program).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = program;
+        true
+    }
+}
+
+/// As root, in the program itself where it is installed: see [`closed`].
+pub fn close(program: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    sums::close(program, &crate::integrity::own_code())
+        .map_err(|e| format!("cannot make {} readable by root only: {e}", program.display()))?;
+    let _ = program;
+    Ok(())
+}
+
+/// Whether the installed `program` is these bytes: by what root wrote down about it, if it can't be read.
+pub fn holds(program: &Path, bytes: &[u8]) -> bool {
+    match std::fs::read(program) {
+        Ok(now) => now == bytes,
+        #[cfg(target_os = "linux")]
+        Err(_) => sums::Sums::of(program).is_ok_and(|sums| sums.is(bytes)),
+        #[cfg(not(target_os = "linux"))]
+        Err(_) => false,
+    }
 }
 
 /// The locked program, if there is one.
@@ -134,7 +172,8 @@ mod windows {
     fn as_administrator(program: &Path, parameters: &str) -> Result<i32, String> {
         let system = system()?;
         if is_administrator() {
-            let status = Command::new(program).raw_arg(parameters).current_dir(system).status();
+            let status =
+                crate::hardening::spawn(Command::new(program).raw_arg(parameters).current_dir(system)).and_then(|mut it| it.wait());
             return Ok(status.map_err(|e| format!("cannot start {}: {e}", program.display()))?.code().unwrap_or(1));
         }
         println!("This needs administrator rights; Windows asks you now.");
@@ -179,12 +218,20 @@ mod windows {
             hkeyClass: programs.0,
             ..Default::default()
         };
-        // SAFETY: the strings and the key live until the call returns; the process handle is ours, and closed by Owned.
-        unsafe {
-            if ShellExecuteExW(&mut info) == 0 {
-                return Err(format!("Windows did not give administrator rights: {}", std::io::Error::last_os_error()));
+        let refused = |why: std::io::Error| format!("Windows did not give administrator rights: {why}");
+        crate::hardening::windows::while_starting(|| {
+            // SAFETY: the strings and the key live until the call returns.
+            if unsafe { ShellExecuteExW(&mut info) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
             }
-            drop(asking);
+        })
+        .and_then(|started| started)
+        .map_err(refused)?;
+        drop(asking);
+        // SAFETY: the process handle is ours, and closed by Owned.
+        unsafe {
             let process = Owned(info.hProcess);
             let mut code = 1;
             if !process.is_open() || WaitForSingleObject(process.0, INFINITE) != 0 || GetExitCodeProcess(process.0, &mut code) == 0 {

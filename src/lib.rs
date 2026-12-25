@@ -36,7 +36,10 @@ pub mod profiles;
 pub mod protocol;
 pub mod rings;
 pub mod screen;
+#[cfg(target_os = "linux")]
+pub mod sealed;
 pub mod server;
+pub mod starter;
 pub mod tls;
 pub mod tor;
 pub mod tor_auth;

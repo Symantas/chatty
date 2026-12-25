@@ -279,8 +279,11 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    not use the one on your PATH if its own is gone. If it does use another Tor,
    or `CHATTY_BRIDGES`, it names it. A
    Tor from elsewhere (and `CHATTY_TOR`) must be version 0.4.9.14 or newer: older ones lack
-   fixes that protect you. (These checks stop a swapped or damaged Tor, not
+   fixes that protect you. (On Windows these checks stop a swapped or damaged Tor, not
    a program that already runs as you and changes files at the right moment.)
+   On Linux Chatty copies Tor, its own libraries and lyrebird into memory, checks its own
+   Tor's once more there, and runs [those copies](memory-protection.md#1-closed-to-other-programs),
+   which nobody can change or read.
    **If Tor dies**, Chatty says so and starts it again, checked again, with
    the same address and SOCKS port.
    **Nothing outside Tor.** Chatty itself connects only to this computer: to its
@@ -292,7 +295,8 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    if anything tried to leave.
    **Bridges.** With [bridges](connecting.md#where-tor-is-blocked-bridges) set,
    every Tor that Chatty starts reaches the network only through them,
-   disguised by lyrebird, which comes with Chatty's own Tor. If there is a
+   disguised by lyrebird, which comes with Chatty's own Tor. On Linux Chatty starts lyrebird
+   itself, and starts both again if one ends. If there is a
    mistake in them, Tor is not started without them. The bridges go to Tor through a pipe, not as arguments,
    which others on the computer could see. They are kept in the signed store.
    The first time you unlock it, Chatty takes them from `bridges.txt` in the

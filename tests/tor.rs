@@ -387,7 +387,8 @@ fn a_real_tor_takes_bridges() {
         wait_for(&said, "Tor runs again");
         let process = running_tor(&relay);
         std::thread::sleep(Duration::from_secs(1));
-        let kept = !disguised || has_child(&process);
+        // (Chatty starts lyrebird itself, so it is no child of Tor's)
+        let kept = !disguised || has_child(&std::process::id().to_string(), "lyrebird");
         assert!(signal(&process, "-0") && kept, "it goes on, and so does its disguise");
     }
     std::thread::sleep(Duration::from_secs(2));
@@ -560,13 +561,15 @@ fn running_tor(relay_dir: &Path) -> String {
     std::fs::read_dir("/proc").unwrap().flatten().find_map(process).expect("the running tor")
 }
 
+/// Whether a program that calls itself `name` runs, started by `process`.
 #[cfg(target_os = "linux")]
-fn has_child(process: &str) -> bool {
-    let parent = |entry: std::fs::DirEntry| {
+fn has_child(process: &str, name: &str) -> bool {
+    let ours = |entry: std::fs::DirEntry| {
         let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-        Some(stat.rsplit_once(')')?.1.split_whitespace().nth(1)? == process)
+        let arguments = std::fs::read(entry.path().join("cmdline")).ok()?;
+        Some(stat.rsplit_once(')')?.1.split_whitespace().nth(1)? == process && arguments.split(|&b| b == 0).next()? == name.as_bytes())
     };
-    std::fs::read_dir("/proc").unwrap().flatten().filter_map(parent).any(|ours| ours)
+    std::fs::read_dir("/proc").unwrap().flatten().filter_map(ours).any(|ours| ours)
 }
 
 /// Who has access, and a way to change it.

@@ -16,6 +16,8 @@
 //!   disk backs (injected shellcode, a library loaded from memory), a library
 //!   from outside the system's library directories, or a kernel uprobe on
 //!   Chatty's code?
+//! * **its own sight** (Linux): could it read what it needs in /proc, and did
+//!   another program lower Chatty's limits? A look that saw nothing is a finding.
 //! * **the keys**: does every secret in guarded memory (`locked`) still match
 //!   its tag?
 //!
@@ -34,7 +36,7 @@
 //! then skipped (a breakpoint changes code), the others stay. A released Chatty has no such switch.
 //!
 //! No keys are unlocked while the watchdog does not work ([`working`]), and if it
-//! stops looking later, a second thread (`heartbeat`) stops Chatty.
+//! stops looking later, a second thread or the chat itself (`heartbeat`) stops Chatty.
 //!
 //! Before keys are unlocked, `startup_risks` also names what may have injected
 //! code at start-up (LD_PRELOAD and friends), and the CLI asks before going on.
@@ -55,12 +57,14 @@ use std::time::Duration;
 mod heartbeat;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::proc;
 mod respond;
 mod tools;
 #[cfg(windows)]
 mod windows;
 
-pub use heartbeat::working;
+pub use heartbeat::{still_looking, working};
 pub(crate) use respond::tell;
 pub use respond::{before_stop, erase_on_debugger, on_lock, take_notices, tamper, OnLock, TAMPER_EXIT};
 pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
@@ -106,6 +110,9 @@ pub enum Finding {
     NewDevice(String),
     /// The kernel guard says that Chatty was being debugged or profiled when it looked.
     WatchedFromStart,
+    /// The watchdog looks, but was kept from seeing all it needs to.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Blinded(String),
     /// The watchdog looked no more.
     WatchdogStopped,
 }
@@ -121,6 +128,7 @@ impl Finding {
             | Finding::ForeignAccess(_)
             | Finding::Hardware(_)
             | Finding::WatchedFromStart
+            | Finding::Blinded(_)
             | Finding::WatchdogStopped => Strength::Stop,
             Finding::Interference(_) => Strength::Lock,
             // Any program can take any name: what it does counts.
@@ -146,6 +154,7 @@ impl fmt::Display for Finding {
             Finding::WatchedFromStart => {
                 f.write_str("another program was already debugging or profiling Chatty when the kernel guard looked")
             }
+            Finding::Blinded(how) => write!(f, "Chatty can no longer see whether something spies on it: {how}"),
             Finding::WatchdogStopped => f.write_str("the part of Chatty that watches for tampering was halted"),
         }
     }
@@ -255,29 +264,15 @@ struct CodeRegion {
 
 struct Watch {
     code: Vec<CodeRegion>,
-    #[cfg(target_os = "linux")]
-    mem: std::fs::File,
     /// Modules loaded when the watch began (lower-case paths).
     #[cfg(windows)]
     modules: std::collections::HashSet<String>,
-    /// Processes holding a handle to Chatty with memory access when the watch
-    /// began: the program that started it, its console.
+    /// Processes whose handles to Chatty with memory access are no finding (`windows::holders`).
     #[cfg(windows)]
     holders: std::collections::HashSet<windows::Holder>,
 }
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
-#[cfg(target_os = "linux")]
-static MEM: Mutex<Option<std::fs::File>> = Mutex::new(None);
-
-/// Before `hardening` makes the process undumpable: open what reading our own
-/// code needs (on Linux, /proc/self/mem is closed to us afterwards).
-pub(crate) fn prepare() {
-    #[cfg(target_os = "linux")]
-    if let Ok(file) = std::fs::File::open("/proc/self/mem") {
-        *lock(&MEM) = Some(file);
-    }
-}
 
 /// Take the code baseline, check once, and start the watchdog. If that cannot
 /// be done, [`working`] says why from then on, and no keys are unlocked.
@@ -285,15 +280,24 @@ pub(crate) fn start() {
     heartbeat::set(begin());
 }
 
+/// Where Chatty's own code is in its program file, and how much room each part has in memory.
+#[cfg(target_os = "linux")]
+pub(crate) fn own_code() -> Vec<(u64, u64)> {
+    linux::own_code()
+}
+
 fn begin() -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    let watch = {
-        let mem = lock(&MEM).take().ok_or("it cannot read Chatty's own memory (/proc/self/mem)")?;
-        Watch { code: linux::baseline(&mem), mem }
-    };
+    linux::can_compare()?;
+    #[cfg(target_os = "linux")]
+    let watch = Watch { code: linux::baseline()? };
+    #[cfg(windows)]
+    if !windows::sees_threads() {
+        return Err("Windows does not show Chatty's own threads".into());
+    }
     #[cfg(windows)]
     let watch = Watch {
-        code: windows::baseline(),
+        code: windows::baseline()?,
         modules: windows::modules().into_iter().collect(),
         holders: if watching_others() { windows::holders() } else { Default::default() },
     };
@@ -303,7 +307,15 @@ fn begin() -> Result<(), String> {
         return Err("it cannot find Chatty's own code in memory".into());
     }
     *lock(&WATCH) = Some(watch);
+    #[cfg(target_os = "linux")]
+    linux::remember_limits();
     respond::start_timers();
+    #[cfg(windows)]
+    if !allow_debugging() && watching_others() {
+        if let Some(found) = Findings::new(windows::foreign_thread_handles()?.into_iter().map(Finding::ForeignAccess).collect()) {
+            respond::respond(&found);
+        }
+    }
     check_and_respond();
     heartbeat::beat();
     let watchdog = std::thread::Builder::new().name("chatty-watchdog".into()).spawn(|| loop {
@@ -403,6 +415,8 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
     if others {
         tools::running().into_iter().for_each(&mut *report);
     }
+    #[cfg(target_os = "linux")]
+    linux::unseen().into_iter().map(Finding::Blinded).for_each(&mut *report);
     if let Some(watch) = lock(&WATCH).as_ref() {
         #[cfg(target_os = "linux")]
         if others {
@@ -417,9 +431,11 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
         #[cfg(windows)]
         windows::foreign_code(&watch.modules).into_iter().map(Finding::ForeignCode).for_each(&mut *report);
         if !debugging {
-            watch.code.iter().filter_map(|region| changed(watch, region)).map(Finding::CodeModified).for_each(&mut *report);
+            watch.code.iter().filter_map(changed).map(Finding::CodeModified).for_each(&mut *report);
         }
     }
+    #[cfg(target_os = "linux")]
+    linux::unseen().into_iter().map(Finding::Blinded).for_each(&mut *report); // since the last time
     if !crate::locked::verify_all() {
         report(Finding::SecretModified);
     }
@@ -429,15 +445,20 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
 }
 
 /// Which code it is, if `region` is no longer (or never was) what was loaded.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn changed(watch: &Watch, region: &CodeRegion) -> Option<String> {
+fn changed(region: &CodeRegion) -> Option<String> {
     if !region.pristine {
         return Some(format!("{}, already before Chatty started watching", region.name));
     }
     #[cfg(target_os = "linux")]
-    let now = linux::hash(&watch.mem, region.start, region.end);
+    let now = match linux::hash(region.start, region.end) {
+        Err(e) if linux::still_there(region) => return Some(format!("{}: it can no longer be read, {e}", region.name)),
+        now => now.ok(),
+    };
     #[cfg(windows)]
-    let now = windows::hash(region.start, region.end);
+    let now = match windows::hash(region.start, region.end) {
+        None if windows::one_image(region.start, region.end) => return Some(format!("{}: it can no longer be read", region.name)),
+        now => now,
+    };
     #[cfg(not(any(target_os = "linux", windows)))]
     let now: Option<[u8; 32]> = None;
     now.is_some_and(|now| now != region.hash).then(|| region.name.clone())
@@ -483,6 +504,12 @@ pub fn startup_risks() -> Vec<String> {
     risks.extend(
         linux::libraries_from_elsewhere().iter().map(|path| format!("a library from outside the system's folders is in Chatty: {path}")),
     );
+    #[cfg(target_os = "linux")]
+    risks.extend(linux::namespace_risk());
+    // Those that come later are a finding of the watchdog.
+    #[cfg(windows)]
+    risks
+        .extend(windows::libraries_from_elsewhere().iter().map(|path| format!("a DLL from outside Windows' folders is in Chatty: {path}")));
     #[cfg(target_os = "linux")]
     if let Ok(text) = std::fs::read_to_string("/etc/ld.so.preload") {
         let libraries: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();

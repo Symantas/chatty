@@ -26,6 +26,12 @@
 //     profiling is not affected.
 //   * capable: closes the gap between perf_event_alloc and the moment the event
 //     is attached, in which its target may have become Chatty.
+//   * task_setrlimit, task_setscheduler, task_kill: no other process may lower a
+//     Chatty process's limits, choose when its threads run, or halt it. Any
+//     program of the same user could blind or starve Chatty's watchdog that way.
+//     Ending Chatty stays possible: whoever may do that gets nothing from it.
+//   * task_alloc: gives a Chatty process's new threads and children its label
+//     (see `label` below).
 //   * task_prctl: a harmless question any Chatty process can ask the kernel,
 //     "am I protected?", and the one way the loader enrols Chatty's binary.
 //
@@ -76,6 +82,10 @@ typedef long long __s64;
 #define PRCTL_PASS (-ENOSYS)
 #define PTRACE_MODE_ATTACH 0x02
 #define SIGKILL 9
+#define SIGSTOP 19
+#define SIGTSTP 20
+#define SIGTTIN 21
+#define SIGTTOU 22
 #define CAP_SYS_ADMIN 21
 #define CAP_PERFMON 38
 
@@ -95,6 +105,9 @@ typedef long long __s64;
 #define KIND_START 3
 #define KIND_PERF 4
 #define KIND_PERF_CPU 5
+#define KIND_LIMIT 6
+#define KIND_SCHEDULER 7
+#define KIND_HALT 8
 
 struct task_struct;
 
@@ -218,6 +231,16 @@ struct {
 	__type(value, __u64);
 } opening SEC(".maps");
 
+// On each thread of a Chatty process: that it is one. A thread that is ending has
+// given up its memory, and with it the way to its executable, but not yet its
+// open files, nor its process's limits. The label goes only with the thread itself.
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u32);
+} label SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
@@ -263,6 +286,22 @@ static __attribute__((always_inline)) int is_protected(struct task_struct *task)
 	if (!exe_of(task, &id))
 		return 0;
 	return bpf_map_lookup_elem(&protected, &id) != 0;
+}
+
+// As is_protected, also for a thread that is ending. `task` must be one that the
+// kernel handed to the hook, or the current one.
+static __attribute__((always_inline)) int is_chattys(struct task_struct *task)
+{
+	__u32 *labelled = bpf_task_storage_get(&label, task, 0, 0);
+	return (labelled && *labelled) || is_protected(task);
+}
+
+// (Without memory for the label, is_protected still knows the task until it ends.)
+static __attribute__((always_inline)) void put_label(struct task_struct *task)
+{
+	__u32 *labelled = bpf_task_storage_get(&label, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (labelled)
+		*labelled = 1;
 }
 
 // Read a field of a kernel struct that may have been freed: 0 if it cannot be read.
@@ -334,7 +373,7 @@ static __attribute__((always_inline)) void record(__u32 kind, __u32 mode, __u64 
 // every way to read, write or debug another process's memory asks this.
 static __attribute__((always_inline)) int decide_ptrace_access(struct task_struct *child, __u32 mode)
 {
-	if (!is_protected(child))
+	if (!is_chattys(child))
 		return 0;
 	__u64 tgid = child->tgid;
 	if ((bpf_get_current_pid_tgid() >> 32) == tgid)
@@ -372,10 +411,52 @@ static __attribute__((always_inline)) int decide_start(struct linux_binprm *bprm
 static __attribute__((always_inline)) int decide_started(void)
 {
 	struct task_struct *self = bpf_get_current_task_btf();
-	if (!is_protected(self) || !is_watched(self))
+	if (!is_protected(self)) {
+		bpf_task_storage_delete(&label, self); // a child of Chatty's that became another program
+		return 0;
+	}
+	put_label(self);
+	if (!is_watched(self))
 		return 0;
 	record(KIND_START, 0, bpf_get_current_pid_tgid() >> 32);
 	return -EPERM;
+}
+
+// int task_alloc(struct task_struct *task, unsigned long clone_flags): the caller
+// is making a thread or a child process.
+static __attribute__((always_inline)) void decide_label(struct task_struct *task)
+{
+	if (is_chattys(bpf_get_current_task_btf()))
+		put_label(task);
+}
+
+// Whether to refuse the caller something that only a process itself may do, if `task` is Chatty's.
+static __attribute__((always_inline)) int decide_control(struct task_struct *task, __u32 kind, __u32 mode)
+{
+	if (!is_chattys(task))
+		return 0;
+	__u64 tgid = task->tgid;
+	if ((bpf_get_current_pid_tgid() >> 32) == tgid)
+		return 0;
+	record(kind, mode, tgid);
+	return -EPERM;
+}
+
+// int task_setrlimit(struct task_struct *p, unsigned int resource, struct rlimit *new_rlim):
+// setrlimit and prlimit, only when they change a limit. (task_prlimit comes earlier, but
+// is not told which process it is about.)
+static __attribute__((always_inline)) int decide_limit(struct task_struct *task, __u32 resource)
+{
+	return decide_control(task, KIND_LIMIT, resource);
+}
+
+// int task_kill(struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred):
+// a signal from a program. The kernel's own, as from Ctrl-Z, are not asked about.
+static __attribute__((always_inline)) int decide_signal(struct task_struct *task, int sig)
+{
+	if (sig != SIGSTOP && sig != SIGTSTP && sig != SIGTTIN && sig != SIGTTOU)
+		return 0;
+	return decide_control(task, KIND_HALT, sig);
 }
 
 // Another process's use of a perf event on a Chatty process.
@@ -525,6 +606,32 @@ int chatty_capable(__u64 *ctx)
 	return decide_capable((int)ctx[2]);
 }
 
+SEC("lsm/task_alloc")
+int chatty_task_alloc(__u64 *ctx)
+{
+	decide_label((struct task_struct *)ctx[0]);
+	return 0;
+}
+
+SEC("lsm/task_setrlimit")
+int chatty_task_setrlimit(__u64 *ctx)
+{
+	return decide_limit((struct task_struct *)ctx[0], (__u32)ctx[1]);
+}
+
+// int task_setscheduler(struct task_struct *p): its policy, priority or processors.
+SEC("lsm/task_setscheduler")
+int chatty_task_setscheduler(__u64 *ctx)
+{
+	return decide_control((struct task_struct *)ctx[0], KIND_SCHEDULER, 0);
+}
+
+SEC("lsm/task_kill")
+int chatty_task_kill(__u64 *ctx)
+{
+	return decide_signal((struct task_struct *)ctx[0], (int)ctx[2]);
+}
+
 SEC("lsm/task_prctl")
 int chatty_task_prctl(__u64 *ctx)
 {
@@ -544,6 +651,7 @@ int chatty_task_prctl(__u64 *ctx)
 struct pt_regs {
 	unsigned long di;
 	unsigned long si;
+	unsigned long dx;
 } __attribute__((preserve_access_index));
 
 struct verdict {
@@ -555,10 +663,13 @@ struct verdict {
 #define VERDICT_PTRACE 1
 #define VERDICT_VM_READ 2
 #define VERDICT_START 3
+#define VERDICT_LIMIT 4
+#define VERDICT_SCHEDULER 5
+#define VERDICT_SIGNAL 6
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 4);
+	__uint(max_entries, 7);
 	__type(key, __u32);
 	__type(value, struct verdict);
 } verdicts SEC(".maps");
@@ -586,6 +697,18 @@ static __attribute__((always_inline)) void check_access(__u32 slot, __s32 pid)
 		note(slot, verdict);
 }
 
+static __attribute__((always_inline)) void check_control(__u32 slot, __s32 pid, __u32 detail)
+{
+	struct task_struct *task = bpf_task_from_pid(pid);
+	if (!task)
+		return;
+	int verdict = slot == VERDICT_LIMIT	 ? decide_limit(task, detail)
+		      : slot == VERDICT_SIGNAL ? decide_signal(task, detail)
+					       : decide_control(task, KIND_SCHEDULER, 0);
+	bpf_task_release(task);
+	note(slot, verdict);
+}
+
 SEC("tp_btf/sys_enter")
 int chatty_check_sys_enter(__u64 *ctx)
 {
@@ -599,7 +722,21 @@ int chatty_check_sys_enter(__u64 *ctx)
 		check_access(VERDICT_PTRACE, (__s32)regs->si);
 	} else if (id == 310) { // process_vm_readv(pid, ...)
 		check_access(VERDICT_VM_READ, (__s32)regs->di);
+	} else if (id == 302 && regs->dx) { // prlimit64(pid, resource, new, old)
+		check_control(VERDICT_LIMIT, (__s32)regs->di, regs->si);
+	} else if (id == 144) { // sched_setscheduler(pid, ...)
+		check_control(VERDICT_SCHEDULER, (__s32)regs->di, 0);
+	} else if (id == 62) { // kill(pid, sig)
+		check_control(VERDICT_SIGNAL, (__s32)regs->di, regs->si);
 	}
+	return 0;
+}
+
+// A process or thread was made: (parent, child). Later than the hook, but before it runs.
+SEC("tp_btf/sched_process_fork")
+int chatty_check_fork(__u64 *ctx)
+{
+	decide_label((struct task_struct *)ctx[1]);
 	return 0;
 }
 

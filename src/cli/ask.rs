@@ -213,6 +213,7 @@ pub(super) fn read_secret(prompt: &str) -> Result<Typed> {
 /// the passphrase as it is typed and the keys once unlocked. Say so and ask,
 /// once per run, before unlocking anything.
 pub(super) fn check_startup_risks() -> Result<()> {
+    crate::hardening::closed_from_start().map_err(CliError::Message)?;
     ask_about_note()?;
     ask_about(crate::integrity::startup_risks(), "Unlock your keys anyway?", "stopped: your keys stay locked")
 }
@@ -222,7 +223,7 @@ pub(super) fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Re
     if risks.is_empty() || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    eprintln!("Warning: code from outside Chatty was loaded into it as it started. It could read your passphrase and keys:");
+    eprintln!("Warning: what started Chatty could read your passphrase and keys:");
     for risk in &risks {
         eprintln!("  - {risk}");
     }

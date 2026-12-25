@@ -4,7 +4,7 @@
 // not in lsm=, or a sandbox that forbids them), where `cargo test` can only
 // skip its guard test. `bpf/check.sh` builds the guard with CHATTY_GUARD_CHECK,
 // which adds a BTF tracepoint on system call entry that runs the guard's own
-// decision functions on real ptrace, process_vm_readv and prctl calls and
+// decision functions on real ptrace, process_vm_readv, prctl and like calls and
 // notes each verdict. This loads it with libbpf, as root, and checks:
 //
 //   * the kernel's verifier accepts the decision code, and its CO-RE relocations resolve;
@@ -15,6 +15,8 @@
 //     refused, and one that starts normally is not;
 //   * reaching into the victim's memory, or attaching to it, is refused, even
 //     for root; a process reading itself, or an unprotected one, is not;
+//   * so is changing its limits or its scheduling, or halting it, also once its
+//     first thread has ended; ending it is not;
 //   * each refusal is counted and recorded with who tried and whom.
 //
 // It does not test enforcement (the kernel acting on a refusal), which is the
@@ -27,6 +29,8 @@
 #include <bpf/libbpf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +38,7 @@
 #include <linux/perf_event.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -61,6 +66,9 @@ static int guard_answer(unsigned long op)
 #define VERDICT_PTRACE 1
 #define VERDICT_VM_READ 2
 #define VERDICT_START 3
+#define VERDICT_LIMIT 4
+#define VERDICT_SCHEDULER 5
+#define VERDICT_SIGNAL 6
 
 static int verdicts_fd;
 
@@ -107,6 +115,36 @@ static long start(int traced, int profiled)
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? verdict(VERDICT_START) : -1;
 }
 
+// Each call changes nothing (its own limits, policy) or, if the guard were
+// loaded, would be refused: the verdict is what counts.
+static int may_control(pid_t pid)
+{
+	struct rlimit limit;
+	struct sched_param param = {0};
+	getrlimit(RLIMIT_NOFILE, &limit);
+	syscall(SYS_prlimit64, pid, RLIMIT_NOFILE, &limit, NULL);
+	syscall(SYS_sched_setscheduler, pid, SCHED_OTHER, &param);
+	kill(pid, SIGSTOP);
+	kill(pid, SIGCONT);
+	long limits = verdict(VERDICT_LIMIT), scheduler = verdict(VERDICT_SCHEDULER);
+	kill(pid, SIGSTOP);
+	long halt = verdict(VERDICT_SIGNAL);
+	kill(pid, SIGCONT);
+	if (verdict(VERDICT_SIGNAL) != 0)
+		return -1; // only halting is refused
+	return limits == 0 && scheduler == 0 && halt == 0 ? 1 : limits == EPERM && scheduler == EPERM && halt == EPERM ? 0 : -1;
+}
+
+static __attribute__((noreturn)) void *wait_for_ever(void *unused)
+{
+	(void)unused;
+	usleep(200000); // until the first thread is gone
+	printf("alone\n");
+	fflush(stdout);
+	for (;;)
+		pause();
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "nothing") == 0)
@@ -115,8 +153,9 @@ int main(int argc, char **argv)
 		guard_answer(CHATTY_QUERY); // noted by the guard, at once
 		printf("asked\n");
 		fflush(stdout);
-		pause();
-		return 0;
+		pthread_t other;
+		pthread_create(&other, NULL, wait_for_ever, NULL);
+		syscall(SYS_exit, 0); // this thread alone
 	}
 	if (argc < 2) {
 		fprintf(stderr, "usage: %s chatty_guard_check.bpf.o\n", argv[0]);
@@ -140,9 +179,11 @@ int main(int argc, char **argv)
 		return 1;
 	struct bpf_link *link = bpf_program__attach(bpf_object__find_program_by_name(obj, "chatty_check_sys_enter"));
 	check(link != NULL, "attached to system call entry");
+	struct bpf_link *made = bpf_program__attach(bpf_object__find_program_by_name(obj, "chatty_check_fork"));
+	check(made != NULL, "attached to new processes and threads");
 	struct bpf_link *exec = bpf_program__attach(bpf_object__find_program_by_name(obj, "chatty_check_exec"));
 	check(exec != NULL, "attached to program starts");
-	if (!link || !exec)
+	if (!link || !made || !exec)
 		return 1;
 	int config = bpf_object__find_map_fd_by_name(obj, "config");
 	int events = bpf_object__find_map_fd_by_name(obj, "events");
@@ -192,12 +233,18 @@ int main(int argc, char **argv)
 		return 1;
 	check(verdict(VERDICT_PRCTL) == EALREADY, "a new process of the same program is protected from its first instruction");
 
+	check(may_control(victim) == 0, "root may not change its limits or its scheduling, or halt it");
+	if (read(out[0], line, sizeof(line) - 1) <= 0)
+		return 1;
+	check(may_control(victim) == 0, "nor once its first thread has ended, and with that its memory");
+
 	pid_t bystander = fork();
 	if (bystander == 0) {
 		execlp("sleep", "sleep", "30", (char *)NULL);
 		_exit(127);
 	}
 	usleep(100000);
+	check(may_control(bystander) == 1, "an unprotected process, and a child that became one, is not guarded");
 
 	read_memory(victim);
 	check(verdict(VERDICT_VM_READ) == EPERM, "root may not process_vm_readv a protected process");
@@ -217,6 +264,7 @@ int main(int argc, char **argv)
 	check(event[1] == (__u64)getpid() && event[2] == (__u64)victim, "the last refusal names who tried and whom");
 
 	bpf_link__destroy(exec);
+	bpf_link__destroy(made);
 	bpf_link__destroy(link);
 	kill(victim, SIGKILL);
 	kill(bystander, SIGKILL);

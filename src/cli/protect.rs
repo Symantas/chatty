@@ -30,15 +30,17 @@ enum Missing {
 impl Missing {
     fn here() -> Option<Missing> {
         let guard_can_run = guard::unsupported_reason().is_none() && guard::status() == guard::Status::Off;
-        Self::of(lockdown::locked().is_some(), lockdown::running_locked(), guard_can_run)
+        let locked = lockdown::locked();
+        let closed = locked.as_deref().is_some_and(lockdown::closed);
+        Self::of(locked.is_some(), lockdown::running_locked(), closed, guard_can_run)
     }
 
-    fn of(locked: bool, running_locked: bool, guard_can_run: bool) -> Option<Missing> {
+    fn of(locked: bool, running_locked: bool, closed: bool, guard_can_run: bool) -> Option<Missing> {
         match (locked, running_locked) {
             // Some other copy than the locked one: what is locked stays as it is.
             (true, false) => None,
             _ if guard_can_run => Some(Missing::Guard),
-            (true, true) => None,
+            (true, true) if closed => None,
             _ => Some(Missing::Lock),
         }
     }
@@ -60,7 +62,7 @@ Chatty protects itself on this computer. One yes turns all of it on:
 
 const LOCKED: &str = "\
 - Its program moves to a folder that only an administrator can change, so malware
-  can't swap it for a fake that asks for your passphrase.";
+  can't swap it for a fake that asks for your passphrase, or get into it as it starts.";
 
 const GUARDED: &str = "\
 - Its kernel guard loads now and at every start of this computer: no other program,
@@ -200,12 +202,15 @@ pub(super) fn offer_protection(store: &KeyStore) {
         return;
     }
     let Some(missing) = missing else { return };
+    let was_open = running_open();
     if let Err(why) = protect(missing) {
         let what = if lockdown::running_locked() { "Its kernel guard is not loaded" } else { "Chatty's program is not locked" };
         println!("{what}{why}. Chatty goes on without. To try again: chatty guard on\n");
-        return;
+        if !lockdown::running_locked() {
+            return;
+        }
     }
-    go_on_locked(std::env::args_os().skip(1).collect());
+    go_on_locked(std::env::args_os().skip(1).collect(), was_open && !running_open());
 }
 
 /// Have the system's part done, with your password. The error says why not, to follow "not protected".
@@ -224,16 +229,25 @@ fn protect(missing: Missing) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Go on as the locked program, if this is not it, which hears of your yes. Returns if it can't be started.
-fn go_on_locked(arguments: Vec<std::ffi::OsString>) {
+/// Whether this is the locked program, but not closed to your other programs yet.
+fn running_open() -> bool {
+    lockdown::running_locked() && !lockdown::program().is_some_and(|program| lockdown::closed(&program))
+}
+
+/// Go on as the locked program, if this is not it, or was still open as it started. It hears of your yes.
+/// Returns if it can't be started.
+///
+/// `closed_since`: this is the locked one, and its program was closed only while it ran. (Not merely whether it
+/// was open as it started: where the next one is too, that would go on for ever.)
+fn go_on_locked(arguments: Vec<std::ffi::OsString>, closed_since: bool) {
     #[cfg(unix)]
-    if let Some(locked) = lockdown::locked().filter(|_| !lockdown::running_locked()) {
+    if let Some(locked) = lockdown::locked().filter(|_| !lockdown::running_locked() || closed_since) {
         use std::os::unix::process::CommandExt;
         let e = std::process::Command::new(&locked).arg(AGREED).args(arguments).exec(); // returns only if it failed
         eprintln!("warning: cannot start it ({e}). It starts the next time you open Chatty");
     }
     #[cfg(not(unix))]
-    let _ = arguments;
+    let _ = (arguments, closed_since);
 }
 
 /// Run a `chatty guard` command in a process of its own: it goes on in fresh memory, and ends there.
@@ -241,7 +255,8 @@ fn run_guard(command: &[&str]) -> Result<()> {
     // On Linux this is the program that is running, whatever is in its file by now.
     let own = if cfg!(target_os = "linux") { PathBuf::from("/proc/self/exe") } else { std::env::current_exe()? };
     // Its questions and errors are shown; what it did is said here.
-    finished(std::process::Command::new(own).args(command).stdout(std::process::Stdio::null()).status()?)
+    let mut chatty = std::process::Command::new(own);
+    finished(crate::hardening::spawn(chatty.args(command).stdout(std::process::Stdio::null()))?.wait()?)
 }
 
 /// `chatty guard on`: the same page, at any time, and everything on that is off.
@@ -260,9 +275,14 @@ pub(super) fn cmd_guard_on(yes: bool, store: &Arc<KeyStore>) -> Result<()> {
     }
     answered(true);
     if let Some(missing) = missing {
+        let again = || in_this_home(store).into_iter().chain(["guard", "on", "--yes"].map(Into::into)).collect();
+        let was_open = running_open();
         match protect(missing) {
-            Ok(()) => go_on_locked(in_this_home(store).into_iter().chain(["guard", "on", "--yes"].map(Into::into)).collect()),
-            Err(why) if lockdown::running_locked() => eprintln!("warning: the kernel guard is not loaded{why}"),
+            Ok(()) => go_on_locked(again(), was_open && !running_open()),
+            Err(why) if lockdown::running_locked() => {
+                eprintln!("warning: the kernel guard is not loaded{why}");
+                go_on_locked(again(), was_open && !running_open()); // where its program was only closed now
+            }
             Err(why) => eprintln!("warning: Chatty's program is not locked{why}"),
         }
     }
@@ -316,11 +336,12 @@ mod tests {
 
     #[test]
     fn what_can_be_on_is_offered_and_another_copy_is_left_alone() {
-        assert_eq!(Missing::of(false, false, true), Some(Missing::Guard));
-        assert_eq!(Missing::of(false, false, false), Some(Missing::Lock));
-        assert_eq!(Missing::of(true, true, true), Some(Missing::Guard));
-        assert_eq!(Missing::of(true, true, false), None);
-        assert_eq!(Missing::of(true, false, true), None);
+        assert_eq!(Missing::of(false, false, false, true), Some(Missing::Guard));
+        assert_eq!(Missing::of(false, false, false, false), Some(Missing::Lock));
+        assert_eq!(Missing::of(true, true, true, true), Some(Missing::Guard));
+        assert_eq!(Missing::of(true, true, true, false), None);
+        assert_eq!(Missing::of(true, true, false, false), Some(Missing::Lock), "everyone can read it");
+        assert_eq!(Missing::of(true, false, true, true), None);
     }
 
     #[test]

@@ -30,8 +30,8 @@ if [ "$1" = --inside ]; then # the machine runs this same script
     chown -R 65534 "$HOME"
     "$installed" guard install --yes
     [ "$(readlink "$installed")" = /usr/local/bin/chatty ]
-    [ "$(stat -c '%u %a' /usr/local/bin/chatty)" = '0 755' ]
-    [ "$(ls -A /usr/local/bin)" = chatty ]
+    [ "$(stat -c '%u %a' /usr/local/bin/chatty /usr/local/bin/chatty.sums | tr '\n' ' ')" = '0 711 0 644 ' ]
+    [ "$(ls -A /usr/local/bin | tr '\n' ' ')" = 'chatty chatty.sums ' ]
     cmp "$3" /usr/local/bin/chatty
     "$installed" guard | grep 'Kernel guard (ring 0): on'
     "$installed" guard remove --yes

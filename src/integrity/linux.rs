@@ -1,8 +1,14 @@
 //! What the watchdog looks at on Linux, mostly through /proc.
 
 use super::*;
+use crate::lockdown::sums::Sums;
 use std::collections::BTreeSet;
+use std::io;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+pub mod proc;
+pub use proc::{remember_limits, unseen};
 
 /// One line of /proc/<pid>/maps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,11 +76,11 @@ pub fn foreign(m: &Mapping, known: &[CodeRegion]) -> Option<String> {
 
 /// The libraries in Chatty that come from outside the system's folders.
 pub fn libraries_from_elsewhere() -> Vec<String> {
-    let own = std::fs::read_link("/proc/self/exe").unwrap_or_default();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let own = proc::read_link("/proc/self/exe").unwrap_or_default();
+    let maps = proc::read("/proc/self/maps").unwrap_or_default();
     let mut found: Vec<String> = parse_maps(&maps)
         .into_iter()
-        .filter(|m| executable(m) && file_backed(m) && std::path::Path::new(&m.path) != own)
+        .filter(|m| executable(m) && file_backed(m) && Path::new(&m.path) != own)
         .filter(|m| !SYSTEM_LIBRARIES.iter().any(|dir| m.path.starts_with(dir)))
         .map(|m| m.path)
         .collect();
@@ -83,59 +89,165 @@ pub fn libraries_from_elsewhere() -> Vec<String> {
 }
 
 pub fn foreign_code(known: &[CodeRegion]) -> Vec<String> {
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let maps = proc::read("/proc/self/maps").unwrap_or_default();
     parse_maps(&maps).iter().filter_map(|m| foreign(m, known)).collect()
 }
 
-pub fn hash(mem: &std::fs::File, start: u64, end: u64) -> Option<[u8; 32]> {
+/// Copy this process's own memory at `start` into `into`. Unlike `/proc/self/mem`, this needs no file: none
+/// that a closed process may not open, and none that a child of Chatty holds a copy of. And unlike a
+/// pointer, it gives an error for memory that is gone.
+///
+/// Whoever starts a program can have another one answer its system calls (seccomp). That one can say "done",
+/// but not write here. So each call also copies a mark, and it counts only if the mark arrived.
+#[allow(unsafe_code)]
+fn read_own(start: u64, into: &mut [u8]) -> io::Result<()> {
+    const MARK: [u8; 16] = *b"copied by Linux.";
+    let (mark, mut arrived) = (MARK, [0u8; 16]);
+    let part = |base: *mut u8, len: usize| libc::iovec { iov_base: base.cast(), iov_len: len };
+    let whole = into.len() + MARK.len();
+    let from = [part(start as *mut u8, into.len()), part(mark.as_ptr().cast_mut(), MARK.len())];
+    let to = [part(into.as_mut_ptr(), into.len()), part(arrived.as_mut_ptr(), MARK.len())];
+    // SAFETY: the kernel writes only to `to`: two buffers borrowed or owned here, of the lengths given. It checks
+    // the addresses in `from` itself, and only reads there.
+    let copied = unsafe { libc::process_vm_readv(std::process::id() as libc::pid_t, to.as_ptr(), 2, from.as_ptr(), 2, 0) };
+    if copied < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // (the compiler can't see that the call changed `arrived`: it must read it again)
+    if copied as usize != whole || std::hint::black_box(arrived) != MARK {
+        return Err(io::Error::other("the system did not copy all of it"));
+    }
+    Ok(())
+}
+
+pub fn hash(start: u64, end: u64) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut at = start;
     while at < end {
         let n = ((end - at) as usize).min(buffer.len());
-        mem.read_exact_at(&mut buffer[..n], at).ok()?;
+        read_own(at, &mut buffer[..n])?;
         digest(&buffer[..n], &mut hasher);
         at += n as u64;
     }
-    Some(hasher.finalize().into())
+    Ok(hasher.finalize().into())
+}
+
+/// Whether the code of `region` is still in Chatty. A library may be unloaded; code that is there but can't be
+/// read is another matter. Unknown counts as yes.
+pub fn still_there(region: &CodeRegion) -> bool {
+    let Ok(maps) = proc::read("/proc/self/maps") else { return true };
+    parse_maps(&maps).iter().any(|m| executable(m) && m.inode == region.inode && m.start < region.end && region.start < m.end)
 }
 
 /// Whether the region `m` of memory still holds exactly what its file on
 /// disk has there. Code needs no relocation once loaded (no text
 /// relocations in PIE programs and shared libraries), so any difference
-/// is a hook put in before the watch began. Unknown counts as yes.
-pub fn matches_file(mem: &std::fs::File, m: &Mapping) -> bool {
-    let Ok(file) = std::fs::File::open(&m.path) else { return true };
-    let Ok(size) = file.metadata().map(|meta| meta.len()) else { return true };
-    let len = (m.end - m.start).min(size.saturating_sub(m.offset)); // past the end of the file is zeros
+/// is a hook put in before the watch began. An error says why it can't be told.
+///
+/// The locked program can't be read, not even by itself. It is compared with
+/// what root wrote down about it (`lockdown::sums`), and the kernel must say that
+/// every page is still the file's own (see `untouched`).
+pub fn matches_file(m: &Mapping) -> io::Result<bool> {
+    let file = match std::fs::File::open(&m.path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Another file in the program's place is not the one that runs.
+            let own = proc::read_link("/proc/self/exe")?;
+            if own == Path::new(&m.path) {
+                let running = file_id("/proc/self/exe").ok_or_else(|| io::Error::other("the system doesn't say which file runs"))?;
+                if file_id(&m.path) != Some(running) {
+                    return Ok(false);
+                }
+            }
+            let untouched = untouched(&proc::read("/proc/self/smaps")?, m);
+            if untouched == Some(false) {
+                return Ok(false);
+            }
+            let sums = Sums::of(Path::new(&m.path)).map_err(io::Error::other)?;
+            // Code that is not cut into the parts that root saw was made writable since.
+            let Some((length, expected)) = sums.code(m.offset, m.end - m.start) else { return Ok(false) };
+            if hash(m.start, m.start + length)? != expected {
+                return Ok(false);
+            }
+            return untouched.ok_or_else(|| io::Error::other("its file can't be read, and the system doesn't say whether it was changed"));
+        }
+        Err(e) => return Err(e),
+    };
+    let len = (m.end - m.start).min(file.metadata()?.len().saturating_sub(m.offset)); // past the end of the file is zeros
     let (mut on_disk, mut in_memory) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     let mut done = 0;
     while done < len {
         let n = ((len - done) as usize).min(on_disk.len());
-        if file.read_exact_at(&mut on_disk[..n], m.offset + done).is_err()
-            || mem.read_exact_at(&mut in_memory[..n], m.start + done).is_err()
-        {
-            return true;
-        }
+        file.read_exact_at(&mut on_disk[..n], m.offset + done)?;
+        read_own(m.start + done, &mut in_memory[..n])?;
         if on_disk[..n] != in_memory[..n] {
-            return false;
+            return Ok(false);
         }
         done += n as u64;
     }
-    true
+    Ok(true)
 }
 
-/// Every file-backed executable region now: Chatty and its libraries.
-pub fn baseline(mem: &std::fs::File) -> Vec<CodeRegion> {
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return Vec::new() };
+/// Whether every page of `m` is still the file's own, from the text of
+/// /proc/self/smaps. Whoever writes to code (a debugger, a hook), even to put
+/// the old bytes back, makes the kernel give the process a copy of that page,
+/// which no longer belongs to the file: it counts as anonymous, or as swapped
+/// out. None if the text doesn't say so for all of `m`.
+pub fn untouched(smaps: &str, m: &Mapping) -> Option<bool> {
+    let (mut covered, mut copied) = (0, 0);
+    let mut lines = smaps.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(part) = parse_maps(line).pop() else { continue };
+        let (mut anonymous, mut swapped) = (None, None);
+        while let Some(field) = lines.next_if(|line| parse_maps(line).is_empty()) {
+            let kilobytes = |name| field.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok();
+            anonymous = anonymous.or_else(|| kilobytes("Anonymous:"));
+            // (not "Swap:", which also counts a file in memory, tmpfs, that is itself swapped out)
+            swapped = swapped.or_else(|| kilobytes("SwapPss:"));
+        }
+        if part.start < m.end && m.start < part.end {
+            if part.inode != m.inode {
+                return Some(false);
+            }
+            covered += part.end.min(m.end) - part.start.max(m.start);
+            copied += anonymous?.saturating_add(swapped?);
+        }
+    }
+    (covered == m.end - m.start).then_some(copied == 0)
+}
+
+/// Where Chatty's own code is in its program file, and how much room each part has in memory.
+pub fn own_code() -> Vec<(u64, u64)> {
+    let own = proc::read_link("/proc/self/exe").unwrap_or_default();
+    let maps = proc::read("/proc/self/maps").unwrap_or_default();
+    let maps = parse_maps(&maps).into_iter().filter(|m| executable(m) && file_backed(m) && Path::new(&m.path) == own);
+    maps.map(|m| (m.offset, m.end - m.start)).collect()
+}
+
+/// Whether there is something to compare Chatty's own code with: its program file, or what root wrote down about it.
+pub fn can_compare() -> Result<(), String> {
+    let own = proc::read_link("/proc/self/exe").map_err(|e| format!("it cannot find Chatty's program: {e}"))?;
+    match std::fs::File::open(&own) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Sums::of(&own).map(drop).map_err(|why| {
+            format!("only root can read Chatty's program, {}, but {why}. To correct that: chatty guard lock", own.display())
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Every file-backed executable region now: Chatty and its libraries. An error
+/// says which can't be checked: then the watch does not begin.
+pub fn baseline() -> Result<Vec<CodeRegion>, String> {
+    let maps = proc::read("/proc/self/maps").map_err(|e| format!("it cannot list Chatty's own code (/proc/self/maps: {e})"))?;
     parse_maps(&maps)
         .into_iter()
         .filter(|m| executable(m) && file_backed(m))
-        .filter_map(|m| {
-            let hash = hash(mem, m.start, m.end)?;
+        .map(|m| {
             let name = m.path.rsplit('/').next().unwrap_or(&m.path).to_owned();
-            let pristine = matches_file(mem, &m);
-            Some(CodeRegion { start: m.start, end: m.end, inode: m.inode, name, hash, pristine })
+            let hash = hash(m.start, m.end).map_err(|e| format!("it cannot read Chatty's own code in memory ({name}: {e})"))?;
+            let pristine = matches_file(&m).map_err(|e| format!("it cannot compare Chatty's code with its file ({name}: {e})"))?;
+            Ok(CodeRegion { start: m.start, end: m.end, inode: m.inode, name, hash, pristine })
         })
         .collect()
 }
@@ -147,22 +259,22 @@ pub fn tracer_pid(status: &str) -> Option<u32> {
 }
 
 fn name_of(pid: u32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|n| n.trim().to_owned()).unwrap_or_else(|_| "?".into())
+    proc::read(format!("/proc/{pid}/comm")).map(|n| n.trim().to_owned()).unwrap_or_else(|_| "?".into())
 }
 
 /// Every process tracing this one. Linux attaches a debugger to a single
 /// thread, and each thread's status names only its own, so all are read.
 pub fn tracers() -> Vec<String> {
-    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().filter_map(|e| Some(e.ok()?.path().join("status")));
+    let threads = proc::list("/proc/self/task").into_iter().flatten().map(|thread| format!("/proc/self/task/{thread}/status"));
     let found: BTreeSet<u32> = std::iter::once("/proc/self/status".into())
         .chain(threads)
-        .filter_map(|status| tracer_pid(&std::fs::read_to_string(status).ok()?)) // a thread may have ended meanwhile
+        .filter_map(|status| tracer_pid(&proc::read(status).ok()?)) // a thread may have ended meanwhile
         .collect();
     found.into_iter().map(|pid| format!("process {pid}, {}", name_of(pid))).collect()
 }
 
 fn pids() -> impl Iterator<Item = u32> {
-    std::fs::read_dir("/proc").into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+    proc::list("/proc").into_iter().flatten().filter_map(|name| name.parse().ok())
 }
 
 /// Which file it is: device, inode, and who owns it.
@@ -178,13 +290,48 @@ pub struct FileId {
 /// itself would hold up the watchdog for ever.
 #[allow(unsafe_code)]
 pub fn file_id(path: &str) -> Option<FileId> {
-    let path = std::ffi::CString::new(path).ok()?;
+    let (mut folder, mut name) = (None, path);
+    if let Some((parent, last)) = path.rsplit_once('/').filter(|(parent, _)| parent.starts_with("/proc")) {
+        proc::metadata(path).ok()?; // whether it is /proc's own
+        (folder, name) = (Some(proc::open(Path::new(parent), libc::O_PATH).ok()?), last);
+    }
+    let within = folder.as_ref().map_or(libc::AT_FDCWD, std::os::fd::AsRawFd::as_raw_fd);
+    let path = std::ffi::CString::new(name).ok()?;
     let wanted = libc::STATX_INO | libc::STATX_UID;
     // SAFETY: all zeros is a valid value of this plain struct of numbers.
     let mut found: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` ends in a zero byte, and `found` is writable and of the type the call fills in.
-    let failed = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), libc::AT_STATX_DONT_SYNC, wanted, &mut found) };
+    // SAFETY: `within` is open, `path` ends in a zero byte, and `found` is writable and of the type the call fills in.
+    let failed = unsafe { libc::statx(within, path.as_ptr(), libc::AT_STATX_DONT_SYNC, wanted, &mut found) };
     (failed == 0).then_some(FileId { device: (found.stx_dev_major, found.stx_dev_minor), inode: found.stx_ino, owner: found.stx_uid })
+}
+
+/// The number that the system's first user namespace has in every Linux.
+pub const FIRST_USERS: u64 = 0xEFFF_FFFD;
+
+/// Whether Chatty runs in a part of the system that another program made, and rules over: a user
+/// namespace. Any program may make one. In it, it can read what is closed to others, and put any
+/// file in any place, also in that of Chatty's program.
+pub fn namespace_risk() -> Option<String> {
+    let path = "/proc/self/ns/user";
+    // (what the link says, not the file it leads to: that one can be shown in another place)
+    let number = |link: &Path| link.to_str()?.strip_prefix("user:[")?.strip_suffix(']')?.parse().ok();
+    let why = match proc::read_link(path) {
+        Ok(link) => match number(&link) {
+            Some(users) if proc::sure() || users != FIRST_USERS => return judge_namespace(users),
+            Some(_) => "it runs on Linux before 5.6, or something refuses it the call openat2".into(),
+            None => link.display().to_string(),
+        },
+        Err(e) => e.to_string(), // (also on a Linux that was built without them, where nothing else is to be had)
+    };
+    Some(format!("Chatty can't tell whether it runs in a part of this system that another program made ({path}: {why})"))
+}
+
+pub fn judge_namespace(users: u64) -> Option<String> {
+    (users != FIRST_USERS).then(|| {
+        "Chatty runs in a user namespace: a part of this system where the program that made it has an administrator's rights. \
+         Some containers and sandboxes work that way. If you use none, don't go on"
+            .into()
+    })
 }
 
 /// Where only an administrator installs programs.
@@ -215,14 +362,14 @@ pub fn processes() -> Vec<Process> {
         .map(|pid| Process {
             pid,
             name: name_of(pid),
-            program: std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|exe| exe.to_string_lossy().into_owned()),
+            program: proc::read_link(format!("/proc/{pid}/exe")).ok().map(|exe| exe.to_string_lossy().into_owned()),
         })
         .collect()
 }
 
 /// The names of the kernel's modules, which only an administrator can load.
 pub fn modules() -> Vec<String> {
-    let text = std::fs::read_to_string("/proc/modules").unwrap_or_default();
+    let text = proc::read("/proc/modules").unwrap_or_default();
     text.lines().filter_map(|line| Some(line.split(' ').next()?.to_owned())).collect()
 }
 
@@ -230,9 +377,8 @@ pub fn modules() -> Vec<String> {
 /// and more for each of its threads.
 fn our_memory() -> Vec<FileId> {
     let own = std::process::id();
-    let threads = std::fs::read_dir(format!("/proc/{own}/task")).into_iter().flatten();
+    let threads = proc::list(format!("/proc/{own}/task")).into_iter().flatten();
     threads
-        .filter_map(|thread| thread.ok()?.file_name().into_string().ok())
         .flat_map(|thread| [format!("/proc/{own}/task/{thread}/mem"), format!("/proc/{thread}/mem")])
         .chain([format!("/proc/{own}/mem")])
         .filter_map(|path| file_id(&path))
@@ -244,14 +390,14 @@ fn our_memory() -> Vec<FileId> {
 /// it, by what it mounts where.
 fn is_open_in(pid: u32, fd: &str, memory: &[FileId]) -> bool {
     let link = format!("/proc/{pid}/fd/{fd}");
-    let Ok(name) = std::fs::read_link(&link) else { return false };
+    let Ok(name) = proc::read_link(&link) else { return false };
     let name = name.to_string_lossy();
     if !name.starts_with('/') {
         return false; // a socket, a pipe: most of what is open
     }
     // Rule out the others without following the link: for a file on a network
     // drive, that alone may wait for the network.
-    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap_or_default();
+    let info = proc::read(format!("/proc/{pid}/fdinfo/{fd}")).unwrap_or_default();
     let possible = match inode_in(&info) {
         Some(inode) => memory.iter().any(|m| m.inode == inode),
         None => name.trim_end_matches(" (deleted)").ends_with("/mem"), // before Linux 5.14
@@ -275,9 +421,14 @@ pub fn inode_in(fdinfo: &str) -> Option<u64> {
 pub fn memory_holders() -> Vec<String> {
     let own = std::process::id();
     let memory = our_memory();
+    if memory.is_empty() {
+        proc::blind("which file is Chatty's memory can't be told, so neither who has it open".into());
+        return Vec::new();
+    }
     let holds = |pid: u32| {
-        let mut fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.filter_map(Result::ok);
-        fds.any(|fd| is_open_in(pid, &fd.file_name().to_string_lossy(), &memory))
+        let fds = proc::list(format!("/proc/{pid}/fd")).ok()?;
+        fds.iter()
+            .any(|fd| is_open_in(pid, fd, &memory))
             .then(|| format!("{} (process {pid}) has Chatty's memory open, to read or change it", name_of(pid)))
     };
     pids().filter(|&pid| pid != own).filter_map(holds).collect()
@@ -295,7 +446,8 @@ pub fn of_the_kernel(stat: &str) -> bool {
 /// can't tell whether they have its memory open.
 fn closed() -> usize {
     let refused = |pid: &u32| {
-        std::fs::read_dir(format!("/proc/{pid}/fd")).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        let folder = proc::open(Path::new(&format!("/proc/{pid}/fd")), libc::O_RDONLY | libc::O_DIRECTORY);
+        folder.is_err_and(|e| matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData))
             && !of_the_kernel(&std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default())
     };
     pids().filter(refused).count()
@@ -304,7 +456,7 @@ fn closed() -> usize {
 /// What `memory_holders` could not look into, for people to read.
 pub fn not_inspected() -> Option<String> {
     // Every system has a process 1: without it, /proc hides the programs of others (hidepid).
-    if !std::path::Path::new("/proc/1").exists() {
+    if !Path::new("/proc/1").exists() {
         return Some("this system hides other users' programs, so Chatty can't look for spy tools among them".into());
     }
     if our_memory().is_empty() {
@@ -319,4 +471,4 @@ pub fn not_inspected() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

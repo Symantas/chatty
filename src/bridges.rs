@@ -215,8 +215,8 @@ impl Bridges {
         self.lines.len() + self.public.len()
     }
 
-    /// The settings that have `program`, about to be run by `command`, use these bridges and nothing else.
-    pub fn settings(&self, program: &Program, command: &mut Command) -> Result<String, String> {
+    /// All bridges, the public ones that come with `program` too.
+    fn all(&self, program: &Program) -> Result<Vec<String>, String> {
         let mut lines = self.lines.clone();
         if !self.public.is_empty() {
             let known = program.libraries.as_ref().map(|folder| folder.join("pluggable_transports").join("pt_config.json"));
@@ -226,8 +226,30 @@ impl Bridges {
                 lines.extend(public_bridges(&text, name)?);
             }
         }
+        Ok(lines)
+    }
+
+    /// The disguises that these bridges need of lyrebird.
+    pub fn disguises(&self, program: &Program) -> Result<Vec<String>, String> {
+        let lines = self.all(program)?;
+        let needed: std::collections::BTreeSet<&str> = lines.iter().filter_map(|line| transport(line)).collect();
+        Ok(needed.into_iter().map(str::to_owned).collect())
+    }
+
+    /// The settings that have `program`, about to be run by `command`, use these bridges and nothing else.
+    pub fn settings(&self, program: &Program, command: &mut Command) -> Result<String, String> {
+        self.settings_with(program, command, None)
+    }
+
+    /// The same, with a lyrebird that runs already: its `ports`, for all [`disguises`](Self::disguises).
+    pub fn settings_with(&self, program: &Program, command: &mut Command, ports: Option<&Ports>) -> Result<String, String> {
+        let lines = self.all(program)?;
         let mut settings = String::from("UseBridges 1\n");
-        if lines.iter().any(|line| transport(line).is_some()) {
+        if let Some(ports) = ports {
+            for (name, port) in ports {
+                settings.push_str(&format!("ClientTransportPlugin {name} socks5 {port}\n"));
+            }
+        } else if lines.iter().any(|line| transport(line).is_some()) {
             const MISSING: &str = "your bridges need lyrebird, which comes with Chatty's own Tor; this Tor has none";
             let lyrebird = program.transports.as_ref().ok_or(MISSING)?;
             let (Some(folder), Some(name)) = (lyrebird.parent(), lyrebird.file_name().and_then(|n| n.to_str())) else {
@@ -242,6 +264,38 @@ impl Bridges {
             settings.push_str(&format!("Bridge {line}\n"));
         }
         Ok(settings)
+    }
+}
+
+/// Where a lyrebird that runs takes connections for each disguise, on this computer.
+pub type Ports = std::collections::BTreeMap<String, SocketAddr>;
+
+/// What lyrebird says in a line while it starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Said {
+    /// It takes connections for this disguise here.
+    Port(String, SocketAddr),
+    /// It opened all it could.
+    Done,
+    /// It cannot go on, or not with a disguise.
+    Failed,
+    /// Nothing that Chatty needs to know.
+    Other,
+}
+
+/// Read a line of lyrebird's, as Tor's specification of pluggable transports has them.
+pub fn hear(line: &str) -> Said {
+    let words: Vec<&str> = line.split_ascii_whitespace().collect();
+    match words[..] {
+        ["CMETHOD", name, "socks5", address, ..] => match address.parse::<SocketAddr>() {
+            Ok(address) if TRANSPORTS.contains(&name) && address.ip().is_loopback() && address.port() != 0 => {
+                Said::Port(name.to_owned(), address)
+            }
+            _ => Said::Failed,
+        },
+        ["CMETHODS", "DONE"] => Said::Done,
+        ["CMETHOD" | "CMETHOD-ERROR" | "ENV-ERROR" | "VERSION-ERROR" | "PROXY-ERROR", ..] => Said::Failed,
+        _ => Said::Other,
     }
 }
 
@@ -460,6 +514,26 @@ mod tests {
     }
 
     #[test]
+    fn what_lyrebird_says() {
+        assert_eq!(hear("CMETHOD obfs4 socks5 127.0.0.1:4242"), Said::Port("obfs4".into(), "127.0.0.1:4242".parse().unwrap()));
+        assert_eq!(hear("CMETHODS DONE"), Said::Done);
+        for other in ["", "VERSION 1", "STATUS TRANSPORT=obfs4", "LOG SEVERITY=notice MESSAGE=\"CMETHODS DONE\""] {
+            assert_eq!(hear(other), Said::Other, "{other}");
+        }
+        for failed in [
+            "CMETHOD obfs4 socks5 192.0.2.1:4242", // on another computer
+            "CMETHOD obfs4 socks5 127.0.0.1:0",
+            "CMETHOD obfs4 socks4 127.0.0.1:4242",
+            "CMETHOD obfs4\nBridge socks5 127.0.0.1:1",
+            "CMETHOD another socks5 127.0.0.1:4242",
+            "CMETHOD-ERROR obfs4 no such transport",
+            "VERSION-ERROR no-version",
+        ] {
+            assert_eq!(hear(failed), Said::Failed, "{failed}");
+        }
+    }
+
+    #[test]
     fn settings_for_tor() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("pluggable_transports");
@@ -481,6 +555,15 @@ mod tests {
         assert_eq!(started_in, Some(folder));
         assert!(settings("obfs4", &own).unwrap_err().contains("no public obfs4"));
         assert!(settings("snowflake", &program(None, None)).is_err());
+
+        // With a lyrebird that Chatty runs, Tor starts none.
+        let bridges = Bridges::parse(&format!("snowflake\n{plain}")).unwrap();
+        assert_eq!(bridges.disguises(&own).unwrap(), ["snowflake"]);
+        let ports = Ports::from([("snowflake".to_owned(), "127.0.0.1:4242".parse().unwrap())]);
+        let mut command = Command::new("tor");
+        let text = bridges.settings_with(&own, &mut command, Some(&ports)).unwrap();
+        assert!(text.contains("\nClientTransportPlugin snowflake socks5 127.0.0.1:4242\n") && !text.contains(" exec "), "{text}");
+        assert_eq!(command.get_current_dir(), None);
         assert!(settings(&format!("obfs4 {plain} cert=1"), &program(None, None)).unwrap_err().contains("lyrebird"));
     }
 }

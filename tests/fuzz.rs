@@ -494,6 +494,42 @@ fn tor_proxy_answers() {
 }
 
 #[test]
+fn what_lyrebird_says() {
+    let seeds = [
+        "VERSION 1",
+        "CMETHOD obfs4 socks5 127.0.0.1:4242",
+        "CMETHOD snowflake socks5 [::1]:1 ARGS=a",
+        "CMETHOD-ERROR webtunnel no",
+        "CMETHODS DONE",
+    ];
+    fuzz("lyrebird", 15, seeds.map(|line| line.as_bytes().to_vec()).to_vec(), |data| {
+        // What is taken from it ends up in Tor's settings: no more than a known name, and a port on this computer.
+        if let chatty::bridges::Said::Port(name, address) = chatty::bridges::hear(&String::from_utf8_lossy(data)) {
+            assert!(["obfs4", "webtunnel", "snowflake", "meek_lite"].contains(&name.as_str()), "{name:?}");
+            assert!(address.ip().is_loopback() && address.port() != 0, "{address}");
+        }
+    });
+}
+
+/// What root wrote down about the locked program: whatever is read says the same once written again.
+#[cfg(target_os = "linux")]
+#[test]
+fn hashes_of_the_program() {
+    use chatty::lockdown::sums::Sums;
+    let (first, hash) = ("Hashes of Chatty's program, which only root can read. Written by: chatty guard on", "0f".repeat(32));
+    let seed = format!("{first}\nfile 100 1700000000 5\nprogram {hash}\ncode 0 50 {hash}\ncode 50 50 {hash}\n");
+    let read = Sums::parse(&seed).expect("the seed is what Chatty writes");
+    assert_eq!(read.text(), seed);
+    fuzz("hashes of the program", 27, vec![seed.into_bytes()], |data| {
+        let Some(sums) = std::str::from_utf8(data).ok().and_then(Sums::parse) else { return };
+        assert_eq!(Sums::parse(&sums.text()), Some(sums.clone()));
+        for (offset, room) in [(0, 0), (0, 50), (50, u64::MAX), (u64::MAX, u64::MAX)] {
+            assert!(sums.code(offset, room).is_none_or(|(length, _)| length <= room));
+        }
+    });
+}
+
+#[test]
 fn bridges() {
     let print = "0123456789ABCDEF0123456789ABCDEF01234567";
     let seeds = vec![

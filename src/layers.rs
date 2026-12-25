@@ -6,7 +6,7 @@
 use std::fmt;
 
 use crate::keystore::{KeyStore, Protection};
-use crate::{guard, hardening, hardware, integrity, lockdown, locked, tor_bundle, vault};
+use crate::{guard, hardening, hardware, integrity, lockdown, locked, starter, tor, tor_bundle, vault};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -55,7 +55,8 @@ fn on_or(on: bool, why: &str) -> State {
 }
 
 /// The layers that [`all`] leaves out until then.
-pub const ONCE_UNLOCKED: &str = "look at devices, rollback protection, cover, lock when away, clearing what you read, Chatty's own Tor";
+pub const ONCE_UNLOCKED: &str =
+    "look at devices, rollback protection, cover, lock when away, clearing what you read, Chatty's own Tor, closed Tor memory";
 
 /// All layers. Those that your signed store tells of only once it is unlocked.
 pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
@@ -68,6 +69,11 @@ pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
         Layer { name: "guarded keys", state: keys() },
         Layer { name: "key tied to this computer", state: tied(store) },
     ];
+    #[cfg(target_os = "linux")]
+    layers.insert(6, Layer { name: "hidden keys", state: hidden() });
+    if let Some(closed) = starter::closed_from_start() {
+        layers.insert(3, Layer { name: "closed from the start", state: closed.map_or_else(State::Missing, |()| State::On) });
+    }
     let Ok(chosen) = store.protection() else { return layers };
     let devices = if hardware::supported() {
         on_or(hardware::watching(), ON)
@@ -79,6 +85,9 @@ pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
     layers.extend(window(chosen, shown));
     if let Some(tor) = tor_bundle::used() {
         layers.push(Layer { name: "Chatty's own Tor", state: on_or(tor.own, &format!("it uses {}", tor.path.display())) });
+    }
+    if let Some(memory) = tor::memory() {
+        layers.push(Layer { name: "closed Tor memory", state: tors_memory(memory) });
     }
     layers
 }
@@ -110,12 +119,30 @@ pub fn line(layers: &[Layer]) -> String {
 
 fn program() -> State {
     if lockdown::running_locked() {
-        return State::On;
+        return locked_program();
     }
     match lockdown::locked() {
-        Some(locked) => State::Missing(format!("this is another copy than the locked one, {}", locked.display())),
-        None => State::Missing(format!("other programs of yours can replace it; {ON}")),
+        Some(locked) => State::Missing(format!(
+            "this is another copy than the locked one, {}: other programs of yours can replace it, and get in as it starts",
+            locked.display()
+        )),
+        None => State::Missing(format!("other programs of yours can replace it, and get in as it starts; {ON}")),
     }
+}
+
+/// Whether the locked program, which is this one, was closed to your other programs from its first instruction.
+fn locked_program() -> State {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(why) = lockdown::program().map_or(Ok(()), |program| lockdown::sums::check(&program)) {
+            return State::Missing(format!("{why}; to correct that: chatty guard lock"));
+        }
+        // (Root can read every program, and so can what runs as root.)
+        if hardening::euid() != 0 && !lockdown::sums::born_closed() {
+            return State::Missing("your other programs could get in as this one started: close Chatty and open it again".into());
+        }
+    }
+    State::On
 }
 
 fn kernel_guard(status: guard::Status, unsupported: Option<String>) -> State {
@@ -125,6 +152,14 @@ fn kernel_guard(status: guard::Status, unsupported: Option<String>) -> State {
         (guard::Status::Off, None) => State::Missing(ON.into()),
         (guard::Status::Unsupported, None) => State::NotHere("this system cannot run it".into()),
         (status, None) => State::Missing(status.to_string()),
+    }
+}
+
+fn tors_memory(memory: tor::Memory) -> State {
+    match memory {
+        tor::Memory::Closed => State::On,
+        tor::Memory::Open(why) => State::Missing(format!("other programs of yours can read who your friends are there: {why}")),
+        tor::Memory::NotHere(why) => State::NotHere(why),
     }
 }
 
@@ -140,6 +175,15 @@ fn keys() -> State {
         return State::NotHere("this system has no page protection for them".into());
     }
     locked::swap_risk().map_or(State::On, State::Missing)
+}
+
+/// Whether the keys are out of reach even for a program that opened Chatty's memory as it started.
+#[cfg(target_os = "linux")]
+fn hidden() -> State {
+    match locked::hidden() {
+        Some(hidden) => hidden.map_or_else(State::Missing, |()| State::On),
+        None => State::NotHere("this kernel has no memory that it can't read itself (memfd_secret)".into()),
+    }
 }
 
 fn tied(store: &KeyStore) -> State {

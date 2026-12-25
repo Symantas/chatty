@@ -68,14 +68,11 @@ impl Place {
         Place { program: locked.to_path_buf(), entry: self.entry.clone() }.add_entry_instead_of(Some(folder))
     }
 
-    /// Undo `lead_to`: this program again, copied from the locked one.
-    pub fn lead_back(&self, locked: &Path) -> Result<(), String> {
+    /// Undo `lead_to`: this program again, with the bytes of the locked one.
+    pub fn lead_back(&self, program: &[u8], locked: &Path) -> Result<(), String> {
         let folder = self.program.parent().ok_or("no folder to install to")?;
-        std::fs::read(locked)
-            .and_then(|bytes| {
-                std::fs::create_dir_all(folder)?;
-                put(&bytes, folder, &self.program)
-            })
+        std::fs::create_dir_all(folder)
+            .and_then(|()| put(program, folder, &self.program))
             .map_err(|e| format!("cannot write {}: {e}", self.program.display()))?;
         self.add_entry_instead_of(locked.parent())
     }
@@ -108,14 +105,18 @@ $key.Close()";
         if let Some(folder) = self.entry.parent() {
             std::fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
         }
-        let output = Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+        let mut command = Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
+        command
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
             .env("CHATTY_ENTRY", &self.entry)
             .env("CHATTY_PROGRAM", &self.program)
             .env("CHATTY_OLD_BIN", old.unwrap_or(Path::new("")))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = crate::hardening::spawn(&mut command)
+            .and_then(|it| it.wait_with_output())
             .map_err(|e| format!("cannot start PowerShell to add Chatty to the Start menu: {e}"))?;
         if output.status.success() && self.entry.exists() {
             return Ok(());

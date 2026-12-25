@@ -274,6 +274,7 @@ fn nothing_but_a_debugger_is_a_reason_to_erase_and_only_if_you_chose_it() {
             Finding::NewDevice(text()),
             Finding::SecretModified,
             Finding::WatchedFromStart,
+            Finding::Blinded(text()),
             Finding::WatchdogStopped,
         ];
         for other in &others {
@@ -339,23 +340,35 @@ fn keys_stay_locked_without_a_watchdog() {
     assert!(in_child("keys_stay_locked_without_a_watchdog").success());
 }
 
-/// The watchdog that halts is found by the second thread.
+/// The watchdog that halts is found by the clock, however seldom somebody asks.
 #[test]
 fn a_watchdog_that_stops_looking_stops_chatty() {
     if is_child() {
-        static BEATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        std::thread::spawn(|| heartbeat::listen(&BEATS, Duration::from_millis(20)));
-        for _ in 0..50 {
-            BEATS.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(20));
+        let unseen = heartbeat::Unseen::new();
+        let mut now = Duration::ZERO;
+        let mut ask = |after: u64| {
+            now += Duration::from_secs(after);
+            unseen.ask(now)
+        };
+        for _ in 0..100 {
+            heartbeat::judge(ask(1));
+            unseen.looked();
         }
+        // Halted as a whole (Ctrl-Z, asleep), Chatty was not without its watchdog.
+        assert!(ask(3600) < Duration::from_secs(10));
+        unseen.looked();
+        // Several may ask, and time counts once.
+        assert_eq!((ask(4), ask(0), ask(4)), (Duration::from_secs(4), Duration::from_secs(4), Duration::from_secs(8)));
+        unseen.looked();
         eprintln!("it was left alone while it looked");
-        std::thread::sleep(Duration::from_secs(20));
+        (0..29).for_each(|_| heartbeat::judge(ask(1)));
+        eprintln!("and for a while after");
+        heartbeat::judge(ask(1));
         std::process::exit(1);
     }
     let (status, said) = in_child_heard("a_watchdog_that_stops_looking_stops_chatty");
     assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
-    assert!(said.contains("it was left alone while it looked") && said.contains("was halted"), "{said}");
+    assert!(said.contains("and for a while after") && said.contains("was halted"), "{said}");
 }
 
 #[cfg(windows)]
@@ -434,7 +447,7 @@ mod windows_only {
         // Not code of a loaded image: never compared (it may be a reused range).
         assert_eq!(windows::hash(start, end), None);
         assert!(!windows::modules().is_empty());
-        assert!(!windows::baseline().is_empty(), "no code regions found");
+        assert!(!windows::baseline().unwrap().is_empty(), "no code regions found");
         assert!(windows::processes().iter().any(|(pid, _)| *pid == std::process::id()));
     }
 }
@@ -490,7 +503,7 @@ mod linux_only {
         assert_eq!(in_child("linux_only::injected_code_stops_chatty").code(), Some(TAMPER_EXIT));
     }
 
-    /// With no file to be had, /proc/self/mem can't be opened either.
+    /// With no file to be had, nothing can be compared.
     #[test]
     #[allow(unsafe_code)]
     fn keys_stay_locked_if_the_watchdog_cannot_start() {
@@ -509,10 +522,61 @@ mod linux_only {
             }
             assert!(!watching());
             let refused = store.unlock(b"passphrase").map(drop).unwrap_err().to_string();
-            assert!(refused.contains("/proc/self/mem") && refused.contains("Your keys stay locked"), "{refused}");
+            assert!(refused.contains("Too many open files") && refused.contains("Your keys stay locked"), "{refused}");
             return;
         }
         assert!(in_child("linux_only::keys_stay_locked_if_the_watchdog_cannot_start").success());
+    }
+
+    /// Any program of yours can do that to Chatty (prlimit). It then sees nothing, and must not take that for all being well.
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_watchdog_that_may_open_no_files_stops_chatty() {
+        if is_child() {
+            crate::hardening::harden_process();
+            assert_eq!(check_now(), Ok(()));
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: getrlimit writes into, and setrlimit reads, a limit of ours.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                limit.rlim_cur = 0;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            wait_for_the_watchdog();
+        }
+        let (status, said) = in_child_heard("linux_only::a_watchdog_that_may_open_no_files_stops_chatty");
+        assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
+        assert!(said.contains("another program lowered how many files") && said.contains("cannot be read"), "{said}");
+    }
+
+    /// Whoever starts Chatty can put something else where it looks.
+    #[test]
+    fn a_false_proc_stops_chatty() {
+        const NAME: &str = "linux_only::a_false_proc_stops_chatty";
+        if is_child() {
+            crate::hardening::harden_process();
+            wait_for_the_watchdog();
+        }
+        let test = format!("exec \"$0\" --exact integrity::tests::{NAME} --nocapture --test-threads=1");
+        let started = |how: &[&str], before: &str| {
+            let script = format!("{before} {test}");
+            let mut command = Command::new("unshare");
+            command.args(how).args(["sh", "-ec", &script]).arg(std::env::current_exe().unwrap());
+            command.env(CHILD, "1").env_remove(ALLOW_DEBUGGING).output().unwrap()
+        };
+        if !Command::new("unshare").args(["-rm", "true"]).status().is_ok_and(|status| status.success()) {
+            eprintln!("skipped: this system does not let everyone make namespaces");
+            return;
+        }
+        for (how, before, why) in [
+            (&["-rm"][..], "mount --bind /etc/passwd /proc/$$/status;", "something else is in its place"),
+            (&["-r", "--pid", "--fork"], "", "/proc shows other programs"),
+        ] {
+            let output = started(how, before);
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(TAMPER_EXIT), "{said}");
+            assert!(said.contains(why), "{said}");
+        }
     }
 
     /// Where a debugger may attach to a closed process (as root), it can halt the watchdog itself.
@@ -540,9 +604,18 @@ mod linux_only {
             line.clear();
             assert!(out.read_line(&mut line).unwrap() > 0, "the child ended");
         }
-        let watchdog = std::fs::read_dir(format!("/proc/{}/task", child.id())).unwrap().flatten().find_map(|thread| {
-            let name = std::fs::read_to_string(thread.path().join("comm")).ok()?;
-            (name.trim() == "chatty-watchdog").then(|| thread.file_name().to_str().unwrap().parse::<libc::pid_t>().unwrap())
+        let look = || {
+            std::fs::read_dir(format!("/proc/{}/task", child.id())).unwrap().flatten().find_map(|thread| {
+                let name = std::fs::read_to_string(thread.path().join("comm")).ok()?;
+                (name.trim() == "chatty-watchdog").then(|| thread.file_name().to_str().unwrap().parse::<libc::pid_t>().unwrap())
+            })
+        };
+        // (A thread takes its name only once it runs.)
+        let watchdog = (0..100).find_map(|_| {
+            look().or_else(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                None
+            })
         });
         let thread = watchdog.expect("no watchdog thread");
         let mut status = 0;
@@ -666,6 +739,85 @@ mod linux_only {
             std::process::exit(1);
         }
         assert_eq!(in_child("linux_only::code_patched_before_the_watch_began_stops_chatty").code(), Some(TAMPER_EXIT));
+    }
+
+    /// Change a byte of `function`, and put it back if `back`, as a debugger's breakpoint does.
+    #[allow(unsafe_code)]
+    fn hook(function: fn() -> u32, back: bool) {
+        let address = function as usize;
+        let start = (address & !4095) as *mut libc::c_void;
+        // SAFETY: the pages are our own code, stay executable, and nobody calls `function` meanwhile or again.
+        unsafe {
+            assert_eq!(libc::mprotect(start, 8192, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC), 0);
+            *(address as *mut u8) ^= 0xff;
+            if back {
+                *(address as *mut u8) ^= 0xff;
+            }
+            assert_eq!(libc::mprotect(start, 8192, libc::PROT_READ | libc::PROT_EXEC), 0);
+        }
+    }
+
+    /// The locked program: nobody but root can read its file, and Linux closes
+    /// the process from its first instruction, to files of its own too.
+    #[test]
+    fn a_program_that_cannot_be_read_is_watched_all_the_same() {
+        const NAME: &str = "linux_only::a_program_that_cannot_be_read_is_watched_all_the_same";
+        if is_child() {
+            let refused = |file: &str| std::fs::File::open(file).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            assert!(refused("/proc/self/exe") && refused("/proc/self/mem"), "this is no test of a closed program");
+            let role = std::env::var(CHILD).unwrap();
+            match role.as_str() {
+                "changed before" => hook(patched_early, false),
+                "changed before, and back" => hook(patched_early, true),
+                _ => {}
+            }
+            crate::hardening::harden_process(); // stops the process if it was changed before
+            if role == "without its hashes" {
+                assert!(heartbeat::working().unwrap_err().contains("chatty guard lock"));
+                return;
+            }
+            assert_eq!(heartbeat::working(), Ok(()));
+            assert_eq!(found_now(), []);
+            // A child would hold a copy of an open memory file until it is another program, and pass for a spy.
+            let open = std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
+            assert!(!open.into_iter().any(|file| file.ends_with("mem")), "Chatty holds its own memory open");
+            assert!(refused("/proc/self/mem"), "the process was opened");
+            if role == "changed later" {
+                hook(patched_later, false);
+                wait_for_the_watchdog();
+            }
+            return;
+        }
+        let Some(installed) = linux::tests::Installed::new() else { return println!("skipped: it needs root") };
+        for (role, code) in [
+            ("unchanged", Some(0)),
+            ("changed before", Some(TAMPER_EXIT)),
+            ("changed before, and back", Some(TAMPER_EXIT)),
+            ("changed later", Some(TAMPER_EXIT)),
+            ("without its hashes", Some(0)),
+        ] {
+            if role == "without its hashes" {
+                assert!(linux::tests::as_root("rm".as_ref()).unwrap().arg(installed.0.join("chatty.sums")).status().unwrap().success());
+            }
+            let output =
+                installed.command(&format!("integrity::tests::{NAME}")).env(CHILD, role).env_remove(ALLOW_DEBUGGING).output().unwrap();
+            assert_eq!(output.status.code(), code, "{role}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    /// Code that is still there but can't be read any more is not taken for unchanged.
+    #[test]
+    #[allow(unsafe_code)]
+    fn code_hidden_from_the_watchdog_stops_chatty() {
+        if is_child() {
+            crate::hardening::harden_process();
+            let start = (patched_later as fn() -> u32 as usize & !4095) as *mut libc::c_void;
+            // SAFETY: a page of our own code, which stays executable.
+            assert_eq!(unsafe { libc::mprotect(start, 4096, libc::PROT_EXEC) }, 0);
+            assert!(matches!(&found_now()[..], [Finding::CodeModified(what)] if what.contains("no longer be read")), "{:?}", found_now());
+            wait_for_the_watchdog();
+        }
+        assert_eq!(in_child("linux_only::code_hidden_from_the_watchdog_stops_chatty").code(), Some(TAMPER_EXIT));
     }
 
     /// Two pieces of executable memory that no file backs, as shellcode

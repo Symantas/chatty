@@ -18,7 +18,7 @@
 //!   It is off again at the next restart, unless you ask for `--boot`, or
 //!   with `chatty guard remove`.
 //! * It does one thing: it stops other processes from debugging or profiling
-//!   Chatty or opening its memory (see `bpf/chatty_guard.bpf.c`), also those
+//!   Chatty, opening its memory, or halting or limiting its watchdog (see `bpf/chatty_guard.bpf.c`), also those
 //!   that got ready before Chatty started: a process that is being debugged or
 //!   profiled can't become Chatty. While it is loaded, nobody can profile the
 //!   whole computer in a way that copies or follows every program's stack
@@ -209,7 +209,7 @@ mod imp {
     static OBJECT: &[u8] = aya::include_bytes_aligned!("guard/chatty_guard.bpf.o");
 
     /// (program name in the object, LSM hook)
-    const PROGRAMS: [(&str, &str); 9] = [
+    const PROGRAMS: [(&str, &str); 13] = [
         ("chatty_ptrace_access_check", "ptrace_access_check"),
         ("chatty_ptrace_traceme", "ptrace_traceme"),
         ("chatty_bprm_check_security", "bprm_check_security"),
@@ -218,9 +218,15 @@ mod imp {
         ("chatty_perf_event_read", "perf_event_read"),
         ("chatty_perf_event_write", "perf_event_write"),
         ("chatty_capable", "capable"),
+        ("chatty_task_alloc", "task_alloc"),
+        ("chatty_task_setrlimit", "task_setrlimit"),
+        ("chatty_task_setscheduler", "task_setscheduler"),
+        ("chatty_task_kill", "task_kill"),
         ("chatty_task_prctl", "task_prctl"),
     ];
     const MAPS: [&str; 4] = ["protected", "enrolled", "config", "events"];
+    /// Not pinned: what the guard keeps about single threads.
+    const THREAD_MAPS: [&str; 2] = ["opening", "label"];
 
     /// struct exe_id, struct config and struct event of the BPF program, as words.
     type ExeId = [u64; 2];
@@ -306,7 +312,7 @@ mod imp {
             let btf = Btf::from_sys_fs().map_err(|e| GuardError(format!("cannot read the kernel's BTF: {e}")))?;
             let mut bpf = EbpfLoader::new()
                 .btf(Some(&btf))
-                .allow_unsupported_maps() // task storage ("opening"), which aya has no type for
+                .allow_unsupported_maps() // task storage (THREAD_MAPS), which aya has no type for
                 .load(OBJECT)
                 .map_err(|e| GuardError(format!("the kernel refused the guard's maps: {e}")))?;
             let mut links = Vec::new();
@@ -360,9 +366,9 @@ mod imp {
         fn freeze(&mut self) -> Result<(), GuardError> {
             use std::os::fd::{AsFd, AsRawFd};
             const BPF_MAP_FREEZE: libc::c_int = 22;
-            for name in MAPS.into_iter().chain(["opening"]) {
+            for name in MAPS.into_iter().chain(THREAD_MAPS) {
                 let fd = match self.map(name) {
-                    // (Unsupported: by aya, which has no name for task storage, "opening".)
+                    // (Unsupported: by aya, which has no name for task storage.)
                     Map::Array(data) | Map::HashMap(data) | Map::Unsupported(data) => data.fd().as_fd().as_raw_fd(),
                     _ => return err(format!("the guard's {name} map is not what was built")),
                 };
@@ -625,6 +631,9 @@ mod imp {
             3 => "start under a debugger or profiler",
             4 => "profile (perf)",
             5 => "copy or follow every program's stack or registers (perf)",
+            6 => "change its limits (prlimit)",
+            7 => "change when or where it runs (sched_setscheduler, sched_setaffinity)",
+            8 => "halt it (SIGSTOP and the like)",
             _ if mode & 0x02 != 0 => "debug or read/write memory (ptrace attach, /proc/<pid>/mem, process_vm_readv/writev)",
             _ => "inspect (/proc/<pid>/maps, environ, ...)",
         };

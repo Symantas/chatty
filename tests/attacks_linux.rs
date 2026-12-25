@@ -39,38 +39,71 @@ fn is_root() -> bool {
     chatty::hardening::euid() == 0
 }
 
-/// Run the test `name` as an ordinary user: here, or if this is root, in this program started again.
-fn as_user(name: &str, test: impl FnOnce()) {
+/// A folder of root's with the programs, and in it Chatty as the installer leaves it: root's, and closed by itself
+/// to everyone else (`chatty guard lock` has the same command run in `/usr/local/bin`).
+struct Installed(PathBuf);
+
+impl Installed {
+    fn new() -> Installed {
+        let script = "set -e; umask 022; dir=$(mktemp -d /tmp/chatty-attacks.XXXXXX); chmod 755 $dir
+            cp \"$1\" $dir/attacks; cp \"$2\" $dir/chatty; cp \"$3\" $dir/fake-tor.sh; chmod 755 $dir/*
+            $dir/chatty --as-administrator lock; echo $dir";
+        let mut command = as_root("sh");
+        command.args(["-c", script, "sh"]).arg(std::env::current_exe().unwrap()).args([program(), stand_in_tor()]);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        let dir = Installed(String::from_utf8(output.stdout).unwrap().trim().into());
+        assert_eq!(std::fs::metadata(dir.0.join("chatty")).unwrap().permissions().mode() & 0o7777, 0o711);
+        dir
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = as_root("rm").arg("-r").arg(&self.0).status();
+    }
+}
+
+/// `program`, run as root.
+fn as_root(program: &str) -> Command {
+    let mut command = Command::new(if is_root() { program } else { "sudo" });
     if !is_root() {
+        command.args(["-n", program]);
+    }
+    command
+}
+
+/// Run the test `name` as an ordinary user, in this program started again, against an installed Chatty.
+fn as_user(name: &str, test: impl FnOnce()) {
+    if std::env::var(ROLE).is_ok_and(|role| role == "user") {
         return test();
     }
-    // That user may not be able to reach the programs where they are. The tests share one copy.
-    static COPY: Mutex<Weak<tempfile::TempDir>> = Mutex::new(Weak::new());
+    if !as_root("true").output().is_ok_and(|output| output.status.success()) {
+        return closed(Outcome::CannotRun("it takes root, or sudo without a password, to install Chatty".into()));
+    }
+    // The tests share one.
+    static COPY: Mutex<Weak<Installed>> = Mutex::new(Weak::new());
     let copy = {
         let mut shared = COPY.lock().unwrap_or_else(|e| e.into_inner());
         shared.upgrade().unwrap_or_else(|| {
-            let dir = tempfile::Builder::new().permissions(PermissionsExt::from_mode(0o755)).tempdir().unwrap();
-            copy_program(std::env::current_exe().unwrap().to_str().unwrap(), &dir.path().join("attacks"));
-            // (Phase 2 closes its memory by how it is installed: this must install it in the same way then.)
-            copy_program(&program(), &dir.path().join("chatty"));
-            copy_program(&stand_in_tor(), &dir.path().join("fake-tor.sh"));
-            let dir = Arc::new(dir);
-            *shared = Arc::downgrade(&dir);
-            dir
+            let installed = Arc::new(Installed::new());
+            *shared = Arc::downgrade(&installed);
+            installed
         })
     };
-    let output = Command::new(copy.path().join("attacks"))
+    let mut command = Command::new(copy.0.join("attacks"));
+    command
         .args([name, "--exact", "--nocapture"])
         .env(ROLE, "user")
-        .env("CHATTY_TEST_PROGRAM", copy.path().join("chatty"))
-        .env("CHATTY_TEST_TOR_PROGRAM", copy.path().join("fake-tor.sh"))
+        .env("CHATTY_TEST_PROGRAM", copy.0.join("chatty"))
+        .env("CHATTY_TEST_TOR_PROGRAM", copy.0.join("fake-tor.sh"))
         .env("HOME", "/nonexistent")
         .env_remove("TMPDIR")
-        .current_dir("/")
-        .uid(65534)
-        .gid(65534)
-        .output()
-        .unwrap();
+        .current_dir("/");
+    if is_root() {
+        command.uid(65534).gid(65534);
+    }
+    let output = command.output().unwrap();
     println!("as an ordinary user:\n{}", text(&output));
     assert!(output.status.success() && text(&output).contains("1 passed"), "it failed as an ordinary user");
 }
@@ -510,6 +543,12 @@ fn is_chatty(pid: u32) -> bool {
     status.starts_with("Name:\tchatty\n") && !status.contains("State:\tZ")
 }
 
+/// Chatty itself: the child of the process that was started, which only waits for it.
+fn itself(starter: u32) -> u32 {
+    let found = || family(starter).into_iter().skip(1).find(|pid| is_chatty(*pid));
+    poll(WAIT, found, Option::is_some).expect("Chatty has a process of its own")
+}
+
 /// Another process of this user that is not this one's descendant, and doesn't close itself.
 struct Stranger(u32, Option<String>);
 
@@ -542,12 +581,14 @@ fn memory_is_closed_after_start() {
         assert_eq!((read_without_a_file(stranger.0, start, &mut first).unwrap(), &first), (4, b"\x7fELF"));
 
         let lab = Lab::new();
-        let pid = lab.bob.child.id();
+        let pid = itself(lab.bob.child.id());
         let mut refused = vec![];
-        for file in ["mem", "maps"] {
-            match File::open(format!("/proc/{pid}/{file}")) {
-                Ok(_) => return closed(Outcome::GotIn(format!("/proc/PID/{file} opened"))),
-                Err(e) => refused.push((file, e)),
+        for (whose, pid) in [("its starter's ", lab.bob.child.id()), ("", pid)] {
+            for file in ["mem", "maps"] {
+                match File::open(format!("/proc/{pid}/{file}")) {
+                    Ok(_) => return closed(Outcome::GotIn(format!("{whose}/proc/PID/{file} opened"))),
+                    Err(e) => refused.push((file, e)),
+                }
             }
         }
         // An address that can't be known from outside: allowed to read, one is told that there is nothing (EFAULT).
@@ -564,7 +605,7 @@ fn memory_is_closed_after_start() {
 #[test]
 fn memory_opened_during_start_reads_later_messages() {
     as_user("memory_opened_during_start_reads_later_messages", || {
-        open_until("phase 2", yama().unwrap_or_else(messages_read_from_the_start));
+        closed(yama().unwrap_or_else(messages_read_from_the_start));
     });
 }
 
@@ -731,7 +772,7 @@ fn read_by_root() -> Result<(Lab, Window, Attacker), Outcome> {
     let mut window = Window::ready(&lab, through);
     window.go();
     window.sign_in(&mut lab.bob);
-    let mut attacker = Attacker::start(!root, &format!("now {}", window.pid));
+    let mut attacker = Attacker::start(!root, &format!("now {}", itself(window.pid)));
     assert_eq!(attacker.answer(), "in");
     Ok((lab, window, attacker))
 }

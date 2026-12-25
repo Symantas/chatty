@@ -99,12 +99,19 @@ fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
 /// In every program, for the installers: they read the version of a new one without running it.
 static VERSION: &str = concat!("chatty-version=", env!("CARGO_PKG_VERSION"), ";");
 
+/// Whether this is the part that runs with administrator rights, which nothing of yours comes before.
+pub(crate) fn for_administrator(argv: &[String]) -> bool {
+    argv.first().is_some_and(|first| first == AS_ADMINISTRATOR)
+}
+
 /// Run `chatty` with `argv` (without the program's name); returns the exit status.
 pub fn main(argv: Vec<String>) -> i32 {
     std::hint::black_box(VERSION); // used, so that it is not left out
-    if argv.first().is_some_and(|first| first == AS_ADMINISTRATOR) {
+    if for_administrator(&argv) {
         return as_administrator(&argv[1..]); // before anything of yours is looked at
     }
+    #[cfg(target_os = "linux")]
+    crate::lockdown::sums::look_at_birth();
     crate::hardening::require_watchdog();
     let mut argv = argv;
     hear_answer(&mut argv);

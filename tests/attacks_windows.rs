@@ -673,12 +673,12 @@ fn a_handle_from_the_start_reads_what_is_typed_later() {
             }
         }
     }
-    outcome_for_phase_2(target, &passphrase, found, notes);
+    outcome_from_the_start(target, &passphrase, found, notes);
 }
 
 /// `notes`: how it went with every process of `target`, which has the `passphrase` typed once.
 #[track_caller]
-fn outcome_for_phase_2(mut target: Target, passphrase: &str, got: Option<String>, notes: String) {
+fn outcome_from_the_start(mut target: Target, passphrase: &str, got: Option<String>, notes: String) {
     let after = target.goes_on(passphrase);
     println!("Chatty afterwards: {after:?}");
     let outcome = match got {
@@ -688,7 +688,7 @@ fn outcome_for_phase_2(mut target: Target, passphrase: &str, got: Option<String>
             Outcome::Refused(notes)
         }
     };
-    open_until("phase 2", outcome);
+    closed(outcome);
 }
 
 #[test]
@@ -715,7 +715,49 @@ fn a_handle_from_the_start_injects_a_thread() {
             got = Some(format!("a thread of ours ran in {name}. "));
         }
     }
-    outcome_for_phase_2(target, &passphrase, got, notes);
+    outcome_from_the_start(target, &passphrase, got, notes);
+}
+
+/// Whoever ends the one process means the other, too: no Chatty goes on unseen.
+#[test]
+fn chatty_ends_with_its_starter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut target = Target::setting_up(&dir.path().join("home"));
+    assert_eq!(target.descendants.len(), 1, "one starter, one Chatty: {}", target.text());
+    target.child.kill().unwrap();
+    // SAFETY: only waits for it.
+    let waited = unsafe { WaitForSingleObject(target.descendants[0].basic.0, 10_000) };
+    assert_eq!(waited, WAIT_OBJECT_0, "Chatty goes on without its starter");
+}
+
+/// The variable by which Chatty finds its starter, set by someone else: it has one all the same, or your keys stay locked.
+#[test]
+fn a_variable_does_not_do_away_with_the_starter_unnoticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let says = |planted: Option<&str>| {
+        let mut command = chatty(&dir.path().join("home"));
+        let output = command.arg("guard").envs(planted.map(|value| ("CHATTY_STARTER_PIPE", value))).stdin(Stdio::null()).output().unwrap();
+        program::text(&output).lines().find(|line| line.contains("closed from the start")).expect("that layer").to_owned()
+    };
+    let usual = says(None);
+    assert!(usual.trim_end().ends_with(": on"), "{usual}");
+    for planted in ["8", "", "x", "again 8"] {
+        let line = says(Some(planted));
+        // The last is what the starter itself says to one that it had to make again: no third one is made then.
+        let as_usual = line == usual && planted != "again 8";
+        closed(match as_usual || line.contains("MISSING") {
+            true => Outcome::Refused(line),
+            false => Outcome::GotIn(line),
+        });
+        assert!(as_usual || planted == "again 8", "{planted}: there is no starter");
+    }
+    // Without it, your keys stay locked.
+    let home = dir.path().join("home");
+    program::set_up(&home, "alice", program::ALICE_PW);
+    let mut command = chatty(&home);
+    let output = command.arg("contacts").env("CHATTY_STARTER_PIPE", "again 8").stdin(Stdio::null()).output().unwrap();
+    let said = program::text(&output);
+    assert!(!output.status.success() && said.contains("Your keys stay locked") && !said.contains("Passphrase"), "{said}");
 }
 
 /// One console window at a time.

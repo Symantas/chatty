@@ -144,6 +144,41 @@ fn a_dll_from_elsewhere_is_foreign_unless_windows_is_asking() {
     }
 }
 
+/// Even if what was written is what was there: it shows that someone could.
+#[test]
+fn code_written_to_before_the_watch_began_is_noticed() {
+    if !is_child() {
+        assert!(child("code_written_to_before_the_watch_began_is_noticed").status().unwrap().success());
+        return;
+    }
+    let own = |code: Vec<CodeRegion>| {
+        let program = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        code.into_iter().filter(|region| region.name.starts_with(&program)).collect::<Vec<_>>()
+    };
+    let before = own(baseline().unwrap());
+    assert!(!before.is_empty() && before.iter().all(|region| region.pristine), "{before:?}");
+    let at = tools_that_copy_memory_are_known as fn() as *mut u8;
+    let mut was = 0;
+    // SAFETY: a byte of a function that does not run now, written with what it holds, and its page set back.
+    unsafe {
+        assert_ne!(VirtualProtect(at.cast(), 1, PAGE_EXECUTE_READWRITE, &mut was), 0);
+        at.write_volatile(at.read_volatile());
+        VirtualProtect(at.cast(), 1, was, &mut was);
+    }
+    let after = own(baseline().unwrap());
+    assert_eq!(after.iter().filter(|region| !region.pristine).count(), 1, "{after:?}");
+    assert!(before.iter().zip(&after).all(|(a, b)| a.hash == b.hash));
+}
+
+#[test]
+fn windows_shows_where_threads_started() {
+    let starts = thread_starts().unwrap();
+    // SAFETY: a plain number.
+    let own = unsafe { GetCurrentThreadId() } as usize;
+    assert!(starts.iter().any(|&(id, start)| id == own && start != 0), "{starts:?}");
+    assert!(sees_threads() && injected_threads().is_empty());
+}
+
 #[test]
 fn tools_that_copy_memory_are_known() {
     for file in ["procdump64.exe", "PROCEXP64.exe", "Procmon64a.exe", "cdb.exe", "DumpIt.exe", "MRCv120.exe", "FTK Imager.exe"] {

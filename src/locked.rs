@@ -29,7 +29,9 @@
 //!   kernel's map of memory, so `/proc/<pid>/mem`, ptrace and most kernel bugs
 //!   that read memory cannot get it, administrator or not. (An administrator who
 //!   makes Chatty itself run other code still can.) While such a page
-//!   exists the computer does not hibernate, so it never reaches the disk;
+//!   exists the computer does not hibernate, so it never reaches the disk. Enough
+//!   of them are ready before the passphrase is asked for (`reserve`), and where
+//!   the kernel offers them but Chatty gets too few, the keys stay locked;
 //! * **encrypted between uses** on Windows (CryptProtectMemory), under a key
 //!   that only the Windows kernel holds: a copy of Chatty's memory (a dump, a
 //!   device reading RAM) holds only ciphertext unless it was taken during a
@@ -252,6 +254,29 @@ fn swap_warning(kept: usize) -> String {
     what + remedy
 }
 
+/// Have hidden pages ready for the keys to come, before the passphrase is asked for: whoever opened Chatty's
+/// memory as it started can read a key on any other page. An error says why the keys must stay locked. A system
+/// that has no hidden pages at all is no error: see [`hidden`].
+pub fn reserve() -> Result<(), String> {
+    pages::reserve(PROBES).map_err(|got| {
+        format!(
+            "this system hides only {got} of the {PROBES} pages of memory that Chatty wants for your keys, so other programs might read \
+             the rest. A higher limit on locked memory helps (see 'ulimit -l'); if you did not lower it, another program may have"
+        )
+    })
+}
+
+/// Whether every key now is on a hidden page, or why not. None: this system has no such pages.
+#[cfg(target_os = "linux")]
+pub fn hidden() -> Option<Result<(), String>> {
+    if !pages::offered() {
+        return None;
+    }
+    let live: Vec<Arc<Region>> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+    let open = live.iter().filter(|region| region.pages.extra_protection().is_none()).count();
+    Some(if open == 0 { Ok(()) } else { Err(format!("{open} of Chatty's keys are not on hidden pages of memory (see 'ulimit -l')")) })
+}
+
 /// How long `wipe_all` waits for keys that other threads are using. A use takes
 /// far less; a thread that is stuck in one must not keep Chatty from stopping.
 const WIPE_WITHIN: Duration = Duration::from_millis(500);
@@ -354,6 +379,64 @@ mod pages {
         locked: bool,
     }
 
+    // SAFETY: a mapping of its own, which only the owner of this value uses.
+    #[cfg(unix)]
+    unsafe impl Send for Pages {}
+
+    /// Hidden pages that hold nothing yet, writable, for the next secrets.
+    #[cfg(unix)]
+    static SPARE: std::sync::Mutex<Vec<Pages>> = std::sync::Mutex::new(Vec::new());
+    /// How many of them to keep: a page that is given back goes there first.
+    #[cfg(unix)]
+    static WANTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(unix)]
+    fn spare() -> std::sync::MutexGuard<'static, Vec<Pages>> {
+        SPARE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Have `count` hidden pages ready. An error says how many there are, if this system has such pages.
+    #[cfg(target_os = "linux")]
+    pub fn reserve(count: usize) -> Result<(), usize> {
+        WANTED.store(count, std::sync::atomic::Ordering::SeqCst);
+        // A limit that Chatty may raise itself is no reason to go without.
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit writes into, and setrlimit reads, a valid rlimit. Refused, it stays as it was.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
+                limit.rlim_cur = limit.rlim_max;
+                libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
+            }
+        }
+        let mut spare = spare();
+        while spare.len() < count {
+            match Pages::map() {
+                page if page.hidden => spare.push(page),
+                _ if offered() => return Err(spare.len()),
+                _ => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn reserve(_: usize) -> Result<(), usize> {
+        Ok(())
+    }
+
+    /// Whether this kernel has hidden pages, even if it refuses one now.
+    #[cfg(target_os = "linux")]
+    pub fn offered() -> bool {
+        // SAFETY: a new file descriptor, closed at once.
+        unsafe {
+            let fd = libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC as libc::c_ulong) as libc::c_int;
+            if fd >= 0 {
+                libc::close(fd);
+            }
+            fd >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+        }
+    }
+
     /// Put a memfd_secret page at `at` (Linux 5.14 and later, where allowed). Such pages are
     /// locked in RAM, never dumped, and refused to ptrace and /proc/<pid>/mem.
     #[cfg(target_os = "linux")]
@@ -388,6 +471,11 @@ mod pages {
     #[cfg(unix)]
     impl Pages {
         pub fn new(_used: usize) -> Pages {
+            let ready = spare().pop();
+            ready.unwrap_or_else(Pages::map)
+        }
+
+        fn map() -> Pages {
             let page = page_size();
             // SAFETY: an anonymous private mapping of three pages, all inaccessible;
             // the middle one is then opened for writing. Failure aborts: Chatty
@@ -448,6 +536,14 @@ mod pages {
         fn drop(&mut self) {
             self.protect(Access::ReadWrite);
             zeroize::Zeroize::zeroize(self.slice_mut(self.page));
+            // (Only a hidden page takes the lock: `reserve` holds it while it drops one that is not.)
+            if self.hidden {
+                let mut spare = spare();
+                if spare.len() < WANTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    spare.push(Pages { ..*self });
+                    return;
+                }
+            }
             // SAFETY: unlock and unmap what new() mapped; nothing refers to it any more.
             unsafe {
                 libc::munlock(self.data_ptr().cast(), self.page);
@@ -722,6 +818,72 @@ mod tests {
             std::process::exit(42);
         }
         let status = in_child("locked::tests::a_low_limit_on_locked_memory_shows_in_the_count");
+        assert_eq!(status.code(), Some(42), "{status:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn limit_locked_memory(pages: usize) {
+        let bytes = (pages * pages::page_size()) as libc::rlim_t;
+        let limit = libc::rlimit { rlim_cur: bytes, rlim_max: bytes };
+        // SAFETY: lowers this child's own limit; and gives up root, whom it does not bind.
+        unsafe {
+            assert_eq!(libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit), 0);
+            if libc::geteuid() == 0 {
+                assert_eq!(libc::setuid(65534), 0);
+                // (Changing the user closed the process's own memory to it, which the watchdog needs at its start.)
+                assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 1 as libc::c_ulong), 0);
+            }
+        }
+    }
+
+    /// Another program lowers the limit after Chatty started: the keys still get hidden pages.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn keys_get_the_hidden_pages_that_were_reserved() {
+        if std::env::var_os("CHATTY_LOCKED_CHILD").is_some() {
+            if extra_protection().is_none() {
+                std::process::exit(42); // no memfd_secret here
+            }
+            assert_eq!(reserve(), Ok(()));
+            limit_locked_memory(0);
+            for _ in 0..2 {
+                // (Twice: a page that is given back is ready for the next key, and empty.)
+                let keys: Vec<Locked<32>> =
+                    (0..PROBES).map(|_| Locked::new(|slot| assert_eq!(std::mem::replace(slot, [7; 32]), [0; 32]))).collect();
+                assert_eq!(hidden_keys(&keys), PROBES);
+                assert!(keys.iter().all(|key| key.with(|key| *key == [7; 32])));
+            }
+            assert_eq!(hidden(), Some(Ok(())));
+            let _keys: Vec<Locked<32>> = (0..PROBES + 1).map(|_| Locked::new(|_| ())).collect();
+            assert!(hidden().unwrap().unwrap_err().starts_with("1 of Chatty's keys"));
+            std::process::exit(42);
+        }
+        let status = in_child("locked::tests::keys_get_the_hidden_pages_that_were_reserved");
+        assert_eq!(status.code(), Some(42), "{status:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hidden_keys(keys: &[Locked<32>]) -> usize {
+        keys.iter().filter(|key| key.region.pages.extra_protection().is_some()).count()
+    }
+
+    /// The limit was low from the start: the keys stay locked, and Chatty says why.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn without_enough_hidden_pages_no_key_is_unlocked() {
+        if std::env::var_os("CHATTY_LOCKED_CHILD").is_some() {
+            if extra_protection().is_none() {
+                std::process::exit(42); // no memfd_secret here
+            }
+            limit_locked_memory(5);
+            crate::hardening::require_watchdog();
+            crate::hardening::harden_process();
+            let refused = crate::hardening::refuse_debugger().unwrap_err();
+            assert!(refused.contains("ulimit -l") && refused.contains("Your keys stay locked"), "{refused}");
+            std::process::exit(42);
+        }
+        let status = in_child("locked::tests::without_enough_hidden_pages_no_key_is_unlocked");
         assert_eq!(status.code(), Some(42), "{status:?}");
     }
 
