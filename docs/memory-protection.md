@@ -34,8 +34,11 @@ the simple screen, Chatty stops instead.
   unlock your keys while a debugger is attached.
   Once its program is [locked](installing.md#locking-the-program), nobody but root
   can read the program file, and Linux closes Chatty like this from its first
-  instruction. If you don't lock it, there is a moment as Chatty starts when
-  another program of yours can get in, and `chatty guard` names the locked
+  instruction. Chatty is also two processes: a small starter closes itself, then
+  goes on in a second process and only waits for that. So whoever opened the first
+  one's memory finds nothing in it. End one, and the other ends too. If you don't
+  lock the program, there is still a moment as Chatty starts when another program
+  of yours can change what the starter does, and `chatty guard` names the locked
   program as missing.
 - **Windows:** other programs of yours may only see Chatty, wait for it and end
   it, as with KeePassXC. Its threads they may only see and wait for, from the
@@ -90,8 +93,9 @@ tries to read them itself, as another program would, and ends them if it can.
   is open.
 - If you run Chatty as root, only root's programs could read Tor anyway, and
   Chatty can't tell whether it's closed.
-- On Windows and macOS Chatty doesn't close Tor's memory, and the line on your
-  protection says so.
+- On Windows Chatty closes Tor right after its start, so your other programs can
+  open it in between. On macOS Chatty doesn't close Tor's memory. The line on
+  your protection says so on both.
 
 **Everything else.** Every block of memory that Chatty frees is overwritten with
 zeros first, also the copies that libraries make.
@@ -121,7 +125,9 @@ Chatty checks itself as it starts, and then every two seconds:
 
 Before you type your passphrase, Chatty also names code that was loaded into it
 from outside (`LD_PRELOAD`, `LD_AUDIT`, `/etc/ld.so.preload`; on Windows, DLLs from
-outside Windows' folders), and asks whether to go on.
+outside Windows' folders). On Linux it says too if it runs in a user namespace: a
+part of the system where the program that made it has an administrator's rights, as
+in some containers and sandboxes. It then asks whether to go on.
 
 **No watchdog, no keys.** Chatty doesn't unlock your keys if this watching could
 not start, or has stopped looking, and says why. While it's open, a second thread
@@ -284,9 +290,10 @@ A debugger you attach yourself sets it off too: use [a build for debugging](#deb
   that reads and leaves in between.
 - **Something that was there first.** On Linux, if the program isn't
   [locked](installing.md#locking-the-program): in the first moments, before
-  Chatty closes itself to other programs, one that runs as you can open its memory,
-  hide from the check, and go on reading ordinary memory: your messages, and also your
-  keys where the kernel has no hidden memory for them (`memfd_secret`, above). On Windows
+  Chatty's starter closes itself, a program that runs as you can change what it
+  does. Locked or not, a program that starts Chatty itself and stays in control
+  of it can't always be noticed from inside: only the kernel guard, which works
+  from the first instruction, refuses that. On Windows
   the real Chatty is never open, but its starter is for a moment, like any program. One
   that gets into the starter in that moment, or that starts Chatty itself, can still get
   into Chatty. If it keeps its access, Chatty notices as it starts to watch, and stops;

@@ -82,6 +82,7 @@ pub(crate) fn spawn(command: &mut std::process::Command) -> std::io::Result<std:
 
 /// Start a program that gets secrets of yours, Tor: on Windows your other programs can open it for a
 /// moment, and then no more. (Not what it starts in turn.) Elsewhere this is [`spawn`].
+#[cfg_attr(target_os = "linux", allow(dead_code))] // (there Chatty runs Tor from sealed memory)
 pub(crate) fn spawn_closed(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     let child = spawn(command)?;
     #[cfg(windows)]
@@ -220,9 +221,9 @@ mod unix {
         {
             // SAFETY: PR_GET_DUMPABLE takes no arguments, and returns a plain number.
             let open = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0;
-            // What the kernel does with it: the files of a closed process are not its user's.
+            // What the kernel does with it: the files of a closed process are not its user's. Unknown counts as open.
             let owner = std::fs::metadata("/proc/self/stat").map(|info| std::os::unix::fs::MetadataExt::uid(&info));
-            if open || (euid() != 0 && owner.is_ok_and(|owner| owner == euid())) {
+            if open || (euid() != 0 && owner.map_or(true, |owner| owner == euid())) {
                 return Err("the system did not close it".into());
             }
         }

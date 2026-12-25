@@ -499,6 +499,8 @@ pub fn startup_risks() -> Vec<String> {
     risks.extend(
         linux::libraries_from_elsewhere().iter().map(|path| format!("a library from outside the system's folders is in Chatty: {path}")),
     );
+    #[cfg(target_os = "linux")]
+    risks.extend(linux::namespace_risk());
     // Those that come later are a finding of the watchdog.
     #[cfg(windows)]
     risks

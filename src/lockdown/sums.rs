@@ -70,7 +70,8 @@ impl Sums {
         Ok(sums)
     }
 
-    fn parse(text: &str) -> Option<Sums> {
+    /// Read what [`text`](Self::text) wrote. None if it is anything else.
+    pub fn parse(text: &str) -> Option<Sums> {
         let mut lines = text.strip_suffix('\n')?.lines();
         (lines.next()? == FIRST_LINE).then_some(())?;
         let hash = |text: &str| -> Option<[u8; 32]> { hex::decode(text).ok()?.try_into().ok() };
@@ -87,7 +88,7 @@ impl Sums {
         (!code.is_empty()).then_some(Sums { file, program, code })
     }
 
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         let (size, seconds, nanoseconds) = self.file;
         let mut text = format!("{FIRST_LINE}\nfile {size} {seconds} {nanoseconds}\nprogram {}\n", hex::encode(self.program));
         for Code { offset, length, hash } in &self.code {

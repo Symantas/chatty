@@ -543,6 +543,12 @@ fn is_chatty(pid: u32) -> bool {
     status.starts_with("Name:\tchatty\n") && !status.contains("State:\tZ")
 }
 
+/// Chatty itself: the child of the process that was started, which only waits for it.
+fn itself(starter: u32) -> u32 {
+    let found = || family(starter).into_iter().skip(1).find(|pid| is_chatty(*pid));
+    poll(WAIT, found, Option::is_some).expect("Chatty has a process of its own")
+}
+
 /// Another process of this user that is not this one's descendant, and doesn't close itself.
 struct Stranger(u32, Option<String>);
 
@@ -575,12 +581,14 @@ fn memory_is_closed_after_start() {
         assert_eq!((read_without_a_file(stranger.0, start, &mut first).unwrap(), &first), (4, b"\x7fELF"));
 
         let lab = Lab::new();
-        let pid = lab.bob.child.id();
+        let pid = itself(lab.bob.child.id());
         let mut refused = vec![];
-        for file in ["mem", "maps"] {
-            match File::open(format!("/proc/{pid}/{file}")) {
-                Ok(_) => return closed(Outcome::GotIn(format!("/proc/PID/{file} opened"))),
-                Err(e) => refused.push((file, e)),
+        for (whose, pid) in [("its starter's ", lab.bob.child.id()), ("", pid)] {
+            for file in ["mem", "maps"] {
+                match File::open(format!("/proc/{pid}/{file}")) {
+                    Ok(_) => return closed(Outcome::GotIn(format!("{whose}/proc/PID/{file} opened"))),
+                    Err(e) => refused.push((file, e)),
+                }
             }
         }
         // An address that can't be known from outside: allowed to read, one is told that there is nothing (EFAULT).
@@ -764,7 +772,7 @@ fn read_by_root() -> Result<(Lab, Window, Attacker), Outcome> {
     let mut window = Window::ready(&lab, through);
     window.go();
     window.sign_in(&mut lab.bob);
-    let mut attacker = Attacker::start(!root, &format!("now {}", window.pid));
+    let mut attacker = Attacker::start(!root, &format!("now {}", itself(window.pid)));
     assert_eq!(attacker.answer(), "in");
     Ok((lab, window, attacker))
 }

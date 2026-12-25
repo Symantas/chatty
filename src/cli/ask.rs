@@ -222,7 +222,7 @@ pub(super) fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Re
     if risks.is_empty() || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    eprintln!("Warning: code from outside Chatty was loaded into it as it started. It could read your passphrase and keys:");
+    eprintln!("Warning: what started Chatty could read your passphrase and keys:");
     for risk in &risks {
         eprintln!("  - {risk}");
     }

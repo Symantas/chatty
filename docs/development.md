@@ -90,7 +90,7 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | open it as Chatty starts, and read what comes later | refused, once its program is locked | refused |
 | run code inside Chatty from such an opening | not tried | refused |
 | have it run without a sandbox | gets in: phase 3 | not tried |
-| have it start without its starter, with a planted variable | no starter | named |
+| have it start without its starter, with a planted variable | no such variable | named |
 | find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
 | read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
 | take a picture of the window | not tried | gets in: phase 5 (a friend's name) |
@@ -153,7 +153,7 @@ its test with the fix, not before.
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `secret-input/` | reading keys, pastes and lines, without keeping a copy: a package of its own that knows nothing of Chatty |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
-| `src/starter.rs` | on Windows, the small process that creates the real Chatty, closed from its first instruction |
+| `src/starter.rs` | the small process that creates the real Chatty, which is closed from its first instruction (Windows, Linux) |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
 | `src/integrity.rs`, `src/integrity/`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |

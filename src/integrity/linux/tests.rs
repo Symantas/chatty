@@ -42,7 +42,8 @@ impl Helper {
 /// This test program, running only `test`, which sees `ROLE` set.
 fn this_program(test: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", &format!("integrity::linux::tests::{test}"), "--nocapture", "--test-threads=1"]);
+    let test = if test.contains("::") { test.to_owned() } else { format!("integrity::linux::tests::{test}") };
+    command.args(["--exact", &test, "--nocapture", "--test-threads=1"]);
     command.env(ROLE, "1");
     command
 }
@@ -348,7 +349,7 @@ fn a_made_up_answer_is_not_taken_for_a_copy() {
 }
 
 /// A command that runs `program` as root; None where that is not possible without a password.
-fn as_root(program: &std::path::Path) -> Option<Command> {
+pub fn as_root(program: &std::path::Path) -> Option<Command> {
     if crate::hardening::euid() == 0 {
         return Some(Command::new(program));
     }
@@ -361,17 +362,58 @@ fn as_root(program: &std::path::Path) -> Option<Command> {
     })
 }
 
+/// This test program as Chatty is installed: root's, and closed to everyone else, which that program does itself.
+pub struct Installed(pub std::path::PathBuf);
+
+impl Installed {
+    /// None where this can't be had.
+    pub fn new() -> Option<Self> {
+        let own = std::env::current_exe().unwrap();
+        // Everything in it is root's, so that only root can change it: made by root's own tools.
+        let script = "set -e; umask 022; d=$(mktemp -d); chmod 755 $d; cp \"$1\" $d/chatty; cp \"$1\" $d/copy; chmod 755 $d/*; echo $d";
+        let made = as_root("sh".as_ref())?.args(["-c", script, "sh"]).arg(&own).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let installed = Installed(String::from_utf8(made.stdout).unwrap().trim().into());
+        let close = this_program("this_program_closes_itself_as_root_when_asked");
+        let output = as_root(&installed.0.join("chatty"))?.args(close.get_args()).env(ROLE, "install").current_dir("/").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        Some(installed)
+    }
+
+    /// Run only `test` of it (of this file, or with its path), as an ordinary user.
+    pub fn command(&self, test: &str) -> Command {
+        let mut command = Command::new(self.0.join("chatty"));
+        command.args(this_program(test).get_args()).current_dir("/");
+        if crate::hardening::euid() == 0 {
+            use std::os::unix::process::CommandExt;
+            command.uid(65534).gid(65534);
+            // root can read any file
+        }
+        command
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = as_root("rm".as_ref()).map(|mut rm| rm.arg("-r").arg(&self.0).status());
+    }
+}
+
+#[test]
+fn this_program_closes_itself_as_root_when_asked() {
+    if std::env::var(ROLE).is_ok_and(|role| role == "install") {
+        crate::lockdown::close(&std::env::current_exe().unwrap()).unwrap();
+    }
+}
+
 /// Chatty as it is installed: root's, and closed to everyone else. It was taken for unchanged without a look.
 #[test]
 fn a_program_that_only_root_can_read_is_compared_with_what_root_wrote_down() {
     use crate::lockdown::sums;
-    use std::os::unix::process::CommandExt;
     const NAME: &str = "a_program_that_only_root_can_read_is_compared_with_what_root_wrote_down";
     let own = std::env::current_exe().unwrap();
     match std::env::var(ROLE).as_deref() {
-        // The installed program, as root.
-        Ok("install") => crate::lockdown::close(&own).unwrap(),
-        // The same, as its user.
+        // The installed program, as its user.
         Ok(copy) => {
             sums::look_at_birth();
             assert!(sums::born_closed());
@@ -400,27 +442,28 @@ fn a_program_that_only_root_can_read_is_compared_with_what_root_wrote_down() {
             }
         }
         Err(_) => {
-            // Everything in it is root's, so that only root can change it: made by root's own tools.
-            let Some(mut make) = as_root("sh".as_ref()) else { return println!("skipped: it needs root") };
-            let script = "set -e; umask 022; d=$(mktemp -d); chmod 755 $d; cp \"$1\" $d/chatty; cp \"$1\" $d/copy; chmod 755 $d/*; echo $d";
-            let made = make.args(["-c", script, "sh"]).arg(&own).output().unwrap();
-            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-            let dir = std::path::PathBuf::from(String::from_utf8(made.stdout).unwrap().trim());
-            let program = dir.join("chatty");
-            let arguments: Vec<_> = this_program(NAME).get_args().map(ToOwned::to_owned).collect();
-            let run =
-                |mut command: Command, role: &std::ffi::OsStr| command.args(&arguments).env(ROLE, role).current_dir("/").output().unwrap();
-            let installed = run(as_root(&program).unwrap(), "install".as_ref());
-            let mut user = Command::new(&program);
-            if crate::hardening::euid() == 0 {
-                user.uid(65534).gid(65534);
-            }
-            let checked = run(user, dir.join("copy").as_os_str());
-            assert!(as_root("rm".as_ref()).unwrap().arg("-r").arg(&dir).status().unwrap().success());
-            for output in [installed, checked] {
-                let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
-                assert!(output.status.success() && said.contains("1 passed"), "{said}");
-            }
+            let Some(installed) = Installed::new() else { return println!("skipped: it needs root") };
+            let output = installed.command(NAME).env(ROLE, installed.0.join("copy")).output().unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && said.contains("1 passed"), "{said}");
         }
+    }
+}
+
+#[test]
+fn a_part_of_the_system_that_another_program_made_is_named() {
+    if is_helper() {
+        assert_eq!(namespace_risk().is_some(), std::env::var(ROLE).unwrap() == "apart");
+        return;
+    }
+    const NAME: &str = "a_part_of_the_system_that_another_program_made_is_named";
+    assert!(judge_namespace(FIRST_USERS).is_none() && judge_namespace(4_026_532_000).is_some());
+    let first = namespace_risk().is_none();
+    assert!(!first || this_program(NAME).status().unwrap().success());
+    let own = this_program(NAME);
+    let mut apart = Command::new("unshare");
+    apart.arg("-Ur").arg(own.get_program()).args(own.get_args()).env(ROLE, "apart");
+    if Command::new("unshare").args(["-Ur", "true"]).status().is_ok_and(|status| status.success()) {
+        assert!(apart.status().unwrap().success());
     }
 }

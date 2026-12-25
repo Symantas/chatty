@@ -604,9 +604,18 @@ mod linux_only {
             line.clear();
             assert!(out.read_line(&mut line).unwrap() > 0, "the child ended");
         }
-        let watchdog = std::fs::read_dir(format!("/proc/{}/task", child.id())).unwrap().flatten().find_map(|thread| {
-            let name = std::fs::read_to_string(thread.path().join("comm")).ok()?;
-            (name.trim() == "chatty-watchdog").then(|| thread.file_name().to_str().unwrap().parse::<libc::pid_t>().unwrap())
+        let look = || {
+            std::fs::read_dir(format!("/proc/{}/task", child.id())).unwrap().flatten().find_map(|thread| {
+                let name = std::fs::read_to_string(thread.path().join("comm")).ok()?;
+                (name.trim() == "chatty-watchdog").then(|| thread.file_name().to_str().unwrap().parse::<libc::pid_t>().unwrap())
+            })
+        };
+        // (A thread takes its name only once it runs.)
+        let watchdog = (0..100).find_map(|_| {
+            look().or_else(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                None
+            })
         });
         let thread = watchdog.expect("no watchdog thread");
         let mut status = 0;
@@ -763,6 +772,10 @@ mod linux_only {
                 _ => {}
             }
             crate::hardening::harden_process(); // stops the process if it was changed before
+            if role == "without its hashes" {
+                assert!(heartbeat::working().unwrap_err().contains("chatty guard lock"));
+                return;
+            }
             assert_eq!(heartbeat::working(), Ok(()));
             assert_eq!(found_now(), []);
             // A child would hold a copy of an open memory file until it is another program, and pass for a spy.
@@ -775,26 +788,19 @@ mod linux_only {
             }
             return;
         }
-        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
-        let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("chatty-test");
-        // (cp, as a file open for writing here could be inherited by a child of another test: then it can't be run)
-        assert!(Command::new("cp").arg(std::env::current_exe().unwrap()).arg(&program).status().unwrap().success());
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let Some(installed) = linux::tests::Installed::new() else { return println!("skipped: it needs root") };
         for (role, code) in [
             ("unchanged", Some(0)),
             ("changed before", Some(TAMPER_EXIT)),
             ("changed before, and back", Some(TAMPER_EXIT)),
             ("changed later", Some(TAMPER_EXIT)),
+            ("without its hashes", Some(0)),
         ] {
-            let mut command = Command::new(&program);
-            command.args(["--exact", &format!("integrity::tests::{NAME}"), "--nocapture", "--test-threads=1"]);
-            command.env(CHILD, role).env_remove(ALLOW_DEBUGGING).current_dir("/");
-            if crate::hardening::euid() == 0 {
-                command.uid(65534).gid(65534); // root can read any file
+            if role == "without its hashes" {
+                assert!(linux::tests::as_root("rm".as_ref()).unwrap().arg(installed.0.join("chatty.sums")).status().unwrap().success());
             }
-            let output = command.output().unwrap();
+            let output =
+                installed.command(&format!("integrity::tests::{NAME}")).env(CHILD, role).env_remove(ALLOW_DEBUGGING).output().unwrap();
             assert_eq!(output.status.code(), code, "{role}: {}", String::from_utf8_lossy(&output.stderr));
         }
     }

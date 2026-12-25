@@ -755,7 +755,8 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
         });
         chat.expect("Welcome back");
         let shown = chat.text();
-        let pid: libc::pid_t = shown.split("pid=").nth(1).unwrap().lines().next().unwrap().trim().parse().unwrap();
+        let starter = shown.split("pid=").nth(1).unwrap().lines().next().unwrap().trim();
+        let pid: libc::pid_t = chatty_of(starter);
         chat.seen.clear();
         chat.type_keys(ALICE_PW);
         std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
@@ -799,6 +800,56 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
     assert_eq!(left, ["notes.txt"], "{shown}");
 }
 
+/// Chatty itself: the child of the process that was started, which only waits for it.
+#[cfg(target_os = "linux")]
+fn chatty_of(starter: &str) -> libc::pid_t {
+    std::fs::read_to_string(format!("/proc/{starter}/task/{starter}/children")).unwrap().trim().parse().unwrap()
+}
+
+/// Send one of the two processes a signal, and see how the one that was started ends.
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(unsafe_code)]
+fn the_two_processes_of_chatty_end_and_stop_together() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let asked = Instant::now();
+        while !done() {
+            assert!(asked.elapsed() < WAIT, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let state = |pid: libc::pid_t| -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    };
+    // SAFETY: only sends a signal to a process that this test started, and that has not been waited for.
+    let send = |pid: libc::pid_t, signal| assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    let start = || {
+        let mut command = chatty(dir.path());
+        command.arg("setup");
+        let mut asks = Running::start(command);
+        asks.expect("Your username");
+        let starter = libc::pid_t::try_from(asks.child.id()).unwrap();
+        (asks, starter, chatty_of(&starter.to_string()))
+    };
+    for to_starter in [true, false] {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGKILL] {
+            let (mut asks, starter, chatty) = start();
+            send(if to_starter { starter } else { chatty }, signal);
+            assert_eq!(asks.child.wait().unwrap().signal(), Some(signal), "to its starter: {to_starter}");
+            until("Chatty goes on without its starter", &mut || matches!(state(chatty), None | Some('Z')));
+        }
+    }
+    let (mut asks, starter, chatty) = start();
+    send(chatty, libc::SIGSTOP);
+    until("its starter goes on", &mut || state(starter) == Some('T'));
+    send(starter, libc::SIGCONT);
+    until("Chatty does not go on", &mut || state(chatty) == Some('S') && state(starter) == Some('S'));
+    assert!(!asks.finish().success(), "nobody answered it");
+}
+
 /// Tampering ends Chatty without its usual clean-up. The Tor it started must end
 /// with it all the same, or your onion address would stay up without you.
 #[cfg(target_os = "linux")]
@@ -831,10 +882,11 @@ fn tor_ends_when_tampering_stops_chatty() {
         let mut fields = after_name.split_whitespace();
         (fields.next()? != "Z").then(|| fields.next().map(str::to_owned))?
     };
-    let chatty = chat.child.id().to_string();
+    let starter = chat.child.id().to_string();
     let its_children = || -> Vec<String> {
         let processes = std::fs::read_dir("/proc").unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
-        processes.filter(|pid| parent(pid).as_ref() == Some(&chatty)).collect()
+        // Its starter's child is Chatty itself, and that one's are Tor.
+        processes.filter(|pid| parent(pid).and_then(|chatty| parent(&chatty)).as_ref() == Some(&starter)).collect()
     };
     let asked = Instant::now();
     let mut children = its_children();
@@ -1052,14 +1104,17 @@ fn a_chat_sends_nothing_past_this_computer_but_through_tor() {
     const INSIDE: &str = "CHATTY_TEST_WITHOUT_NETWORK";
     let dir = tempfile::tempdir().unwrap();
     if std::env::var_os(INSIDE).is_none() {
+        // As root: everyone else needs a user namespace for it, and Chatty warns of those.
+        let root = chatty::hardening::euid() == 0;
         let without_network = || {
-            let mut command = Command::new("unshare");
-            command.args(["--map-root-user", "--net", "--mount"]);
+            let mut command = Command::new(if root { "env" } else { "sudo" });
+            command.args(if root { &[][..] } else { &["-n", "env"] }).arg(format!("{INSIDE}=1"));
+            command.args(["unshare", "--net", "--mount"]);
             command
         };
         if !without_network().arg("true").output().is_ok_and(|output| output.status.success()) {
-            assert!(std::env::var_os("CI").is_none(), "CI has to run this test: allow unshare there");
-            eprintln!("skipped: this computer lets nobody make a network of their own (unshare)");
+            assert!(std::env::var_os("CI").is_none(), "CI has to run this test: as root, or with a sudo that asks for no password");
+            eprintln!("skipped: it takes root to make a network of one's own (unshare)");
             return;
         }
         // Names are looked up at a server that is not on this computer, whatever is set up here.
@@ -1069,7 +1124,7 @@ fn a_chat_sends_nothing_past_this_computer_but_through_tor() {
         let script = r#"mount --bind "$1" /etc/resolv.conf && mount --bind "$2" /etc/nsswitch.conf && shift 2 && exec "$@""#;
         let mut inside = without_network();
         inside.args(["sh", "-c", script, "sh"]).args([&server, &order]).arg(std::env::current_exe().unwrap());
-        inside.args(["--exact", "--nocapture", "a_chat_sends_nothing_past_this_computer_but_through_tor"]).env(INSIDE, "1");
+        inside.args(["--exact", "--nocapture", "a_chat_sends_nothing_past_this_computer_but_through_tor"]);
         let output = inside.output().unwrap();
         assert!(output.status.success() && text(&output).contains("nothing left this computer"), "{}", text(&output));
         return;

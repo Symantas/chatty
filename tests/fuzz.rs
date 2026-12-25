@@ -511,6 +511,24 @@ fn what_lyrebird_says() {
     });
 }
 
+/// What root wrote down about the locked program: whatever is read says the same once written again.
+#[cfg(target_os = "linux")]
+#[test]
+fn hashes_of_the_program() {
+    use chatty::lockdown::sums::Sums;
+    let (first, hash) = ("Hashes of Chatty's program, which only root can read. Written by: chatty guard on", "0f".repeat(32));
+    let seed = format!("{first}\nfile 100 1700000000 5\nprogram {hash}\ncode 0 50 {hash}\ncode 50 50 {hash}\n");
+    let read = Sums::parse(&seed).expect("the seed is what Chatty writes");
+    assert_eq!(read.text(), seed);
+    fuzz("hashes of the program", 27, vec![seed.into_bytes()], |data| {
+        let Some(sums) = std::str::from_utf8(data).ok().and_then(Sums::parse) else { return };
+        assert_eq!(Sums::parse(&sums.text()), Some(sums.clone()));
+        for (offset, room) in [(0, 0), (0, 50), (50, u64::MAX), (u64::MAX, u64::MAX)] {
+            assert!(sums.code(offset, room).is_none_or(|(length, _)| length <= room));
+        }
+    });
+}
+
 #[test]
 fn bridges() {
     let print = "0123456789ABCDEF0123456789ABCDEF01234567";

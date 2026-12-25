@@ -5,6 +5,7 @@ use crate::lockdown::sums::Sums;
 use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 
 mod proc;
 pub use proc::{remember_limits, unseen};
@@ -76,10 +77,10 @@ pub fn foreign(m: &Mapping, known: &[CodeRegion]) -> Option<String> {
 /// The libraries in Chatty that come from outside the system's folders.
 pub fn libraries_from_elsewhere() -> Vec<String> {
     let own = std::fs::read_link("/proc/self/exe").unwrap_or_default();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let maps = proc::read("/proc/self/maps").unwrap_or_default();
     let mut found: Vec<String> = parse_maps(&maps)
         .into_iter()
-        .filter(|m| executable(m) && file_backed(m) && std::path::Path::new(&m.path) != own)
+        .filter(|m| executable(m) && file_backed(m) && Path::new(&m.path) != own)
         .filter(|m| !SYSTEM_LIBRARIES.iter().any(|dir| m.path.starts_with(dir)))
         .map(|m| m.path)
         .collect();
@@ -135,7 +136,7 @@ pub fn hash(start: u64, end: u64) -> io::Result<[u8; 32]> {
 /// Whether the code of `region` is still in Chatty. A library may be unloaded; code that is there but can't be
 /// read is another matter. Unknown counts as yes.
 pub fn still_there(region: &CodeRegion) -> bool {
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return true };
+    let Ok(maps) = proc::read("/proc/self/maps") else { return true };
     parse_maps(&maps).iter().any(|m| executable(m) && m.inode == region.inode && m.start < region.end && region.start < m.end)
 }
 
@@ -153,16 +154,20 @@ pub fn matches_file(m: &Mapping) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             // Another file in the program's place is not the one that runs.
             let own = std::fs::read_link("/proc/self/exe")?;
-            if own == std::path::Path::new(&m.path) && file_id(&m.path) != file_id("/proc/self/exe") {
+            if own == Path::new(&m.path) && file_id(&m.path) != file_id("/proc/self/exe") {
+                return Ok(false);
+            }
+            let untouched = untouched(&proc::read("/proc/self/smaps")?, m);
+            if untouched == Some(false) {
                 return Ok(false);
             }
             let sums = Sums::of(Path::new(&m.path)).map_err(io::Error::other)?;
-            let (length, expected) = sums.code(m.offset, m.end - m.start).ok_or_else(|| io::Error::other("root wrote down nothing about it"))?;
+            // Code that is not cut into the parts that root saw was made writable since.
+            let Some((length, expected)) = sums.code(m.offset, m.end - m.start) else { return Ok(false) };
             if hash(m.start, m.start + length)? != expected {
                 return Ok(false);
             }
-            return untouched(&proc::read("/proc/self/smaps")?, m)
-                .ok_or_else(|| io::Error::other("its file can't be read, and the system doesn't say whether it was changed"));
+            return untouched.ok_or_else(|| io::Error::other("its file can't be read, and the system doesn't say whether it was changed"));
         }
         Err(e) => return Err(e),
     };
@@ -212,8 +217,8 @@ pub fn untouched(smaps: &str, m: &Mapping) -> Option<bool> {
 /// Where Chatty's own code is in its program file, and how much room each part has in memory.
 pub fn own_code() -> Vec<(u64, u64)> {
     let own = std::fs::read_link("/proc/self/exe").unwrap_or_default();
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    let maps = parse_maps(&maps).into_iter().filter(|m| executable(m) && file_backed(m) && std::path::Path::new(&m.path) == own);
+    let maps = proc::read("/proc/self/maps").unwrap_or_default();
+    let maps = parse_maps(&maps).into_iter().filter(|m| executable(m) && file_backed(m) && Path::new(&m.path) == own);
     maps.map(|m| (m.offset, m.end - m.start)).collect()
 }
 
@@ -231,8 +236,7 @@ pub fn can_compare() -> Result<(), String> {
 /// Every file-backed executable region now: Chatty and its libraries. An error
 /// says which can't be checked: then the watch does not begin.
 pub fn baseline() -> Result<Vec<CodeRegion>, String> {
-    let maps =
-        std::fs::read_to_string("/proc/self/maps").map_err(|e| format!("it cannot list Chatty's own code (/proc/self/maps: {e})"))?;
+    let maps = proc::read("/proc/self/maps").map_err(|e| format!("it cannot list Chatty's own code (/proc/self/maps: {e})"))?;
     parse_maps(&maps)
         .into_iter()
         .filter(|m| executable(m) && file_backed(m))
@@ -290,6 +294,29 @@ pub fn file_id(path: &str) -> Option<FileId> {
     // SAFETY: `path` ends in a zero byte, and `found` is writable and of the type the call fills in.
     let failed = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), libc::AT_STATX_DONT_SYNC, wanted, &mut found) };
     (failed == 0).then_some(FileId { device: (found.stx_dev_major, found.stx_dev_minor), inode: found.stx_ino, owner: found.stx_uid })
+}
+
+/// The number that the system's first user namespace has in every Linux.
+pub const FIRST_USERS: u64 = 0xEFFF_FFFD;
+
+/// Whether Chatty runs in a part of the system that another program made, and rules over: a user
+/// namespace. Any program may make one. In it, it can read what is closed to others, and put any
+/// file in any place, also in that of Chatty's program.
+pub fn namespace_risk() -> Option<String> {
+    let path = "/proc/self/ns/user";
+    match std::fs::metadata(path) {
+        Ok(info) => judge_namespace(std::os::unix::fs::MetadataExt::ino(&info)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && Path::new("/proc/self/ns").is_dir() => None, // a Linux without them
+        Err(e) => Some(format!("Chatty can't tell whether it runs in a part of this system that another program made ({path}: {e})")),
+    }
+}
+
+pub fn judge_namespace(users: u64) -> Option<String> {
+    (users != FIRST_USERS).then(|| {
+        "Chatty runs in a user namespace: a part of this system where the program that made it has an administrator's rights. \
+         Some containers and sandboxes work that way. If you use none, don't go on"
+            .into()
+    })
 }
 
 /// Where only an administrator installs programs.
@@ -409,7 +436,7 @@ fn closed() -> usize {
 /// What `memory_holders` could not look into, for people to read.
 pub fn not_inspected() -> Option<String> {
     // Every system has a process 1: without it, /proc hides the programs of others (hidepid).
-    if !std::path::Path::new("/proc/1").exists() {
+    if !Path::new("/proc/1").exists() {
         return Some("this system hides other users' programs, so Chatty can't look for spy tools among them".into());
     }
     if our_memory().is_empty() {
@@ -424,4 +451,4 @@ pub fn not_inspected() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

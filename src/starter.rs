@@ -1,4 +1,6 @@
-//! On Windows, `chatty` is two processes: a small starter, and the Chatty that it creates.
+//! On Windows and Linux, `chatty` is two processes: a small starter, and the Chatty that it creates.
+//!
+//! # Windows
 //!
 //! Windows closes a process to your other programs by an access list. One that starts as usual gets
 //! an open list, and can only close itself once it runs. A program that opened it before that, or that
@@ -14,14 +16,26 @@
 //! start, in place of an open door. Chatty looks for the handle that such a program would hold as its
 //! watch begins (see `integrity`), and doesn't unlock your keys next to one.
 //!
-//! Elsewhere there is no starter: Linux closes a program by the mode of its file.
+//! # Linux
+//!
+//! Linux closes a locked Chatty by the mode of its file, from the first instruction (see `lockdown::sums`),
+//! but not one that isn't locked. And who starts Chatty under a debugger can still have it do as they
+//! like, so also open itself, and let go. So the starter only closes itself, and has Chatty go on in a
+//! child, with memory that was never open to anyone. Whoever opened the starter's has nothing in it.
+//!
+//! What this leaves: a debugger that follows into the child, and forges what Chatty hears from the
+//! system. No program can find that out from inside. The kernel guard doesn't let it begin.
+//!
+//! Elsewhere there is no starter.
 
 /// Go on as the starter, if that is what this process is to be: Some is how Chatty ended.
-/// None: this process is Chatty itself. To be called before anything else.
+/// None: this process is Chatty itself. To be called before anything else, and before there is a thread.
 pub fn run(arguments: &[String]) -> Option<i32> {
     #[cfg(windows)]
     return windows::run(arguments);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux::run(arguments);
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = arguments;
         None
@@ -35,6 +49,112 @@ pub fn closed_from_start() -> Option<Result<(), String>> {
     return Some(windows::closed_from_start());
     #[cfg(not(windows))]
     None
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux {
+    use std::io::Error;
+    use std::ptr::null_mut;
+
+    /// What someone may send the process that they started, and mean Chatty.
+    /// (Not what stops it, as Ctrl-Z does: the terminal sends that to both.)
+    const PASSED_ON: [libc::c_int; 8] =
+        [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2, libc::SIGWINCH, libc::SIGCONT];
+
+    pub fn run(arguments: &[String]) -> Option<i32> {
+        // `--wait-for` waits for a child of the very process it is run in, and does nothing else.
+        let as_it_is = crate::integrity::allow_debugging() || crate::cli::for_administrator(arguments);
+        if as_it_is || arguments.iter().any(|argument| argument == "--wait-for") {
+            return None;
+        }
+        crate::lockdown::sums::look_at_birth(); // before this process closes itself
+        start().unwrap_or_else(|why| {
+            eprintln!("error: Chatty can't go on in memory that was never open to other programs, so it does not start: {why}");
+            Some(1)
+        })
+    }
+
+    /// Go on in a child: there this gives None. Here it waits for how that ended.
+    fn start() -> Result<Option<i32>, String> {
+        let failed = |what: &str| format!("{what}: {}", Error::last_os_error());
+        // SAFETY: plain numbers, and sets of signals that sigemptyset fills in before their use. Nothing has
+        // started a thread yet, so the child of fork is whole, and may do anything.
+        unsafe {
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) != 0 {
+                return Err(failed("the system does not close it"));
+            }
+            // Whoever started Chatty may have had it ignore this: then nobody would hear how the child ended.
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            let (mut waited_for, mut before) = (std::mem::zeroed(), std::mem::zeroed());
+            libc::sigemptyset(&mut waited_for);
+            for signal in PASSED_ON.into_iter().chain([libc::SIGCHLD]) {
+                libc::sigaddset(&mut waited_for, signal);
+            }
+            // (before the fork, so that none is lost on the way)
+            libc::sigprocmask(libc::SIG_BLOCK, &waited_for, &mut before);
+            let starter = libc::getpid();
+            match libc::fork() {
+                -1 => Err(failed("the system refuses it a process")),
+                0 => {
+                    // End one, and the other ends too.
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 || libc::getppid() != starter {
+                        return Err("it would outlive its starter".into());
+                    }
+                    libc::sigprocmask(libc::SIG_SETMASK, &before, null_mut());
+                    Ok(None)
+                }
+                chatty => wait(chatty, &waited_for).map(Some),
+            }
+        }
+    }
+
+    /// Wait until `chatty` has ended, and pass on what is sent to this process meanwhile.
+    fn wait(chatty: libc::pid_t, signals: &libc::sigset_t) -> Result<i32, String> {
+        loop {
+            let mut status = 0;
+            // SAFETY: asks about our own child, and writes its status into an integer of ours.
+            match unsafe { libc::waitpid(chatty, &mut status, libc::WNOHANG | libc::WUNTRACED) } {
+                0 => {}
+                -1 => return Err(format!("it can't wait for Chatty: {}", Error::last_os_error())),
+                _ if libc::WIFSTOPPED(status) => {
+                    // Whoever waits for this process should see it stop too, as a shell does.
+                    // SAFETY: stops this process, until someone has it go on.
+                    unsafe { libc::raise(libc::SIGSTOP) };
+                    continue;
+                }
+                _ if libc::WIFSIGNALED(status) => return Ok(end_by(libc::WTERMSIG(status))),
+                _ => return Ok(libc::WEXITSTATUS(status)),
+            }
+            // SAFETY: all zeros is a valid value of this plain struct, and the call fills it in. The child
+            // is ours and not waited for yet, so its number is still its own.
+            unsafe {
+                let mut sent: libc::siginfo_t = std::mem::zeroed();
+                let signal = libc::sigwaitinfo(signals, &mut sent);
+                // Those of the terminal go to both already.
+                let by_a_program = sent.si_code <= 0;
+                if signal > 0 && signal != libc::SIGCHLD && by_a_program {
+                    libc::kill(chatty, signal);
+                }
+            }
+        }
+    }
+
+    /// End as Chatty did, so that who started it sees which signal it was.
+    fn end_by(signal: libc::c_int) -> i32 {
+        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: plain numbers, a valid rlimit, and a set of signals that sigemptyset fills in first.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_CORE, &none); // nothing of it goes to a file
+            libc::signal(signal, libc::SIG_DFL);
+            let mut only = std::mem::zeroed();
+            libc::sigemptyset(&mut only);
+            libc::sigaddset(&mut only, signal);
+            libc::raise(signal);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &only, null_mut());
+        }
+        128 + signal
+    }
 }
 
 #[cfg(windows)]

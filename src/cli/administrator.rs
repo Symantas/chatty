@@ -287,15 +287,13 @@ pub(super) fn guard_status(store: &KeyStore) -> Result<()> {
 /// its SHA-256, the command) is what you agree to. As root there is no one to
 /// close it to: ordinary programs cannot reach it.
 ///
-/// It cannot undo what was done to Chatty before this, as it started: that is
+/// It cannot undo what was done to Chatty as it started (see `starter`): that is
 /// like replacing Chatty's file, which only a locked one is safe from.
 pub(super) fn protect_before_administrator(store: &KeyStore) -> Result<()> {
     if is_root() {
         return Ok(());
     }
     await_permission(store);
-    #[cfg(target_os = "linux")]
-    go_on_in_fresh_memory()?;
     harden_process();
     if let Some(pid) = crate::hardening::tracer() {
         return fail(format!("another program (process {pid}) is tracing Chatty, so it does not ask for administrator rights"));
@@ -303,41 +301,6 @@ pub(super) fn protect_before_administrator(store: &KeyStore) -> Result<()> {
     let mut risks = crate::integrity::startup_risks();
     risks.retain(|risk| !risk.starts_with("/etc/")); // only root can change those, and they are in root's programs too
     ask_about(risks, "Ask for administrator rights anyway?", "stopped: nothing changed")
-}
-
-/// Go on in a child process, closed to your other programs from its first
-/// moment; this one only waits for it, and exits as it does. A program that
-/// opened this one's memory before it was closed can use it still, but the
-/// child's memory is another.
-///
-/// (The child has no watchdog: that needs its memory open to itself. It is
-/// there for one question and one command.)
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-pub(super) fn go_on_in_fresh_memory() -> Result<()> {
-    let cannot = |what: &str| CliError::Message(format!("cannot {what}: {}", std::io::Error::last_os_error()));
-    // SAFETY: prctl takes plain integers. Nothing has started a thread yet, so the child of fork
-    // is whole, and may do anything.
-    let child = unsafe {
-        if libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) != 0 {
-            return Err(cannot("close Chatty to other programs"));
-        }
-        libc::fork()
-    };
-    match child {
-        -1 => Err(cannot("start a process")),
-        0 => Ok(()),
-        child => {
-            let mut status = 0;
-            // SAFETY: waits for our own child, and writes its status into an integer of ours.
-            while unsafe { libc::waitpid(child, &mut status, 0) } == -1 {
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return Err(cannot("wait for Chatty"));
-                }
-            }
-            std::process::exit(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) })
-        }
-    }
 }
 
 /// The menu entry and the link in your folders are yours to change: as root,

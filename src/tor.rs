@@ -868,7 +868,8 @@ impl Setup {
             let (mut child, tors) = {
                 let mut tor = program.command();
                 prepare(&mut tor);
-                let why = if cfg!(windows) { "on Windows other programs can open it as it starts" } else { "Chatty closes it only on Linux" };
+                let why =
+                    if cfg!(windows) { "on Windows other programs can open it as it starts" } else { "Chatty closes it only on Linux" };
                 let child = crate::hardening::spawn_closed(&mut tor).map_err(|e| format!("cannot start tor: {e}"))?;
                 (child, Memory::NotHere(why.into()))
             };
