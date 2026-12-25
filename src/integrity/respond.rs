@@ -188,9 +188,9 @@ pub fn tamper(findings: impl Into<Findings>) -> ! {
     // Several threads may notice at once: the first stops Chatty, the others wait for it.
     static STOPPING: AtomicBool = AtomicBool::new(false);
     if STOPPING.swap(true, Ordering::SeqCst) {
-        loop {
-            std::thread::park();
-        }
+        // But not for ever: that one may be halted, and the timer with it.
+        std::thread::sleep(STOP_WITHIN + Duration::from_secs(1));
+        exit_at_once();
     }
     EXIT.run_after(STOP_WITHIN, || exit_at_once());
     let keys = if crate::locked::wipe_all() {

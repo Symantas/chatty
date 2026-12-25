@@ -4,6 +4,9 @@ use super::*;
 use std::collections::BTreeSet;
 use std::os::unix::fs::FileExt;
 
+mod proc;
+pub use proc::{remember_limits, unseen};
+
 /// One line of /proc/<pid>/maps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapping {
@@ -83,7 +86,7 @@ pub fn libraries_from_elsewhere() -> Vec<String> {
 }
 
 pub fn foreign_code(known: &[CodeRegion]) -> Vec<String> {
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let maps = proc::read("/proc/self/maps").unwrap_or_default();
     parse_maps(&maps).iter().filter_map(|m| foreign(m, known)).collect()
 }
 
@@ -147,22 +150,22 @@ pub fn tracer_pid(status: &str) -> Option<u32> {
 }
 
 fn name_of(pid: u32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|n| n.trim().to_owned()).unwrap_or_else(|_| "?".into())
+    proc::read(format!("/proc/{pid}/comm")).map(|n| n.trim().to_owned()).unwrap_or_else(|_| "?".into())
 }
 
 /// Every process tracing this one. Linux attaches a debugger to a single
 /// thread, and each thread's status names only its own, so all are read.
 pub fn tracers() -> Vec<String> {
-    let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten().filter_map(|e| Some(e.ok()?.path().join("status")));
+    let threads = proc::list("/proc/self/task").into_iter().flatten().map(|thread| format!("/proc/self/task/{thread}/status"));
     let found: BTreeSet<u32> = std::iter::once("/proc/self/status".into())
         .chain(threads)
-        .filter_map(|status| tracer_pid(&std::fs::read_to_string(status).ok()?)) // a thread may have ended meanwhile
+        .filter_map(|status| tracer_pid(&proc::read(status).ok()?)) // a thread may have ended meanwhile
         .collect();
     found.into_iter().map(|pid| format!("process {pid}, {}", name_of(pid))).collect()
 }
 
 fn pids() -> impl Iterator<Item = u32> {
-    std::fs::read_dir("/proc").into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+    proc::list("/proc").into_iter().flatten().filter_map(|name| name.parse().ok())
 }
 
 /// Which file it is: device, inode, and who owns it.
@@ -222,7 +225,7 @@ pub fn processes() -> Vec<Process> {
 
 /// The names of the kernel's modules, which only an administrator can load.
 pub fn modules() -> Vec<String> {
-    let text = std::fs::read_to_string("/proc/modules").unwrap_or_default();
+    let text = proc::read("/proc/modules").unwrap_or_default();
     text.lines().filter_map(|line| Some(line.split(' ').next()?.to_owned())).collect()
 }
 
@@ -230,9 +233,8 @@ pub fn modules() -> Vec<String> {
 /// and more for each of its threads.
 fn our_memory() -> Vec<FileId> {
     let own = std::process::id();
-    let threads = std::fs::read_dir(format!("/proc/{own}/task")).into_iter().flatten();
+    let threads = proc::list(format!("/proc/{own}/task")).into_iter().flatten();
     threads
-        .filter_map(|thread| thread.ok()?.file_name().into_string().ok())
         .flat_map(|thread| [format!("/proc/{own}/task/{thread}/mem"), format!("/proc/{thread}/mem")])
         .chain([format!("/proc/{own}/mem")])
         .filter_map(|path| file_id(&path))
@@ -251,7 +253,7 @@ fn is_open_in(pid: u32, fd: &str, memory: &[FileId]) -> bool {
     }
     // Rule out the others without following the link: for a file on a network
     // drive, that alone may wait for the network.
-    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap_or_default();
+    let info = proc::read(format!("/proc/{pid}/fdinfo/{fd}")).unwrap_or_default();
     let possible = match inode_in(&info) {
         Some(inode) => memory.iter().any(|m| m.inode == inode),
         None => name.trim_end_matches(" (deleted)").ends_with("/mem"), // before Linux 5.14
@@ -276,8 +278,9 @@ pub fn memory_holders() -> Vec<String> {
     let own = std::process::id();
     let memory = our_memory();
     let holds = |pid: u32| {
-        let mut fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.filter_map(Result::ok);
-        fds.any(|fd| is_open_in(pid, &fd.file_name().to_string_lossy(), &memory))
+        let fds = proc::list(format!("/proc/{pid}/fd")).ok()?;
+        fds.iter()
+            .any(|fd| is_open_in(pid, fd, &memory))
             .then(|| format!("{} (process {pid}) has Chatty's memory open, to read or change it", name_of(pid)))
     };
     pids().filter(|&pid| pid != own).filter_map(holds).collect()

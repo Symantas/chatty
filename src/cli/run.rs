@@ -457,6 +457,7 @@ pub(super) async fn tell_what_was_noticed(screen: Arc<dyn Screen>, store: Arc<Ke
     let mut every = tokio::time::interval(Duration::from_secs(1));
     loop {
         every.tick().await;
+        crate::integrity::still_looking();
         let warnings = store.take_warnings().into_iter().map(|warning| format!("WARNING: {warning}"));
         for text in warnings.chain(crate::hardware::take_notices()) {
             screen.show(notice(&text));

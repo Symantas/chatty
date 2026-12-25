@@ -49,6 +49,7 @@ pub fn harden_process() {
         #[cfg(windows)]
         windows::harden(debugger_allowed());
         crate::guard::hold(); // the kernel guard, if loaded: nobody removes it under us
+        let _ = crate::locked::reserve(); // [`refuse_debugger`] asks again, and says why not
         crate::integrity::start();
         if let Some(risk) = crate::locked::swap_risk() {
             // Before any full-screen page. Not eprintln, which panics if nobody can hear it.
@@ -86,7 +87,7 @@ pub fn require_watchdog() {
 /// Refuse to go on (to decrypt your identity) while something could read the
 /// passphrase and keys: another process that traces this one, e.g. Chatty
 /// started under a debugger or `strace` (Linux only), or a known memory tool that
-/// runs. Also while the watchdog does not work, after [`require_watchdog`].
+/// runs. Also while the watchdog does not work or the keys would get no hidden memory, after [`require_watchdog`].
 /// `CHATTY_ALLOW_DEBUGGING=1` allows it all, in a build for debugging.
 pub fn refuse_debugger() -> Result<(), String> {
     if debugger_allowed() {
@@ -103,6 +104,7 @@ pub fn refuse_debugger() -> Result<(), String> {
             )
         })?;
         closed().map_err(|why| format!("Chatty's memory is not closed to other programs: {why}. Your keys stay locked"))?;
+        crate::locked::reserve().map_err(|why| format!("{why}. Your keys stay locked"))?;
         if let Some(tools) = crate::integrity::tools_running() {
             return Err(format!("{tools}. Your keys stay locked until you close it"));
         }

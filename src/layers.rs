@@ -68,6 +68,8 @@ pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
         Layer { name: "guarded keys", state: keys() },
         Layer { name: "key tied to this computer", state: tied(store) },
     ];
+    #[cfg(target_os = "linux")]
+    layers.insert(6, Layer { name: "hidden keys", state: hidden() });
     let Ok(chosen) = store.protection() else { return layers };
     let devices = if hardware::supported() {
         on_or(hardware::watching(), ON)
@@ -140,6 +142,15 @@ fn keys() -> State {
         return State::NotHere("this system has no page protection for them".into());
     }
     locked::swap_risk().map_or(State::On, State::Missing)
+}
+
+/// Whether the keys are out of reach even for a program that opened Chatty's memory as it started.
+#[cfg(target_os = "linux")]
+fn hidden() -> State {
+    match locked::hidden() {
+        Some(hidden) => hidden.map_or_else(State::Missing, |()| State::On),
+        None => State::NotHere("this kernel has no memory that it can't read itself (memfd_secret)".into()),
+    }
 }
 
 fn tied(store: &KeyStore) -> State {

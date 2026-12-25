@@ -1034,6 +1034,7 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
             },
             _ = redraw.notified() => {}
             _ = refresh.tick() => {
+                crate::integrity::still_looking();
                 let mut state = state.lock().unwrap();
                 state.refresh();
                 state.tidy(Instant::now(), SystemTime::now());

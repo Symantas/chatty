@@ -16,6 +16,8 @@
 //!   disk backs (injected shellcode, a library loaded from memory), a library
 //!   from outside the system's library directories, or a kernel uprobe on
 //!   Chatty's code?
+//! * **its own sight** (Linux): could it read what it needs in /proc, and did
+//!   another program lower Chatty's limits? A look that saw nothing is a finding.
 //! * **the keys**: does every secret in guarded memory (`locked`) still match
 //!   its tag?
 //!
@@ -34,7 +36,7 @@
 //! then skipped (a breakpoint changes code), the others stay. A released Chatty has no such switch.
 //!
 //! No keys are unlocked while the watchdog does not work ([`working`]), and if it
-//! stops looking later, a second thread (`heartbeat`) stops Chatty.
+//! stops looking later, a second thread or the chat itself (`heartbeat`) stops Chatty.
 //!
 //! Before keys are unlocked, `startup_risks` also names what may have injected
 //! code at start-up (LD_PRELOAD and friends), and the CLI asks before going on.
@@ -60,7 +62,7 @@ mod tools;
 #[cfg(windows)]
 mod windows;
 
-pub use heartbeat::working;
+pub use heartbeat::{still_looking, working};
 pub(crate) use respond::tell;
 pub use respond::{before_stop, erase_on_debugger, on_lock, take_notices, tamper, OnLock, TAMPER_EXIT};
 pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
@@ -106,6 +108,9 @@ pub enum Finding {
     NewDevice(String),
     /// The kernel guard says that Chatty was being debugged or profiled when it looked.
     WatchedFromStart,
+    /// The watchdog looks, but was kept from seeing all it needs to.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Blinded(String),
     /// The watchdog looked no more.
     WatchdogStopped,
 }
@@ -121,6 +126,7 @@ impl Finding {
             | Finding::ForeignAccess(_)
             | Finding::Hardware(_)
             | Finding::WatchedFromStart
+            | Finding::Blinded(_)
             | Finding::WatchdogStopped => Strength::Stop,
             Finding::Interference(_) => Strength::Lock,
             // Any program can take any name: what it does counts.
@@ -146,6 +152,7 @@ impl fmt::Display for Finding {
             Finding::WatchedFromStart => {
                 f.write_str("another program was already debugging or profiling Chatty when the kernel guard looked")
             }
+            Finding::Blinded(how) => write!(f, "Chatty can no longer see whether something spies on it: {how}"),
             Finding::WatchdogStopped => f.write_str("the part of Chatty that watches for tampering was halted"),
         }
     }
@@ -303,6 +310,8 @@ fn begin() -> Result<(), String> {
         return Err("it cannot find Chatty's own code in memory".into());
     }
     *lock(&WATCH) = Some(watch);
+    #[cfg(target_os = "linux")]
+    linux::remember_limits();
     respond::start_timers();
     check_and_respond();
     heartbeat::beat();
@@ -403,6 +412,8 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
     if others {
         tools::running().into_iter().for_each(&mut *report);
     }
+    #[cfg(target_os = "linux")]
+    linux::unseen().into_iter().map(Finding::Blinded).for_each(&mut *report);
     if let Some(watch) = lock(&WATCH).as_ref() {
         #[cfg(target_os = "linux")]
         if others {
@@ -420,6 +431,8 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
             watch.code.iter().filter_map(|region| changed(watch, region)).map(Finding::CodeModified).for_each(&mut *report);
         }
     }
+    #[cfg(target_os = "linux")]
+    linux::unseen().into_iter().map(Finding::Blinded).for_each(&mut *report); // since the last time
     if !crate::locked::verify_all() {
         report(Finding::SecretModified);
     }

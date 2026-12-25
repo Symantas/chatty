@@ -274,6 +274,7 @@ fn nothing_but_a_debugger_is_a_reason_to_erase_and_only_if_you_chose_it() {
             Finding::NewDevice(text()),
             Finding::SecretModified,
             Finding::WatchedFromStart,
+            Finding::Blinded(text()),
             Finding::WatchdogStopped,
         ];
         for other in &others {
@@ -339,23 +340,35 @@ fn keys_stay_locked_without_a_watchdog() {
     assert!(in_child("keys_stay_locked_without_a_watchdog").success());
 }
 
-/// The watchdog that halts is found by the second thread.
+/// The watchdog that halts is found by the clock, however seldom somebody asks.
 #[test]
 fn a_watchdog_that_stops_looking_stops_chatty() {
     if is_child() {
-        static BEATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        std::thread::spawn(|| heartbeat::listen(&BEATS, Duration::from_millis(20)));
-        for _ in 0..50 {
-            BEATS.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(20));
+        let unseen = heartbeat::Unseen::new();
+        let mut now = Duration::ZERO;
+        let mut ask = |after: u64| {
+            now += Duration::from_secs(after);
+            unseen.ask(now)
+        };
+        for _ in 0..100 {
+            heartbeat::judge(ask(1));
+            unseen.looked();
         }
+        // Halted as a whole (Ctrl-Z, asleep), Chatty was not without its watchdog.
+        assert!(ask(3600) < Duration::from_secs(10));
+        unseen.looked();
+        // Several may ask, and time counts once.
+        assert_eq!((ask(4), ask(0), ask(4)), (Duration::from_secs(4), Duration::from_secs(4), Duration::from_secs(8)));
+        unseen.looked();
         eprintln!("it was left alone while it looked");
-        std::thread::sleep(Duration::from_secs(20));
+        (0..29).for_each(|_| heartbeat::judge(ask(1)));
+        eprintln!("and for a while after");
+        heartbeat::judge(ask(1));
         std::process::exit(1);
     }
     let (status, said) = in_child_heard("a_watchdog_that_stops_looking_stops_chatty");
     assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
-    assert!(said.contains("it was left alone while it looked") && said.contains("was halted"), "{said}");
+    assert!(said.contains("and for a while after") && said.contains("was halted"), "{said}");
 }
 
 #[cfg(windows)]
@@ -513,6 +526,57 @@ mod linux_only {
             return;
         }
         assert!(in_child("linux_only::keys_stay_locked_if_the_watchdog_cannot_start").success());
+    }
+
+    /// Any program of yours can do that to Chatty (prlimit). It then sees nothing, and must not take that for all being well.
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_watchdog_that_may_open_no_files_stops_chatty() {
+        if is_child() {
+            crate::hardening::harden_process();
+            assert_eq!(check_now(), Ok(()));
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: getrlimit writes into, and setrlimit reads, a limit of ours.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                limit.rlim_cur = 0;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            wait_for_the_watchdog();
+        }
+        let (status, said) = in_child_heard("linux_only::a_watchdog_that_may_open_no_files_stops_chatty");
+        assert_eq!(status.code(), Some(TAMPER_EXIT), "{said}");
+        assert!(said.contains("another program lowered how many files") && said.contains("cannot be read"), "{said}");
+    }
+
+    /// Whoever starts Chatty can put something else where it looks.
+    #[test]
+    fn a_false_proc_stops_chatty() {
+        const NAME: &str = "linux_only::a_false_proc_stops_chatty";
+        if is_child() {
+            crate::hardening::harden_process();
+            wait_for_the_watchdog();
+        }
+        let test = format!("exec \"$0\" --exact integrity::tests::{NAME} --nocapture --test-threads=1");
+        let started = |how: &[&str], before: &str| {
+            let script = format!("{before} {test}");
+            let mut command = Command::new("unshare");
+            command.args(how).args(["sh", "-ec", &script]).arg(std::env::current_exe().unwrap());
+            command.env(CHILD, "1").env_remove(ALLOW_DEBUGGING).output().unwrap()
+        };
+        if !Command::new("unshare").args(["-rm", "true"]).status().is_ok_and(|status| status.success()) {
+            eprintln!("skipped: this system does not let everyone make namespaces");
+            return;
+        }
+        for (how, before, why) in [
+            (&["-rm"][..], "mount --bind /etc/passwd /proc/$$/status;", "something else is in its place"),
+            (&["-r", "--pid", "--fork"], "", "/proc shows other programs"),
+        ] {
+            let output = started(how, before);
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(TAMPER_EXIT), "{said}");
+            assert!(said.contains(why), "{said}");
+        }
     }
 
     /// Where a debugger may attach to a closed process (as root), it can halt the watchdog itself.
