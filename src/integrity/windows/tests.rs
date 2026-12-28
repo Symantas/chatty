@@ -172,6 +172,19 @@ fn code_written_to_before_the_watch_began_is_noticed() {
     assert!(before.iter().zip(&after).all(|(a, b)| a.hash == b.hash));
 }
 
+/// A process in a container may only get the second.
+#[test]
+fn both_ways_find_the_same_modules() {
+    let sorted = |list: Vec<(u64, String)>| list.into_iter().map(|(base, path)| (base, path.to_lowercase())).collect::<BTreeMap<_, _>>();
+    // (another test may have one loaded in between)
+    let same = (0..20).any(|_| {
+        let (first, second) = (module_snapshot(), modules_by_handle());
+        assert_eq!(first[0].0, second[0].0, "the program itself comes first");
+        sorted(first) == sorted(second)
+    });
+    assert!(same, "{:?} {:?}", module_snapshot(), modules_by_handle());
+}
+
 #[test]
 fn windows_shows_where_threads_started() {
     let starts = thread_starts().unwrap();

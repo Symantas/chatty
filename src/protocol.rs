@@ -637,6 +637,10 @@ impl Message {
 
 // --- framing --------------------------------------------------------------------------
 
+/// What a connection runs over, both ways.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
 /// Receives whole, validated messages. After any error the stream may be out of sync: close it.
 pub struct FrameReader<R> {
     reader: R,

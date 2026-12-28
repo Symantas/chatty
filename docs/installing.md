@@ -131,6 +131,7 @@ with administrator rights can change anything.
 | identity, contacts, your address | `%USERPROFILE%\.chatty` | `~/.chatty` |
 | files from friends | `Downloads\chatty` | `~/Downloads/chatty` |
 | [other profiles](using-chatty.md#separate-profiles), with their files | `%USERPROFILE%\.chatty\profiles` | `~/.chatty/profiles` |
+| empty folders that Windows keeps for Chatty's own processes; any erase removes them | `%LOCALAPPDATA%\Packages\chatty.network`, `chatty.files` | |
 
 ## Uninstalling
 

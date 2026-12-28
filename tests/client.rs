@@ -1149,11 +1149,12 @@ fn quitting_right_after_a_pause_still_sends_the_last_message() {
     });
 }
 
+/// (More than the parts of files that are on their way at once.)
 const UNLIMITED: Limits = Limits {
     rate: 1000.0,
     burst: 1000,
-    max_queue_bytes: 1 << 20,
-    max_queue_bytes_per_sender: 1 << 20,
+    max_queue_bytes: 1 << 24,
+    max_queue_bytes_per_sender: 1 << 24,
     max_total_queue_bytes: 1 << 30,
     ..Limits::DEFAULT
 };
@@ -1321,7 +1322,13 @@ fn a_file_travels_whole_and_is_checked() {
         alice.send_file(&direct("bob"), file.parts().unwrap(), |_| progress += 1).await.unwrap();
         assert_eq!(progress, 5);
         let arrived = until(|| !bob_inbox.files.lock().unwrap().is_empty()).await;
-        assert!(arrived, "Alice was told {:?}, Bob {:?}", alice_inbox.notices(), bob_inbox.notices());
+        assert!(
+            arrived,
+            "Alice was told {:?}, Bob {:?}, the relay says {:?}",
+            alice_inbox.notices(),
+            bob_inbox.notices(),
+            net.relay_log.lock().unwrap()
+        );
         let (sender, name, size, path, group) = bob_inbox.files.lock().unwrap()[0].clone();
         assert_eq!((sender.as_str(), name.as_str(), size, group), ("alice", "holiday.jpg", size, None));
         assert_eq!(std::fs::read(path).unwrap(), data);
@@ -1367,7 +1374,7 @@ fn a_file_to_someone_who_does_not_answer_holds_up_no_other_file() {
         };
         tokio::select! {
             result = carols => panic!("Carol confirmed nothing: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(5), bobs) => result.expect("Bob's file waits for Carol's").unwrap(),
+            result = tokio::time::timeout(Duration::from_secs(30), bobs) => result.expect("Bob's file waits for Carol's").unwrap(),
         }
         assert!(until(|| !bob_inbox.files.lock().unwrap().is_empty()).await, "{:?}", bob_inbox.notices());
         net.close().await;

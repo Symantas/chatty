@@ -303,7 +303,7 @@ fn friends_swap_new_codes_and_keep_everything_else() {
                 .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
                 .env("CHATTY_TEST_ONION", fake_tor::onion(name))
                 .env("CHATTY_TEST_TOR", &network)
-                .env("CHATTY_TEST_SOCKS", tor.address().port().to_string());
+                .env("CHATTY_TEST_SOCKS", tor.socks());
             command
         };
         let on_tor = |name: &str, args: &[&str]| run(command_on_tor(name, args), &homes.typed(name));

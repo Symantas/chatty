@@ -269,7 +269,8 @@ mod linux {
         let try_all = |pid: u32| {
             let pid = pid as libc::pid_t;
             let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            let param = libc::sched_param { sched_priority: 0 };
+            // SAFETY: all zeros is a valid value of this plain struct.
+            let param: libc::sched_param = unsafe { std::mem::zeroed() };
             let done = |result: i32| if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
             // SAFETY: the limits and the priority are valid, and outlive the calls, on processes that this test started.
             unsafe {

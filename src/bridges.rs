@@ -55,6 +55,16 @@ struct Kept {
     note: Option<String>,
 }
 
+/// What the launcher of a chat was told (`crate::parts`): the only ones for as long as it runs.
+#[cfg(any(target_os = "linux", windows))]
+static ONLY: std::sync::OnceLock<Result<Option<Bridges>, String>> = std::sync::OnceLock::new();
+
+/// Use these, and never look for others again.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn use_only(bridges: Result<Option<Bridges>, String>) {
+    let _ = ONLY.set(bridges);
+}
+
 fn kept() -> std::sync::MutexGuard<'static, Option<Kept>> {
     KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -128,6 +138,10 @@ impl Bridges {
     /// The bridges you set. Until your store was unlocked: for the inbox in `relay_dir`, in that
     /// folder, in the Chatty folder it is in, or in your usual Chatty folder. None: you set none.
     pub fn find(relay_dir: &Path) -> Result<Option<Bridges>, String> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(only) = ONLY.get() {
+            return only.clone();
+        }
         if let (None, Some(kept)) = (named(), kept().as_ref()) {
             return kept.bridges.clone();
         }

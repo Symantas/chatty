@@ -13,6 +13,9 @@
 //! swaps that for one that can only wait, before Chatty runs. After that it passes on how Chatty
 //! ended, and holds no secrets.
 //!
+//! For a chat, the Chatty made so is the launcher, and makes the others (see [`crate::parts`]), the key holder in the
+//! same way. So whoever has a handle to the starter, as the program that started it does, has none to any part.
+//!
 //! What this leaves: the starter is an ordinary program until it has closed itself. One that gets
 //! into it before it has given up its handle still gets into Chatty. That is a race of a moment, at each
 //! start, in place of an open door. Chatty looks for the handle that such a program would hold as its
@@ -55,6 +58,12 @@ pub fn closed_from_start() -> Option<Result<(), String>> {
     None
 }
 
+/// Whether Chatty began here, and not as a library, so that it has its other parts for a chat.
+#[cfg(windows)]
+pub(crate) fn was_asked() -> bool {
+    windows::was_asked()
+}
+
 /// Why the starter could not close Chatty before its first instruction, if it tried and could not.
 pub fn failed() -> Option<String> {
     #[cfg(windows)]
@@ -63,11 +72,39 @@ pub fn failed() -> Option<String> {
     None
 }
 
+/// Have the signals reach this process, and the programs that come from it, as any other's do.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn hear_signals() {
+    // SAFETY: a set of signals that sigemptyset fills in before its use.
+    unsafe {
+        let mut none = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+}
+
+/// Have the starter see what there is to see, which waits for a signal.
+#[cfg(any(target_os = "linux", windows))]
+#[allow(unsafe_code)]
+pub(crate) fn look_now() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain numbers. The starter takes this signal only when it waits for it, and nothing else heeds it.
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGCHLD)
+    };
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux {
-    use std::io::Error;
+    use crate::parts::channel::{self, Channel};
+    use crate::parts::launcher::{lanes, Lanes, Launcher, Pids, Serving};
+    use crate::sandbox::{self, Allowed, Part};
+    use std::io::{Error, Write};
+    use std::os::fd::{AsFd, AsRawFd};
     use std::ptr::null_mut;
+    use std::time::{Duration, Instant};
 
     /// What someone may send the process that they started, and mean Chatty.
     /// (Not what stops it, as Ctrl-Z does: the terminal sends that to both.)
@@ -83,18 +120,27 @@ mod linux {
             return None;
         }
         crate::lockdown::sums::look_at_birth(); // before this process closes itself
-        start().unwrap_or_else(|why| {
+        start(crate::cli::may_chat(arguments)).unwrap_or_else(|why| {
             eprintln!("error: Chatty can't go on in memory that was never open to other programs, so it does not start: {why}");
             Some(1)
         })
     }
 
+    fn failed(what: &str) -> String {
+        format!("{what}: {}", Error::last_os_error())
+    }
+
     /// Go on in a child: there this gives None. Here it waits for how that ended.
-    fn start() -> Result<Option<i32>, String> {
-        let failed = |what: &str| format!("{what}: {}", Error::last_os_error());
-        // SAFETY: plain numbers, and sets of signals that sigemptyset fills in before their use. Nothing has
-        // started a thread yet, so the child of fork is whole, and may do anything.
-        unsafe {
+    /// For a chat, there are others, one that speaks to the network and one that handles files (see [`crate::parts`]).
+    fn start(chat: bool) -> Result<Option<i32>, String> {
+        if chat {
+            // What the program that started Chatty left open may lead anywhere, and is none of its parts' business, nor
+            // of Tor's. (Nothing of ours is open yet.)
+            sandbox::close_others(&[0, 1, 2])?;
+            sandbox::count_filters();
+        }
+        // SAFETY: plain numbers, and sets of signals that sigemptyset fills in before their use.
+        let (waited_for, before) = unsafe {
             if libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) != 0 {
                 return Err(failed("the system does not close it"));
             }
@@ -107,6 +153,109 @@ mod linux {
             }
             // (before the fork, so that none is lost on the way)
             libc::sigprocmask(libc::SIG_BLOCK, &waited_for, &mut before);
+            (waited_for, before)
+        };
+        let terminal = Terminal::now();
+        if chat {
+            crate::sandbox::fix_code(); // (before there is a second thread; the programs that it starts are not bound by it)
+        }
+        let links = if chat { Some(Links::new().map_err(|e| format!("the system refuses it a link: {e}"))?) } else { None };
+        // (what one gets closes in the others: while they held an end of a link, nobody would see its owner end)
+        let Some(chatty) = child(&before)? else {
+            crate::hardening::closed_by_starter();
+            if let Some(Links { key_holder, .. }) = links {
+                let launcher = Launcher::new(key_holder.launcher).map_err(|e| e.to_string())?;
+                crate::parts::give(crate::parts::Others { launcher, network: key_holder.network, files: key_holder.files });
+            }
+            return Ok(None);
+        };
+        let mut children = Children { chatty, others: vec![], failed: None, terminal, serving: None };
+        let Some(Links { launcher, key_holder, network, files }) = links else { return wait(children, &waited_for).map(Some) };
+        drop(key_holder);
+        for part in [Part::Network, Part::Files] {
+            match child(&before).inspect_err(|_| children.kill())? {
+                Some(pid) => children.others.push((part, pid)),
+                None => {
+                    let ended = if part == Part::Network { be_network(network) } else { be_files(files) };
+                    std::process::exit(if ended.is_ok() { 0 } else { 1 });
+                }
+            }
+        }
+        drop((network, files));
+        let number = |wanted| children.others.iter().find(|(part, _)| *part == wanted).map_or(0, |(_, pid)| *pid);
+        let of = |pid: libc::pid_t| pid.unsigned_abs();
+        let pids = Pids { key_holder: of(chatty), network: of(number(Part::Network)), files: of(number(Part::Files)) };
+        // If somebody gets into this one, it stops, and has to take the others with it: they end by themselves when it
+        // does, but not where it goes on as something else (see `cli::wipe`).
+        crate::integrity::before_stop(move || {
+            [pids.key_holder, pids.network, pids.files].into_iter().for_each(|pid| {
+                // SAFETY: plain numbers. They are children of this process, which waits for none any more.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            });
+            crate::tor::stop_all();
+        });
+        // From here on, this process does what the others may not. (Its threads wait for no signal: this one does.)
+        crate::hardening::closed_by_starter();
+        let limited = crate::hardening::harden_part(|| sandbox::enter(Part::Launcher, &Allowed::default()));
+        let serving = limited
+            .and_then(|()| Serving::start(launcher.key_holder, launcher.network, Some(launcher.files), pids).map_err(|e| e.to_string()));
+        let serving = serving.inspect_err(|_| children.kill())?;
+        children.serving = Some(serving);
+        wait(children, &waited_for).map(Some)
+    }
+
+    /// What the parts of a chat speak over: the ends of each.
+    struct Links {
+        launcher: OfLauncher,
+        key_holder: OfKeyHolder,
+        network: OfNetwork,
+        files: OfFiles,
+    }
+
+    struct OfLauncher {
+        key_holder: Lanes,
+        network: Channel,
+        files: Channel,
+    }
+
+    struct OfKeyHolder {
+        launcher: Lanes,
+        network: Channel,
+        files: [Channel; 3],
+    }
+
+    struct OfNetwork {
+        key_holder: Channel,
+        launcher: Channel,
+    }
+
+    struct OfFiles {
+        key_holder: [Channel; 3],
+        launcher: Channel,
+    }
+
+    impl Links {
+        /// (Of each link, only the first end hands something over.)
+        fn new() -> std::io::Result<Links> {
+            let (launcher_key_holder, key_holder_launcher) = lanes()?;
+            let (launcher_network, network_launcher) = channel::pair()?;
+            let (launcher_files, files_launcher) = channel::pair()?;
+            let (key_holder_network, network_key_holder) = channel::pair()?;
+            let [(a, x), (b, y), (c, z)] = [channel::pair()?, channel::pair()?, channel::pair()?];
+            Ok(Links {
+                launcher: OfLauncher { key_holder: launcher_key_holder, network: launcher_network, files: launcher_files },
+                key_holder: OfKeyHolder { launcher: key_holder_launcher, network: key_holder_network, files: [a, b, c] },
+                network: OfNetwork { key_holder: network_key_holder, launcher: network_launcher },
+                files: OfFiles { key_holder: [x, y, z], launcher: files_launcher },
+            })
+        }
+    }
+
+    /// Make a process that goes on from here, and ends when this one does. In it, this gives None; here, its number.
+    fn child(signals: &libc::sigset_t) -> Result<Option<libc::pid_t>, String> {
+        // SAFETY: plain numbers, and a set of signals that was filled in. Nothing has started a thread yet, so
+        // the child of fork is whole, and may do anything.
+        unsafe {
             let starter = libc::getpid();
             match libc::fork() {
                 -1 => Err(failed("the system refuses it a process")),
@@ -115,18 +264,191 @@ mod linux {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 || libc::getppid() != starter {
                         return Err("it would outlive its starter".into());
                     }
-                    libc::sigprocmask(libc::SIG_SETMASK, &before, null_mut());
-                    crate::hardening::closed_by_starter();
-                    Ok(None)
+                    libc::sigprocmask(libc::SIG_SETMASK, signals, null_mut());
+                    crate::sandbox::fix_code();
+                    Ok(Some(0))
                 }
-                chatty => wait(chatty, &waited_for).map(Some),
+                child => Ok(Some(child)),
+            }
+            .map(|child| child.filter(|&child| child != 0))
+        }
+    }
+
+    /// Be the network part, to its end. It starts with no more than its two links: strangers speak to it.
+    fn be_network(OfNetwork { key_holder, launcher }: OfNetwork) -> Result<(), String> {
+        become_part(&[&key_holder, &launcher], || sandbox::enter(Part::Network, &Allowed::default()))?;
+        crate::parts::network::run(key_holder, launcher).map_err(|e| e.to_string())
+    }
+
+    /// Be the part that handles files, to its end.
+    fn be_files(OfFiles { key_holder, launcher }: OfFiles) -> Result<(), String> {
+        let [receiving, sending, alive] = &key_holder;
+        let mut folder = None;
+        become_part(&[receiving, sending, alive, &launcher], || {
+            folder = crate::parts::files::begin(receiving, |allowed| sandbox::enter(Part::Files, allowed))?;
+            Ok(())
+        })?;
+        let Some(folder) = folder else { return Ok(()) }; // there was no chat
+        crate::parts::files::run(key_holder, launcher, folder).map_err(|e| e.to_string())
+    }
+
+    /// Give up all that a part does not need: the terminal, the folder, every open file but these links, and (by
+    /// `enter`) most of what it could ask the system for. Who has a terminal open can read what you type, and type
+    /// into it for the shell that comes after Chatty. (The caller never returns to what is closed here.)
+    fn become_part(kept: &[&Channel], enter: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        // (kept until it is limited: only this process speaks until then, and it has to say why it isn't)
+        let mut last_words = std::io::stderr().as_fd().try_clone_to_owned().map(std::fs::File::from).ok();
+        let kept = kept.iter().map(|link| link.as_raw_fd()).chain(last_words.as_ref().map(|to| to.as_raw_fd()));
+        let limited = limit(&kept.collect::<Vec<_>>(), enter);
+        if let (Err(why), Some(to)) = (&limited, &mut last_words) {
+            let _ = writeln!(to, "\nchatty: a part of it does not go on: {}", crate::protocol::printable(why, 1000));
+        }
+        limited
+    }
+
+    fn limit(kept: &[libc::c_int], enter: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        sandbox::close_others(kept)?;
+        // A session of its own: it has no terminal then, not even by name.
+        // SAFETY: takes nothing, and a constant path.
+        if unsafe { libc::setsid() < 0 || libc::chdir(c"/".as_ptr()) != 0 } {
+            return Err(failed("it can't leave the terminal"));
+        }
+        crate::hardening::closed_by_starter();
+        crate::integrity::launcher_erases();
+        crate::hardening::harden_part(enter)
+    }
+
+    /// How long Chatty has to end by itself once another part has ended, and to say so.
+    const LAST_WORDS: Duration = Duration::from_secs(10);
+
+    struct Children {
+        chatty: libc::pid_t,
+        others: Vec<(Part, libc::pid_t)>,
+        /// The first of the others that did not end as it should: how, and when.
+        failed: Option<(Part, i32, Instant)>,
+        terminal: Option<Terminal>,
+        /// Only for a chat.
+        serving: Option<Serving>,
+    }
+
+    /// How the terminal was set when Chatty started.
+    struct Terminal(libc::termios);
+
+    impl Terminal {
+        fn now() -> Option<Terminal> {
+            // SAFETY: all zeros is a valid value of this plain struct, and the call fills it in.
+            unsafe {
+                let mut settings = std::mem::zeroed();
+                (libc::tcgetattr(libc::STDIN_FILENO, &mut settings) == 0).then_some(Terminal(settings))
+            }
+        }
+
+        /// Have it as it was, if the window that had it could not see to that.
+        fn give_back(&self) {
+            let same = |now: &Terminal| {
+                let of = |t: &libc::termios| (t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag);
+                of(&now.0) == of(&self.0)
+            };
+            // SAFETY: plain numbers, and settings that tcgetattr filled in. (In the background it is another program's.)
+            unsafe {
+                if Terminal::now().is_none_or(|now| same(&now)) || libc::tcgetpgrp(libc::STDIN_FILENO) != libc::getpgrp() {
+                    return;
+                }
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.0);
+            }
+            crate::integrity::give_back_terminal();
+        }
+    }
+
+    /// End a child of ours that was not waited for, so its number is still its own. (One that a debugger has
+    /// ends as well, but can't be waited for until that one allows it.)
+    fn end(child: libc::pid_t) {
+        let asked = Instant::now();
+        // SAFETY: plain numbers, and it asks for no status.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            while libc::waitpid(child, null_mut(), libc::WNOHANG) == 0 && asked.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
     }
 
-    /// Wait until `chatty` has ended, and pass on what is sent to this process meanwhile.
-    fn wait(chatty: libc::pid_t, signals: &libc::sigset_t) -> Result<i32, String> {
+    impl Children {
+        /// End them, and wait for that.
+        fn kill(&mut self) {
+            end(self.chatty);
+            self.others.drain(..).for_each(|(_, pid)| end(pid));
+        }
+
+        /// See whether one of the others has ended. One that ends because Chatty did is no failure.
+        fn look_at_others(&mut self) {
+            let failed = &mut self.failed;
+            self.others.retain(|&(part, pid)| {
+                let mut status = 0;
+                // SAFETY: asks about our own child, and writes its status into an integer of ours.
+                if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
+                    return true;
+                }
+                let code = if libc::WIFSIGNALED(status) { 128 + libc::WTERMSIG(status) } else { libc::WEXITSTATUS(status) };
+                if code != 0 {
+                    failed.get_or_insert((part, code, Instant::now()));
+                }
+                false
+            });
+        }
+
+        /// Chatty has ended, with `code`. End the rest, and say how all of it ended.
+        fn end(mut self, code: i32) -> i32 {
+            use crate::integrity::{DEBUGGED_EXIT, TAMPER_EXIT};
+            while crate::integrity::stopping() {
+                std::thread::sleep(Duration::from_millis(100)); // another thread ended them, and will end this process
+            }
+            self.look_at_others(); // (one may have been first)
+            self.others.drain(..).for_each(|(_, pid)| end(pid));
+            let Some(serving) = &self.serving else { return code };
+            serving.end();
+            if let Some(terminal) = &self.terminal {
+                terminal.give_back();
+            }
+            let failed = self.failed.map(|(part, how, _)| (part, how));
+            if let Some((part, TAMPER_EXIT | DEBUGGED_EXIT)) = failed {
+                eprintln!("chatty: {part} was changed or watched by another program, so Chatty stopped.");
+            }
+            // Only the part with your keys can say so: who gets into another must not have your key erased.
+            if code == DEBUGGED_EXIT {
+                if let Some(home) = serving.to_erase() {
+                    crate::cli::count_down(&home);
+                }
+                return TAMPER_EXIT;
+            }
+            match self.failed {
+                Some((_, TAMPER_EXIT | DEBUGGED_EXIT, _)) => TAMPER_EXIT,
+                Some((part, failed, _)) => {
+                    if let Some(why) = sandbox::overstepped(part, failed - 128) {
+                        eprintln!("chatty: {why}");
+                    }
+                    // (Chatty itself knows whether it ended as it should: the others end right after it.)
+                    code
+                }
+                None => {
+                    if let Some(why) = sandbox::overstepped(Part::KeyHolder, code - 128) {
+                        eprintln!("chatty: {why}");
+                    }
+                    code
+                }
+            }
+        }
+    }
+
+    /// Wait until Chatty has ended, and pass on what is sent to this process meanwhile.
+    fn wait(mut children: Children, signals: &libc::sigset_t) -> Result<i32, String> {
+        let chatty = children.chatty;
         loop {
+            children.look_at_others();
+            if children.serving.as_ref().is_some_and(Serving::is_debugged) {
+                end(chatty);
+                return Ok(children.end(crate::integrity::DEBUGGED_EXIT));
+            }
             let mut status = 0;
             // SAFETY: asks about our own child, and writes its status into an integer of ours.
             match unsafe { libc::waitpid(chatty, &mut status, libc::WNOHANG | libc::WUNTRACED) } {
@@ -138,14 +460,24 @@ mod linux {
                     unsafe { libc::raise(libc::SIGSTOP) };
                     continue;
                 }
-                _ if libc::WIFSIGNALED(status) => return Ok(end_by(libc::WTERMSIG(status))),
-                _ => return Ok(libc::WEXITSTATUS(status)),
+                _ if libc::WIFSIGNALED(status) => {
+                    let failed = children.failed;
+                    let code = children.end(128 + libc::WTERMSIG(status));
+                    // (as it did, but where this process ended it)
+                    return Ok(if failed.is_some() { code } else { end_by(libc::WTERMSIG(status)) });
+                }
+                _ => return Ok(children.end(libc::WEXITSTATUS(status))),
             }
+            let late = children.failed.is_some_and(|(_, _, since)| since.elapsed() > LAST_WORDS);
+            let time = libc::timespec { tv_sec: if children.failed.is_some() { 1 } else { 3600 }, tv_nsec: 0 };
             // SAFETY: all zeros is a valid value of this plain struct, and the call fills it in. The child
             // is ours and not waited for yet, so its number is still its own.
             unsafe {
+                if late {
+                    libc::kill(chatty, libc::SIGKILL);
+                }
                 let mut sent: libc::siginfo_t = std::mem::zeroed();
-                let signal = libc::sigwaitinfo(signals, &mut sent);
+                let signal = libc::sigtimedwait(signals, &mut sent, &time);
                 // Those of the terminal go to both already.
                 let by_a_program = sent.si_code <= 0;
                 if signal > 0 && signal != libc::SIGCHLD && by_a_program {
@@ -176,14 +508,18 @@ mod linux {
 #[allow(unsafe_code)]
 mod windows {
     use crate::hardening::windows as closed;
+    use crate::parts::launcher::{Pids, Serving};
+    use crate::parts::start::{self as parts, Ends, Made, Working};
+    use crate::sandbox::windows::{inheritable, one_way, New, RULES};
+    use crate::sandbox::{Allowed, Part};
     use crate::winapi::*;
     use std::ffi::c_void;
     use std::io::{Error, Read, Write};
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::Environment::GetCommandLineW;
     use windows_sys::Win32::System::Threading::*;
@@ -201,11 +537,25 @@ mod windows {
         CLOSED_FROM_START.get().cloned().unwrap_or_else(|| Err("nothing closed it".into()))
     }
 
+    /// Whether this process was looked at by [`run`], and is Chatty itself.
+    pub fn was_asked() -> bool {
+        CLOSED_FROM_START.get().is_some()
+    }
+
     pub fn failed() -> Option<String> {
         CLOSED_FROM_START.get()?.clone().err()
     }
 
     pub fn run(arguments: &[String]) -> Option<i32> {
+        if let Some(asked) = crate::sandbox::windows::asked() {
+            return Some(asked.and_then(|(part, links)| parts::work(part, links)).map_or_else(
+                |why| {
+                    let _ = writeln!(std::io::stderr(), "error: this part of Chatty does not go on: {why}");
+                    1
+                },
+                |()| 0,
+            ));
+        }
         if crate::integrity::allow_debugging() || crate::cli::for_administrator(arguments) {
             return None;
         }
@@ -219,36 +569,57 @@ mod windows {
         let begun = match set {
             Some(pipe) if !open => begin(pipe.trim_start_matches(AGAIN)),
             Some(_) if again => Err(format!("the variable {PIPE} was set, or Windows did not close it")),
-            set => match start(set.is_some()) {
+            set => match start(set.is_some(), None) {
                 Ok(code) => return Some(code),
                 Err(why) => Err(format!("its starter could not make it so ({why})")),
             },
         };
-        let _ = CLOSED_FROM_START.set(begun);
+        if begun == Ok(false) && crate::cli::may_chat(arguments) {
+            return Some(launch());
+        }
+        let _ = CLOSED_FROM_START.set(begun.map(drop));
         None
     }
 
     // --- Chatty's side ---
 
     /// Hear from the starter, and end when it ends: whoever closes the one means the other.
-    fn begin(pipe: &str) -> Result<(), String> {
+    /// Says whether this is the key holder of a chat, which has its other parts.
+    fn begin(pipe: &str) -> Result<bool, String> {
         let bad = || "its starter said nothing it understands".to_owned();
         let pipe = pipe.parse::<usize>().ok().filter(|&pipe| pipe != 0).ok_or_else(bad)?;
         // SAFETY: the starter put this handle here for us alone, and we close it once. Were it another's,
         // reading would only fail, or take what was meant for that.
         let mut pipe = unsafe { std::fs::File::from_raw_handle(pipe as *mut c_void) };
-        let mut token = [0u8; 8];
-        pipe.read_exact(&mut token).map_err(|_| bad())?;
-        closed::adopt_token(u64::from_le_bytes(token) as usize);
+        parts::only_ours(pipe.as_raw_handle());
+        let mut numbers = [[0u8; 8]; 1 + Ends::COUNT];
+        pipe.read_exact(numbers.as_flattened_mut()).map_err(|_| bad())?;
+        let [token, ends @ ..] = numbers.map(u64::from_le_bytes);
+        closed::adopt_token(token as usize);
+        let ends = Ends::told(ends);
+        let has_parts = ends.is_some();
+        if let Some(ends) = ends {
+            crate::parts::give(ends.others().map_err(|e| format!("its links to its other parts: {e}"))?);
+        }
         let watch = std::thread::Builder::new().name("chatty-starter".into()).spawn(move || {
-            let _ = pipe.read(&mut token); // nothing more comes: it returns when the starter has ended
+            let _ = pipe.read(&mut [0]); // nothing more comes: it returns when the starter has ended
             crate::tor::stop_all();
             std::process::exit(1);
         });
-        watch.map(drop).map_err(|e| format!("the system refuses it a thread: {e}"))
+        watch.map(|_| has_parts).map_err(|e| format!("the system refuses it a thread: {e}"))
     }
 
-    // --- the starter's side ---
+    /// Be the launcher of a chat: make its other parts, and wait for how it ends. It never goes on in one process.
+    fn launch() -> i32 {
+        parts::make(|part| vec![if part == Part::Network { "network" } else { "files" }])
+            .and_then(|made| start(false, Some(made)))
+            .unwrap_or_else(|why| {
+                let _ = writeln!(std::io::stderr(), "error: Chatty can't start in parts that have limits, so it does not start: {why}");
+                1
+            })
+    }
+
+    // --- the starter's side, and the launcher's ---
 
     /// Ctrl-C is for Chatty, which hears it too. When the window closes, stay until Chatty has ended
     /// (Windows ends both if that takes too long): it ends once the starter has.
@@ -260,11 +631,14 @@ mod windows {
     }
 
     /// Create Chatty, closed, and wait for how it ends. An error: it never ran.
-    fn start(again: bool) -> Result<i32, String> {
+    /// For a chat, `made` are its other parts, which run already (see [`crate::parts`]).
+    fn start(again: bool, made: Option<Made>) -> Result<i32, String> {
         closed::restrict_access();
         closed::protect_threads();
         let failed = |what: &str| format!("{what}: {}", Error::last_os_error());
-        let (theirs, mut ours) = std::io::pipe().map_err(|e| format!("a pipe: {e}"))?;
+        let (theirs, ours) = one_way().map_err(|e| format!("a pipe: {e}"))?;
+        // SAFETY: our own end, which is given up here to the file that then closes it.
+        let mut ours = unsafe { std::fs::File::from_raw_handle(ours.into_raw()) };
         // Chatty gets these handles and no others that this process may have been given.
         let mut handles = Vec::new();
         let mut to_give = |handle: HANDLE| {
@@ -275,18 +649,16 @@ mod windows {
             }
             value
         };
-        let mut info = STARTUPINFOEXW::default();
-        info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         // SAFETY: only asks for the handles this process has.
-        unsafe {
-            info.StartupInfo.hStdInput = to_give(GetStdHandle(STD_INPUT_HANDLE));
-            info.StartupInfo.hStdOutput = to_give(GetStdHandle(STD_OUTPUT_HANDLE));
-            info.StartupInfo.hStdError = to_give(GetStdHandle(STD_ERROR_HANDLE));
-        }
-        let pipe = to_give(theirs.as_raw_handle());
+        let standard = unsafe { [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| to_give(GetStdHandle(which))) };
+        let pipe = to_give(theirs.0);
         drop(theirs);
-        if pipe.is_null() {
+        let (mut others, mut ends) = (None, [null_mut(); Ends::COUNT]);
+        if let Some(Made { workers, to_key_holder, to_network, to_files, saves, key_holder }) = made {
+            ends = key_holder.handles().map(&mut to_give);
+            others = Some((workers, to_key_holder, to_network, to_files, saves));
+        } // (here the key holder's own ends close: while this process held one, nobody would see it end)
+        if pipe.is_null() || (others.is_some() && ends.iter().any(|end| end.is_null())) {
             return Err(failed("a pipe for it"));
         }
         let given: Vec<HANDLE> = handles.iter().map(|handle| handle.0).collect();
@@ -294,103 +666,123 @@ mod windows {
         unsafe { SetConsoleCtrlHandler(Some(leave_it_to_chatty), 1) };
         std::env::set_var(PIPE, format!("{}{}", if again { AGAIN } else { "" }, pipe as usize));
         // An older Windows may not know all of these rules: Chatty sets them itself, too, and looks whether they hold.
-        let made = create(&mut info, &given, Some(RULES)).or_else(|(why, code)| match code {
-            Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => create(&mut info, &given, None).map_err(|(why, _)| why),
-            _ => Err(why),
+        let program = std::env::current_exe().map_err(|e| format!("its program: {e}"));
+        let made = program.and_then(|program| {
+            // SAFETY: Windows' own copy of the command line, which ends with a zero.
+            let line = unsafe {
+                let line = GetCommandLineW();
+                (0..).map(|at| *line.add(at)).take_while(|&c| c != 0).chain([0]).collect()
+            };
+            let new = New { program: &program, line, standard, handles: &given, worker: None };
+            let create = || {
+                new.create(Some(RULES)).or_else(|(why, code)| match code {
+                    Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => new.create(None).map_err(|(why, _)| why),
+                    _ => Err(why),
+                })
+            };
+            closed::while_starting(create).map_err(|e| e.to_string())?
         });
         std::env::remove_var(PIPE);
-        let made = made.and_then(|(process, thread)| close_and_run(process, thread, &mut ours)).inspect_err(|_| {
+        let made = made.and_then(|(process, thread)| close_and_run(process, thread, &mut ours, ends)).inspect_err(|_| {
             // SAFETY: only takes back the function given above.
             unsafe { SetConsoleCtrlHandler(Some(leave_it_to_chatty), 0) };
         })?;
         drop(handles); // so that whoever reads what Chatty says sees where it ends
+        let Some((workers, to_key_holder, to_network, to_files, (keeps, begun))) = others else { return Ok(ended(&made, INFINITE)) };
+        // From here on, this process does what the others may not.
+        let limited = crate::sandbox::enter(Part::Launcher, &Allowed::default());
+        // SAFETY: only asks which process it is.
+        let pids = Pids { key_holder: unsafe { GetProcessId(made.0) }, network: workers[0].worker.id(), files: workers[1].worker.id() };
+        let serve = || {
+            let serving = Serving::start(to_key_holder, to_network, Some(to_files), pids)?;
+            serving.save(keeps, begun)?;
+            Ok(serving)
+        };
+        let serving = limited.and_then(|()| serve().map_err(|e: Error| e.to_string())).inspect_err(|_| end(&made))?;
+        Ok(wait(&made, &workers, &serving))
+    }
+
+    /// Wait until `process` has ended, or that long, and say how it did.
+    fn ended(process: &Owned, at_most: u32) -> i32 {
         let mut code = 1;
         // SAFETY: our own handle, which may wait and ask.
         unsafe {
-            WaitForSingleObject(made.0, INFINITE);
-            GetExitCodeProcess(made.0, &mut code);
-        }
-        Ok(code as i32)
-    }
-
-    /// A copy of `handle` that a new process can get. Not open if there is none.
-    fn inheritable(handle: HANDLE) -> Owned {
-        let mut copy = null_mut();
-        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-            // SAFETY: a copy of a handle of our own.
-            unsafe { DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &mut copy, 0, 1, DUPLICATE_SAME_ACCESS) };
-        }
-        Owned(copy)
-    }
-
-    /// What Windows is to refuse in Chatty from its first instruction on: hooks, code made at run time,
-    /// jumps to where no function begins, and DLLs from the network, from files of low integrity, or
-    /// from elsewhere when System32 has them. (Not yet "only Microsoft's DLLs": it could count chatty.exe
-    /// among them. `hardening` turns that on.)
-    const RULES: u64 = 1 << 32 // PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON, ..
-        | 1 << 36 // PROHIBIT_DYNAMIC_CODE
-        | 1 << 40 // CONTROL_FLOW_GUARD
-        | 1 << 52 // IMAGE_LOAD_NO_REMOTE
-        | 1 << 56 // IMAGE_LOAD_NO_LOW_LABEL
-        | 1 << 60; // IMAGE_LOAD_PREFER_SYSTEM32
-
-    /// This program again, closed, and halted before its first instruction: the process and its thread.
-    /// An error comes with its number, if it is Windows'.
-    fn create(info: &mut STARTUPINFOEXW, handles: &[HANDLE], rules: Option<u64>) -> Result<(Owned, Owned), (String, Option<u32>)> {
-        let failed = |what: &str| {
-            let error = Error::last_os_error();
-            (format!("{what}: {error}"), error.raw_os_error().map(|code| code as u32))
-        };
-        let program = std::env::current_exe().map_err(|e| (format!("its program: {e}"), None))?;
-        let program: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: Windows' own copy of the command line, which ends with a zero; read into one that may be changed.
-        let mut line: Vec<u16> = unsafe {
-            let line = GetCommandLineW();
-            (0..).map(|at| *line.add(at)).take_while(|&c| c != 0).chain([0]).collect()
-        };
-        let lists = (closed::AccessList::new(closed::PROCESS_SDDL), closed::AccessList::new(closed::THREAD_SDDL));
-        let (Some(for_process), Some(for_thread)) = lists else { return Err(failed("an access list")) };
-        let mut made = PROCESS_INFORMATION::default();
-        let mut size = 0;
-        // SAFETY: the list of attributes gets the room it asks for, aligned for pointers. What it points to
-        // (`handles`, `rules`) and everything else lives until the process is made.
-        unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size); // says how much room
-            let mut room = vec![0usize; size.div_ceil(size_of::<usize>())];
-            info.lpAttributeList = room.as_mut_ptr().cast();
-            if InitializeProcThreadAttributeList(info.lpAttributeList, 2, 0, &mut size) == 0 {
-                return Err(failed("its attributes"));
+            if WaitForSingleObject(process.0, at_most) == WAIT_OBJECT_0 {
+                GetExitCodeProcess(process.0, &mut code);
             }
-            let set = |what: u32, value: *const c_void, size: usize| {
-                UpdateProcThreadAttribute(info.lpAttributeList, 0, what as usize, value, size, null_mut(), null()) != 0
-            };
-            let ready = set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.as_ptr().cast(), size_of_val(handles))
-                && rules.as_ref().is_none_or(|rules| set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&raw const *rules).cast(), 8));
-            let created = ready
-                && CreateProcessW(
-                    program.as_ptr(),
-                    line.as_mut_ptr(),
-                    &for_process.attributes(),
-                    &for_thread.attributes(),
-                    1,
-                    CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-                    null(),
-                    null(),
-                    (&raw const *info).cast(),
-                    &mut made,
-                ) != 0;
-            let why = failed("creating it"); // before anything else fails
-            DeleteProcThreadAttributeList(info.lpAttributeList);
-            info.lpAttributeList = null_mut();
-            created.then(|| (Owned(made.hProcess), Owned(made.hThread))).ok_or(why)
+        }
+        code as i32
+    }
+
+    fn end(process: &Owned) {
+        // SAFETY: our own handle, which may do that.
+        unsafe { TerminateProcess(process.0, 1) };
+    }
+
+    /// How long Chatty has to end by itself once another part has ended, and to say so.
+    const LAST_WORDS: Duration = Duration::from_secs(10);
+
+    /// How often to look, meanwhile, whether Chatty said that a debugger is on it, in milliseconds.
+    const LOOK_EVERY: u32 = 500;
+    /// How long to wait for the end of a Chatty that a debugger may hold on to, in milliseconds.
+    const HELD: u32 = 2_000;
+
+    /// Wait until Chatty and its other parts have ended: one goes with the others. How all of it ended.
+    fn wait(chatty: &Owned, workers: &[Working; 2], serving: &Serving) -> i32 {
+        use crate::integrity::{DEBUGGED_EXIT, TAMPER_EXIT};
+        let all = [chatty.0, workers[0].worker.handle(), workers[1].worker.handle()];
+        let mut until = None; // once another part has ended: only Chatty itself is waited for
+        let code = loop {
+            if serving.is_debugged() {
+                end(chatty);
+                ended(chatty, HELD);
+                break DEBUGGED_EXIT;
+            }
+            if until.is_some_and(|until| Instant::now() >= until) {
+                end(chatty);
+                eprintln!("chatty: a part of Chatty has ended, so all of it has. Open it again to chat.");
+                break ended(chatty, HELD);
+            }
+            let these = if until.is_some() { 1 } else { all.len() as u32 };
+            // SAFETY: handles of ours that may be waited for, and how many of them.
+            match unsafe { WaitForMultipleObjects(these, all.as_ptr(), 0, LOOK_EVERY) } {
+                WAIT_TIMEOUT => {}
+                WAIT_OBJECT_0 => break ended(chatty, INFINITE),
+                _ => until = until.or(Some(Instant::now() + LAST_WORDS)),
+            }
+        };
+        serving.end();
+        // (They end by themselves once Chatty has, and else as this process forgets them.)
+        let mut changed = false;
+        for Working { part, worker, found } in workers {
+            let ended = worker.ended().map(|code| code as i32);
+            if matches!(ended, Some(TAMPER_EXIT | DEBUGGED_EXIT)) {
+                changed = true;
+                let found = found.get().map(|found| format!(" ({found})")).unwrap_or_default();
+                eprintln!("chatty: {part} was changed or watched by another program{found}, so Chatty stopped.");
+            }
+        }
+        // (Only the part with your keys is believed that a debugger was there: whoever is in another could say so, too.)
+        if code == DEBUGGED_EXIT {
+            if let Some(home) = serving.to_erase() {
+                crate::cli::count_down(&home); // (in a window of its own, which goes on after this process)
+            }
+            return TAMPER_EXIT;
+        }
+        if changed {
+            TAMPER_EXIT
+        } else {
+            code // (Chatty itself knows whether it ended as it should)
         }
     }
 
     /// Close Chatty's token, give up what we may do to it, and let it run: what is left can only wait
     /// for it. If any of that fails, it ends without having run.
-    fn close_and_run(process: Owned, thread: Owned, pipe: &mut impl Write) -> Result<Owned, String> {
+    fn close_and_run(process: Owned, thread: Owned, pipe: &mut impl Write, ends: [HANDLE; Ends::COUNT]) -> Result<Owned, String> {
         let closed = closed::close_token_of(process.0).and_then(|token| {
-            pipe.write_all(&(token as u64).to_le_bytes()).map_err(|e| format!("telling it: {e}"))?;
+            let numbers = [token].into_iter().chain(ends.map(|end| end as usize));
+            let numbers: Vec<u8> = numbers.flat_map(|number| (number as u64).to_le_bytes()).collect();
+            pipe.write_all(&numbers).map_err(|e| format!("telling it: {e}"))?;
             let mut weak = null_mut();
             let may = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
             // SAFETY: a weaker copy of our own handle, or none.

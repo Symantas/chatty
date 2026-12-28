@@ -218,7 +218,7 @@ mod over_tor {
             .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
             .env("CHATTY_TEST_ONION", onion(name))
             .env("CHATTY_TEST_TOR", tor.folder.lock().unwrap().as_ref().unwrap())
-            .env("CHATTY_TEST_SOCKS", tor.address().port().to_string());
+            .env("CHATTY_TEST_SOCKS", tor.socks());
         command
     }
 

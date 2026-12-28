@@ -89,7 +89,7 @@ fn attack<T>(argument: String, during: impl FnOnce() -> T) -> (T, bool, Option<F
 fn start(tor: &Program, dir: &Path) -> Result<OnionService, String> {
     let tor = tor.clone();
     let find: FindTor = Arc::new(move || Ok(tor.clone()));
-    OnionService::start_with(find, dir, 7878, 1, false, nobody(), logging::silent())
+    OnionService::start_with(find, dir, 7878, chatty::tor::Place::here(1), false, nobody(), logging::silent())
 }
 
 #[test]

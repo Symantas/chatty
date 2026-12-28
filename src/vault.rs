@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, DeviceSecret};
-use crate::keystore::{keyring_missing, KeyStoreError};
+use crate::keystore::{keyring_entry, keyring_lasts, keyring_missing, KeyStoreError};
 
 // --- the recovery code ---------------------------------------------------------------
 
@@ -172,11 +172,11 @@ impl DeviceKeeper for MemoryKeeper {
 struct KeyringKeeper;
 
 /// Apart from the rollback anchor's entries (`chatty-store-anchor`).
-const KEYRING_SERVICE: &str = "chatty-device-secret";
+pub(crate) const KEYRING_SERVICE: &str = "chatty-device-secret";
 
 impl KeyringKeeper {
     fn entry(name: &str) -> keyring::Result<keyring::Entry> {
-        keyring::Entry::new(KEYRING_SERVICE, name)
+        keyring_entry(KEYRING_SERVICE, name)
     }
 }
 
@@ -221,8 +221,7 @@ pub fn keyring_off() -> bool {
 /// `keystore::default_anchor`, which decides the same way. One that is there
 /// but fails is still the keeper, and says why.
 pub fn default_keeper() -> Box<dyn DeviceKeeper> {
-    use keyring::credential::CredentialPersistence;
-    if keyring_off() || !matches!(keyring::default::default_credential_builder().persistence(), CredentialPersistence::UntilDelete) {
+    if keyring_off() || !keyring_lasts() {
         return Box::new(NoKeeper);
     }
     match KeyringKeeper::entry("any").and_then(|entry| entry.get_password()) {

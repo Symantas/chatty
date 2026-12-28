@@ -104,7 +104,13 @@ impl Running {
 
     /// Wait for a line containing `text`; returns it.
     pub fn expect(&mut self, text: &str) -> String {
-        if let Some(line) = self.seen.iter().find(|l| l.contains(text)) {
+        self.expect_one_of(&[text])
+    }
+
+    /// Wait for a line containing any of `texts`; returns it.
+    pub fn expect_one_of(&mut self, texts: &[&str]) -> String {
+        let wanted = |line: &str| texts.iter().any(|text| line.contains(text));
+        if let Some(line) = self.seen.iter().find(|line| wanted(line)) {
             return line.clone();
         }
         let deadline = Instant::now() + WAIT;
@@ -112,12 +118,12 @@ impl Running {
             match self.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(line) => {
                     self.seen.push(line.clone());
-                    if line.contains(text) {
+                    if wanted(&line) {
                         return line;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
-                    panic!("never saw {text:?}; saw:\n{}", self.seen.join("\n"))
+                    panic!("never saw {texts:?}; saw:\n{}", self.seen.join("\n"))
                 }
             }
         }
@@ -260,6 +266,6 @@ pub fn chatty_on_tor(home: &Path, name: &str, tor: &fake_tor::FakeTor, args: &[&
         .env("CHATTY_TOR", stand_in_tor())
         .env("CHATTY_TEST_ONION", fake_tor::onion(name))
         .env("CHATTY_TEST_TOR", tor.folder.lock().unwrap().as_ref().unwrap())
-        .env("CHATTY_TEST_SOCKS", tor.address().port().to_string());
+        .env("CHATTY_TEST_SOCKS", tor.socks());
     command
 }

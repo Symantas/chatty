@@ -36,6 +36,7 @@ pub use ask::*;
 use bridges::*;
 use contacts::*;
 pub use inbox::*;
+pub(crate) use onion::INBOX_DIR;
 use onion::*;
 use profiles::*;
 use protect::*;
@@ -43,8 +44,8 @@ use run::*;
 pub use setup::*;
 pub use shell::*;
 use vault::*;
-pub(crate) use wipe::count_down;
 use wipe::*;
+pub(crate) use wipe::{count_down, panic_erase};
 
 /// Why a command stopped: a user-facing error (printed without a trace), or Ctrl-C at a prompt.
 #[derive(Debug)]
@@ -104,6 +105,15 @@ static VERSION: &str = concat!("chatty-version=", env!("CARGO_PKG_VERSION"), ";"
 /// Whether this is the part that runs with administrator rights, which nothing of yours comes before.
 pub(crate) fn for_administrator(argv: &[String]) -> bool {
     argv.first().is_some_and(|first| first == AS_ADMINISTRATOR)
+}
+
+/// Whether `argv` can lead to a chat, which needs Chatty's other parts.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn may_chat(argv: &[String]) -> bool {
+    let mut argv = argv.to_vec();
+    without_answer(&mut argv);
+    let Ok(cli) = Cli::try_parse_from(std::iter::once("chatty".to_owned()).chain(argv)) else { return false };
+    matches!(cli.command, None | Some(Command::Chat(_) | Command::Setup | Command::Profile { action: Some(ProfileAction::Create { .. }) }))
 }
 
 /// Run `chatty` with `argv` (without the program's name); returns the exit status.

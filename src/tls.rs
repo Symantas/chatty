@@ -70,13 +70,20 @@ pub fn fingerprint(der: &[u8]) -> [u8; 32] {
 
 /// The certificates in a PEM file, in order.
 fn load_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
-    let pem = fs::read(path)?;
-    let invalid = |e: pem::Error| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()));
-    let certs = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>().map_err(invalid)?;
+    parse_certs(&fs::read(path)?).map_err(|e| in_file(path, e))
+}
+
+fn parse_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
+    let invalid = |e: pem::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
+    let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>().map_err(invalid)?;
     if certs.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("no certificate in {}", path.display())));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "no certificate in it"));
     }
     Ok(certs)
+}
+
+fn in_file(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 /// The fingerprint of a PEM certificate file (its first certificate).
@@ -240,11 +247,16 @@ fn self_signed() -> Result<(String, String), rcgen::Error> {
 
 /// The relay's TLS configuration, from a PEM certificate chain and its private key.
 pub fn server_config(cert: &Path, key: &Path) -> io::Result<Arc<ServerConfig>> {
-    let certs = load_certs(cert)?;
     // Read whole into a buffer that is wiped when dropped: the PEM text is the private key too.
     let pem = Zeroizing::new(fs::read(key)?);
-    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&pem)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("no usable private key in {}: {e}", key.display())))?;
+    server_config_of(&fs::read(cert)?, &pem).map_err(|e| in_file(cert, e))
+}
+
+/// The same, from what is in the two files.
+pub fn server_config_of(cert: &[u8], key: &[u8]) -> io::Result<Arc<ServerConfig>> {
+    let certs = parse_certs(cert)?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("no usable private key: {e}")))?;
     let config = ServerConfig::builder_with_provider(inbox_provider())
         .with_protocol_versions(VERSIONS)
         .map_err(io::Error::other)?

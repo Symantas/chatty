@@ -34,12 +34,16 @@ pub mod logging;
 pub mod look;
 pub mod mesh;
 pub mod motion;
+pub mod parts;
 pub mod profiles;
 pub mod protocol;
 pub mod rings;
+pub mod sandbox;
 pub mod screen;
 #[cfg(target_os = "linux")]
 pub mod sealed;
+#[cfg(target_os = "linux")]
+pub mod secret_service;
 pub mod server;
 pub mod starter;
 pub mod tls;

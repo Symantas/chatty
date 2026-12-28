@@ -721,7 +721,7 @@ fn messages_read_from_the_terminal() -> Outcome {
     }
 }
 
-// --- weakness 3: no sandbox ------------------------------------------------------------------
+// --- weakness 3, closed: no sandbox ------------------------------------------------------------------
 
 /// `Seccomp` and `NoNewPrivs` of each thread of a process. (Anyone may read them.)
 fn sandbox(pid: &str) -> Vec<(String, String)> {
@@ -738,7 +738,7 @@ fn chatty_runs_in_a_sandbox() {
     let own = sandbox("self");
     if own.iter().any(|(seccomp, no_new)| seccomp != "0" || no_new != "0") {
         // Chatty would have it from there: a container's, say.
-        return open_until("phase 3", Outcome::CannotRun(format!("this test is in a sandbox itself: {own:?}")));
+        return closed(Outcome::CannotRun(format!("this test is in a sandbox itself: {own:?}")));
     }
     let lab = Lab::new();
     // Each of Chatty's own processes, should there be more than one some day.
@@ -752,7 +752,7 @@ fn chatty_runs_in_a_sandbox() {
         processes.len(),
         found[0]
     );
-    open_until("phase 3", if free > 0 { Outcome::GotIn(proof) } else { Outcome::Refused(proof) });
+    closed(if free > 0 { Outcome::GotIn(proof) } else { Outcome::Refused(proof) });
 }
 
 // --- weakness 5: a locked chat ---------------------------------------------------------------

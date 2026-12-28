@@ -22,14 +22,18 @@ const WAYS: [&str; 10] = [
 ];
 
 /// Where that is right: the file, what it uses, and how often.
-const KNOWN: [(&str, &str, usize); 5] = [
+const KNOWN: [(&str, &str, usize); 9] = [
     // The first download of Tor, which is asked for; and the list of a release, when a locked Chatty
     // upgrades itself: the installer that starts that has just got the release itself, as openly.
     ("download.rs", "Route::Open", 2),
-    ("download.rs", "TcpStream::connect", 1), // for these
-    ("download.rs", "to_socket_addrs", 1),    // for these
-    ("tor.rs", "TcpStream::connect", 1),      // `dial_here`: to this computer only
-    ("tor_bundle.rs", "Route::Open", 1),      // the first download of Tor
+    ("download.rs", "TcpStream::connect", 1),       // for these
+    ("download.rs", "to_socket_addrs", 1),          // for these
+    ("tor.rs", "TcpStream::connect", 1),            // `dial_here`: to this computer only
+    ("tor.rs", "UnixStream", 5),                    // `Place::dial`: a socket file in Chatty's folder, its type, and `connect_to_own`
+    ("download.rs", "UnixStream", 1),               // the timeouts of such a connection
+    ("parts/launcher.rs", "TcpStream::connect", 1), // the first of these, for the network part
+    ("parts/channel.rs", "UnixStream", 3),          // between two of Chatty's own processes
+    ("tor_bundle.rs", "Route::Open", 1),            // the first download of Tor
 ];
 
 fn count(folder: &Path, root: &Path, found: &mut BTreeMap<(String, &str), usize>) {

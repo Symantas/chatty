@@ -67,6 +67,14 @@ pub fn sure() -> bool {
     !CANT_TELL.load(Ordering::SeqCst)
 }
 
+/// The folder /proc, once it was used.
+static ROOT: OnceLock<File> = OnceLock::new();
+
+/// The number under which the folder /proc is open, if it is.
+pub fn root() -> Option<libc::c_int> {
+    ROOT.get().map(AsRawFd::as_raw_fd)
+}
+
 /// Open what is in /proc, and nothing that someone put in its place there: whoever made the part of
 /// the system that Chatty runs in can mount anything over any of it, also other files of /proc.
 #[allow(unsafe_code)]
@@ -78,7 +86,6 @@ pub fn open(path: &Path, flags: libc::c_int) -> Result<File> {
         mode: u64,
         resolve: u64,
     }
-    static ROOT: OnceLock<File> = OnceLock::new();
     let instead = || Error::new(ErrorKind::InvalidData, "something else is in its place");
     let root = match ROOT.get() {
         Some(root) => root,
@@ -118,10 +125,17 @@ pub fn open(path: &Path, flags: libc::c_int) -> Result<File> {
     }
 }
 
-/// Open a file by its path, whatever is there.
-fn by_name(path: &Path, flags: libc::c_int) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)
+/// Open a file by its path, whatever is there. (Not by the standard library: with musl it leaves out `O_PATH`.)
+#[allow(unsafe_code)]
+pub(crate) fn by_name(path: &Path, flags: libc::c_int) -> Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `name` ends in a zero byte, and outlives the call.
+    let opened = unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if opened < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: a file that was just opened, and is nobody else's.
+    Ok(unsafe { File::from_raw_fd(opened) })
 }
 
 /// The names in an open folder.

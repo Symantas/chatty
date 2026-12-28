@@ -47,6 +47,9 @@
 //! process could switch the watchdog off before it looks again. It raises the
 //! cost and catches the clumsy and the automatic; the kernel guard stops the rest.
 //!
+//! In a chat on Linux, the launcher looks at the other programs, as the process with your
+//! keys may not: see `elsewhere` for how it hears what was found, and that nobody looks any more.
+//!
 //! The parts: `linux` and `windows` do the looking, `tools` knows the spy tools
 //! by name, `respond` tells, locks or stops, and `heartbeat` watches the watchdog.
 
@@ -56,29 +59,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+mod elsewhere;
 mod heartbeat;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::proc;
+pub(crate) use linux::{parse_maps, proc};
 mod respond;
 mod tools;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use elsewhere::{look_at_others, others_are_looked_at, seen_of_others};
 pub use heartbeat::{still_looking, working};
+#[cfg(windows)]
+pub(crate) use respond::say_before_stop;
 pub(crate) use respond::tell;
 pub use respond::{before_stop, erase_on_debugger, on_lock, take_notices, tamper, OnLock, TAMPER_EXIT};
+#[cfg(target_os = "linux")]
+pub(crate) use respond::{give_back_terminal, stopping};
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use respond::{launcher_erases, DEBUGGED_EXIT};
 pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
 #[cfg(windows)]
-pub(crate) use windows::asking_windows;
+pub(crate) use windows::{asking_windows, threads_of_part};
 
 /// Set to 1 to allow debugging Chatty, in one built with `--features debugging`. Any other ignores it.
 pub const ALLOW_DEBUGGING: &str = "CHATTY_ALLOW_DEBUGGING";
-const INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const INTERVAL: Duration = Duration::from_secs(2);
 /// How long the other checks may still take once one has found something. They
-/// need a fraction of it, unless whoever is tampering holds one of them up.
-const REPORT_WITHIN: Duration = Duration::from_millis(500);
+/// need a fraction of it, unless whoever is tampering holds one of them up. (Or
+/// the computer is busy, as it may be with many tests at once: these wait longer
+/// to hear all.)
+const REPORT_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 500 });
 
 /// How much a finding proves, and so what Chatty does. The weakest comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -246,6 +260,23 @@ pub fn watch_others(allowed: bool) {
     let _ = before;
 }
 
+/// Whether the watchdog looks at the computer's devices, too.
+static DEVICES: AtomicBool = AtomicBool::new(true);
+
+/// For a part of Chatty that holds no keys: look at nothing but this process itself.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn watch_only_itself() {
+    watch_others(false);
+    DEVICES.store(false, Ordering::SeqCst);
+}
+
+/// Whether this is such a part. On Windows it runs in a container, which isn't shown its own threads: the launcher
+/// looks at those, before there is a key holder and then as often as the watchdog (`parts::start`).
+#[cfg(windows)]
+fn is_part() -> bool {
+    !DEVICES.load(Ordering::SeqCst)
+}
+
 pub fn watching_others() -> bool {
     OTHERS.load(Ordering::SeqCst)
 }
@@ -294,8 +325,8 @@ fn begin() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let watch = Watch { code: linux::baseline()? };
     #[cfg(windows)]
-    if !windows::sees_threads() {
-        return Err("Windows does not show Chatty's own threads".into());
+    if !is_part() && !windows::sees_threads() {
+        return Err("Windows does not show Chatty's own threads (NtQuerySystemInformation)".into());
     }
     #[cfg(windows)]
     let watch = Watch {
@@ -303,6 +334,10 @@ fn begin() -> Result<(), String> {
         modules: windows::modules().into_iter().collect(),
         holders: if watching_others() { windows::holders() } else { Default::default() },
     };
+    #[cfg(windows)]
+    if watch.modules.is_empty() {
+        return Err("Windows does not show which DLLs are loaded (CreateToolhelp32Snapshot, K32EnumProcessModules)".into());
+    }
     #[cfg(not(any(target_os = "linux", windows)))]
     let watch = Watch { code: Vec::new() };
     if cfg!(any(target_os = "linux", windows)) && watch.code.is_empty() {
@@ -332,6 +367,7 @@ fn begin() -> Result<(), String> {
 /// Run every check once, and do what the findings call for: also when a check
 /// is held up after that, unlike [`check_now`].
 pub fn check_and_respond() {
+    let _looking = lock(&elsewhere::LOOKING);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut waiting = false;
     inspect(&mut |finding| {
@@ -375,6 +411,9 @@ pub(crate) fn tools_running() -> Option<Findings> {
     if allow_debugging() || !watching_others() {
         return None;
     }
+    if elsewhere::looks() {
+        return elsewhere::tools_seen();
+    }
     Findings::new(tools::running())?.at_least(Strength::Lock)
 }
 
@@ -407,7 +446,7 @@ pub fn check_now() -> Result<(), Findings> {
 fn inspect(report: &mut dyn FnMut(Finding)) {
     // Debugging on purpose: debuggers, the tools, their handles and breakpoints are expected.
     let debugging = allow_debugging();
-    let others = !debugging && watching_others();
+    let others = !debugging && watching_others() && !elsewhere::looks();
     if !debugging {
         debuggers().into_iter().map(Finding::Debugger).for_each(&mut *report);
         if crate::guard::watched() {
@@ -441,7 +480,7 @@ fn inspect(report: &mut dyn FnMut(Finding)) {
     if !crate::locked::verify_all() {
         report(Finding::SecretModified);
     }
-    if !debugging {
+    if !debugging && DEVICES.load(Ordering::SeqCst) {
         crate::hardware::check().into_iter().for_each(report);
     }
 }

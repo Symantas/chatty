@@ -60,6 +60,31 @@ pub fn harden_process() {
     });
 }
 
+/// The same for a part of Chatty that holds none of your keys (see [`crate::parts`]): it closes itself, and
+/// watches its own code. The key holder looks at everything else, and tells you. `limit` comes before its
+/// first thread, and after what it may not ask any more.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn harden_part(limit: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    #[cfg(unix)]
+    unix::harden(debugger_allowed());
+    #[cfg(windows)]
+    windows::harden(debugger_allowed());
+    limit()?;
+    crate::integrity::watch_only_itself();
+    crate::integrity::start();
+    crate::integrity::working()?;
+    closed()
+}
+
+/// Whether the starter made this process.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn has_starter() -> bool {
+    #[cfg(windows)]
+    return crate::starter::was_asked();
+    #[cfg(not(windows))]
+    CLOSED_BY_STARTER.load(Ordering::SeqCst)
+}
+
 /// Close Chatty's threads to other programs of yours: without this, one could
 /// stop a thread and make it run something else (`SetThreadContext`), although
 /// the process itself is closed to it. New threads are born closed once Chatty is
@@ -413,8 +438,18 @@ pub(crate) mod windows {
     /// The same for the process that `child` opens, before it runs: its threads are born closed from the
     /// first one Windows makes in it. Then a handle to its token, in it, is all that can change that.
     pub fn close_token_of(child: HANDLE) -> Result<usize, String> {
+        let (token, mut theirs) = (close_token(child)?, null_mut());
+        // SAFETY: a copy of our own handle, for a process that we made.
+        if unsafe { DuplicateHandle(GetCurrentProcess(), token.0, child, &mut theirs, TOKEN_USED, 0, 0) } == 0 {
+            return Err(format!("a handle for it: {}", std::io::Error::last_os_error()));
+        }
+        Ok(theirs as usize)
+    }
+
+    /// The same, for one that needs no handle to its token. Gives ours.
+    pub fn close_token(child: HANDLE) -> Result<Owned, String> {
         let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
-        let (mut token, mut theirs) = (null_mut(), null_mut());
+        let mut token = null_mut();
         // SAFETY: a process that we made and have every right to; the token's handle here is closed by Owned.
         unsafe {
             if OpenProcessToken(child, TOKEN_USED | WRITE_DAC, &mut token) == 0 {
@@ -427,11 +462,28 @@ pub(crate) mod windows {
             if !new.give_to_new(token.0) || !own.give(token.0) {
                 return Err(failed("closing its token"));
             }
-            if DuplicateHandle(GetCurrentProcess(), token.0, child, &mut theirs, TOKEN_USED, 0, 0) == 0 {
-                return Err(failed("a handle for it"));
+            Ok(token)
+        }
+    }
+
+    /// A copy of our own token, for making a process with it. Windows opens the token of whoever makes a process in a
+    /// container, for more than a closed one allows even to itself. Only who has this handle can use the copy.
+    pub fn copy_of_token() -> Result<Owned, String> {
+        let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+        let (mut opened, mut copy) = (null_mut(), null_mut());
+        // SAFETY: our own token, by the handle from before it was closed, or else by one that Owned closes. The copy
+        // is closed by Owned, too.
+        unsafe {
+            if TOKEN.get().is_none() && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut opened) == 0 {
+                return Err(failed("our own token"));
+            }
+            let opened = Owned(opened);
+            let own = TOKEN.get().map_or(opened.0, |&token| token as HANDLE);
+            if DuplicateTokenEx(own, TOKEN_ALL_ACCESS, null(), SecurityImpersonation, TokenPrimary, &mut copy) == 0 {
+                return Err(failed("a copy of our own token"));
             }
         }
-        Ok(theirs as usize)
+        Ok(Owned(copy))
     }
 
     /// Held while a program is started, and while someone looks whether threads are born closed.
@@ -480,6 +532,11 @@ pub(crate) mod windows {
             SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
             WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
         }
+        set_rules(debugger_allowed);
+    }
+
+    /// What Windows is to refuse in this process from now on. Each stays for as long as it runs.
+    fn set_rules(debugger_allowed: bool) {
         let on: u32 = 1;
         let image_load: u32 = 0b111; // NoRemoteImages, NoLowMandatoryLabelImages, PreferSystem32Images
                                      // SAFETY: each policy is a single DWORD of flags, passed by pointer with its size.
@@ -494,7 +551,13 @@ pub(crate) mod windows {
         }
     }
 
-    pub fn closed(debugger_allowed: bool) -> Result<(), String> {
+    /// The rules that every process of Chatty keeps to, the ones without keys too. An error: one does not hold.
+    pub fn keep_rules() -> Result<(), String> {
+        set_rules(super::debugger_allowed());
+        rules_hold(super::debugger_allowed())
+    }
+
+    fn rules_hold(debugger_allowed: bool) -> Result<(), String> {
         let mut rules = vec![
             (ProcessDynamicCodePolicy, 1u32, "new code"),
             (ProcessExtensionPointDisablePolicy, 1, "hooks"),
@@ -511,6 +574,11 @@ pub(crate) mod windows {
                 return Err(format!("Windows does not keep {what} out"));
             }
         }
+        Ok(())
+    }
+
+    pub fn closed(debugger_allowed: bool) -> Result<(), String> {
+        rules_hold(debugger_allowed)?;
         match still_open() {
             None => Err("the system refuses the look at it a thread".into()),
             Some(open) if open.process => Err("other programs may still open it".into()),
@@ -593,7 +661,7 @@ pub(crate) mod windows {
         close_threads(std::process::id());
     }
 
-    fn close_threads(process: u32) {
+    pub fn close_threads(process: u32) {
         let Some(list) = AccessList::new(THREAD_SDDL) else { return };
         for id in threads(process) {
             // SAFETY: opened only to set its access list, then closed. One closed earlier refuses this, and needs nothing.
@@ -613,7 +681,7 @@ pub(crate) mod windows {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
@@ -655,7 +723,7 @@ mod tests {
     /// Give up the right that lets an administrator past every access list: from here on as an ordinary program.
     #[cfg(windows)]
     #[allow(unsafe_code)]
-    fn without_privileges() {
+    pub(crate) fn without_privileges() {
         use crate::winapi::*;
         use std::ptr::{null, null_mut};
         let mut token = null_mut();

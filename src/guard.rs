@@ -265,10 +265,12 @@ mod imp {
     /// Whether a seccomp filter may answer this process's system calls, from its
     /// /proc/self/status. One that cannot be read counts as a filter; a kernel
     /// without seccomp has no such line. (A sandbox built to deceive can forge
-    /// that file too: this exposes the simple ones.)
+    /// that file too: this exposes the simple ones.) Chatty's own filters answer nothing (see `sandbox`): they
+    /// don't count, if there was no other before them.
     pub(super) fn seccomp_filtered(status: Option<&str>) -> bool {
         let Some(status) = status else { return true };
-        status.lines().find_map(|l| l.strip_prefix("Seccomp:")).is_some_and(|mode| mode.trim() != "0")
+        let filtered = status.lines().find_map(|l| l.strip_prefix("Seccomp:")).is_some_and(|mode| mode.trim() != "0");
+        filtered && !crate::sandbox::only_our_filters(status)
     }
 
     pub fn unsupported_reason() -> Option<String> {

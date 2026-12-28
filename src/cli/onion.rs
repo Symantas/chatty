@@ -11,7 +11,7 @@ use crate::tor_bundle;
 use super::*;
 
 /// Your inbox's certificate and onion keys, in your Chatty home.
-pub(super) const INBOX_DIR: &str = "inbox";
+pub(crate) const INBOX_DIR: &str = "inbox";
 
 pub(super) fn cmd_direct(action: &DirectAction, store: &Arc<KeyStore>) -> Result<()> {
     unlock(store, false)?;

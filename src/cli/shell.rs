@@ -12,7 +12,7 @@ use crate::app::ChatList;
 use crate::chats::Conversation;
 use crate::client::{ClientError, Contacts, Listener};
 use crate::crypto::PublicIdentity;
-use crate::files::{clean_name, file_saved, human_size, FilePart, OutgoingFile};
+use crate::files::{clean_name, file_saved, human_size, FilePart, OutgoingFile, Prepares, PreparesHere};
 use crate::invite::Invite;
 use crate::keystore::{KeyStore, KeyStoreError};
 use crate::mesh::Mesh;
@@ -324,6 +324,8 @@ pub struct ChatShell {
     /// The last message to each chat that waits for a connection: the next one goes after it.
     waiting: HashMap<String, tokio::task::JoinHandle<()>>,
     presence: Option<Arc<dyn Appear>>,
+    /// Opens the files that you send, and cleans photos.
+    prepares: Arc<dyn Prepares>,
     /// Why whatever is being sent, or waits for that, is to stop.
     stopping: watch::Sender<Option<&'static str>>,
 }
@@ -342,6 +344,7 @@ impl ChatShell {
             transfers: Vec::new(),
             waiting: HashMap::new(),
             presence: None,
+            prepares: Arc::new(PreparesHere),
             stopping: watch::channel(None).0,
         }
     }
@@ -355,6 +358,12 @@ impl ChatShell {
     /// What /offline and /online change.
     pub fn with_presence(mut self, presence: Arc<dyn Appear>) -> ChatShell {
         self.presence = Some(presence);
+        self
+    }
+
+    /// Who opens the files that you send: another part of Chatty, where there is one.
+    pub fn with_files(mut self, prepares: Arc<dyn Prepares>) -> ChatShell {
+        self.prepares = prepares;
         self
     }
 
@@ -597,7 +606,7 @@ impl ChatShell {
             self.say("choose who to send it to first: /to <contact|group>, or /send <contact|group> <file>");
             return Ok(());
         };
-        let outgoing = match OutgoingFile::for_sending(&typed_path(path), self.max_file_size, insist) {
+        let outgoing = match self.prepares.for_sending(&typed_path(path), self.max_file_size, insist) {
             Ok(outgoing) => outgoing,
             Err(e) => {
                 self.say(&format!("not sent: {e}"));

@@ -401,3 +401,10 @@ pub fn data_with_tor() -> &'static std::path::Path {
         data
     })
 }
+
+/// For a stand-in Tor that is a shell script: say where it takes connections, as the real one does.
+#[allow(dead_code)]
+pub const SAYS_ITS_SOCKS: &str = r#"for a in "$@"; do case "$a" in
+127.0.0.1:auto*) s=127.0.0.1:9 ;;
+unix:*) s=$(echo "$a" | sed 's/^unix:"\(.*\)".*$/\1/') ;;
+esac; done; echo "[notice] Opened Socks listener connection (ready) on $s""#;

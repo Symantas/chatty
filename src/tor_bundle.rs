@@ -311,7 +311,7 @@ pub fn find() -> Option<Program> {
 pub fn locate() -> Result<Program, String> {
     let program = choose()?;
     let own = program.own;
-    *USED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Used { path: program.path.clone().into(), own });
+    uses(Used { path: program.path.clone().into(), own });
     Ok(program)
 }
 
@@ -324,6 +324,10 @@ pub struct Used {
 }
 
 static USED: Mutex<Option<Used>> = Mutex::new(None);
+
+pub(crate) fn uses(tor: Used) {
+    *USED.lock().unwrap_or_else(|e| e.into_inner()) = Some(tor);
+}
 
 pub fn used() -> Option<Used> {
     USED.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -595,7 +599,7 @@ fn get_by(open: Open, progress: &dyn Fn(usize)) -> Result<(), String> {
     let mut why = "there is no Tor here to get it through".to_owned();
     if let Some(program) = way_out(&home, EARLIER) {
         crate::keystore::make_private_dir(&home).map_err(|e| format!("cannot write to {}: {e}", home.display()))?;
-        let got = WayOut::start(program, &home).and_then(|way| fetch(bundle, Route::Tor(way.socks), progress));
+        let got = WayOut::start(program, &home).and_then(|way| fetch(bundle, Route::Tor(way.socks.clone()), progress));
         // (that Tor has ended: its folder can go)
         match got {
             Ok(bytes) => return unpack(&bytes, &home, bundle.files),
@@ -619,7 +623,7 @@ fn fetch(bundle: &Bundle, route: Route, progress: &dyn Fn(usize)) -> Result<Vec<
     let file = format!("tor-expert-bundle-{}-{VERSION}.tar.gz", bundle.name);
     let mut why = String::new();
     for site in SITES {
-        match download(&format!("{site}/{VERSION}/{file}"), route, MAX_SIZE, TIME, progress) {
+        match download(&format!("{site}/{VERSION}/{file}"), route.clone(), MAX_SIZE, TIME, progress) {
             Ok(bytes) if hex::encode(sha256(&bytes)) == bundle.hash => return Ok(bytes),
             Ok(_) => why = "what was downloaded is not the Tor that Chatty expects".into(),
             Err(e) => why = e,

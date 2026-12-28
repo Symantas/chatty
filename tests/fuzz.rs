@@ -568,6 +568,144 @@ fn tor_proxy_headers() {
     });
 }
 
+/// What Chatty's processes say to each other, mutated: one of them may have been broken into. What is
+/// read is within its limits, and says the same when it is written again.
+#[test]
+fn what_the_parts_of_chatty_say() {
+    use chatty::files::{Look, NotSaved};
+    use chatty::integrity::Finding;
+    use chatty::logging::Level;
+    use chatty::parts::wire::{
+        Begin, ClipboardAsks, ClipboardSays, Debugged, EraseNow, Erased, FileToSend, FromFiles, FromLauncher, FromNetwork, Kept,
+        KeyringAsks, KeyringSays, Looked, NetworkAsks, NetworkGets, NotOpen, Notice, ToFiles, ToLauncher, ToNetwork, TorAsks, TorIs,
+        TorSays, Wire, HEADER,
+    };
+    use chatty::tor::{Memory, Place};
+    use chatty::tor_auth::{Access, ClientSecret};
+
+    fn read<M: Wire>(input: &[u8]) {
+        if let Ok(message) = M::decode(input) {
+            assert!(input.len() <= HEADER + M::MAX);
+            let again = message.encode();
+            assert_eq!(M::decode(&again).unwrap().encode(), again);
+        }
+    }
+    let host = || format!("{}id.onion", "a".repeat(54));
+    let key = || b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".to_vec();
+    let mut seeds: Vec<Vec<u8>> = [
+        ToNetwork::Start { host: host(), username: "alice".into(), owner: [1; 32], certificate: key(), key: key().into() },
+        ToNetwork::Dial { id: 1, host: host(), port: 7878, pin: [2; 32], timeout_ms: 60_000 },
+        ToNetwork::Home { binding: [3; 32] },
+        ToNetwork::Signed { id: 2, signature: Some([4; 64]) },
+        ToNetwork::Member { id: 3, yes: true },
+        ToNetwork::Stop,
+        ToNetwork::Alive,
+    ]
+    .iter()
+    .map(|message| message.encode().to_vec())
+    .collect();
+    let why = || "nothing answers".to_owned();
+    let from_network = [
+        FromNetwork::Started,
+        FromNetwork::Failed,
+        FromNetwork::Open { id: 1, binding: [1; 32] },
+        FromNetwork::NotOpen { id: 1, why: NotOpen::NotInvited },
+        FromNetwork::Sign { id: 1, binding: [1; 32], theirs: [2; 32], ours: [3; 32] },
+        FromNetwork::Member { id: 1, name: "bob".into(), key: [4; 32] },
+        FromNetwork::Presence { name: "bob".into(), online: true },
+        FromNetwork::Notice(Notice::MoreRefused(7)),
+        FromNetwork::Alive,
+    ];
+    seeds.extend(from_network.iter().map(|message| message.encode().to_vec()));
+    seeds.push(ToLauncher::Listen { place: Place::here(0) }.encode().to_vec());
+    #[cfg(unix)]
+    seeds.push(ToLauncher::TorAt { place: Some(Place::Socket("/home/alice/.chatty/inbox/tor/socks.sock".into())) }.encode().to_vec());
+    seeds.push(ToLauncher::TorAt { place: None }.encode().to_vec());
+    seeds.push(FromLauncher::Listening { place: Place::here(1) }.encode().to_vec());
+    seeds.push(FromLauncher::Failed { why: why() }.encode().to_vec());
+    seeds.push(NetworkAsks::Tor { id: 1 }.encode().to_vec());
+    seeds.push(NetworkGets::Tor { id: 1 }.encode().to_vec());
+    seeds.push(NetworkGets::NoTor { id: 1, why: why() }.encode().to_vec());
+    seeds.push(ToLauncher::ToSend { id: 1, path: "/home/alice/me.jpg".into() }.encode().to_vec());
+    seeds.push(FileToSend { id: 1 }.encode().to_vec());
+    for bridges in [Ok("obfs4\nsnowflake".to_owned()), Err("no bridges".to_owned())] {
+        let begin = Begin { home: "/home/alice/.chatty".into(), bridges, own_tor: true, looks: true };
+        seeds.push(ToLauncher::Begin(begin).encode().to_vec());
+    }
+    seeds.push(ToLauncher::EraseOnDebugger(true).encode().to_vec());
+    seeds.push(FromLauncher::Begun { parts: [1, 2, 3] }.encode().to_vec());
+    let found = vec![Finding::ForeignAccess(why()), Finding::Interference(why()), Finding::ToolName(why()), Finding::Blinded(why())];
+    seeds.push(ToLauncher::Look.encode().to_vec());
+    seeds.push(FromLauncher::Looked { findings: found.clone() }.encode().to_vec());
+    seeds.push(FromLauncher::Beside { names: vec!["work".into(), "club".into()] }.encode().to_vec());
+    let secret = std::sync::Arc::new(ClientSecret::new(|secret| *secret = [7; 32]));
+    let access = Access { friends: [[1; 32], [2; 32]].into(), inboxes: [host()].into(), secret: Some(secret) };
+    seeds.push(TorAsks::Start { port: Some(7878), access: access.clone() }.encode().to_vec());
+    seeds.push(TorAsks::Look { access: Some(access) }.encode().to_vec());
+    let tor = TorIs { path: "/usr/bin/tor".into(), own: false, memory: Memory::Open(why()) };
+    let socks = || Place::here(9050);
+    seeds.push(TorSays::Started { address: host(), place: socks(), tor: tor.clone() }.encode().to_vec());
+    seeds.push(TorSays::Runs { restarts: 2, tor, log: vec![(Level::Warning, why())] }.encode().to_vec());
+    seeds.push(TorSays::Failed { why: "Tor ended:\nsaid Tor".into() }.encode().to_vec());
+    seeds.push(KeyringAsks::Get { of: Kept::Anchor, name: "/home/alice/.chatty".into() }.encode().to_vec());
+    seeds.push(KeyringAsks::Set { of: Kept::Secret, name: "ab".into(), value: b"cd".to_vec().into() }.encode().to_vec());
+    seeds.push(KeyringSays::Value(b"cd".to_vec().into()).encode().to_vec());
+    seeds.push(KeyringSays::Failed { why: why() }.encode().to_vec());
+    seeds.push(ClipboardAsks::Copy("chatty3.x".to_owned().into()).encode().to_vec());
+    seeds.push(ClipboardSays::Pasted("chatty3.x".to_owned().into()).encode().to_vec());
+    seeds.push(EraseNow.encode().to_vec());
+    seeds.push(Erased("Erased.\nAll of it.".into()).encode().to_vec());
+    seeds.push(Looked(found).encode().to_vec());
+    let to_files = [
+        ToFiles::Folders { home: "/home/alice/.chatty".into(), downloads: "/home/alice/Downloads/chatty".into() },
+        ToFiles::Begin { sender: "bob".into(), size: 5, spare: 1 << 30 },
+        ToFiles::Write { id: 1, data: b"hello".to_vec() },
+        ToFiles::Finish { id: 1, sender: "bob".into(), name: "photo.jpg".into() },
+        ToFiles::Read { id: 1, offset: 65536, length: 65536 },
+        ToFiles::Look { id: 1 },
+        ToFiles::Alive,
+    ];
+    seeds.extend(to_files.iter().map(|message| message.encode().to_vec()));
+    let from_files = [
+        FromFiles::Begun { id: 1, set_aside: true },
+        FromFiles::Saved { name: "photo.jpg".into() },
+        FromFiles::NotSaved(NotSaved::Full(7)),
+        FromFiles::NotSaved(NotSaved::System(13)),
+        FromFiles::Seen(Look::Cleaned(chatty::clean::Kind::Png, 9)),
+        FromFiles::Data(b"hello".to_vec()),
+        FromFiles::NotRead(5),
+    ];
+    seeds.extend(from_files.iter().map(|message| message.encode().to_vec()));
+    fuzz("parts::wire", 0x5eed_0014, seeds, |input| {
+        // As it is, and with its length put right, or little else would ever be read.
+        let mut whole = input.to_vec();
+        if let Some(body) = whole.len().checked_sub(HEADER) {
+            whole[1..HEADER].copy_from_slice(&(body as u32).to_le_bytes());
+        }
+        for input in [input, &whole] {
+            read::<ToNetwork>(input);
+            read::<FromNetwork>(input);
+            read::<ToLauncher>(input);
+            read::<FromLauncher>(input);
+            read::<NetworkAsks>(input);
+            read::<NetworkGets>(input);
+            read::<ToFiles>(input);
+            read::<FromFiles>(input);
+            read::<FileToSend>(input);
+            read::<TorAsks>(input);
+            read::<TorSays>(input);
+            read::<KeyringAsks>(input);
+            read::<KeyringSays>(input);
+            read::<ClipboardAsks>(input);
+            read::<ClipboardSays>(input);
+            read::<EraseNow>(input);
+            read::<Erased>(input);
+            read::<Debugged>(input);
+            read::<Looked>(input);
+        }
+    });
+}
+
 #[test]
 fn key_files_and_recovery_codes() {
     use chatty::crypto::{DeviceKey, KeyFile, SCRYPT_LOG_N_MIN};

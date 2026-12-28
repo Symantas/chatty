@@ -683,24 +683,24 @@ struct OsKeyring;
 
 impl Keyring for OsKeyring {
     fn get(&self, name: &str) -> keyring::Result<Option<String>> {
-        match keyring::Entry::new(KEYRING_SERVICE, name)?.get_password() {
+        match keyring_entry(KEYRING_SERVICE, name)?.get_password() {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e),
         }
     }
     fn set(&self, name: &str, value: &str) -> keyring::Result<()> {
-        keyring::Entry::new(KEYRING_SERVICE, name)?.set_password(value)
+        keyring_entry(KEYRING_SERVICE, name)?.set_password(value)
     }
     fn remove(&self, name: &str) -> keyring::Result<()> {
-        match keyring::Entry::new(KEYRING_SERVICE, name)?.delete_credential() {
+        match keyring_entry(KEYRING_SERVICE, name)?.delete_credential() {
             Err(keyring::Error::NoEntry) => Ok(()),
             other => other,
         }
     }
 }
 
-const KEYRING_SERVICE: &str = "chatty-store-anchor";
+pub(crate) const KEYRING_SERVICE: &str = "chatty-store-anchor";
 
 impl KeyringAnchor {
     pub fn parse_value(value: &str) -> Result<(u64, String), KeyStoreError> {
@@ -810,13 +810,11 @@ pub fn default_anchor(home: &Path) -> Box<dyn RollbackAnchor> {
     if crate::vault::keyring_off() {
         return Box::new(NullAnchor);
     }
-    // keyring's stand-in for platforms without a store keeps nothing: never an anchor.
-    use keyring::credential::CredentialPersistence;
-    if !matches!(keyring::default::default_credential_builder().persistence(), CredentialPersistence::UntilDelete) {
+    if !keyring_lasts() {
         return Box::new(NullAnchor);
     }
     let path = anchor_name(home);
-    let entry = match keyring::Entry::new(KEYRING_SERVICE, &path) {
+    let entry = match keyring_entry(KEYRING_SERVICE, &path) {
         Ok(entry) => entry,
         // The home's path is too long or not valid as a keyring name: nothing to fail closed on.
         Err(_) => return Box::new(NullAnchor),
@@ -827,16 +825,29 @@ pub fn default_anchor(home: &Path) -> Box<dyn RollbackAnchor> {
     }
 }
 
+/// The entry `name` of `service` in the OS keyring.
+pub fn keyring_entry(service: &str, name: &str) -> keyring::Result<keyring::Entry> {
+    #[cfg(target_os = "linux")]
+    return Ok(crate::secret_service::entry(service, name));
+    #[cfg(not(target_os = "linux"))]
+    keyring::Entry::new(service, name)
+}
+
+/// False where there is only `keyring`'s stand-in for platforms without a store, which keeps nothing.
+pub fn keyring_lasts() -> bool {
+    use keyring::credential::CredentialPersistence;
+    cfg!(target_os = "linux") || matches!(keyring::default::default_credential_builder().persistence(), CredentialPersistence::UntilDelete)
+}
+
+/// How secret-service says that (`Error::Unavailable`).
+pub(crate) const NO_KEYRING: &str = "no secret service provider or dbus session found";
+
 /// Whether `error` means that no keyring service exists at all (as opposed to
 /// one that exists but refused or failed). On Linux that is: no D-Bus session,
 /// or nothing on it provides org.freedesktop.secrets.
 pub fn keyring_missing(error: &keyring::Error) -> bool {
     let keyring::Error::PlatformFailure(inner) = error else { return false };
-    const MISSING: [&str; 3] = [
-        "no secret service provider or dbus session found", // secret-service's Error::Unavailable
-        "org.freedesktop.DBus.Error.ServiceUnknown",
-        "org.freedesktop.DBus.Error.NameHasNoOwner",
-    ];
+    const MISSING: [&str; 3] = [NO_KEYRING, "org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner"];
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(inner.as_ref());
     while let Some(e) = cause {
         let text = e.to_string();
@@ -2425,7 +2436,7 @@ fn check_private_dir(path: &Path) -> std::io::Result<Option<String>> {
     let info = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::MetadataExt;
         let owner = info.uid();
         // A symlink you own to a folder (a home moved to another disk) is followed.
         let info = if info.file_type().is_symlink() && owner == crate::hardening::euid() { fs::metadata(path)? } else { info };
@@ -2438,7 +2449,7 @@ fn check_private_dir(path: &Path) -> std::io::Result<Option<String>> {
         }
         let mode = info.mode() & 0o777;
         if mode & 0o077 != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            close_dir(path)?;
             let writable = if mode & 0o022 != 0 { " Others could have replaced files in it." } else { "" };
             return Ok(Some(format!("{} was open to other users (mode {mode:03o}); it is private now (700).{writable}", path.display())));
         }
@@ -2584,7 +2595,18 @@ pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)?;
     #[cfg(unix)]
-    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    close_dir(path)?;
+    Ok(())
+}
+
+/// Close the folder `path` to other users. It is opened for that: a sandbox can tell then whether Chatty may
+/// (see `sandbox`), which it can't for a path alone.
+#[cfg(unix)]
+fn close_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::metadata(path)?.permissions().mode() & 0o7777 != 0o700 {
+        fs::File::open(path)?.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 

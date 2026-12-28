@@ -10,6 +10,7 @@ them, and what it can't stop. `chatty guard` shows what is on for you.
 | [2. Watching itself](#2-watching-itself) | always | notices a debugger, changed or injected code, and changed keys | `integrity.rs`, `integrity/` |
 | [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | unless you say no | notices programs and devices that can read other programs' memory | `integrity.rs`, `integrity/`, `hardware.rs` |
 | [4. The kernel guard](#4-the-kernel-guard-linux) | unless you say no, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
+| [5. Limits for each part](#5-limits-for-each-part-linux) | always in a chat | keeps someone who gets into one part of Chatty from the rest, and from your computer | `sandbox.rs`, `sandbox/` |
 
 What Chatty does when layer 2 or 3 finds something depends on how much it proves:
 
@@ -29,6 +30,10 @@ the simple screen, Chatty stops instead.
 
 **The process.** Before Chatty asks for your passphrase, it closes itself:
 
+- **Fixed code** (Linux 6.10 and later): from before its first thread, no data in Chatty's memory can
+  become a program, and Chatty's own code can't be changed or replaced from inside. A mistake in
+  Chatty is worth less that way. The processor also doesn't guess ahead for Chatty in the two ways
+  that a program can refuse. `chatty guard` says whether your Linux can do this.
 - **Linux:** no core dumps, and other programs of yours can't attach a debugger
   or read its memory (`PR_SET_DUMPABLE` 0, as `ssh-agent` does). Chatty doesn't
   unlock your keys while a debugger is attached.
@@ -139,7 +144,8 @@ checks that the first still looks, and so does the chat itself, in case both wer
 halted or get no time from the processor. They go by the clock. If there was no
 look, Chatty stops: after about five seconds if a debugger did it, otherwise after
 half a minute. Time in which all of Chatty was halted, as with Ctrl-Z or while the
-computer sleeps, doesn't count.
+computer sleeps, doesn't count. Shorter waits are added up: what they take beyond five
+seconds each may be a minute together, and is given back slowly while looks come on time.
 
 ## 3. Watching for spy tools and devices
 
@@ -169,7 +175,9 @@ the passphrase.
   window locks, or Chatty stops, and your keys can't be unlocked until you close
   the tool: Cheat Engine, x64dbg, WinDbg, IDA, Frida, GDB, strace, perf,
   ProcDump, AVML and others (`KNOWN_TOOLS` in `integrity/tools.rs`). Add your
-  own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`;
+  own with `CHATTY_EXTRA_KNOWN_TOOLS=tool1,tool2`. Chatty looks every two seconds, and
+  another program of yours can hold a look up for a few seconds. A tool that runs only in
+  between is not seen, but layer 1 still refuses it your keys;
 - **a program of yours that holds Chatty's memory open.** Chatty stops: `/proc/<pid>/mem` on
   Linux, a handle with access to memory on Windows. On Windows that counts from
   the start, as nobody gets one in the usual way. Only if the starter didn't work
@@ -247,7 +255,8 @@ chatty guard remove
   is frozen once it's loaded, for other eBPF programs too.
 - **It doesn't take a simple sandbox's word.** Whoever starts Chatty can put it
   in a sandbox (seccomp) that says the guard is on when it isn't. Under such a
-  filter `chatty guard` says that it can't tell. A sandbox built to deceive can
+  filter `chatty guard` says that it can't tell. (Chatty's [own limits](#5-limits-for-each-part-linux) don't count:
+  they give no answers.) A sandbox built to deceive can
   hide itself too.
 - **It keeps a record.** `chatty guard`, run as root, shows who was refused.
 - **`--boot`** adds a systemd service.
@@ -260,6 +269,82 @@ On Windows the same needs a driver signed by Microsoft, which Chatty doesn't
 have. There are ways around that rule, such as abusing another company's faulty
 driver, but they would open the very hole Chatty wants to close.
 
+## 5. Limits for each part (Linux and Windows)
+
+A mistake in Chatty's code could let a stranger run their own code in it. So a chat is four processes, and
+each asks the kernel to take away what its work doesn't need. There is no way back, also for Chatty.
+
+| Part | May | May not |
+|---|---|---|
+| launcher | start Tor and other programs, connect, open files | hold a key; debug, load kernel code, use io_uring, type into your terminal |
+| the part with your keys | use its own folder and your terminal, and ask the launcher for what is on a fixed list | connect, start a program, or open any other file by itself |
+| network | use connections that it is handed | connect by itself, open a file or your terminal, start a program |
+| files | read what it is handed, and use the folder for received files | the same, and no other folder |
+
+- **System calls** (seccomp). Each part but the launcher has a list of those it needs. Any other ends the part at once, and
+  Chatty with it. The launcher has a list of what it may not do, because Tor and the other programs that it starts keep
+  its limits. No part can go on without its list: if the kernel refuses it, Chatty doesn't start the chat.
+- **When they begin.** The launcher and the network part have their limits before you type your passphrase, the other two once
+  the chat begins. Unlocking, `chatty setup` and getting a new Tor come before that. Until then the part for files hears only
+  the part with your keys, and handles no file. What the program that started Chatty had left open, all four close first.
+- **Files** (Landlock, Linux 5.13 or newer). The kernel opens only the folders named for a part. Without Landlock Chatty
+  goes on, and `chatty guard` names it. The network part can then read your files as any program of yours can, but not
+  change or create any, and the other parts have only their list of system calls.
+- **What stays open:** a part can still ask whether a file exists, and how large it is. It can change who may
+  open a file only for one that it has open. The launcher can do most of what a program of yours can: what it doesn't
+  have is a key or a message. It can also look into other programs of yours, as far as your system lets any program.
+  What you copy and paste passes through it, and so does what your system's keyring keeps for Chatty. That is of no use
+  without your passphrase and the files in your Chatty folder.
+- **Files that you send.** The launcher opens whichever file the part with your keys names, as it can't tell what you
+  typed, and the part for files reads it out. So hostile code in the part with your keys could read any file that you can read,
+  and send it to a friend. It could also read and change your clipboard at any time.
+- **A part that hangs.** Chatty ends when a part has ended, stands still or gives no answer. A file from a slow disk
+  fails after a minute, and the chat ends after two without any answer from the part for files. The window can be locked, and the
+  panic key works, all that time.
+- **Erasing.** The part with your keys has the launcher erase for it. An erase that was cut short is known by a file in
+  your Chatty folder, where that part can write too. So the next start finishes by itself only what is in the folder with that
+  file. For the program, received files and your other profiles it asks you first, and without a yes they stay.
+- **The look at other programs** (above) is the launcher's work, as the part with your keys can't see them. It says every 2
+  seconds what it found, also if that is nothing, and Chatty stops when it hears nothing for 30 seconds. Before you unlock
+  your keys it looks once more.
+- **Tor's socket files** are in your Chatty folder, where any program of yours can put another in their place. So the launcher
+  asks Linux who is at the other end, speaks only to the Tor that it started, and tells you if it was another program. If you
+  set a script in `CHATTY_TOR`, any program that this script started counts as Tor, and no other. The socket that Tor brings your friends to
+  (`inbox.sock`) can be replaced too. Whoever does that learns no message, but can keep your friends from getting through to you, or
+  pass everything on and see when they come and how much is said.
+- **Your other profiles.** Their folders are in that of the default profile. So hostile code in the part with your keys can read
+  and change their files too when you chat in the default one, though not open their keys without your passphrase for them. A chat
+  in any other profile reaches only its own.
+- **How you reach Tor.** Which bridges you use is in your Chatty folder (`bridges.txt`), and so is a file of Tor's that names
+  the relays it enters its network through. Hostile code in the part with your keys could change both for the next start, which can show
+  your IP address to whoever runs those.
+- **No administrator rights from inside.** `sudo` doesn't work in a part, so `chatty guard on` is a command of its own.
+
+**On Windows** a chat has the same four parts:
+
+- The network part and the one for files each run in a container of Windows' own (AppContainer) that is allowed nothing: no
+  connection, no file or registry key of yours, no other program. They can't start a program, or use the part of Windows'
+  kernel that draws windows. If Windows refuses any of this, Chatty doesn't start the chat, and says why.
+- The part for files gets no folder of yours. The one folder where it may write is an empty one that Windows makes for each container
+  (`%LOCALAPPDATA%\Packages\chatty.files`). The launcher hands it each file open: one that you send only to read, one that you
+  get only to write. The launcher makes and names those, and never sees what is in them. Hostile code in that part could keep a
+  file you got open, and change it until the chat ends, also once it is shown as saved.
+- The launcher keeps the connections to Tor, which is on this computer, and carries what they say. So it sees which
+  addresses you connect to, as Tor does, and no message or key.
+- The part with your keys can't start a program by itself once the chat begins. But it keeps your rights, so hostile code in it could
+  have Windows or another program of yours start one. The launcher starts Tor, and erases your keys if you
+  press the panic key. It also reads the clipboard when you paste, as that takes a program, so what you paste passes through it.
+- That part needs no connection to anyone, and no files but Chatty's own. But on Windows nothing outside Chatty's own code
+  keeps it from others, and `chatty guard` says so. So what is said above of Linux about erasing and about your other profiles doesn't
+  hold here: hostile code in that part could change or delete any file of yours, in a chat with any profile.
+- Windows doesn't show a container its own threads. So the launcher looks every two seconds whether a program put one into
+  either part, and stops Chatty if so, or if it can't tell.
+- The program that started Chatty has no way into any part, only into a small process that waits for them.
+
+`chatty guard` shows all this as "sandbox". On Linux it asks the kernel whether each part has a list of system calls that it didn't have when Chatty
+started, and rules out more rights. For the folders (Landlock) the kernel shows only that it can limit them, not whether a part is
+limited: there it goes by Chatty's word that a part never goes on without.
+
 ## Erasing your key after a debugger
 
 `chatty guard erase on` has Chatty erase your key, contacts and settings from the
@@ -267,7 +352,8 @@ disk when a debugger was attached to it. It is off by default, and signed with
 your other settings. Chatty versions up to 0.6 can't open your contact list
 while it is on.
 
-- **Only a debugger counts,** attached to Chatty itself after you unlocked it. Not
+- **Only a debugger counts,** attached to the part with your keys after you unlocked it. On
+  another part it stops Chatty, but erases nothing: strangers speak to those. Not
   a tool's name, not a spy tool that merely runs, nor any other finding in the
   table above. Any program can take a name that sets off an alarm. If that erased
   your key, any program could destroy your identity.

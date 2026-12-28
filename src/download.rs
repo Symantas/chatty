@@ -14,14 +14,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The headers of an answer: never more bytes, or lines, than this.
+use crate::tor::{Link, Place};
+
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 
 /// How a download reaches its server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// Through the Tor with this SOCKS port.
-    Tor(SocketAddr),
+    /// Through the Tor that takes connections here.
+    Tor(Place),
     /// Straight there. The server, and whoever watches your network, see that you do: only for
     /// what you were asked about.
     Open,
@@ -82,13 +84,13 @@ fn answer(
 ) -> Result<Answer, String> {
     let deadline = Instant::now() + timeout;
     let (host, port, request) = request(url)?;
-    let tcp = match route {
-        Route::Tor(socks) => connect_through(socks, &host, port, deadline)?,
-        Route::Open => connect(&host, port, deadline)?,
+    let link = match route {
+        Route::Tor(socks) => connect_through(&socks, &host, port, deadline)?,
+        Route::Open => Box::new(connect(&host, port, deadline)?),
     };
     let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| "invalid host name".to_owned())?;
     let connection = rustls::ClientConnection::new(trust(), name).map_err(|e| e.to_string())?;
-    let mut stream = rustls::StreamOwned::new(connection, Timed { tcp, deadline });
+    let mut stream = rustls::StreamOwned::new(connection, Timed { link, deadline });
     let failed = |e: std::io::Error| e.to_string();
     stream.write_all(&request).and_then(|()| stream.flush()).map_err(failed)?;
     let (head, mut file) = read_head(&mut stream)?;
@@ -137,16 +139,50 @@ fn request(url: &str) -> Result<(String, u16, Vec<u8>), String> {
 }
 
 /// A connection to `host:port` through the Tor at `socks`, before `deadline`. Tor looks the name up.
-fn connect_through(socks: SocketAddr, host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+fn connect_through(socks: &Place, host: &str, port: u16, deadline: Instant) -> Result<Box<dyn Timeouts>, String> {
     let left = deadline.saturating_duration_since(Instant::now());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let connecting = tokio::time::timeout(left, crate::tor::connect(socks, host, port)).await;
-        let tcp = connecting.map_err(|_| "timed out".to_owned())?.map_err(|e| e.to_string())?;
-        let tcp = tcp.into_std().map_err(|e| e.to_string())?;
-        tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
-        Ok(tcp)
+        let link = connecting.map_err(|_| "timed out".to_owned())?.map_err(|e| e.to_string())?;
+        blocking(link).map_err(|e| e.to_string())
     })
+}
+
+fn blocking(link: Link) -> std::io::Result<Box<dyn Timeouts>> {
+    Ok(match link {
+        Link::Port(stream) => {
+            let stream = stream.into_std()?;
+            stream.set_nonblocking(false)?;
+            Box::new(stream)
+        }
+        #[cfg(windows)]
+        Link::Pipe(_) => return Err(std::io::ErrorKind::Unsupported.into()), // (it goes to Tor itself)
+        #[cfg(unix)]
+        Link::Socket(stream) => {
+            let stream = stream.into_std()?;
+            stream.set_nonblocking(false)?;
+            Box::new(stream)
+        }
+    })
+}
+
+/// A connection whose reads and writes can be told how long they may take.
+trait Timeouts: Read + Write {
+    fn set_timeouts(&self, time: Duration) -> std::io::Result<()>;
+}
+
+impl Timeouts for TcpStream {
+    fn set_timeouts(&self, time: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(time)).and_then(|()| self.set_write_timeout(Some(time)))
+    }
+}
+
+#[cfg(unix)]
+impl Timeouts for std::os::unix::net::UnixStream {
+    fn set_timeouts(&self, time: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(time)).and_then(|()| self.set_write_timeout(Some(time)))
+    }
 }
 
 /// A TCP connection to `host:port` before `deadline`, trying each of its addresses.
@@ -183,9 +219,9 @@ fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, 
     }
 }
 
-/// A TCP stream whose every read and write must finish before one deadline.
+/// A connection whose every read and write must finish before one deadline.
 struct Timed {
-    tcp: TcpStream,
+    link: Box<dyn Timeouts>,
     deadline: Instant,
 }
 
@@ -201,19 +237,19 @@ impl Timed {
 
 impl Read for Timed {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.tcp.set_read_timeout(Some(self.time_left()?))?;
-        self.tcp.read(buffer)
+        self.link.set_timeouts(self.time_left()?)?;
+        self.link.read(buffer)
     }
 }
 
 impl Write for Timed {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.tcp.set_write_timeout(Some(self.time_left()?))?;
-        self.tcp.write(data)
+        self.link.set_timeouts(self.time_left()?)?;
+        self.link.write(data)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.tcp.flush()
+        self.link.flush()
     }
 }
 
@@ -393,13 +429,13 @@ mod tests {
         let port = url.trim_end_matches('/').rsplit(':').next().unwrap().parse().unwrap();
         let time = Duration::from_secs(5);
         let (socks, asked) = socks_to(port);
-        let got = download_trusting("https://files.chatty-test.invalid/x", Route::Tor(socks), 4, time, &|_| (), || trusting(&cert));
+        let got = download_trusting("https://files.chatty-test.invalid/x", Route::Tor(socks.into()), 4, time, &|_| (), || trusting(&cert));
         assert_eq!(got.unwrap(), b"file");
         assert_eq!(asked.join().unwrap(), "files.chatty-test.invalid");
         // Where no Tor answers, or it is not on this computer, there is no other way.
         let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         for socks in [gone, "192.0.2.1:9050".parse().unwrap()] {
-            let error = download(&url, Route::Tor(socks), 4, time, &|_| ()).unwrap_err();
+            let error = download(&url, Route::Tor(socks.into()), 4, time, &|_| ()).unwrap_err();
             assert!(error.contains("cannot use Tor"), "{error}");
         }
     }

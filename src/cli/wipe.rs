@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::keystore::KeyStore;
 use crate::profiles;
+use crate::protocol::printable;
 use crate::wipe::{self, Choices, Cut, InUse, Installed, Report, Tools};
 
 use super::*;
@@ -29,7 +30,11 @@ What this can't do:
 
 fn with_tools<T>(work: impl FnOnce(&Tools) -> T) -> T {
     let store = |home: &Path| KeyStore::new(home);
-    work(&Tools { store: &store, received: &downloads_folder, installed: Installed::here(), power: &|| true })
+    #[cfg(windows)]
+    let containers = &crate::sandbox::windows::forget;
+    #[cfg(not(windows))]
+    let containers = &|| Ok(());
+    work(&Tools { store: &store, received: &downloads_folder, installed: Installed::here(), containers, power: &|| true })
 }
 
 /// Erase now. (No power goes in a program that runs: only tests see [`Cut`].)
@@ -62,22 +67,24 @@ pub(super) fn finish_wipe(home: &Path, opened: bool, wiping: bool) -> std::resul
         Ok(Some(_)) => {
             drop(open);
             eprintln!("Erasing Chatty was not finished. Finishing it now.");
-            wipe::alone_to_finish(&home).and_then(|_alone| {
-                with_tools(|tools| wipe::finish(&home, tools)).map(|report| report.unwrap_or_else(|Cut| Report::default()))
-            })
+            finish_as_agreed(&home)
         }
         Err(e) => Err(e),
     };
     let status = match done {
-        Ok(report) => {
+        Ok((report, left)) => {
             eprintln!("{report}");
             if !report.unfinished.is_empty() {
-                eprintln!("To give up on it, delete {} yourself.", home.join(wipe::MARKER).display());
+                let marker = home.join(wipe::MARKER).display().to_string();
+                eprintln!("To give up on it, delete {} yourself.", printable(&marker, 500));
             }
-            i32::from(!report.unfinished.is_empty())
+            if let Some(left) = &left {
+                eprintln!("{left}");
+            }
+            i32::from(!report.unfinished.is_empty() || left.is_some())
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", printable(&e, 1000)); // (it may name a folder that anybody made)
             1
         }
     };
@@ -85,6 +92,128 @@ pub(super) fn finish_wipe(home: &Path, opened: bool, wiping: bool) -> std::resul
         let _ = ask("\nPress Enter to close."); // as in main: the window would be gone
     }
     Err(status)
+}
+
+/// Finish the erase in `home`. What it was to take from elsewhere goes only if you say so now (see [`wipe::chosen`]).
+/// What came of it, and what to say of all that stays because nobody agreed.
+fn finish_as_agreed(home: &Path) -> std::result::Result<(Report, Option<String>), String> {
+    let mut held = wipe::alone(&[home.to_owned()])?;
+    let beyond = Beyond::of(home, wipe::chosen(home)?);
+    let (agreed, left) = if beyond.what.is_empty() {
+        (Choices::default(), None)
+    } else if beyond.agreed(home)? {
+        // (you agreed to what you were shown)
+        if beyond != Beyond::of(home, wipe::chosen(home)?) {
+            return Err("what there is to erase changed meanwhile, so nothing was erased. Start Chatty again, and it asks again".into());
+        }
+        let others = wipe::homes(home, beyond.choices.all).map_err(|e| format!("cannot look for your profiles: {e}"))?;
+        held.extend(wipe::alone(&others[1..])?);
+        (beyond.choices, None)
+    } else {
+        let what = beyond.what.iter().map(|(what, _)| *what).collect::<Vec<_>>().join(", ");
+        let left = format!("Kept, as nobody agreed to erase it: {what}.\nTo erase that too: {}", beyond.command(home));
+        (Choices::default(), Some(left))
+    };
+    let report = with_tools(|tools| wipe::finish(home, agreed, tools))?.unwrap_or_else(|Cut| Report::default());
+    Ok((report, left))
+}
+
+/// What an unfinished erase was to take from outside its own folder.
+#[derive(PartialEq)]
+struct Beyond {
+    /// Only what there is.
+    choices: Choices,
+    /// The same to show: what it is, and which. A name in it can be anybody's text.
+    what: Vec<(&'static str, Vec<String>)>,
+}
+
+impl Beyond {
+    fn of(home: &Path, mut choices: Choices) -> Beyond {
+        let mut what = Vec::new();
+        let mut homes = vec![home.to_owned()];
+        if choices.all {
+            match profiles::profile_homes(home) {
+                Ok(mut others) => {
+                    others.sort_by_key(|home| !wipe::anything_in(home)); // real ones first: anybody can make many folders
+                    homes.extend(others);
+                }
+                Err(e) => what.push((OTHERS, vec![e.to_string()])),
+            }
+            let names: Vec<_> = homes[1..].iter().map(|home| profiles::name_of(home)).collect();
+            if !names.is_empty() {
+                what.push((OTHERS, names));
+            }
+            choices.all = !what.is_empty();
+        }
+        let received = received_in(&homes).into_iter().filter(|(friend, ..)| choices.received.contains(friend));
+        let folders: Vec<_> = received.map(|(friend, count, folder)| format!("{} ({count})", folder.join(friend).display())).collect();
+        if folders.is_empty() {
+            choices.received.clear();
+        } else {
+            what.push(("the files that friends sent you", folders));
+        }
+        if choices.program {
+            let place = Installed::here().map(|installed| installed.place.program.display().to_string());
+            what.push(("the program, and the Tor that it got", place.into_iter().collect()));
+        }
+        Beyond { choices, what }
+    }
+
+    /// Whether you want it erased. If nobody is there to ask, no.
+    fn agreed(&self, home: &Path) -> std::result::Result<bool, String> {
+        if !interactive() {
+            return Ok(false);
+        }
+        let shown = |path: &Path| printable(&path.display().to_string(), 300);
+        println!("\nIt was to take more than your keys, contacts and settings in {}:", shown(home));
+        for (what, which) in &self.what {
+            println!("  {what}");
+            for one in which.iter().take(SHOWN) {
+                println!("    - {}", printable(one, 300));
+            }
+            if which.len() > SHOWN {
+                println!("    - and {} more", which.len() - SHOWN);
+            }
+        }
+        println!("\nIf you didn't choose that, another program did: then keep it. What is in the folder itself goes either way.");
+        println!("(To keep that too, press Ctrl-C and delete {}.)", shown(&home.join(wipe::MARKER)));
+        if !window::quiet() {
+            return Err("stopped: nothing was erased".into());
+        }
+        Ok(ask("Type erase to erase all of it, or anything else to keep what is listed: ").is_ok_and(|said| said.to_lowercase() == "erase"))
+    }
+
+    /// What erases it later.
+    fn command(&self, home: &Path) -> String {
+        let name = profiles::name_of(home);
+        let mut command = String::from("chatty");
+        if profiles::is_profile(home) && profiles::check_name(&name).is_ok() {
+            command.extend([" --profile ", &name]);
+        }
+        command.push_str(" wipe");
+        let Choices { all, received, program } = &self.choices;
+        for (option, wanted) in [(" --all", *all), (" --received", !received.is_empty()), (" --program", *program)] {
+            if wanted {
+                command.push_str(option);
+            }
+        }
+        command
+    }
+}
+
+const OTHERS: &str = "your other profiles";
+/// How many names of each kind are shown.
+const SHOWN: usize = 20;
+
+/// The friends whose files are in the folders of `homes`: how many files each sent, and which folder that is.
+fn received_in(homes: &[PathBuf]) -> Vec<(String, usize, PathBuf)> {
+    let mut received: Vec<(String, usize, PathBuf)> = Vec::new();
+    for folder in homes.iter().map(|home| downloads_folder(home)) {
+        if !received.iter().any(|(_, _, known)| *known == folder) {
+            received.extend(wipe::received_in(&folder).into_iter().map(|(friend, count)| (friend, count, folder.clone())));
+        }
+    }
+    received
 }
 
 pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
@@ -106,12 +235,7 @@ pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
         home = profiles::base(&home).to_owned(); // all, whichever one you are in
     }
     let homes = wipe::homes(&home, args.all)?;
-    let mut received: Vec<(String, usize, PathBuf)> = Vec::new();
-    for folder in homes.iter().map(|home| downloads_folder(home)) {
-        if !received.iter().any(|(_, _, known)| *known == folder) {
-            received.extend(wipe::received_in(&folder).into_iter().map(|(friend, count)| (friend, count, folder.clone())));
-        }
-    }
+    let received = received_in(&homes);
     let to_do = homes.iter().any(|home| wipe::anything_in(home));
     if !to_do && !args.program && !(args.received && !received.is_empty()) {
         println!("There is nothing of Chatty's in {}.", home.display());
@@ -168,9 +292,13 @@ pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
 /// What the panic key does, once it is certain that you mean it: your keys, contacts, settings
 /// and address go. Your received files, the program and your other profiles stay: there is no
 /// time to ask. What to say about it, once the window is closed.
-pub(super) fn panic_erase(home: PathBuf) -> impl Fn() -> String + Send + Sync + 'static {
+pub(crate) fn panic_erase(home: PathBuf) -> impl Fn() -> String + Send + Sync + 'static {
     move || {
         crate::keystore::erasing(&home); // the chat behind this window still runs
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+            return launcher.erase();
+        }
         crate::tor::stop_all(); // it writes into its folder, and holds files in it
         format!("{}\nIf another Chatty is open here, close it, then run: chatty wipe", erase(&home, Choices::default()))
     }
@@ -215,6 +343,8 @@ pub(crate) fn count_down(home: &Path) {
     let mut counting = command(&["--countdown"]);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut counting, 0x10); // CREATE_NEW_CONSOLE
+    #[cfg(target_os = "linux")]
+    crate::starter::hear_signals(); // (the launcher of a chat waits for them its own way, and both would go on so)
     let child = match crate::hardening::spawn(&mut counting) {
         Ok(child) => child,
         Err(e) => return say(&format!("Your key was not erased from the disk: {e}")),

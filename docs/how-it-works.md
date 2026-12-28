@@ -145,7 +145,8 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    random salt in `store.json`, so it is in no file. Tor takes a service without any such key for a
    public one, so there is always one more, whose secret half nobody has; and if Tor
    says that it did not take a key, Chatty ends it. Tor reads the
-   keys from files as it starts: they are there for that moment only.
+   keys from files as it starts: they are there for that moment only. On Linux they are never on
+   the disk: Tor gets them in sealed memory, and finds links to that where the files would be.
    When contacts change, also in another terminal, Chatty starts Tor again within
    seconds. Telling it to read the keys again would not do: Tor would go on
    sealing with the same secret as before, which a friend you removed has,
@@ -255,11 +256,13 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    `~/.chatty/inbox/`, so the address does too; Chatty refuses to start the
    inbox if they no longer give the address in your invite. That Tor stops
    with Chatty, and by itself if Chatty is killed (it watches Chatty's
-   process). Flood limits: every connection from Tor comes from 127.0.0.1, so
+   process). On Linux Tor and Chatty meet at two socket files in `~/.chatty/inbox/tor/`, a folder that only
+   you can open, and not at ports, which every program and user of this computer could reach.
+   Flood limits: every connection from Tor comes from this computer, so
    counting them per network would let one stranger use up everyone's share.
    Tor instead starts each connection with a PROXY header naming its circuit
    (`HiddenServiceExportCircuitID haproxy`), and the inbox counts its limits
-   per circuit, on a port that refuses any connection without that header. Tor
+   per circuit, where it refuses any connection without that header. Tor
    itself closes a circuit that opens more than 16 connections at once, and
    defends the service's introductions (`HiddenServiceEnableIntroDoSDefense`,
    and proof of work where the Tor supports it), so each new circuit costs a
@@ -285,9 +288,9 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    Tor's once more there, and runs [those copies](memory-protection.md#1-closed-to-other-programs),
    which nobody can change or read.
    **If Tor dies**, Chatty says so and starts it again, checked again, with
-   the same address and SOCKS port.
+   the same address, at the same port or socket file.
    **Nothing outside Tor.** Chatty itself connects only to this computer: to its
-   own inbox, and to Tor's SOCKS port. Any other address is refused in the code
+   own inbox, and to Tor's SOCKS port or socket file. Any other address is refused in the code
    that connects, and names are never looked up. There are two exceptions: the first
    download of Tor, and the list of a release, which a
    [locked Chatty](installing.md#locking-the-program) gets from GitHub when you

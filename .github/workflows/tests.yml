@@ -26,6 +26,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         rust: [stable, "1.89"]  # the newest, and the oldest Chatty supports (rust-version in Cargo.toml)
+        include:
+          # Each part's list of system calls is another one on ARM.
+          - os: ubuntu-24.04-arm
+            rust: stable
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -52,7 +56,7 @@ jobs:
       - name: Build (with exactly the dependencies in Cargo.lock)
         run: cargo build --locked --workspace --all-targets
       - name: Run the tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
       - name: Run the tests of the release build (overflow checks on, panics abort)
         run: cargo test --locked --workspace --release
       - name: Show which attacks still get in, on the release build
@@ -60,6 +64,8 @@ jobs:
         run: |
           cargo test --locked --release --test 'attacks_*' -- --nocapture 2>&1 | tee "$RUNNER_TEMP/attacks"
           { echo '```'; grep '^attack: ' "$RUNNER_TEMP/attacks" | sort; echo '```'; } >"$GITHUB_STEP_SUMMARY"
+      - name: Show how fast files travel, with and without parts, on the release build
+        run: cargo test --locked --release --test mesh file_speed -- --ignored --nocapture
 
   guard:
     # The kernel guard, for real: the runner's own kernel has no BPF LSM, so its test skips itself above.
@@ -100,8 +106,13 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ocaml-nox ocaml-findlib m4
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o proverif.tar.gz https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
-          echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  proverif.tar.gz" | sha256sum --check
+          sum=4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4
+          # Its own site is down at times. Wherever the source comes from, it has to be this one.
+          for from in https://bblanche.gitlabpages.inria.fr/proverif https://proverif.inria.fr https://opam.ocaml.org/cache/sha256/48; do
+            case "$from" in *opam*) url="$from/$sum" ;; *) url="$from/proverif2.05.tar.gz" ;; esac
+            curl -fsSL --retry 2 --max-time 120 -o proverif.tar.gz "$url" && echo "$sum  proverif.tar.gz" | sha256sum --check && break
+          done
+          echo "$sum  proverif.tar.gz" | sha256sum --check
           tar xzf proverif.tar.gz
           cd proverif2.05 && ./build -nointeract
       - name: Prove the models, and see the weakened ones fail
@@ -239,7 +250,7 @@ jobs:
         run: |
           $source = Join-Path $env:RUNNER_TEMP 'chatty ąčę download'
           New-Item -ItemType Directory -Path $source | Out-Null
-          Copy-Item -Recurse -Path src, secret-input, build.rs, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
+          Copy-Item -Recurse -Path src, tests, secret-input, build.rs, install.bat, install.ps1, Cargo.toml, Cargo.lock, README.md -Destination $source
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Šarūnas AppData'
           & (Join-Path $source 'install.bat') /quiet /source /admin
           if ($LASTEXITCODE -ne 0) { exit 1 }

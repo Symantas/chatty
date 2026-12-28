@@ -9,6 +9,27 @@ use std::sync::mpsc;
 
 /// The exit status after tampering (EX_SOFTWARE).
 pub const TAMPER_EXIT: i32 = 70;
+/// The same, where the launcher of the chat is to say what comes after a debugger, as this part can start no
+/// program. It gives the first one to who started Chatty.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) const DEBUGGED_EXIT: i32 = 71;
+#[cfg(any(target_os = "linux", windows))]
+static LAUNCHER_ERASES: AtomicBool = AtomicBool::new(false);
+
+/// From now on, the launcher erases after a debugger (see [`DEBUGGED_EXIT`]), if you chose that.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn launcher_erases() {
+    LAUNCHER_ERASES.store(true, Ordering::SeqCst);
+}
+
+/// Whether Chatty is about to stop: its last words are still to come.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stopping() -> bool {
+    STOPPING.load(Ordering::SeqCst)
+}
+
 /// How long stopping may take. A terminal that takes no more text, or a thread
 /// a debugger halted, could hold it up for ever.
 const STOP_WITHIN: Duration = Duration::from_secs(3);
@@ -116,6 +137,15 @@ pub fn before_stop(action: impl FnOnce() + Send + 'static) {
     lock(&BEFORE_STOP).push(Box::new(action));
 }
 
+/// Where a part that nobody hears tells why it stops, while it starts.
+#[cfg(windows)]
+static SAY: Mutex<Option<Box<dyn FnOnce(String) + Send>>> = Mutex::new(None);
+
+#[cfg(windows)]
+pub(crate) fn say_before_stop(say: Option<Box<dyn FnOnce(String) + Send>>) {
+    *lock(&SAY) = say;
+}
+
 /// A thread that waits for something to do later. It is there before anything
 /// is found, because a debugger can halt Chatty as it starts a new thread.
 pub(super) struct Timer(Mutex<Option<mpsc::Sender<(Duration, Action)>>>);
@@ -159,6 +189,12 @@ static ERASE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 /// Whether a debugger on this Chatty, unlocked now, is a reason to erase the keys in `home`
 /// from the disk too (`chatty guard erase`). None: it is not, which is how Chatty starts.
 pub fn erase_on_debugger(home: Option<std::path::PathBuf>) {
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+        if lock(&ERASE).is_some() != home.is_some() {
+            launcher.erase_on_debugger(home.is_some());
+        }
+    }
     *lock(&ERASE) = home;
 }
 
@@ -171,7 +207,7 @@ pub(super) fn to_erase(findings: &Findings) -> Option<std::path::PathBuf> {
 }
 
 /// The full-screen app may own the terminal: give it back, so that what follows is seen.
-fn give_back_terminal() {
+pub(crate) fn give_back_terminal() {
     if std::io::stderr().is_terminal() {
         let _ = crossterm::terminal::disable_raw_mode();
         let _ = crossterm::execute!(
@@ -188,7 +224,6 @@ fn give_back_terminal() {
 /// Stop Chatty after tampering: wipe the keys, say why, exit with `TAMPER_EXIT`.
 pub fn tamper(findings: impl Into<Findings>) -> ! {
     // Several threads may notice at once: the first stops Chatty, the others wait for it.
-    static STOPPING: AtomicBool = AtomicBool::new(false);
     if STOPPING.swap(true, Ordering::SeqCst) {
         // But not for ever: that one may be halted, and the timer with it.
         std::thread::sleep(STOP_WITHIN + Duration::from_secs(1));
@@ -211,9 +246,20 @@ pub fn tamper(findings: impl Into<Findings>) -> ! {
     }
     give_back_terminal();
     let findings = findings.into();
+    #[cfg(windows)]
+    if let Some(say) = lock(&SAY).take() {
+        say(findings.to_string());
+    }
     // Not eprintln, which panics if nobody can hear it.
     let _ = writeln!(std::io::stderr(), "\nchatty: {}.\nChatty {keys}, so whoever did this cannot take them from here on.", findings);
     forget_typed();
+    #[cfg(any(target_os = "linux", windows))]
+    if LAUNCHER_ERASES.load(Ordering::SeqCst) && findings.all().iter().any(|finding| matches!(finding, Finding::Debugger(_))) {
+        if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+            launcher.debugged();
+        }
+        std::process::exit(DEBUGGED_EXIT);
+    }
     if let Some(home) = to_erase(&findings) {
         crate::cli::count_down(&home);
     }

@@ -15,7 +15,7 @@ use chatty::logging;
 use chatty::server::{Limits, RelayConfig, RelayServer};
 #[cfg(unix)]
 use chatty::tor::WayOut;
-use chatty::tor::{FindTor, OnionService};
+use chatty::tor::{FindTor, OnionService, Place};
 use chatty::tor_auth::{nobody, Access, ClientKey, ClientSecret, FindAccess};
 #[cfg(unix)]
 use chatty::tor_bundle::Program;
@@ -107,7 +107,7 @@ async fn relay() -> RelayServer {
 
 fn through(proxy: Option<SocketAddr>, relay: &str, port: u16) -> Target {
     let mut target = Target::new(relay, port, Security::Plain, *host().public());
-    target.proxy = proxy;
+    target.proxy = proxy.map(Place::from);
     target
 }
 
@@ -222,7 +222,7 @@ async fn onion_relay() -> (RelayServer, u16) {
     let mut config = RelayConfig::new(RELAY_NAME, host(), None, logging::silent());
     config.limits = Limits { connect_rate: 0.001, connect_burst: 1, circuit_rate: 0.001, circuit_burst: 1, ..Limits::default() };
     let mut server = RelayServer::start(config, HOST, 0).await.unwrap();
-    let tor_port = server.accept_from_tor().await.unwrap();
+    let tor_port = server.accept_from_tor(None).await.unwrap().port().unwrap();
     (server, tor_port)
 }
 
@@ -278,7 +278,7 @@ fn a_login_through_tor_has_more_time() {
         config.limits = Limits { login_timeout: short, onion_login_timeout: long, ..Limits::default() };
         assert!(Limits::default().onion_login_timeout > Limits::default().login_timeout);
         let mut server = RelayServer::start(config, HOST, 0).await.unwrap();
-        let tor_port = server.accept_from_tor().await.unwrap();
+        let tor_port = server.accept_from_tor(None).await.unwrap().port().unwrap();
         // Says nothing, and waits until the relay hangs up.
         let silent = |port, header: &'static str| async move {
             let mut tcp = TcpStream::connect((HOST, port)).await.unwrap();
@@ -325,7 +325,7 @@ fn real_tor() -> Option<FindTor> {
 }
 
 fn service(find: &FindTor, dir: &Path, socks: bool, log: logging::Log) -> Result<OnionService, String> {
-    OnionService::start_with(find.clone(), dir, 7878, 1, socks, nobody(), log)
+    OnionService::start_with(find.clone(), dir, 7878, Place::here(1), socks, nobody(), log)
 }
 
 /// With a real `tor` (see `real_tor`): the onion service is
@@ -354,10 +354,11 @@ fn a_real_tor_gives_its_own_socks_port_too() {
     let Some(tor) = real_tor() else { return };
     let dir = tempfile::tempdir().unwrap();
     let with = service(&tor, dir.path(), true, logging::silent()).unwrap();
-    let socks = with.socks.expect("a SOCKS port");
-    assert!(socks.ip().is_loopback(), "{socks}");
+    let socks = with.socks.clone().expect("a SOCKS port");
+    assert!(socks.port().is_none_or(|_| socks.to_string().starts_with("127.0.0.1:")), "{socks}");
+    assert_eq!(socks.port().is_none(), cfg!(target_os = "linux"), "a socket file, where Chatty can: {socks}");
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(chatty::tor::probe(socks)).unwrap();
+    runtime.block_on(chatty::tor::probe(&socks)).unwrap();
     let other = tempfile::tempdir().unwrap();
     let without = service(&tor, other.path(), false, logging::silent()).unwrap();
     assert_eq!(without.socks, None);
@@ -433,7 +434,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-socks=${{socks%% *}}
+case "$socks" in unix:*) socks=$(echo "$socks" | sed 's/^unix:"\(.*\)".*$/\1/') ;; esac
+socks=${{socks%% ExtendedErrors}}
 [ -e "$keys/authorized_clients/nobody.auth" ] || {{ echo '[err] a public service'; exit 1; }}
 cat "$keys"/authorized_clients/*.auth > '{dir}/authorized'
 cat "$keys"/../tor/friends/* > '{dir}/friends' 2>/dev/null
@@ -454,6 +456,16 @@ exec sleep 300
     Arc::new(move || Ok(Program { path: program.clone().into_os_string(), libraries: None, transports: None, own: false }))
 }
 
+/// Where the Tor of [`idle_tor`] says that it takes connections, if its inbox is in `relay_dir`.
+#[cfg(unix)]
+fn first_place(relay_dir: &Path) -> Place {
+    if cfg!(target_os = "linux") {
+        Place::Socket(relay_dir.join("tor/socks.sock"))
+    } else {
+        Place::here(4242)
+    }
+}
+
 #[cfg(unix)]
 fn pid(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("pid")).unwrap().trim().to_owned()
@@ -471,15 +483,19 @@ fn a_tor_that_dies_is_started_again_on_the_same_port() {
     let tor = idle_tor(dir.path());
     let (log, said) = recorded();
     let running = service(&tor, &dir.path().join("inbox"), true, log).unwrap();
-    assert_eq!((running.address.as_str(), running.socks), (ONION, Some("127.0.0.1:4242".parse().unwrap())));
+    assert_eq!((running.address.as_str(), running.socks.clone()), (ONION, Some(first_place(&dir.path().join("inbox")))));
     let first = pid(dir.path());
     assert!(signal(&first, "-KILL"));
     wait_for(&said, "Tor runs again");
     let second = pid(dir.path());
     assert_ne!(first, second);
     let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
-    let ports: Vec<&str> = args.lines().map(|line| line.split("--SocksPort ").nth(1).unwrap().split(' ').next().unwrap()).collect();
-    assert_eq!(ports, ["127.0.0.1:auto", "127.0.0.1:4242"], "who uses the first port goes on using it");
+    let ports: Vec<&str> = args.lines().map(|line| line.split("--SocksPort ").nth(1).unwrap().split(" Ext").next().unwrap()).collect();
+    if cfg!(target_os = "linux") {
+        assert_eq!(ports, vec![format!("unix:\"{}\"", first_place(&dir.path().join("inbox"))); 2], "no port that others could use");
+    } else {
+        assert_eq!(ports, ["127.0.0.1:auto", "127.0.0.1:4242"], "who uses the first port goes on using it");
+    }
     drop(running);
     assert!(!signal(&second, "-0"), "it ends with the service");
 }
@@ -548,7 +564,7 @@ fn a_real_tor_that_dies_answers_again_on_the_same_port() {
     assert!(signal(&tor, "-KILL"));
     wait_for(&said, "Tor runs again");
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(chatty::tor::probe(running.socks.unwrap())).unwrap();
+    runtime.block_on(chatty::tor::probe(running.socks.as_ref().unwrap())).unwrap();
 }
 
 /// The process of the Tor whose data is in `relay_dir`.
@@ -598,7 +614,7 @@ fn a_friend_who_comes_or_goes_starts_tor_again_and_quietly() {
             warned.lock().unwrap().push(text.to_owned());
         }
     });
-    let running = OnionService::start_with(tor, &dir.path().join("inbox"), 7878, 1, true, find, log).unwrap();
+    let running = OnionService::start_with(tor, &dir.path().join("inbox"), 7878, Place::here(1), true, find, log).unwrap();
     let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
     let keys = || read("authorized").matches("descriptor:x25519:").count();
     let next = |before: &str| {
@@ -628,7 +644,9 @@ fn a_friend_who_comes_or_goes_starts_tor_again_and_quietly() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(pid(dir.path()), third, "started again only when something changed");
     assert_eq!(*loud.lock().unwrap(), Vec::<String>::new());
-    assert_eq!(read("args").matches("--SocksPort 127.0.0.1:4242 ").count(), 2, "on the same port");
+    let ports: Vec<String> =
+        read("args").lines().map(|line| line.split("--SocksPort ").nth(1).unwrap().split(" Ext").next().unwrap().to_owned()).collect();
+    assert!(ports.len() >= 2 && ports[ports.len() - 2] == ports[ports.len() - 1], "at the same place: {ports:?}");
     assert_eq!(*running.restarts.borrow(), 2, "who uses it is told");
     drop(running);
 }
@@ -656,14 +674,14 @@ fn a_real_tor_takes_the_keys_of_friends() {
     let friends = (1..40).map(client).collect();
     *access.lock().unwrap() = Access { friends, inboxes: [ONION.into()].into(), secret: Some(secret) };
     let (log, said) = recorded();
-    let running = OnionService::start_with(tor.clone(), dir.path(), 7878, 1, true, find, log).unwrap();
+    let running = OnionService::start_with(tor.clone(), dir.path(), 7878, Place::here(1), true, find, log).unwrap();
     let address = running.address.clone();
     assert_eq!(std::fs::read_dir(dir.path().join("onion/authorized_clients")).unwrap().count(), 1);
     access.lock().unwrap().friends.clear();
     wait_for(&said, "Tor runs again");
     assert_eq!(running.address, address);
     let said = said.lock().unwrap().join("\n");
-    assert!(!said.to_lowercase().contains("client authorization"), "{said}");
+    assert!(!said.to_lowercase().contains("client authorization") && !said.to_lowercase().contains("permission"), "{said}");
 }
 
 /// CHATTY_TOR may name a script that starts the real one: both end, and at once.
@@ -707,7 +725,7 @@ fn a_way_out_offers_no_service_and_leaves_nothing() {
         let (pid, args) = (dir.path().join("pid"), dir.path().join("args"));
         let script = format!(
             "#!/bin/sh\necho $$ > '{}'\necho \"$*\" > '{}'\n\
-             echo '[notice] Opened Socks listener connection (ready) on 127.0.0.1:9'\n\
+             {SAYS_ITS_SOCKS}\n\
              echo '[notice] Bootstrapped 5% (conn): Connecting'\n{last}\n",
             pid.display(),
             args.display()
@@ -717,9 +735,13 @@ fn a_way_out_offers_no_service_and_leaves_nothing() {
         Program { path: path.into_os_string(), libraries: None, transports: None, own: false }
     };
     let way = WayOut::start(tor("sleep 1; echo '[notice] Bootstrapped 100% (done): Done'; exec sleep 300"), &folder).unwrap();
-    assert_eq!(way.socks, "127.0.0.1:9".parse().unwrap());
+    assert_eq!(way.socks.port(), if cfg!(target_os = "linux") { None } else { Some(9) });
     let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
-    assert!(args.contains("--SocksPort 127.0.0.1:auto") && !args.contains("HiddenService"), "{args}");
+    assert!(
+        args.contains(if cfg!(target_os = "linux") { "--SocksPort unix:" } else { "--SocksPort 127.0.0.1:auto" })
+            && !args.contains("HiddenService"),
+        "{args}"
+    );
     assert!(signal(&pid(dir.path()), "-0"));
     drop(way);
     assert!(!signal(&pid(dir.path()), "-0"), "it goes on");

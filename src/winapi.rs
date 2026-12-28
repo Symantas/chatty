@@ -26,10 +26,10 @@ pub(crate) use windows_sys::Win32::Security::Authorization::{
 pub(crate) use windows_sys::Win32::Security::Cryptography::{CryptProtectMemory, CryptUnprotectMemory};
 pub(crate) use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, LookupPrivilegeValueW,
-    PrivilegeCheck, SecurityImpersonation, SetKernelObjectSecurity, SetTokenInformation, TokenDefaultDacl, TokenImpersonation, TokenUser,
-    DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SE_DEBUG_NAME, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
-    TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER,
+    PrivilegeCheck, SecurityImpersonation, SetKernelObjectSecurity, SetTokenInformation, TokenDefaultDacl, TokenImpersonation,
+    TokenPrimary, TokenUser, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DEBUG_NAME, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS,
+    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_USER,
 };
 pub(crate) use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
 pub(crate) use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, SetConsoleCtrlHandler, STD_INPUT_HANDLE};
@@ -94,6 +94,13 @@ impl Owned {
     /// when they fail, others INVALID_HANDLE_VALUE.
     pub fn is_open(&self) -> bool {
         !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
+    }
+
+    /// The handle, for something else that closes it.
+    pub fn into_raw(self) -> HANDLE {
+        let handle = self.0;
+        std::mem::forget(self);
+        handle
     }
 }
 

@@ -16,6 +16,7 @@ use chatty::logging;
 use chatty::mesh::{Inbox, Mesh, MeshConfig, Timing};
 use chatty::server::RelayConfig;
 use chatty::tls::{certificate_fingerprint, ensure_certificate, server_config};
+use chatty::tor::Place;
 use common::*;
 use fake_tor::{onion, FakeTor};
 
@@ -52,13 +53,13 @@ impl Person {
     }
 
     /// Their inbox on Tor and everybody dialed, or (`hidden`) neither. Also the port Tor would lead to.
-    async fn start(&self, tor: &FakeTor, hidden: bool) -> (Mesh, u16) {
+    async fn start(&self, tor: &FakeTor, hidden: bool) -> (Mesh, Place) {
         let mut members = self.contacts.lock().unwrap().clone();
         members.insert(self.name.clone(), *self.identity.public());
         let mut relay = RelayConfig::new(&self.own.host, self.identity.clone(), Some(self.tls.clone()), logging::silent());
         relay.members = Some(Arc::new(members));
         let inbox = Inbox::start(relay, &self.name, 0).await.unwrap();
-        let port = inbox.tor_port();
+        let place = inbox.tor_place().clone();
         let quick = vec![Duration::from_millis(100); 3];
         let config = MeshConfig {
             username: self.name.clone(),
@@ -76,13 +77,13 @@ impl Person {
                 ..Timing::default()
             },
             own: self.own.clone(),
-            proxy: tor.address(),
+            proxy: tor.address().into(),
         };
         if hidden {
-            return (Mesh::start_hidden(config, inbox).await.unwrap(), port);
+            return (Mesh::start_hidden(config, inbox).await.unwrap(), place);
         }
-        tor.publish(&self.own.host, port);
-        (Mesh::start(config, inbox).await.unwrap(), port)
+        tor.publish(&self.own.host, &place);
+        (Mesh::start(config, inbox).await.unwrap(), place)
     }
 }
 
@@ -170,8 +171,8 @@ fn a_chat_goes_offline_and_online_again() {
 
         // Another Tor from now on.
         let other = FakeTor::start().await;
-        other.publish(&bob.own.host, tor.onions.lock().unwrap()[&bob.own.host]);
-        alices.appear(false, Some(other.address())).await;
+        other.publish(&bob.own.host, &tor.onions.lock().unwrap()[&bob.own.host]);
+        alices.appear(false, Some(other.address().into())).await;
         alices.send(&direct("bob"), "psst").await.unwrap();
         assert_eq!(bob.recorder.next_text().await, "psst");
         assert_eq!((dials(&tor, &bob), dials(&other, &bob)), (before, 1));
@@ -179,10 +180,41 @@ fn a_chat_goes_offline_and_online_again() {
         alices.appear(false, None).await;
         assert!(until(|| alices.linked().is_empty() && bobs.linked().is_empty()).await);
 
-        tor.publish(&alice.own.host, port);
-        alices.appear(true, Some(tor.address())).await;
+        tor.publish(&alice.own.host, &port);
+        alices.appear(true, Some(tor.address().into())).await;
         assert!(!alices.is_hidden());
         assert!(until(|| linked(&alices, "bob") && linked(&bobs, "alice")).await, "she looks for her friends again");
+        alices.close().await;
+        bobs.close().await;
+    });
+}
+
+/// Friends who dial each other at the same moment have two links, and one is closed a while later. Not when you go offline:
+/// then it is closed at once, too.
+#[test]
+fn going_offline_leaves_no_second_link() {
+    run(async {
+        let tor = FakeTor::start().await;
+        // (the lower key closes the one that it dialed)
+        let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+        if alice.identity.public().raw() > bob.identity.public().raw() {
+            std::mem::swap(&mut alice.identity, &mut bob.identity);
+        }
+        alice.add(&bob);
+        bob.add(&alice);
+        tor.together.store(2, std::sync::atomic::Ordering::Relaxed);
+        let (alices, _) = alice.start(&tor, false).await;
+        let (bobs, _) = bob.start(&tor, false).await;
+        let open = |to: &Person| tor.open.lock().unwrap().get(&to.own.host).map_or(0, Vec::len);
+        assert!(until(|| open(&alice) == 1 && open(&bob) == 1).await);
+        assert!(until(|| alices.linked().contains("bob") && bobs.linked().contains("alice")).await);
+        a_while().await; // (both logins are done)
+
+        tor.withdraw(&alice.own.host);
+        alices.appear(false, None).await;
+        tor.cut(&alice.own.host);
+        let asked = std::time::Instant::now();
+        assert!(until(|| alices.linked().is_empty() && bobs.linked().is_empty()).await && asked.elapsed() < Duration::from_secs(10));
         alices.close().await;
         bobs.close().await;
     });
@@ -195,7 +227,7 @@ fn a_tor_without_your_inbox_is_told_nothing_of_it() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("tor");
     let script = format!(
-        "#!/bin/sh\necho \"$@\" > '{}/arguments'\necho '[notice] Opened Socks listener connection (ready) on 127.0.0.1:9'\n\
+        "#!/bin/sh\necho \"$@\" > '{}/arguments'\n{SAYS_ITS_SOCKS}\n\
          echo '[notice] Bootstrapped 5% (conn): Connecting'\nexec sleep 60\n",
         dir.path().display()
     );
@@ -207,9 +239,15 @@ fn a_tor_without_your_inbox_is_told_nothing_of_it() {
     let (friends, inboxes) = ([secret.public()].into(), [format!("{}.onion", "a".repeat(56))].into());
     let access = chatty::tor_auth::Access { friends, inboxes, secret: Some(secret) };
     let tor = OnionService::unpublished_with(find, &inbox, Arc::new(move || access.clone()), logging::silent()).unwrap();
-    assert_eq!((tor.address.as_str(), tor.socks), ("", Some("127.0.0.1:9".parse().unwrap())));
+    assert_eq!(tor.address, "");
+    let ours = if cfg!(target_os = "linux") { Place::Socket(inbox.join("tor/socks.sock")) } else { Place::here(9) };
+    assert_eq!(tor.socks, Some(ours));
     let arguments = std::fs::read_to_string(dir.path().join("arguments")).unwrap();
-    assert!(arguments.contains("--SocksPort 127.0.0.1:auto") && !arguments.contains("HiddenService"), "{arguments}");
+    assert!(
+        arguments.contains(if cfg!(target_os = "linux") { "--SocksPort unix:" } else { "--SocksPort 127.0.0.1:auto" })
+            && !arguments.contains("HiddenService"),
+        "{arguments}"
+    );
     assert!(arguments.contains("--ClientOnionAuthDir"), "it finds your friends' inboxes: {arguments}");
     // The data folder you always have: the same entries into Tor.
     assert!(arguments.contains(inbox.join("tor").to_str().unwrap()) && !inbox.join("onion").exists());

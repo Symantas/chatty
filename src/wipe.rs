@@ -11,7 +11,8 @@
 //! What was chosen is written into [`MARKER`] before anything is erased, and
 //! that file goes last. So a power cut at any moment leaves either everything,
 //! or a marker with which the next start finishes the job. Every step can
-//! therefore be done twice.
+//! therefore be done twice. That start asks again before it takes anything
+//! outside the folder that the marker is in ([`chosen`]).
 //!
 //! Only files with a name that Chatty gives its own are erased, in folders that
 //! are its own. A symbolic link is never followed, and whatever else is there
@@ -71,6 +72,8 @@ pub struct Tools<'a> {
     /// Where a home's received files are.
     pub received: &'a dyn Fn(&Path) -> PathBuf,
     pub installed: Option<Installed>,
+    /// Takes away what the system itself keeps for Chatty's processes, which all homes share.
+    pub containers: &'a dyn Fn() -> Result<(), String>,
     /// Asked before every step: false is a power cut.
     pub power: &'a dyn Fn() -> bool,
 }
@@ -190,6 +193,13 @@ pub fn pending(home: &Path) -> Result<Option<PathBuf>, String> {
     Ok(others.into_iter().find(|other| matches!(Marker::read(other), Ok(Some(_)))))
 }
 
+/// What the unfinished erase in `home` was to take, as its marker says. Whoever can write into that folder can have
+/// written it, hostile code in the part of Chatty with your keys too: so it is believed about that folder alone.
+/// Ask before [`finish`] takes anything beyond it.
+pub fn chosen(home: &Path) -> Result<Choices, String> {
+    Ok(Marker::read(home)?.unwrap_or_default().choices)
+}
+
 // --- erasing -------------------------------------------------------------------------------
 
 /// Erase what is in `home`. First the choice is written down.
@@ -201,11 +211,12 @@ pub fn start(home: &Path, choices: Choices, tools: &Tools) -> Step<Report> {
     Ok(eraser.report)
 }
 
-/// Finish the erase that [`pending`] found in `home`.
-pub fn finish(home: &Path, tools: &Tools) -> Result<Step<Report>, String> {
+/// Finish the erase that [`pending`] found in `home`: the keys and files there, and beyond them only what you
+/// `agreed` to, whatever the marker says by now.
+pub fn finish(home: &Path, agreed: Choices, tools: &Tools) -> Result<Step<Report>, String> {
     let Some(marker) = Marker::read(home)? else { return Ok(Ok(Report::default())) };
     let mut eraser = Eraser { tools, main: home, report: Report::default() };
-    Ok(eraser.all(home, marker).map(|()| eraser.report))
+    Ok(eraser.go_on(home, marker, agreed).map(|()| eraser.report))
 }
 
 /// Whether there is anything of Chatty's in `home`.
@@ -275,12 +286,6 @@ pub fn homes(home: &Path, all: bool) -> std::io::Result<Vec<PathBuf>> {
     Ok(homes)
 }
 
-/// Keep every Chatty out of what [`finish`] finishes in `home`. Err: which home one has open.
-pub fn alone_to_finish(home: &Path) -> Result<Vec<InUse>, String> {
-    let all = Marker::read(home)?.is_some_and(|marker| marker.choices.all);
-    alone(&homes(home, all).map_err(|e| format!("cannot look for your profiles: {e}"))?)
-}
-
 /// Keep every Chatty out of `homes`. Err: which one has one open.
 pub fn alone(homes: &[PathBuf]) -> Result<Vec<InUse>, String> {
     let mut held = Vec::new();
@@ -328,6 +333,20 @@ impl Eraser<'_> {
         Ok(())
     }
 
+    fn go_on(&mut self, home: &Path, mut marker: Marker, agreed: Choices) -> Step {
+        if marker.choices != agreed {
+            if marker.choices.all && !agreed.all {
+                // They have markers too. One whose key is gone already is finished, as nothing opens it any more.
+                for other in profile_homes(home).unwrap_or_default().iter().filter(|other| is_there(&other.join(KEY))) {
+                    self.remove(&other.join(MARKER), false)?;
+                }
+            }
+            marker.choices = agreed;
+            self.mark(home, &marker)?;
+        }
+        self.all(home, marker)
+    }
+
     fn all(&mut self, main: &Path, marker: Marker) -> Step {
         let choices = marker.choices.clone();
         let mut homes = vec![(main.to_path_buf(), marker)];
@@ -351,6 +370,10 @@ impl Eraser<'_> {
         }
         for (home, marker) in &homes {
             self.files(home, &marker.choices)?;
+        }
+        self.step()?;
+        if let Err(e) = (self.tools.containers)() {
+            self.report.unfinished.push(e);
         }
         if choices.program {
             self.program()?;
@@ -429,12 +452,22 @@ impl Eraser<'_> {
         let inbox = home.join("inbox");
         let (onion, tor) = (inbox.join("onion"), inbox.join("tor"));
         if is_folder(&inbox) {
+            #[cfg(target_os = "linux")]
+            for folder in [onion.join(tor_auth::AUTHORIZED), tor.join(tor_auth::FRIENDS)] {
+                for link in names(&folder).into_iter().map(|name| folder.join(name)).filter(|path| tor_auth::is_link_for_tor(path)) {
+                    self.step()?;
+                    let _ = fs::remove_file(link);
+                }
+            }
             self.sweep(&onion.join(tor_auth::AUTHORIZED), tor_auth::is_authorized_file)?;
             self.sweep(&tor.join(tor_auth::FRIENDS), tor_auth::is_friend_file)?;
             self.sweep(&onion, is_onion_file)?;
             for (folder, is_own) in [("keys", (|_| false) as fn(&str) -> bool), ("diff-cache", is_number), ("pt_state", is_transport_file)]
             {
                 self.sweep(&tor.join(folder), is_own)?;
+            }
+            for name in names(&tor).into_iter().filter(|name| crate::tor::is_socket_file(name)) {
+                self.remove_socket(&tor.join(name))?;
             }
             self.sweep(&tor, is_tor_file)?;
             self.sweep(&inbox, |name| is_bridges_file(name) || (name.contains('.') && crate::tls::is_relay_file(name)))?;
@@ -464,8 +497,9 @@ impl Eraser<'_> {
         if !choices.received.is_empty() {
             self.sweep(folder, crate::files::is_part_name)?;
         }
-        let empty = fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none());
-        if is_there(folder) && !empty {
+        // (every chat makes it, and this takes away only an empty one)
+        let _ = fs::remove_dir(folder);
+        if is_there(folder) {
             self.report.kept.push(format!("{} (files you received, and what else is there)", folder.display()));
         }
         Ok(())
@@ -586,6 +620,17 @@ impl Eraser<'_> {
             Err(e) if e.kind() != ErrorKind::NotFound => self.report.unfinished.push(format!("{}: {e}", path.display())),
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Remove a socket file, where Tor and Chatty met. Nothing was ever written to it.
+    fn remove_socket(&mut self, path: &Path) -> Step {
+        #[cfg(unix)]
+        if fs::symlink_metadata(path).is_ok_and(|info| std::os::unix::fs::FileTypeExt::is_socket(&info.file_type())) {
+            self.step()?;
+            let _ = fs::remove_file(path);
+        }
+        let _ = path;
         Ok(())
     }
 
@@ -828,7 +873,7 @@ mod tests {
             let received = |home: &Path| self.received_of(home);
             let place = Place { program: self.root().join("bin/chatty"), entry: self.root().join("menu/chatty.desktop") };
             let installed = Some(Installed { place, data: self.root().join("data"), locked: None });
-            let result = work(&Tools { store: &store, received: &received, installed, power: &power });
+            let result = work(&Tools { store: &store, received: &received, installed, containers: &|| Ok(()), power: &power });
             (result, used.get())
         }
 
@@ -915,6 +960,15 @@ mod tests {
     #[test]
     fn all_of_chattys_goes_and_nothing_else() {
         let here = Computer::new();
+        #[cfg(target_os = "linux")]
+        {
+            // Left by a Chatty that was killed: where it met Tor, and a link that led Tor to a friend's key.
+            let tor = here.home().join("inbox/tor");
+            for name in ["socks.sock", "inbox.sock"] {
+                std::os::unix::net::UnixListener::bind(tor.join(name)).unwrap();
+            }
+            std::os::unix::fs::symlink("/proc/self/fd/9", tor.join("friends/1.auth_private")).unwrap();
+        }
         let (report, _) = here.with_power(usize::MAX, |tools| start(&here.home(), everything(), tools).unwrap());
         assert_eq!(report.unfinished, Vec::<String>::new());
         here.check_foreign("after the erase");
@@ -959,7 +1013,7 @@ mod tests {
         let (cut, _) = here.with_power(3, |tools| start(&here.profile(), Choices::default(), tools));
         assert_eq!(cut, Err(Cut));
         assert_eq!(pending(&here.home()), Ok(Some(here.profile())));
-        let (report, _) = here.with_power(usize::MAX, |tools| finish(&here.profile(), tools));
+        let (report, _) = here.with_power(usize::MAX, |tools| finish(&here.profile(), Choices::default(), tools));
         assert!(report.unwrap().unwrap().unfinished.is_empty());
         assert_eq!(pending(&here.home()), Ok(None));
         assert!(!here.profile().join(KEY).exists() && here.home().join(KEY).exists());
@@ -1030,7 +1084,7 @@ mod tests {
             // Finishing it is cut short too, a little further each time.
             let mut power = 1 + cut % 3;
             while let Ok(Some(home)) = pending(&here.home()) {
-                let (result, _) = here.with_power(power, |tools| finish(&home, tools).unwrap());
+                let (result, _) = here.with_power(power, |tools| finish(&home, chosen(&home).unwrap(), tools).unwrap());
                 here.check_foreign(&when);
                 if let Ok(report) = result {
                     assert!(report.unfinished.is_empty(), "{report} {when}");
@@ -1084,17 +1138,33 @@ mod tests {
         let locked = Locked(here.keeper.clone(), std::sync::Arc::new(true.into()));
         let store = |home: &Path| KeyStore::with_anchor(home, Box::new(NullAnchor)).with_keeper(Box::new(locked.clone()));
         let received = |home: &Path| here.received_of(home);
-        let tools = Tools { store: &store, received: &received, installed: None, power: &|| true };
+        let tools = Tools { store: &store, received: &received, installed: None, containers: &|| Ok(()), power: &|| true };
         let report = start(&here.profile(), Choices::default(), &tools).unwrap();
         assert!(report.unfinished.iter().any(|line| line.contains("the keyring is locked")), "{report}");
         assert!(!here.profile().join(KEY).exists() && !here.profile().join("store.json").exists());
         // Still locked at the next start, and the file that named the secret is gone.
         assert_eq!(pending(&here.profile()), Ok(Some(here.profile())));
-        assert_eq!(finish(&here.profile(), &tools).unwrap().unwrap().unfinished.len(), 1);
+        let go_on = || finish(&here.profile(), Choices::default(), &tools).unwrap().unwrap().unfinished;
+        assert_eq!(go_on().len(), 1);
         locked.1.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(finish(&here.profile(), &tools).unwrap().unwrap().unfinished.is_empty());
+        assert!(go_on().is_empty());
         assert_eq!(here.keeper.0.lock().unwrap().len(), 1, "only the other profile's");
         assert_eq!(names(&here.profile()), ["received"], "which nobody asked for");
+    }
+
+    #[test]
+    fn what_the_system_keeps_for_chattys_processes_goes_or_is_asked_for_again() {
+        let here = Computer::new();
+        let store = |home: &Path| KeyStore::with_anchor(home, Box::new(NullAnchor)).with_keeper(Box::new(here.keeper.clone()));
+        let received = |home: &Path| here.received_of(home);
+        let refused = std::cell::Cell::new(true);
+        let containers = || if refused.get() { Err("the container".to_owned()) } else { Ok(()) };
+        let tools = Tools { store: &store, received: &received, installed: None, containers: &containers, power: &|| true };
+        let report = start(&here.profile(), Choices::default(), &tools).unwrap();
+        assert_eq!(report.unfinished, ["the container"]);
+        refused.set(false);
+        assert_eq!(finish(&here.profile(), Choices::default(), &tools).unwrap().unwrap().unfinished, [""; 0]);
+        assert_eq!(pending(&here.profile()), Ok(None));
     }
 
     #[test]
@@ -1122,7 +1192,7 @@ mod tests {
         let received = |home: &Path| here.received_of(home);
         let place = Place { program: here.root().join("bin/chatty"), entry: here.root().join("menu/chatty.desktop") };
         let installed = Some(Installed { place, data: here.root().join("data"), locked: Some("/usr/local/bin/chatty".into()) });
-        let tools = Tools { store: &store, received: &received, installed, power: &|| true };
+        let tools = Tools { store: &store, received: &received, installed, containers: &|| Ok(()), power: &|| true };
         let report = start(&here.home(), Choices { program: true, ..Choices::default() }, &tools).unwrap();
         assert!(report.kept.iter().any(|line| line.contains("chatty guard lock --undo")), "{report}");
         assert!(PROGRAM.iter().all(|name| here.root().join(name).exists()));
@@ -1152,7 +1222,7 @@ mod tests {
             let before = here.files();
             let why = pending(&here.home()).unwrap_err();
             assert!(why.contains("Nothing was erased"), "{why}");
-            assert!(here.with_power(usize::MAX, |tools| finish(&here.home(), tools)).0.is_err());
+            assert!(here.with_power(usize::MAX, |tools| finish(&here.home(), everything(), tools)).0.is_err());
             assert_eq!(here.files(), before);
         }
         #[cfg(unix)]
@@ -1162,6 +1232,35 @@ mod tests {
             std::os::unix::fs::symlink(here.root().join("planted"), here.home().join(MARKER)).unwrap();
             assert!(pending(&here.home()).is_err());
         }
+    }
+
+    #[test]
+    fn what_nobody_agreed_to_stays_and_is_not_asked_about_again() {
+        let whole = Computer::new();
+        whole.with_power(usize::MAX, |tools| start(&whole.home(), Choices::default(), tools).unwrap());
+        // Cut short at first once the other profile has its mark, and at last once its key is gone.
+        let mut seen = BTreeSet::new();
+        for cut in 2..16 {
+            let here = Computer::new();
+            assert_eq!(here.with_power(cut, |tools| start(&here.home(), everything(), tools)).0, Err(Cut));
+            let key_there = here.profile().join(KEY).exists();
+            seen.insert(key_there);
+            assert!(is_there(&here.profile().join(MARKER)), "{cut}");
+            assert_eq!(chosen(&here.home()), Ok(everything()));
+            // It is cut short again: what was answered still holds.
+            assert_eq!(here.with_power(3, |tools| finish(&here.home(), Choices::default(), tools).unwrap()).0, Err(Cut));
+            assert_eq!(chosen(&here.home()), Ok(Choices::default()));
+            let (report, _) = here.with_power(usize::MAX, |tools| finish(&here.home(), Choices::default(), tools));
+            assert!(report.unwrap().unwrap().unfinished.is_empty());
+            assert!(!here.home().join(KEY).exists());
+            if key_there {
+                assert_eq!(here.files(), whole.files());
+                assert_eq!(pending(&here.home()), Ok(None), "the other profile stays for good");
+            } else {
+                assert_eq!(pending(&here.home()), Ok(Some(here.profile())), "what is left of it opens nothing");
+            }
+        }
+        assert_eq!(seen.len(), 2);
     }
 
     #[cfg(unix)]
@@ -1181,7 +1280,7 @@ mod tests {
         assert!(report.unfinished.iter().any(|line| line.starts_with(&*onion.to_string_lossy())), "{report}");
         assert!(!is_there(&this.home().join(KEY)), "the key goes all the same");
         assert!(is_there(&this.home().join(MARKER)), "the next start tries again");
-        let (report, _) = this.with_power(usize::MAX, |tools| finish(&this.home(), tools));
+        let (report, _) = this.with_power(usize::MAX, |tools| finish(&this.home(), Choices::default(), tools));
         assert_eq!(report.unwrap().unwrap().unfinished, Vec::<String>::new());
         assert!(!is_there(&onion.join("hs_ed25519_secret_key")));
         this.check_foreign("at the end");

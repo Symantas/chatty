@@ -43,27 +43,29 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 use crate::client::Contacts;
-use crate::crypto::{constant_time_eq, random_bytes, Identity, PublicIdentity};
+use crate::crypto::{constant_time_eq, random_bytes, Identity, PublicIdentity, SIGNATURE_SIZE};
 use crate::logging::{Level, Log};
 use crate::protocol::{
-    check_server_name, frame, FrameReader, FrameWriter, Login, Message, ProtocolError, MAX_FRAME, MAX_LOGIN_FRAME, OTHER_OWNER,
+    check_server_name, frame, FrameReader, FrameWriter, Login, Message, ProtocolError, Stream, MAX_FRAME, MAX_LOGIN_FRAME, OTHER_OWNER,
     PROTOCOL_VERSION,
 };
+use crate::screen::BoxFuture;
 use crate::tls::login_binding;
+use crate::tor::{Link, Place};
 
 /// Per client: room for the file parts a sender may have in flight to it
 /// (see `client::Options::file_window`), several senders at once, and chat.
@@ -75,12 +77,37 @@ pub const MAX_TOTAL_QUEUE_BYTES: usize = 256 * 1024 * 1024;
 /// What a removed member is told as they are disconnected.
 pub const REMOVED: &str = "you were removed from this relay's members";
 
+// What a relay warns of.
+pub(crate) const NOT_READING: &str = "dropping a client: not reading its messages";
+pub(crate) const NOT_FROM_TOR: &str = "a connection on the Tor port did not start with Tor's PROXY header: closed";
+pub(crate) const TOO_OFTEN: &str = "refusing a connection: its network connects too often";
+/// (after how many)
+pub(crate) const MORE_REFUSED: &str = " more connection(s) refused or closed";
+
 /// Networks whose connection rate is remembered at once, at most.
 const MAX_TRACKED_NETWORKS: usize = 4096;
 /// Refusals logged one by one in each window; the rest are only counted.
 const DETAILED_REFUSALS: usize = 5;
 /// How long a kicked client has to take the reason before it is cut off.
 const KICK_GRACE: Duration = Duration::from_secs(1);
+
+/// Whose relay it is. Where the relay runs apart from the owner's key, that is asked for each signature.
+pub trait Owner: Send + Sync {
+    fn public(&self) -> &PublicIdentity;
+    /// The signature of [`Login::owner_payload`] with the relay's `nonce`, and of nothing else.
+    /// None: whoever has the key is gone.
+    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<[u8; SIGNATURE_SIZE]>>;
+}
+
+impl Owner for Identity {
+    fn public(&self) -> &PublicIdentity {
+        Identity::public(self)
+    }
+
+    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<[u8; SIGNATURE_SIZE]>> {
+        Box::pin(std::future::ready(Some(self.sign(&login.owner_payload(&nonce)))))
+    }
+}
 
 /// Told who was turned away for not being a member, with the key they proved
 /// they hold: the operator can let them in (after comparing safety numbers)
@@ -484,7 +511,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 break;
             }
             Err(_) => {
-                (handle.log)(Level::Warning, "dropping a client: not reading its messages");
+                (handle.log)(Level::Warning, NOT_READING);
                 handle.close_now();
                 break;
             }
@@ -613,7 +640,7 @@ struct Shared {
     queued: Arc<AtomicUsize>,
     name: String,
     /// Proves at each login that this is its owner's relay.
-    identity: Arc<Identity>,
+    identity: Arc<dyn Owner>,
     /// None: anyone. May change while the relay runs.
     members: Option<Arc<dyn Contacts>>,
     on_refused: Option<OnRefused>,
@@ -656,10 +683,7 @@ impl Shared {
         let suppressed = std::mem::take(&mut *self.refusals.lock().unwrap()).suppressed;
         if suppressed > 0 {
             let seconds = self.limits.log_window.as_secs_f64();
-            (self.log)(
-                Level::Warning,
-                &format!("{suppressed} more connection(s) refused or closed in the last {seconds} s (not logged one by one)"),
-            );
+            (self.log)(Level::Warning, &format!("{suppressed}{MORE_REFUSED} in the last {seconds} s (not logged one by one)"));
         }
     }
 }
@@ -676,7 +700,7 @@ pub struct RelayConfig {
     /// The address clients dial; they sign logins for it.
     pub name: String,
     /// The relay's owner, who proves at each login that it is theirs.
-    pub identity: Arc<Identity>,
+    pub identity: Arc<dyn Owner>,
     /// Who may log in. `Contacts::get` may be slow (it runs off the async
     /// workers, one call at a time): it is called for logins of users the
     /// relay does not remember, and every `Limits::member_recheck` for each
@@ -699,7 +723,7 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
-    pub fn new(name: &str, identity: Arc<Identity>, tls: Option<Arc<ServerConfig>>, log: Log) -> RelayConfig {
+    pub fn new(name: &str, identity: Arc<dyn Owner>, tls: Option<Arc<ServerConfig>>, log: Log) -> RelayConfig {
         RelayConfig {
             name: name.to_owned(),
             identity,
@@ -741,6 +765,19 @@ impl RelayServer {
         }
         let listener = TcpListener::bind((host, port)).await.map_err(StartError::Io)?;
         let port = listener.local_addr().map_err(StartError::Io)?.port();
+        let mut server = Self::without_port(config).map_err(StartError::Name)?;
+        (server.shared.log)(Level::Info, &format!("relay listening on port {port}"));
+        server.port = port;
+        let stopping = server.shutdown.subscribe();
+        server.accepting.push(tokio::spawn(accept_loop(Listener::Port(listener), server.shared.clone(), stopping)));
+        Ok(server)
+    }
+
+    /// Serve in the background whoever is let in some other way.
+    pub fn without_port(config: RelayConfig) -> Result<RelayServer, InvalidName> {
+        if check_server_name("name", &config.name).is_err() {
+            return Err(InvalidName(config.name));
+        }
         let state = State {
             known: HashMap::new(),
             online: HashMap::new(),
@@ -767,28 +804,39 @@ impl RelayServer {
             refusals: Mutex::new(Throttle::default()),
             idle: Notify::new(),
         });
-        (shared.log)(Level::Info, &format!("relay listening on port {port}"));
         let (shutdown, stopping) = watch::channel(false);
-        tokio::spawn(housekeeping(shared.clone(), stopping.clone()));
-        let accepting = tokio::spawn(accept_loop(listener, shared.clone(), stopping));
-        Ok(RelayServer { port, shared, shutdown, accepting: vec![accepting] })
+        tokio::spawn(housekeeping(shared.clone(), stopping));
+        Ok(RelayServer { port: 0, shared, shutdown, accepting: vec![] })
     }
 
     /// Also take connections from a Tor of this computer that runs the relay
     /// as an onion service (with `HiddenServiceExportCircuitID haproxy`).
-    /// Returns the port, on 127.0.0.1, to point the onion service at.
+    /// Returns where to point the onion service at: `place`, or without one a
+    /// port on 127.0.0.1.
     ///
     /// Every connection there must start with Tor's PROXY header, which names
     /// its circuit; one without is closed. The limits per network then apply
-    /// per circuit: every connection from Tor comes from 127.0.0.1, and would
+    /// per circuit: every connection from Tor comes from this computer, and would
     /// otherwise share one network's limits with any stranger.
-    pub async fn accept_from_tor(&mut self) -> io::Result<u16> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let port = listener.local_addr()?.port();
-        (self.shared.log)(Level::Info, &format!("relay taking connections from Tor on 127.0.0.1:{port}"));
+    pub async fn accept_from_tor(&mut self, place: Option<Place>) -> io::Result<Place> {
+        let (listener, place) = Listener::open(place.unwrap_or(Place::here(0))).await?;
+        (self.shared.log)(Level::Info, &format!("relay taking connections from Tor on {place}"));
+        self.accept_from_tor_on(listener);
+        Ok(place)
+    }
+
+    /// The same, where another part of Chatty opened the place.
+    pub fn accept_from_tor_on(&mut self, listener: Listener) {
         let stopping = self.shutdown.subscribe();
         self.accepting.push(tokio::spawn(tor_accept_loop(listener, self.shared.clone(), stopping)));
-        Ok(port)
+    }
+
+    /// Let in `stream`, from this computer, which needs no TLS: nobody else can have the other end.
+    /// `binding` ties the login to it, in place of what TLS would give.
+    pub fn let_in(&self, stream: Link, binding: [u8; 32]) {
+        let (shared, stopping) = (self.shared.clone(), self.shutdown.subscribe());
+        let network = Network::of(std::net::Ipv4Addr::LOCALHOST.into());
+        tokio::spawn(async move { handle_connection(shared, Arrived::Private(stream, binding), network, stopping).await });
     }
 
     pub fn port(&self) -> u16 {
@@ -833,8 +881,66 @@ impl Drop for RelayServer {
     }
 }
 
+/// Where the relay takes connections.
+pub enum Listener {
+    Port(TcpListener),
+    /// Another of Chatty's processes has the port, and passes them on.
+    #[cfg(windows)]
+    Arriving(crate::parts::channel::Arriving),
+    /// With the file to remove at the end, unless whoever opened it does that.
+    #[cfg(unix)]
+    Socket(tokio::net::UnixListener, Option<std::path::PathBuf>),
+}
+
+impl Listener {
+    /// Take connections at `place` (port 0: any), and say where that is.
+    async fn open(place: Place) -> io::Result<(Listener, Place)> {
+        match place {
+            Place::Port(address) => {
+                let listener = TcpListener::bind(address).await?;
+                let place = listener.local_addr()?.into();
+                Ok((Listener::Port(listener), place))
+            }
+            #[cfg(unix)]
+            Place::Socket(path) => {
+                // One that was killed leaves its file, and nobody answers there any more.
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+                let listener = tokio::net::UnixListener::bind(&path)?;
+                Ok((Listener::Socket(listener, Some(path.clone())), Place::Socket(path)))
+            }
+        }
+    }
+
+    /// The next connection, and the address it comes from, if it has one.
+    async fn accept(&self) -> io::Result<(Link, Option<IpAddr>)> {
+        match self {
+            Listener::Port(listener) => {
+                let (stream, peer) = listener.accept().await?;
+                let _ = stream.set_nodelay(true);
+                Ok((Link::Port(stream), Some(peer.ip())))
+            }
+            #[cfg(windows)]
+            Listener::Arriving(arriving) => Ok((arriving.accept().await?, None)),
+            #[cfg(unix)]
+            Listener::Socket(listener, _) => Ok((Link::Socket(listener.accept().await?.0), None)),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Listener::Socket(_, Some(path)) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// The next connection, or None once the relay stops.
-async fn next_connection(listener: &TcpListener, shared: &Shared, stopping: &mut watch::Receiver<bool>) -> Option<(TcpStream, SocketAddr)> {
+async fn next_connection(listener: &Listener, shared: &Shared, stopping: &mut watch::Receiver<bool>) -> Option<(Link, Option<IpAddr>)> {
     loop {
         let accepted = tokio::select! {
             _ = until_set(stopping) => return None,
@@ -850,22 +956,23 @@ async fn next_connection(listener: &TcpListener, shared: &Shared, stopping: &mut
     }
 }
 
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
-    while let Some((tcp, peer)) = next_connection(&listener, &shared, &mut stopping).await {
+async fn accept_loop(listener: Listener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    while let Some((link, peer)) = next_connection(&listener, &shared, &mut stopping).await {
+        let Some(peer) = peer else { continue }; // (it listens at a port)
         let (shared, stopping) = (shared.clone(), stopping.clone());
-        tokio::spawn(async move { handle_connection(shared, tcp, Network::of(peer.ip()), stopping).await });
+        tokio::spawn(async move { handle_connection(shared, Arrived::Link(link), Network::of(peer), stopping).await });
     }
 }
 
-async fn tor_accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
-    while let Some((mut tcp, _)) = next_connection(&listener, &shared, &mut stopping).await {
+async fn tor_accept_loop(listener: Listener, shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    while let Some((mut link, _)) = next_connection(&listener, &shared, &mut stopping).await {
         let (shared, stopping) = (shared.clone(), stopping.clone());
         tokio::spawn(async move {
             // Tor writes the header at once, before anything the other end sends.
-            let header = tokio::time::timeout(shared.limits.login_timeout, read_proxy_header(&mut tcp)).await;
+            let header = tokio::time::timeout(shared.limits.login_timeout, read_proxy_header(&mut link)).await;
             match header {
-                Ok(Some(circuit)) => handle_connection(shared, tcp, Network::Circuit(circuit), stopping).await,
-                _ => (shared.log)(Level::Warning, "a connection on the Tor port did not start with Tor's PROXY header: closed"),
+                Ok(Some(circuit)) => handle_connection(shared, Arrived::Link(link), Network::Circuit(circuit), stopping).await,
+                _ => (shared.log)(Level::Warning, NOT_FROM_TOR),
             }
         });
     }
@@ -958,7 +1065,7 @@ async fn recheck_members(shared: &Shared, suspects: &mut Vec<(String, PublicIden
     remembered.dedup();
     let mut missing = Vec::new();
     for (name, key) in remembered {
-        if lookup(shared, &members, &name).await.is_some_and(|found| found != Some(key)) {
+        if lookup(shared, &members, &name, key).await == Some(false) {
             missing.push((name, key));
         }
     }
@@ -982,14 +1089,14 @@ async fn recheck_members(shared: &Shared, suspects: &mut Vec<(String, PublicIden
     }
 }
 
-/// What the member list says of `name`, asked off the async workers, one
+/// Whether the member list has `name` with this key, asked off the async workers, one
 /// lookup at a time. None if it could not be asked (the relay is stopping).
-async fn lookup(shared: &Shared, members: &Arc<dyn Contacts>, name: &str) -> Option<Option<PublicIdentity>> {
+async fn lookup(shared: &Shared, members: &Arc<dyn Contacts>, name: &str, key: PublicIdentity) -> Option<bool> {
     let permit = shared.lookups.clone().acquire_owned().await.ok()?;
     let (members, name) = (members.clone(), name.to_owned());
     tokio::task::spawn_blocking(move || {
         let _one_at_a_time = permit;
-        members.get(&name)
+        members.knows(&name, &key)
     })
     .await
     .ok()
@@ -1036,7 +1143,7 @@ fn admit(shared: &Arc<Shared>, network: Network) -> Option<(PendingSlot, watch::
     let mut state = shared.state.lock().unwrap();
     if limits.max_pending == 0 || limits.max_pending_per_network == 0 || !state.allow_connect(network, Instant::now(), limits) {
         drop(state);
-        shared.refused(Level::Warning, "refusing a connection: its network connects too often");
+        shared.refused(Level::Warning, TOO_OFTEN);
         return None;
     }
     let evicted = state.make_room(network, limits);
@@ -1051,9 +1158,6 @@ fn admit(shared: &Arc<Shared>, network: Network) -> Option<(PendingSlot, watch::
     Some((PendingSlot { shared: shared.clone(), id }, on_evicted))
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
-
 type Reader = FrameReader<ReadHalf<Box<dyn Stream>>>;
 type Writer = FrameWriter<WriteHalf<Box<dyn Stream>>>;
 
@@ -1065,7 +1169,15 @@ struct Entered {
     writer: Writer,
 }
 
-async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, network: Network, mut stopping: watch::Receiver<bool>) {
+/// A new connection.
+enum Arrived {
+    /// Whoever is there has to show nothing yet.
+    Link(Link),
+    /// See [`RelayServer::let_in`].
+    Private(Link, [u8; 32]),
+}
+
+async fn handle_connection(shared: Arc<Shared>, arrived: Arrived, network: Network, mut stopping: watch::Receiver<bool>) {
     let _slot = Slot::new(&shared);
     let Some((pending, mut evicted)) = admit(&shared, network) else { return };
     // One deadline for the TLS handshake and the whole login: answering each step just in time is not enough.
@@ -1077,7 +1189,7 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, network: Network
     let entered = tokio::select! {
         _ = until_set(&mut stopping) => None,
         _ = until_set(&mut evicted) => None,
-        entered = tokio::time::timeout_at(deadline, enter(&shared, tcp)) => entered.unwrap_or_else(|_| {
+        entered = tokio::time::timeout_at(deadline, enter(&shared, arrived)) => entered.unwrap_or_else(|_| {
             (shared.log)(Level::Debug, "connection ended: login timed out");
             None
         }),
@@ -1090,12 +1202,12 @@ async fn handle_connection(shared: Arc<Shared>, tcp: TcpStream, network: Network
 
 /// The TLS handshake and the login. None if the connection ended, or was
 /// refused (and told why).
-async fn enter(shared: &Shared, tcp: TcpStream) -> Option<Entered> {
-    let _ = tcp.set_nodelay(true);
-    let (stream, binding): (Box<dyn Stream>, [u8; 32]) = match &shared.tls {
-        None => (Box::new(tcp), [0; 32]),
-        Some(acceptor) => {
-            let accepted = acceptor.accept(tcp).await.map_err(|e| e.to_string());
+async fn enter(shared: &Shared, arrived: Arrived) -> Option<Entered> {
+    let (stream, binding): (Box<dyn Stream>, [u8; 32]) = match (arrived, &shared.tls) {
+        (Arrived::Private(link, binding), _) => (Box::new(link), binding),
+        (Arrived::Link(link), None) => (Box::new(link), [0; 32]),
+        (Arrived::Link(link), Some(acceptor)) => {
+            let accepted = acceptor.accept(link).await.map_err(|e| e.to_string());
             match accepted.and_then(|stream| Ok((login_binding(stream.get_ref().1).map_err(|e| e.to_string())?, stream))) {
                 Ok((binding, stream)) => (Box::new(stream), binding),
                 Err(e) => {
@@ -1258,7 +1370,9 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }));
     }
     let nonce: [u8; 32] = random_bytes();
-    let signature = shared.identity.sign(&login.owner_payload(&nonce));
+    let Some(signature) = shared.identity.prove(login, nonce).await else {
+        return Err(Failure::Ended(ProtocolError::Closed("the owner's key is gone".into())));
+    };
     writer.send(&Message::Challenge { nonce, server: shared.name.clone(), signature }).await?;
     let Message::Auth { username, identity, signature } = reader.receive().await? else {
         return Err(Failure::Refused(LoginRefused::new("expected auth")));
@@ -1294,7 +1408,7 @@ async fn check_membership(shared: &Shared, username: &str, identity: PublicIdent
     if shared.state.lock().unwrap().users.get(username).is_some_and(|user| user.key == identity) {
         return Ok(());
     }
-    if lookup(shared, members, username).await.flatten() != Some(identity) {
+    if lookup(shared, members, username, identity).await != Some(true) {
         if let Some(on_refused) = &shared.on_refused {
             on_refused(username, identity);
         }

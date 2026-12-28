@@ -725,11 +725,48 @@ fn a_handle_from_the_start_injects_a_thread() {
 fn chatty_ends_with_its_starter() {
     let dir = tempfile::tempdir().unwrap();
     let mut target = Target::setting_up(&dir.path().join("home"));
-    assert_eq!(target.descendants.len(), 1, "one starter, one Chatty: {}", target.text());
+    assert_eq!(target.descendants.len(), 4, "launcher, network part, the one for files, key holder: {}", target.text());
     target.child.kill().unwrap();
-    // SAFETY: only waits for it.
-    let waited = unsafe { WaitForSingleObject(target.descendants[0].basic.0, 10_000) };
-    assert_eq!(waited, WAIT_OBJECT_0, "Chatty goes on without its starter");
+    for part in &target.descendants {
+        // SAFETY: only waits for it.
+        let waited = unsafe { WaitForSingleObject(part.basic.0, 10_000) };
+        assert_eq!(waited, WAIT_OBJECT_0, "process {} of Chatty goes on without its starter", part.pid);
+    }
+}
+
+/// The parts of a chat go together, and what each may do is up to Windows: asked here of Windows itself.
+#[test]
+fn no_part_of_a_chat_goes_on_without_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    for ended in 0..4 {
+        let mut target = Target::setting_up(&dir.path().join(format!("home{ended}")));
+        let contained: Vec<bool> = target.descendants.iter().map(|d| in_a_container(d.basic.0)).collect();
+        assert_eq!(
+            contained.iter().filter(|&&contained| contained).count(),
+            2,
+            "only the network part and the one for files are in one: {contained:?}"
+        );
+        // SAFETY: ends a process that the target started, by a handle to that very one.
+        unsafe { TerminateProcess(target.descendants[ended].basic.0, 1) };
+        for part in &target.descendants {
+            // SAFETY: only waits for it.
+            let waited = unsafe { WaitForSingleObject(part.basic.0, 15_000) };
+            assert_eq!(waited, WAIT_OBJECT_0, "process {} goes on without process {}", part.pid, target.descendants[ended].pid);
+        }
+        assert!(!target.child.wait().unwrap().success(), "it ended as if all were well: {}", target.text());
+    }
+}
+
+/// Whether Windows keeps this process in a container (an AppContainer).
+fn in_a_container(process: HANDLE) -> bool {
+    let (mut token, mut contained, mut size) = (std::ptr::null_mut(), 0u32, 0);
+    // SAFETY: a handle to its token, which Owned closes, and one number as the answer.
+    unsafe {
+        assert_ne!(OpenProcessToken(process, TOKEN_QUERY, &mut token), 0, "its token: {}", Error::last_os_error());
+        let token = Owned(token);
+        assert_ne!(GetTokenInformation(token.0, TokenIsAppContainer, (&raw mut contained).cast(), 4, &mut size), 0);
+    }
+    contained != 0
 }
 
 /// The variable by which Chatty finds its starter, set by someone else: it has one all the same, or your keys stay locked.
@@ -764,6 +801,18 @@ fn a_variable_does_not_do_away_with_the_starter_unnoticed() {
 
 /// One console window at a time.
 static DESKTOP: Mutex<()> = Mutex::new(());
+
+/// Told to be one of its own workers, but not made as one, Chatty does nothing: it would do that without its limits.
+#[test]
+fn a_variable_does_not_make_a_worker_without_limits() {
+    let home = tempfile::tempdir().unwrap();
+    for told in ["network 8", "files 8", "network", ""] {
+        let output = chatty(home.path()).arg("guard").env("CHATTY_PART", told).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned() + &String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{told}: {said}");
+        assert!(said.contains("this part of Chatty does not go on"), "{told}: {said}");
+    }
+}
 
 #[test]
 fn another_program_reads_the_console() {

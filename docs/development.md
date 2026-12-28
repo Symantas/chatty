@@ -65,6 +65,10 @@ from, change the model with it: nothing checks that the two agree.
 - **Tests never touch your keyring.** One that starts the real program sets
   `CHATTY_NO_KEYRING=1` for it. CI sets it for all of them.
 
+- **A part's limits are lists** (`src/sandbox/linux/calls.rs`, and `files.rs` beside it). If a change of yours needs a new
+  system call, Chatty ends with "asked the system for something that it never needs (system call 41)". Think first whether that part should do this
+  at all, or have the launcher do it. The tests in `src/sandbox/linux/tests.rs` try what must stay refused.
+
 ## The attacks
 
 `tests/attacks_*.rs` attack a Chatty that the test starts itself, as another
@@ -89,7 +93,7 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | open Chatty's memory once it runs | refused | refused |
 | open it as Chatty starts, and read what comes later | refused, once its program is locked (not to one that starts Chatty itself) | refused |
 | run code inside Chatty from such an opening | not tried | refused |
-| have it run without a sandbox | gets in: phase 3 | not tried |
+| have it run without a sandbox | refused | not tried |
 | have it start without its starter, with a planted variable | no such variable | refused |
 | find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
 | read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
@@ -99,15 +103,14 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 
 Without a test yet:
 
-- Network, files and keys share one process, so whoever takes over one has all
-  (phase 3). The test comes with the split, which decides what each may do.
 - An identity key stays in memory while the chat is locked (phase 4). Its test
   comes with the fix.
 - What the timing of messages tells the network (phase 6), and that malware can
   copy an unlocked identity key (phase 7), need the design of those phases first.
 - On Windows, a program that gets into Chatty's starter in the moment it is open:
   [memory-protection.md](memory-protection.md#what-this-cant-stop) says what that means.
-- On Windows nothing chats in these tests, since the stand-in for Tor needs Unix.
+- On Windows nothing chats in these tests. (Two friends chat with all parts of Chatty and their limits in
+  `chat_windows.rs`, which is its own stand-in for Tor.)
 
 An attack that can't be tried says `SKIPPED` and why. With
 `CHATTY_ATTACKS_REQUIRED=1`, as in CI, it fails instead (but for the picture,
@@ -125,11 +128,13 @@ its test with the fix, not before.
 | `src/crypto.rs` | identities, handshake, ratcheting sessions, the key file |
 | `src/protocol.rs`, `src/json.rs` | message types and strict JSON |
 | `src/keystore.rs` | contacts, groups and inboxes on disk, signed; rollback protection |
+| `src/secret_service.rs` | the keyring of a Linux desktop, asked over D-Bus |
 | `src/vault.rs` | the secret in the keyring that ties your key to this computer; recovery codes |
 | `src/server.rs`, `src/logging.rs` | the server in an inbox (called a relay in the code), and its log |
 | `src/client.rs` | login, sessions, re-keying, delivery tracking |
 | `src/tor.rs`, `src/tor_auth.rs`, `src/tor_bundle.rs`, `src/mesh.rs` | Tor and onion services, who can find yours, getting Tor, linking up with friends |
 | `src/sealed.rs` | running Tor and lyrebird from a copy in memory that nobody can read (Linux) |
+| `src/sandbox.rs`, `src/sandbox/` | what each process of a chat may still ask of the system; memory that never becomes code |
 | `src/bridges.rs` | bridges, for where Tor is blocked |
 | `src/group_check.rs` | whether everyone in a group got the same message |
 | `src/profiles.rs`, `src/cli/profiles.rs` | separate profiles: where they are, and that they share nothing |
@@ -148,12 +153,14 @@ its test with the fix, not before.
 | `src/app/private.rs` | covering and locking the chat window, forgetting what was read |
 | `src/clipboard.rs` | copying invite codes, and taking them off the clipboard again |
 | `src/welcome.rs`, `src/install.rs` | the first run and unlocking, Chatty installing itself |
-| `src/lockdown.rs`, `src/lockdown/sums.rs`, `build.rs` | the program where only an administrator can change it, or (on Linux) read it; how Windows loads its DLLs |
+| `src/lockdown.rs`, `src/lockdown/sums.rs`, `build.rs` | the program where only an administrator can change it, or (on Linux) read it; how and when Windows loads its DLLs |
 | `src/words.rs`, `src/words.txt` | random names and passphrases, and how strong a passphrase is |
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `secret-input/` | reading keys, pastes and lines, without keeping a copy: a package of its own that knows nothing of Chatty |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
 | `src/starter.rs` | the small process that creates the real Chatty, which is closed from its first instruction (Windows, Linux) |
+| `src/sandbox/windows.rs` | the limits of each of Chatty's processes on Windows, and the pipes between them |
+| `src/parts.rs`, `src/parts/` | the processes of a chat: the one that speaks to the network has no keys, and the messages between them (Linux, Windows) |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
 | `src/integrity.rs`, `src/integrity/`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |
@@ -161,7 +168,7 @@ its test with the fix, not before.
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
 (`server.rs`), friends linked over Tor (`mesh.rs`), appearing offline (`offline.rs`), separate profiles (`profiles.rs`), Tor (`tor.rs`), damaged input
-(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew), file speed (`throughput.rs`), and attacks (`attacks_*.rs`, see above). Those that need a real Tor skip
+(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew), file speed (`throughput.rs`), the processes of a chat (`parts.rs`), and attacks (`attacks_*.rs`, see above). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
 own from torproject.org.
 

@@ -6,7 +6,8 @@
 //! home of its own, in `<home>/profiles/<name>/`: its own key, passphrase,
 //! contacts, onion address, certificate, Tor (a process and data folder of its
 //! own, so other entries into the Tor network and other circuits) and folder for
-//! received files. Nothing in one refers to another.
+//! received files. Nothing in one refers to another. (But they are in the home of
+//! the default one, so a chat in that can reach the files of all.)
 //!
 //! What would connect two of them: the same username, key or address
 //! ([`shared_with`]), and both coming and going at the same moments
@@ -178,6 +179,10 @@ impl Drop for Open {
 ///
 /// Two that come and go together show whoever has both invite codes that one person has them.
 pub fn open_beside(home: &Path) -> io::Result<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+        return launcher.open_beside(); // (their folders are closed to the part with your keys)
+    }
     let mut open = Vec::new();
     for other in others(home)? {
         let file = match OpenOptions::new().write(true).open(other.join(OPEN)) {

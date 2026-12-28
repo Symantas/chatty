@@ -10,9 +10,11 @@
 //! Everyone has one such key pair, for this and nothing else. The public half is in your
 //! invite code; the secret half opens the descriptors of the friends who added you.
 //!
-//! Tor reads the keys from files as it starts, and only then. Those files would show who
-//! your friends are, and hold your secret, so they are there for that moment only
-//! ([`Files`]); what stays is one key that belongs to nobody. Tor takes a service without
+//! Tor reads the keys from files as it starts, and only then. Such files would show who
+//! your friends are, and hold your secret. So on Linux they are files in memory, which only that
+//! Tor gets: in its folders there are links for that moment ([`Files`]), which mean something
+//! only inside it. Elsewhere the files themselves are there for that moment. What stays is one
+//! key that belongs to nobody. Tor takes a service without
 //! any authorized key for a public one, so that one is always there, and a Tor that says it
 //! did not take a key is not kept.
 
@@ -39,6 +41,11 @@ impl ClientSecret {
     /// The secret that `fill` writes: 32 random bytes, or as good as.
     pub fn new(fill: impl FnOnce(&mut [u8; 32])) -> ClientSecret {
         ClientSecret(Locked::new(fill))
+    }
+
+    /// For the part of Chatty that starts Tor.
+    pub(crate) fn with<T>(&self, see: impl FnOnce(&[u8; 32]) -> T) -> T {
+        self.0.with(|secret| see(secret))
     }
 
     pub fn public(&self) -> ClientKey {
@@ -96,6 +103,9 @@ pub struct Files {
     authorized: Option<PathBuf>,
     /// Your friends' addresses, each with your secret, if you have one.
     pub own: Option<PathBuf>,
+    /// What the links in these folders lead to, for the Tor that gets it.
+    #[cfg(target_os = "linux")]
+    notes: Vec<crate::sealed::Sealed>,
 }
 
 impl Files {
@@ -107,25 +117,62 @@ impl Files {
             make_private_dir(dir)?;
             empty(dir)?;
         }
-        let files = Files { authorized, own: access.secret.is_some().then_some(own) }; // (from here on, removed if this fails)
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut files = Files {
+            authorized,
+            own: access.secret.is_some().then_some(own),
+            #[cfg(target_os = "linux")]
+            notes: Vec::new(),
+        }; // (from here on, removed if this fails)
         let public = |key: &ClientKey| Zeroizing::new(format!("descriptor:x25519:{}", base32(key)));
-        if let Some(authorized) = &files.authorized {
+        if let Some(authorized) = files.authorized.clone() {
             // Nobody knows its secret: that is forgotten here.
             write_new(&authorized.join(NOBODY), &public(&ClientSecret::new(|secret| *secret = random_bytes()).public()))?;
             for (number, key) in access.friends.iter().enumerate() {
-                write_new(&authorized.join(format!("{number}.auth")), &public(key))?;
+                files.note(&authorized.join(format!("{number}.auth")), &public(key))?;
             }
         }
-        if let (Some(secret), Some(own)) = (&access.secret, &files.own) {
+        if let (Some(secret), Some(own)) = (&access.secret, files.own.clone()) {
             let secret = secret.0.with(|secret| Zeroizing::new(base32(secret)));
             for (number, onion) in access.inboxes.iter().enumerate() {
                 let name = onion.trim_end_matches(".onion");
                 let line = Zeroizing::new(format!("{name}:descriptor:x25519:{}", *secret));
-                write_new(&own.join(format!("{number}.auth_private")), &line)?;
+                files.note(&own.join(format!("{number}.auth_private")), &line)?;
             }
         }
         Ok(files)
     }
+
+    /// Have Tor find `text` at `path`, and nobody else.
+    #[cfg(target_os = "linux")]
+    fn note(&mut self, path: &Path, text: &str) -> io::Result<()> {
+        use crate::sealed::{Cannot, Sealed};
+        let note = Sealed::note("key", text.as_bytes()).map_err(|e| {
+            let (Cannot::Ever(why) | Cannot::Now(why)) = e;
+            io::Error::other(why)
+        })?;
+        std::os::unix::fs::symlink(note.path(), path)?;
+        self.notes.push(note);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn note(&mut self, path: &Path, text: &str) -> io::Result<()> {
+        write_new(path, text)
+    }
+
+    /// Give them to the Tor that `command` starts. To be kept until it has read them.
+    pub fn hand_to(&self, command: &mut std::process::Command) {
+        #[cfg(target_os = "linux")]
+        crate::sealed::hand_on(command, &self.notes);
+        let _ = command;
+    }
+}
+
+/// Whether `path` is a link that [`Files`] made for a Tor. (One that was killed may leave it: it leads nowhere.)
+#[cfg(target_os = "linux")]
+pub fn is_link_for_tor(path: &Path) -> bool {
+    fs::read_link(path).is_ok_and(|to| to.starts_with("/proc/self/fd"))
 }
 
 impl Drop for Files {
@@ -261,8 +308,21 @@ mod tests {
         // (an erase knows them all, and only them)
         assert!(names(&authorized).iter().all(|name| is_authorized_file(name)) && names(&own).iter().all(|name| is_friend_file(name)));
         assert!(!["bob.auth", ".auth", "0.auth_private"].iter().any(|name| is_authorized_file(name)) && !is_friend_file("0.auth"));
-        let line = fs::read_to_string(own.join("0.auth_private")).unwrap();
-        assert_eq!(line, format!("{}:descriptor:x25519:{}", "a".repeat(56), base32(&[9; 32])));
+        let (first, wanted) = (own.join("0.auth_private"), format!("{}:descriptor:x25519:{}", "a".repeat(56), base32(&[9; 32])));
+        assert_eq!(fs::read_to_string(&first).unwrap(), wanted);
+        #[cfg(target_os = "linux")]
+        {
+            // Another program finds only a link, and nothing where it leads. Tor gets what is there.
+            assert!(is_link_for_tor(&first) && is_link_for_tor(&authorized.join("0.auth")));
+            let cat = |given: bool| {
+                let mut cat = std::process::Command::new("cat");
+                if given {
+                    files.hand_to(&mut cat);
+                }
+                String::from_utf8(cat.arg(&first).output().unwrap().stdout).unwrap()
+            };
+            assert_eq!((cat(false).as_str(), cat(true)), ("", wanted));
+        }
         drop(files);
         assert_eq!((names(&authorized), names(&own)), (vec![NOBODY.to_owned()], vec![]));
         assert_ne!(fs::read(authorized.join(NOBODY)).unwrap(), before, "a new one each time");

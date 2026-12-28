@@ -10,7 +10,11 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::LazyLock;
-use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::System::Memory::VirtualQueryEx;
+use windows_sys::Win32::System::ProcessStatus::{
+    K32EnumProcessModules, K32GetModuleFileNameExW, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+};
 
 /// Read our own memory without crashing if it is gone (a module unloaded).
 fn read_own(address: u64, buffer: &mut [u8]) -> bool {
@@ -136,7 +140,36 @@ pub fn hash_memory(start: u64, end: u64) -> Option<[u8; 32]> {
 }
 
 /// Every module loaded in this process: (load address, path).
+///
+/// Two ways, as Windows may refuse the first to a process in a container (see `sandbox`).
 fn module_list() -> Vec<(u64, String)> {
+    let found = module_snapshot();
+    if found.is_empty() {
+        modules_by_handle()
+    } else {
+        found
+    }
+}
+
+/// By our own handle, which needs no view of the system.
+fn modules_by_handle() -> Vec<(u64, String)> {
+    let mut modules = vec![null_mut(); 1024];
+    let (size, mut needed) = (size_of_val(&modules[..]) as u32, 0);
+    // SAFETY: a handle that is always valid, to this process; at most `size` bytes are written to the list.
+    if unsafe { K32EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), size, &mut needed) } == 0 || needed > size {
+        return Vec::new();
+    }
+    modules.truncate(needed as usize / size_of::<HMODULE>());
+    let named = |module: HMODULE| {
+        let mut path = [0u16; 1024];
+        // SAFETY: a module of ours; at most as many characters as there is room for are written.
+        let length = unsafe { K32GetModuleFileNameExW(GetCurrentProcess(), module, path.as_mut_ptr(), path.len() as u32) };
+        (length != 0).then(|| (module as u64, from_wide(&path)))
+    };
+    modules.into_iter().filter_map(named).collect()
+}
+
+fn module_snapshot() -> Vec<(u64, String)> {
     let mut out = Vec::new();
     // SAFETY: a module snapshot of our own process, walked with a correctly sized entry.
     unsafe {
@@ -169,7 +202,7 @@ pub fn baseline() -> Result<Vec<CodeRegion>, String> {
         let mut regions = image_code(base, path.rsplit('\\').next().unwrap_or(&path));
         if at == 0 {
             if regions.is_empty() {
-                return Err("it cannot read Chatty's own code in memory".into());
+                return Err("it cannot read Chatty's own code in memory (ReadProcessMemory, VirtualQuery)".into());
             }
             regions.iter_mut().for_each(|region| region.pristine &= as_loaded(region.start, region.end));
         }
@@ -275,6 +308,10 @@ struct ThreadEntry {
 /// Our threads: the number of each, and where it started. Asked for all processes at once, so no
 /// thread has to be opened: whoever makes one in Chatty also chooses its access list.
 fn thread_starts() -> Option<Vec<(usize, usize)>> {
+    thread_starts_of(std::process::id())
+}
+
+fn thread_starts_of(process_id: u32) -> Option<Vec<(usize, usize)>> {
     const EXTENDED_PROCESSES: SYSTEM_INFORMATION_CLASS = 57; // SystemExtendedProcessInformation
     let table = system_table(EXTENDED_PROCESSES, 1 << 20)?;
     let size = size_of_val(&table[..]);
@@ -282,7 +319,7 @@ fn thread_starts() -> Option<Vec<(usize, usize)>> {
     while at + size_of::<ProcessEntry>() <= size {
         // SAFETY: an entry that lies within the table, of plain numbers.
         let process = unsafe { table.as_ptr().cast::<u8>().add(at).cast::<ProcessEntry>().read_unaligned() };
-        if process.UniqueProcessId == std::process::id() as usize {
+        if process.UniqueProcessId == process_id as usize {
             let threads = at + size_of::<ProcessEntry>();
             let count = (process.NumberOfThreads as usize).min((size - threads) / size_of::<ThreadEntry>());
             return Some(
@@ -310,15 +347,38 @@ pub fn sees_threads() -> bool {
 
 /// Threads of ours that started outside every program file: those another
 /// process created in Chatty (CreateRemoteThread into shellcode).
+///
+/// A part in a container is not shown its threads: there the launcher looks ([`threads_of_part`]).
 fn injected_threads() -> Vec<String> {
+    // SAFETY: a handle that is always valid, to this process.
+    outside_programs(unsafe { GetCurrentProcess() }, thread_starts().unwrap_or_default())
+}
+
+/// Close the threads of the part that `process` opens to other programs, and see whether one was put into it.
+/// An error: that, or why it can't be told.
+pub(crate) fn threads_of_part(process: HANDLE) -> Result<(), String> {
+    // SAFETY: only asks which process it is.
+    let id = unsafe { GetProcessId(process) };
+    crate::hardening::windows::close_threads(id);
+    let threads = thread_starts_of(id).filter(|threads| !threads.is_empty());
+    let threads = threads.ok_or("Windows does not show the part's threads (NtQuerySystemInformation)")?;
+    match outside_programs(process, threads) {
+        found if found.is_empty() => Ok(()),
+        found => Err(found.join("; ")),
+    }
+}
+
+/// Those of `threads` that started outside every program file loaded in `process`.
+fn outside_programs(process: HANDLE, threads: Vec<(usize, usize)>) -> Vec<String> {
     let outside = |start: usize| {
         let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: VirtualQuery only describes our address space, into a struct we own.
-        let answered = unsafe { VirtualQuery(start as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        // SAFETY: only describes the address space of that process, into a struct we own.
+        let answered = unsafe { VirtualQueryEx(process, start as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
         start != 0 && answered && info.Type != MEM_IMAGE
     };
-    let threads = thread_starts().unwrap_or_default().into_iter().filter(|(_, start)| outside(*start));
     threads
+        .into_iter()
+        .filter(|(_, start)| outside(*start))
         .map(|(id, start)| format!("thread {id} started at {start:#x}, outside every program file (put there by another process?)"))
         .collect()
 }
@@ -397,12 +457,16 @@ fn only_microsoft_dlls() -> bool {
 /// loads its own DLLs late, from there.)
 fn new_modules(known: &HashSet<String>) -> Vec<String> {
     let mut asked = lock(&ASKED);
-    let new: Vec<String> = modules().into_iter().filter(|path| !known.contains(path) && !asked.modules.contains(path)).collect();
+    let now = modules();
+    if now.is_empty() {
+        return vec!["something hides which DLLs are loaded: Windows shows none".into()];
+    }
+    let new: Vec<String> = now.into_iter().filter(|path| !known.contains(path) && !asked.modules.contains(path)).collect();
     if new.is_empty() {
         return new;
     }
     let windows = windows_folder().map(|folder| folder.to_string_lossy().to_lowercase());
-    let own = std::env::current_exe().ok().filter(|_| crate::lockdown::running_locked());
+    let own = std::env::current_exe().ok().filter(|_| !is_part() && crate::lockdown::running_locked()); // (a part can't ask that)
     let own = own.and_then(|exe| exe.parent().map(|folder| folder.to_string_lossy().to_lowercase() + "\\"));
     let foreign: Vec<String> = new
         .into_iter()

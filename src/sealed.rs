@@ -31,6 +31,7 @@ pub enum Cannot {
 }
 
 /// A copy of a file in memory, that nobody can change. It lasts while this value or a program that uses it does.
+#[derive(Debug)]
 pub struct Sealed(File);
 
 impl Sealed {
@@ -47,6 +48,12 @@ impl Sealed {
     /// gets it, open: it holds nothing secret, and nobody can change it.
     pub fn library(name: &str, bytes: &[u8]) -> Result<Sealed, Cannot> {
         Self::new(name, bytes, 0o555, 0)
+    }
+
+    /// Something that only programs of this user may read, and that a program started next gets if it is
+    /// [handed on](hand_on).
+    pub fn note(name: &str, bytes: &[u8]) -> Result<Sealed, Cannot> {
+        Self::new(name, bytes, 0o400, libc::MFD_CLOEXEC)
     }
 
     fn new(name: &str, bytes: &[u8], mode: u32, flags: libc::c_uint) -> Result<Sealed, Cannot> {
@@ -80,6 +87,28 @@ impl Sealed {
     }
 }
 
+/// Have the program that `command` starts get `files`, open, under the numbers they have here: so their
+/// [paths](Sealed::path) lead to them there too, and nowhere else. They must live until it is started.
+pub fn hand_on(command: &mut std::process::Command, files: &[Sealed]) {
+    let files: Vec<libc::c_int> = files.iter().map(|file| file.0.as_raw_fd()).collect();
+    let keep = move || {
+        for &file in &files {
+            // SAFETY: takes no pointers. It changes the new process's own copy of the descriptor only.
+            #[allow(unsafe_code)]
+            if unsafe { libc::fcntl(file, libc::F_SETFD, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: between fork and exec, `keep` only makes a system call for each number in a list that is
+    // there already. It takes no lock and no memory.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, keep)
+    };
+}
+
 fn create(name: &str, flags: libc::c_uint) -> io::Result<File> {
     let name = std::ffi::CString::new(name)?;
     let create = |flags| {
@@ -96,6 +125,9 @@ fn create(name: &str, flags: libc::c_uint) -> io::Result<File> {
     // Before Linux 6.3 there was no such flag, and every one could be run.
     create(flags | MFD_EXEC).or_else(|e| if e.raw_os_error() == Some(libc::EINVAL) { create(flags) } else { Err(e) })
 }
+
+/// How long a process may take to become the program that it was started as.
+const STARTS_WITHIN_MS: u32 = 250;
 
 /// Whether other programs of yours can read the memory of a process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,7 +148,17 @@ pub fn look(pid: u32) -> Memory {
     if crate::hardening::euid() == 0 || reads_everything() {
         return Memory::Unknown("Chatty runs as administrator, who can read every program".into());
     }
-    let refused = match read_a_byte(pid) {
+    // Until the new program is there, the process still has the memory of this one, which Linux always lets us read:
+    // so one that is open is asked again, for a moment.
+    let mut answer = read_a_byte(pid);
+    for _ in 0..STARTS_WITHIN_MS {
+        if answer != Some(libc::EFAULT) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        answer = read_a_byte(pid);
+    }
+    let refused = match answer {
         Some(libc::ESRCH) => return Memory::Closed,
         Some(libc::EPERM) => true,
         Some(libc::ENOSYS) => false, // a kernel without that call: nobody can use it, and it says nothing
@@ -215,6 +257,20 @@ mod tests {
             assert!(matches!(saw_open, Memory::Open(_)), "{saw_open:?}");
             assert_eq!(saw_sealed, Memory::Closed);
         }
+    }
+
+    /// The one that started it can be faster than the kernel is with the new program. (Here a shell takes that long.)
+    #[test]
+    fn one_that_is_only_starting_is_not_called_open() {
+        let copy = Sealed::program("sh", &std::fs::read("/bin/sh").unwrap()).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 0.05; exec \"$0\" -c 'read -r line'"]).arg(copy.path()).stdin(Stdio::piped());
+        let files = [copy];
+        hand_on(&mut command, &files);
+        let child = command.spawn().unwrap();
+        let seen = look(child.id());
+        end(child);
+        assert!(!matches!(seen, Memory::Open(_)), "{seen:?}");
     }
 
     #[test]

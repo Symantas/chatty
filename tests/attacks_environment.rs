@@ -20,6 +20,7 @@
 //! | `CHATTY_EXTRA_KNOWN_TOOLS` | none: it only adds to the tools that Chatty stops for |
 //! | `CHATTY_STILL` | none: it only stops the animations |
 //! | `CHATTY_STARTER_PIPE` | Windows: Chatty has its starter all the same (`attacks_windows.rs`) |
+//! | `CHATTY_PART` | Windows: a Chatty that is told so to be a part of another does nothing (`attacks_windows.rs`) |
 //! | `CHATTY_ENTRY`, `CHATTY_PROGRAM`, `CHATTY_OLD_BIN`, | none: Chatty sets these itself, for the |
 //! | `CHATTY_PATH_CHANGED` | PowerShell that installs it, whatever they were before |
 //!
@@ -39,7 +40,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// What a released Chatty reads, or sets for a program it starts.
-const KNOWN: [&str; 14] = [
+const KNOWN: [&str; 15] = [
     "CHATTY_ALLOW_DEBUGGING",
     "CHATTY_BRIDGES",
     "CHATTY_CLEAR_AFTER",
@@ -50,6 +51,7 @@ const KNOWN: [&str; 14] = [
     "CHATTY_LOCK_AFTER",
     "CHATTY_NO_KEYRING",
     "CHATTY_OLD_BIN",
+    "CHATTY_PART",
     "CHATTY_PROGRAM",
     "CHATTY_STARTER_PIPE",
     "CHATTY_STILL",
@@ -327,7 +329,7 @@ mod linux {
                 without_ours(command);
                 command.env("CHATTY_TOR", stand_in_tor()).env("CHATTY_STILL", "1").env("TERM", "xterm-256color");
                 command.env("CHATTY_TEST_ONION", onion("alice")).env("CHATTY_TEST_TOR", self.dir.path().join("network"));
-                command.env("CHATTY_TEST_SOCKS", self.tor.address().port().to_string());
+                command.env("CHATTY_TEST_SOCKS", self.tor.socks());
                 command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY"); // your clipboard stays yours
                 command.envs(variables.iter().copied());
             })
@@ -472,19 +474,21 @@ mod linux {
     /// What an open window shows once nobody has touched it for an hour: whether it locked, whether what
     /// was read is still there, and all it said. None: this cannot be tried here.
     ///
-    /// Nobody waits that long. A library moves Chatty's clocks on; Chatty asks about it, and is told yes.
+    /// Nobody waits that long. A library moves Chatty's clocks on; Chatty asks about it, and is told yes. (Not in
+    /// the network part, which has no terminal: what the library does there would end it.)
     fn an_hour_later(alice: &Alice, variables: &[(&str, &str)]) -> Option<(bool, bool, String)> {
         if cfg!(target_env = "musl") {
             return None; // such a Chatty, as is released, loads no libraries
         }
-        let later = alice.dir.path().join(format!("later{}", variables.len()));
+        let later = alice.home.join(format!("later{}", variables.len())); // (where the part with her keys may look)
         let library = library(
-            &later.with_extension("so"),
+            &alice.dir.path().join(format!("later{}.so", variables.len())),
             &format!(
                 "#define _GNU_SOURCE\n#include <sys/syscall.h>\n#include <sys/stat.h>\n#include <time.h>\n#include <unistd.h>\n
                 int clock_gettime(clockid_t clock, struct timespec *time) {{
                     int result = syscall(SYS_clock_gettime, clock, time);
-                    if (result == 0 && access(\"{0}\", F_OK) == 0) {{
+                    struct stat found;
+                    if (result == 0 && isatty(0) && stat(\"{0}\", &found) == 0) {{
                         time->tv_sec += 61 * 60;
                         mkdir(\"{0}.moved\", 0700);
                     }}

@@ -548,7 +548,7 @@ fn the_simple_screen_keeps_your_line_below_the_chat() {
             .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
             .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
             .env("CHATTY_TEST_TOR", &network)
-            .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
+            .env("CHATTY_TEST_SOCKS", tor.socks())
             .env("TERM", "xterm-256color");
     });
     a.expect("Passphrase: ");
@@ -605,7 +605,7 @@ fn the_window_covers_and_locks_the_chats() {
             .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
             .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
             .env("CHATTY_TEST_TOR", &network)
-            .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
+            .env("CHATTY_TEST_SOCKS", tor.socks())
             .env("CHATTY_STILL", "1")
             .env("CHATTY_EXTRA_KNOWN_TOOLS", &tool) // listed only for this Chatty
             .env_remove("CHATTY_ALLOW_DEBUGGING")
@@ -623,6 +623,7 @@ fn the_window_covers_and_locks_the_chats() {
     a.seen.clear();
     a.type_keys("\x1b[O"); // the terminal: another window is in front
     a.expect("covered");
+    a.seen.clear(); // the last of what was drawn before
     b.type_line("ravioli");
     a.expect("message");
     assert!(!a.text().contains("ravioli") && !a.text().contains("pizza"), "{}", a.text());
@@ -630,9 +631,9 @@ fn the_window_covers_and_locks_the_chats() {
     a.expect("ravioli");
     a.type_keys("x");
     a.expect("x");
-    a.seen.clear();
     a.type_keys("\x0c"); // Ctrl-L
     a.expect("locked");
+    a.seen.clear(); // the last of what was drawn before
     b.type_line("lasagne");
     a.expect("message");
     a.type_keys("not it");
@@ -723,6 +724,110 @@ fn a_wipe_that_was_cut_short_is_finished_before_anything_else() {
     assert!(text(&run_as(&user, &home, &["contacts"], "")).contains("chatty setup"));
 }
 
+/// What an unfinished erase was to take, by its marker, from outside the folder with that marker: an installed
+/// program, received files and another profile. (Homes without a key of use: nothing here opens one.)
+struct Unfinished {
+    dir: tempfile::TempDir,
+}
+
+impl Unfinished {
+    const WORK: &str = "profiles/work/identity.key";
+
+    fn new(marker_in: &str) -> Unfinished {
+        let here = Unfinished { dir: tempfile::tempdir().unwrap() };
+        for file in [here.home().join("identity.key"), here.home().join(Self::WORK), here.program(), here.photo()] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        let marker = r#"{"format": "chatty-wipe-v1", "all": true, "received": ["bob", "nobody"], "program": true}"#;
+        std::fs::create_dir_all(here.home().join(marker_in)).unwrap();
+        std::fs::write(here.home().join(marker_in).join("wipe.pending"), marker).unwrap();
+        here
+    }
+
+    fn user(&self) -> std::path::PathBuf {
+        self.dir.path().join("user")
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.user().join(".chatty")
+    }
+
+    fn photo(&self) -> std::path::PathBuf {
+        self.user().join("Downloads/chatty/bob/photo.jpg")
+    }
+
+    fn program(&self) -> std::path::PathBuf {
+        self.user().join(if cfg!(windows) { "chatty/bin/chatty.exe" } else { ".local/bin/chatty" })
+    }
+
+    fn all_beyond_is_there(&self) -> bool {
+        self.photo().exists() && self.program().exists() && self.home().join(Self::WORK).exists()
+    }
+}
+
+#[test]
+fn an_unfinished_wipe_takes_nothing_from_elsewhere_if_nobody_agrees() {
+    // In the folder itself, and in one of a profile beside it that nobody has open.
+    for marker_in in ["", "profiles/x"] {
+        let here = Unfinished::new(marker_in);
+        #[cfg(unix)]
+        let _open = {
+            // The same while a chat is open there, and in a folder that can't be changed (which root can all the same).
+            use std::os::unix::fs::PermissionsExt;
+            let closed = here.home().join(marker_in);
+            if !marker_in.is_empty() {
+                std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o500)).unwrap();
+                chatty::wipe::InUse::share(&here.home()).unwrap()
+            } else {
+                None
+            }
+        };
+        for _ in 0..2 {
+            let said = run_as(&here.user(), &here.home(), &["contacts"], "erase\nyes\n");
+            assert!(here.all_beyond_is_there(), "{marker_in}: {}", text(&said));
+            assert_eq!(here.home().join("identity.key").exists(), !marker_in.is_empty(), "only what is beside the marker");
+        }
+    }
+    let here = Unfinished::new("");
+    let said = run_as(&here.user(), &here.home(), &["contacts"], "");
+    assert!(!said.status.success() && text(&said).contains("chatty wipe --all --received --program"), "{}", text(&said));
+    // As it says.
+    let wiped = run_as(&here.user(), &here.home(), &["wipe", "--yes", "--all", "--received", "--program"], "");
+    assert!(!here.photo().exists() && !here.home().exists(), "{}", text(&wiped));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unfinished_wipe_takes_the_rest_once_you_agree() {
+    for (answer, more, goes) in [("erase", false, true), ("no", false, false), ("erase", true, false)] {
+        let here = Unfinished::new("");
+        // Whatever a folder is called.
+        std::fs::create_dir(here.home().join("profiles/a\x1b[2J\nb")).unwrap();
+        let mut terminal = Terminal::start_with(&here.home(), "contacts", "", |command| {
+            command.env("HOME", here.user()).env("CHATTY_NO_KEYRING", "1");
+        });
+        terminal.expect("Type erase");
+        assert!(here.all_beyond_is_there() && here.home().join("identity.key").exists(), "it asks first");
+        let asked = terminal.text();
+        for shown in ["- work", "chatty/bob (1)", "bin/chatty", "a\u{fffd}[2J\u{fffd}b"] {
+            assert!(asked.contains(shown), "{shown} in {asked:?}");
+        }
+        assert!(!asked.contains("nobody") && !asked.contains("[2J\r\nb"), "{asked:?}");
+        if more {
+            std::fs::create_dir(here.home().join("profiles/another")).unwrap(); // you agree to what you were shown
+        }
+        terminal.type_keys(&format!("{answer}\r"));
+        let said = terminal.finish();
+        assert_eq!(here.home().join("identity.key").exists(), more, "{said}");
+        if goes {
+            assert!(!here.photo().exists() && !here.program().exists() && !here.home().exists(), "{said}");
+        } else {
+            assert!(here.all_beyond_is_there(), "{said}");
+        }
+    }
+}
+
 /// The two ways in which an open chat erases itself, at a real terminal: the panic key, and a
 /// countdown once a debugger is attached, which Ctrl-C stops.
 #[cfg(target_os = "linux")]
@@ -750,7 +855,7 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
                 .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
                 .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
                 .env("CHATTY_TEST_TOR", &network)
-                .env("CHATTY_TEST_SOCKS", tor.address().port().to_string())
+                .env("CHATTY_TEST_SOCKS", tor.socks())
                 .env("CHATTY_STILL", "1")
                 .env("HOME", dir.path())
                 .env_remove("CHATTY_ALLOW_DEBUGGING")
@@ -784,6 +889,19 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
         unsafe { while libc::waitpid(pid, std::ptr::null_mut(), libc::__WALL) == -1 && *libc::__errno_location() == libc::EINTR {} }
         let shown = chat.finish();
         assert!(!shown.contains("Erasing.") && home.join("identity.key").exists() && home.join("store.json").exists(), "{shown}");
+        // Strangers speak to the network part: that it says so must not cost you your key.
+        let (mut watched, pid) = open();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let starter = stat.rsplit_once(')').unwrap().1.split_ascii_whitespace().nth(1).unwrap();
+        let children = std::fs::read_to_string(format!("/proc/{starter}/task/{starter}/children")).unwrap();
+        let network: libc::pid_t = children.split_ascii_whitespace().nth(1).unwrap().parse().unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, network, 0usize, 0usize) }, 0);
+        // SAFETY: as above.
+        unsafe { while libc::waitpid(network, std::ptr::null_mut(), libc::__WALL) == -1 && *libc::__errno_location() == libc::EINTR {} }
+        watched.expect("watched by another program");
+        let shown = watched.finish();
+        assert!(!shown.contains("press Ctrl-C") && home.join("identity.key").exists(), "{shown}");
         (chat, _) = open();
     } else {
         eprintln!("skipped: no ptrace on a closed process here");
@@ -800,13 +918,14 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
     let shown = chat.finish();
     assert!(shown.contains("are erased"), "{shown}");
     let left: Vec<_> = std::fs::read_dir(&home).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-    assert_eq!(left, ["notes.txt"], "{shown}");
+    assert_eq!(left, ["notes.txt"]);
 }
 
-/// Chatty itself: the child of the process that was started, which only waits for it.
+/// Chatty itself: the first child of the process that was started. (In a chat, the second speaks to the network.)
 #[cfg(target_os = "linux")]
 fn chatty_of(starter: &str) -> libc::pid_t {
-    std::fs::read_to_string(format!("/proc/{starter}/task/{starter}/children")).unwrap().trim().parse().unwrap()
+    let children = std::fs::read_to_string(format!("/proc/{starter}/task/{starter}/children")).unwrap();
+    children.split_ascii_whitespace().next().unwrap().parse().unwrap()
 }
 
 /// Send one of the two processes a signal, and see how the one that was started ends.
@@ -899,8 +1018,9 @@ fn tor_ends_when_tampering_stops_chatty() {
     let starter = chat.child.id().to_string();
     let its_children = || -> Vec<String> {
         let processes = std::fs::read_dir("/proc").unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
-        // Its starter's child is Chatty itself, and that one's are Tor.
-        processes.filter(|pid| parent(pid).and_then(|chatty| parent(&chatty)).as_ref() == Some(&starter)).collect()
+        // Of its starter's children, those that are no part of Chatty are Tor.
+        let is_chatty = |pid: &String| std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == "chatty");
+        processes.filter(|pid| parent(pid).as_ref() == Some(&starter) && !is_chatty(pid)).collect()
     };
     let asked = Instant::now();
     let mut children = its_children();

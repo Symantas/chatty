@@ -106,10 +106,18 @@ const AGREED: &str = "--agreed";
 
 /// Take [`AGREED`] off what Chatty was started with.
 pub(super) fn hear_answer(arguments: &mut Vec<String>) {
-    if arguments.first().is_some_and(|first| first == AGREED) {
-        arguments.remove(0);
+    if without_answer(arguments) {
         *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
     }
+}
+
+/// Take out the word that says so, if it is there.
+pub(super) fn without_answer(arguments: &mut Vec<String>) -> bool {
+    let answered = arguments.first().is_some_and(|first| first == AGREED);
+    if answered {
+        arguments.remove(0);
+    }
+    answered
 }
 
 /// Do what you just answered, in your (unlocked) signed store. Once: what you choose after that stays.

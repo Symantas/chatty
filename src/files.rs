@@ -472,6 +472,79 @@ enum Content {
     File(Arc<File>),
     /// A photo, cleaned.
     Memory(Arc<Vec<u8>>),
+    /// Either, in the part of Chatty that handles files.
+    Elsewhere(Arc<dyn ReadsAt>),
+}
+
+/// What gives the bytes of a file from an offset on: at least one, unless it ends there.
+pub trait ReadsAt: Send + Sync {
+    fn read_at(&self, data: &mut [u8], offset: u64) -> std::io::Result<usize>;
+}
+
+/// Makes ready the files that you send.
+pub trait Prepares: Send + Sync {
+    /// See [`OutgoingFile::for_sending`].
+    fn for_sending(&self, path: &Path, max_size: u64, insist: bool) -> Result<OutgoingFile, FileError>;
+}
+
+/// In this process.
+pub struct PreparesHere;
+
+impl Prepares for PreparesHere {
+    fn for_sending(&self, path: &Path, max_size: u64, insist: bool) -> Result<OutgoingFile, FileError> {
+        OutgoingFile::for_sending(path, max_size, insist)
+    }
+}
+
+/// What a file is, to be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// A photo, cleaned: its new size.
+    Cleaned(Kind, u64),
+    NoPhoto,
+    TooLarge,
+    Unreadable,
+}
+
+/// Look at `file`, of `size` bytes, and clean it if it is a photo that can be.
+pub fn look_at(file: &File, size: u64) -> std::io::Result<(Look, Option<Vec<u8>>)> {
+    let read = |length: usize| {
+        let mut data = vec![0; length];
+        let got = fill(&mut data, 0, |rest, at| read_file_at(file, rest, at))?;
+        data.truncate(got);
+        Ok::<_, std::io::Error>(data)
+    };
+    let Some(kind) = Kind::of(&read(clean::KIND_BYTES)?) else { return Ok((Look::NoPhoto, None)) };
+    if size > MAX_PHOTO {
+        return Ok((Look::TooLarge, None));
+    }
+    Ok(match clean::clean(kind, &read(size as usize)?) {
+        Ok(photo) => (Look::Cleaned(kind, photo.len() as u64), Some(photo)),
+        Err(clean::Unreadable) => (Look::Unreadable, None),
+    })
+}
+
+/// Open the file at `path` to send it, with its size.
+pub fn open_to_send(path: &Path) -> Result<(File, u64), FileError> {
+    let cannot_read = |e: std::io::Error| cannot_read(path, &e);
+    let check = |info: fs::Metadata| {
+        if info.is_file() {
+            Ok(info.len())
+        } else {
+            Err(FileError(format!("{} is not a file", path.display())))
+        }
+    };
+    check(fs::metadata(path).map_err(cannot_read)?)?; // opening something else could wait forever
+    let file = File::open(path).map_err(cannot_read)?;
+    let size = check(file.metadata().map_err(cannot_read)?)?;
+    if size == 0 {
+        return Err(FileError(format!("{} is empty", path.display())));
+    }
+    Ok((file, size))
+}
+
+fn cannot_read(path: &Path, e: &std::io::Error) -> FileError {
+    FileError(format!("cannot read {}: {}", path.display(), io_reason(e)))
 }
 
 impl fmt::Debug for OutgoingFile {
@@ -494,65 +567,62 @@ impl OutgoingFile {
     /// unless you `insist`. Then it goes out as it is, but still under a name
     /// that says nothing (`file.pdf`). A photo is cleaned even then, if it can be.
     pub fn for_sending(path: &Path, max_size: u64, insist: bool) -> Result<OutgoingFile, FileError> {
-        let mut outgoing = Self::open(path, max_size)?;
-        let Some(refused) = outgoing.clean()? else { return Ok(outgoing) };
-        if !insist {
-            return Err(FileError(format!("{refused}. To send it as it is, with all it says about you, use /send! instead of /send")));
-        }
-        outgoing.name = neutral_name(&outgoing.name);
-        Ok(outgoing)
+        let (file, size) = open_to_send(path)?;
+        let outgoing = Self::of(path, size, max_size, Content::File(Arc::new(file)))?;
+        let Content::File(file) = &outgoing.content else { unreachable!("made here") };
+        let (look, photo) = look_at(file, size).map_err(|e| cannot_read(path, &e))?;
+        outgoing.seen(look, photo.map(|photo| Content::Memory(Arc::new(photo))), insist)
+    }
+
+    /// The same for a file that another part of Chatty opened, looked at and reads.
+    pub fn from_elsewhere(
+        path: &Path,
+        size: u64,
+        max_size: u64,
+        insist: bool,
+        look: impl FnOnce() -> std::io::Result<Look>,
+        reads: Arc<dyn ReadsAt>,
+    ) -> Result<OutgoingFile, FileError> {
+        let outgoing = Self::of(path, size, max_size, Content::Elsewhere(reads))?;
+        let look = look().map_err(|e| cannot_read(path, &e))?;
+        outgoing.seen(look, None, insist)
     }
 
     /// The file as it is, under its own name.
     pub fn open(path: &Path, max_size: u64) -> Result<OutgoingFile, FileError> {
-        let cannot_read = |e: std::io::Error| FileError(format!("cannot read {}: {}", path.display(), io_reason(&e)));
-        let check = |info: fs::Metadata| {
-            if info.is_file() {
-                Ok(info.len())
-            } else {
-                Err(FileError(format!("{} is not a file", path.display())))
-            }
-        };
-        check(fs::metadata(path).map_err(cannot_read)?)?; // opening something else could wait forever
-        let file = File::open(path).map_err(cannot_read)?;
-        let size = check(file.metadata().map_err(cannot_read)?)?;
-        if size == 0 {
-            return Err(FileError(format!("{} is empty", path.display())));
-        }
+        let (file, size) = open_to_send(path)?;
+        Self::of(path, size, max_size, Content::File(Arc::new(file)))
+    }
+
+    fn of(path: &Path, size: u64, max_size: u64, content: Content) -> Result<OutgoingFile, FileError> {
         let name = clean_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         if size > max_size {
             return Err(FileError(format!("{name} is {}; you can send files up to {}", human_size(size), human_size(max_size))));
         }
-        Ok(OutgoingFile { path: path.to_owned(), name, size, cleaned: false, content: Content::File(Arc::new(file)) })
+        Ok(OutgoingFile { path: path.to_owned(), name, size, cleaned: false, content })
     }
 
-    /// Clean a photo and name it; the reason if it cannot be done. (An error is one of reading the file.)
-    fn clean(&mut self) -> Result<Option<String>, FileError> {
-        let read = |length: usize| {
-            let mut data = vec![0; length];
-            let got = self
-                .content
-                .read_at(&mut data, 0)
-                .map_err(|e| FileError(format!("cannot read {}: {}", self.path.display(), io_reason(&e))))?;
-            data.truncate(got);
-            Ok::<_, FileError>(data)
+    /// Name it after what it is, if it may go. `photo`: what is sent instead, if that is not in `content` already.
+    fn seen(mut self, look: Look, photo: Option<Content>, insist: bool) -> Result<OutgoingFile, FileError> {
+        let refused = match look {
+            Look::Cleaned(kind, size) => {
+                self.name = format!("photo.{}", kind.extension());
+                self.size = size;
+                self.cleaned = true;
+                self.content = photo.unwrap_or(self.content);
+                return Ok(self);
+            }
+            Look::NoPhoto => {
+                "only JPEG, PNG and WebP photos can be cleaned; other files can hold your name, your place or your device".to_owned()
+            }
+            Look::TooLarge => format!("only photos up to {} can be cleaned", human_size(MAX_PHOTO)),
+            Look::Unreadable => format!("it cannot be cleaned: {}", clean::Unreadable),
         };
-        let Some(kind) = Kind::of(&read(clean::KIND_BYTES)?) else {
-            let why = "only JPEG, PNG and WebP photos can be cleaned; other files can hold your name, your place or your device";
-            return Ok(Some(why.into()));
-        };
-        if self.size > MAX_PHOTO {
-            return Ok(Some(format!("only photos up to {} can be cleaned", human_size(MAX_PHOTO))));
+        if !insist {
+            return Err(FileError(format!("{refused}. To send it as it is, with all it says about you, use /send! instead of /send")));
         }
-        let photo = match clean::clean(kind, &read(self.size as usize)?) {
-            Ok(photo) => photo,
-            Err(e) => return Ok(Some(format!("it cannot be cleaned: {e}"))),
-        };
-        self.name = format!("photo.{}", kind.extension());
-        self.size = photo.len() as u64;
-        self.cleaned = true;
-        self.content = Content::Memory(Arc::new(photo));
-        Ok(None)
+        self.name = neutral_name(&self.name);
+        Ok(self)
     }
 
     /// The file's parts, read as they are sent: only a cleaned photo is all in memory.
@@ -593,30 +663,38 @@ impl Content {
     /// Fill `data` from `offset` on; returns how much there was. Each call
     /// says where it reads, so several transfers can share one open file.
     fn read_at(&self, data: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        let mut got = 0;
-        while got < data.len() {
-            let (rest, at) = (&mut data[got..], offset + got as u64);
-            let read = match self {
-                #[cfg(unix)]
-                Content::File(file) => std::os::unix::fs::FileExt::read_at(&**file, rest, at),
-                #[cfg(windows)]
-                Content::File(file) => std::os::windows::fs::FileExt::seek_read(&**file, rest, at),
-                Content::Memory(photo) => {
-                    let from = photo.get(at as usize..).unwrap_or_default();
-                    let count = from.len().min(rest.len());
-                    rest[..count].copy_from_slice(&from[..count]);
-                    Ok(count)
-                }
-            };
-            match read {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+        fill(data, offset, |rest, at| match self {
+            Content::File(file) => read_file_at(file, rest, at),
+            Content::Memory(photo) => {
+                let from = photo.get(at as usize..).unwrap_or_default();
+                let count = from.len().min(rest.len());
+                rest[..count].copy_from_slice(&from[..count]);
+                Ok(count)
             }
-        }
-        Ok(got)
+            Content::Elsewhere(reads) => reads.read_at(rest, at),
+        })
     }
+}
+
+pub(crate) fn read_file_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, data, offset);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, data, offset);
+}
+
+/// Read until `data` is full or there is no more.
+fn fill(data: &mut [u8], offset: u64, read: impl Fn(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < data.len() {
+        match read(&mut data[got..], offset + got as u64) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
 }
 
 /// The OS's reason for an error, without Rust's "(os error N)".
@@ -626,6 +704,21 @@ pub fn io_reason(e: &std::io::Error) -> String {
         Some(i) => text[..i].to_owned(),
         None => text,
     }
+}
+
+/// The system's words for a number of its own.
+fn os_reason(number: i32) -> String {
+    if number == 0 {
+        return "it can't be written".into();
+    }
+    io_reason(&std::io::Error::from_raw_os_error(number))
+}
+
+/// Whether `saved` is what [`Saves::finish`] calls a file that is to be `name`: that, or "stem (n).ext".
+pub fn is_name_for(saved: &str, name: &str) -> bool {
+    let (stem, suffix) = split_suffix(name);
+    let number = || saved.strip_prefix(stem)?.strip_prefix(" (")?.strip_suffix(suffix)?.strip_suffix(')');
+    saved == name || number().is_some_and(|n| (1..=10).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Reads a file's parts one at a time (unbuffered: a file that changes while it is sent is noticed).
@@ -681,13 +774,11 @@ impl Iterator for PartReader {
 struct Transfer {
     sender: String,
     id: [u8; 16],
-    /// The sender's folder, where the file is written and saved.
-    folder: PathBuf,
     first_name: String,
     size: u64,
     count: u64,
     /// Until the file is saved: then it has its name.
-    temp: Option<tempfile::NamedTempFile>,
+    begun: Option<Begun>,
     /// Whether the disk space for the whole file was set aside when it started.
     preallocated: bool,
     /// Counts this file with those of your other links, until it is dropped.
@@ -702,6 +793,161 @@ struct Transfer {
 impl Transfer {
     fn name(&self) -> String {
         safe_name(&self.first_name)
+    }
+}
+
+/// Why a file is not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotSaved {
+    /// Only so many bytes are free.
+    Full(u64),
+    /// The disk is full, says the system (with this number of its own).
+    NoSpace(i32),
+    /// There is something else in place of the friend's folder.
+    InTheWay,
+    TooManyNamed,
+    /// The system says no, with this number (0: none).
+    System(i32),
+    /// The part of Chatty that saves files waits for the disk too long.
+    TooSlow,
+    /// Nothing that Chatty does.
+    NoSuch,
+}
+
+/// What is said of that.
+pub const TOO_SLOW: &str = "it takes too long: the disk may be busy, or asleep";
+
+impl From<std::io::Error> for NotSaved {
+    fn from(e: std::io::Error) -> NotSaved {
+        // (`tempfile` puts the path around it)
+        let mut from: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+        while let Some(error) = from {
+            if let Some(number) = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
+                return NotSaved::System(number);
+            }
+            from = error.source();
+        }
+        NotSaved::System(0)
+    }
+}
+
+/// Where received files are written: in this process, or in the part of Chatty that handles files.
+pub trait Saves: Send + Sync {
+    /// Begin a file of `size` bytes from `sender` (a contact), if so many and `spare` more are free. Its number,
+    /// and whether its space was set aside.
+    fn begin(&self, sender: &str, size: u64, spare: u64) -> Result<(u32, bool), NotSaved>;
+    /// Write what comes next in it.
+    fn write(&self, file: u32, data: &[u8]) -> Result<(), NotSaved>;
+    /// It is whole, from `sender`: give it its name, or one like it if that is taken. Where it is then.
+    fn finish(&self, file: u32, sender: &str, name: &str) -> Result<PathBuf, NotSaved>;
+    /// Remove it, unless it is finished.
+    fn discard(&self, file: u32);
+    /// The folder of `sender`, to be named.
+    fn folder(&self, sender: &str) -> PathBuf;
+}
+
+/// A file that was begun. It is removed if this is dropped before it has its name.
+struct Begun {
+    saves: Arc<dyn Saves>,
+    file: u32,
+}
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        self.saves.discard(self.file);
+    }
+}
+
+/// Received files, each friend's in a folder of their own under `folder`.
+pub struct SavesHere {
+    folder: PathBuf,
+    begun: Mutex<HashMap<u32, tempfile::NamedTempFile>>,
+    next: std::sync::atomic::AtomicU32,
+    free_space: FreeSpace,
+    /// Set aside each file's space when it starts (off in some tests).
+    preallocate: bool,
+}
+
+impl SavesHere {
+    /// `timeout`: what older Chattys left unfinished for longer is removed.
+    pub fn new(folder: impl Into<PathBuf>, timeout: Duration) -> SavesHere {
+        let folder = folder.into();
+        sweep_stale_parts(&folder, timeout);
+        SavesHere {
+            folder,
+            begun: Mutex::default(),
+            next: Default::default(),
+            free_space: Arc::new(|path: &Path| fs4::available_space(path)),
+            preallocate: true,
+        }
+    }
+
+    fn begun(&self) -> std::sync::MutexGuard<'_, HashMap<u32, tempfile::NamedTempFile>> {
+        self.begun.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What is needed to write the file `file`, and no more, for the part of Chatty that does.
+    #[cfg(windows)]
+    pub(crate) fn to_write(&self, file: u32) -> std::io::Result<crate::parts::channel::Handed> {
+        let begun = self.begun();
+        crate::parts::channel::Handed::to_write(begun.get(&file).ok_or(ErrorKind::NotFound)?.as_file())
+    }
+
+    /// `folder/<sender>`, made and private. Contacts' names are plain (a-z, 0-9, _),
+    /// so the name is safe as a folder name; anything else is refused.
+    fn sender_folder(&self, sender: &str) -> Result<PathBuf, NotSaved> {
+        if crate::protocol::check_username("sender", sender).is_err() {
+            return Err(NotSaved::NoSuch);
+        }
+        let folder = self.folder(sender);
+        make_private_dir(&self.folder)?;
+        if fs::symlink_metadata(&folder).is_ok_and(|info| !info.is_dir()) {
+            return Err(NotSaved::InTheWay);
+        }
+        make_private_dir(&folder)?;
+        Ok(folder)
+    }
+}
+
+impl Saves for SavesHere {
+    fn begin(&self, sender: &str, size: u64, spare: u64) -> Result<(u32, bool), NotSaved> {
+        let folder = self.sender_folder(sender)?;
+        let free = (self.free_space)(&folder)?;
+        if size.saturating_add(spare) > free {
+            return Err(NotSaved::Full(free));
+        }
+        // Readable only by you (0600), in the folder the file will be saved in.
+        let temp = tempfile::Builder::new().prefix(PART_PREFIX).suffix(PART_SUFFIX).tempfile_in(&folder)?;
+        let set_aside = self.preallocate && preallocate(temp.as_file(), size)?;
+        let file = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.begun().insert(file, temp);
+        Ok((file, set_aside))
+    }
+
+    fn write(&self, file: u32, data: &[u8]) -> Result<(), NotSaved> {
+        let mut begun = self.begun();
+        let temp = begun.get_mut(&file).ok_or(NotSaved::NoSuch)?;
+        Ok(temp.as_file_mut().write_all(data)?)
+    }
+
+    fn finish(&self, file: u32, sender: &str, name: &str) -> Result<PathBuf, NotSaved> {
+        if safe_name(name) != name {
+            return Err(NotSaved::NoSuch);
+        }
+        let temp = self.begun().remove(&file).ok_or(NotSaved::NoSuch)?;
+        temp.as_file().sync_all()?;
+        // Marked before it gets its name: it is never there unmarked.
+        mark::untrusted(&temp);
+        persist_new(temp, &self.sender_folder(sender)?, name)
+    }
+
+    fn discard(&self, file: u32) {
+        let begun = self.begun().remove(&file);
+        drop(begun); // its temporary file is deleted as it drops
+    }
+
+    fn folder(&self, sender: &str) -> PathBuf {
+        self.folder.join(sender)
     }
 }
 
@@ -825,41 +1071,27 @@ pub enum Fate {
 /// web, macOS' quarantine), so the system warns before opening it, and a
 /// name that would run something when opened is defused (see [`safe_name`]).
 pub struct FileInbox {
-    folder: PathBuf,
+    saves: Arc<dyn Saves>,
     listener: Arc<dyn Listener>,
     limits: InboxLimits,
     transfers: Vec<Transfer>,
     history: SentLately,
-    free_space: FreeSpace,
-    /// Set aside each file's space when it starts (off in some tests).
-    preallocate: bool,
 }
 
 impl FileInbox {
     pub fn new(folder: impl Into<PathBuf>, listener: Arc<dyn Listener>, limits: InboxLimits) -> FileInbox {
-        let folder = folder.into();
-        sweep_stale_parts(&folder, limits.timeout);
-        FileInbox {
-            folder,
-            listener,
-            limits,
-            transfers: Vec::new(),
-            history: Default::default(),
-            free_space: Arc::new(|path: &Path| fs4::available_space(path)),
-            preallocate: true,
-        }
+        Self::saving(Arc::new(SavesHere::new(folder, limits.timeout)), listener, limits)
+    }
+
+    /// The same, where `saves` writes the files.
+    pub fn saving(saves: Arc<dyn Saves>, listener: Arc<dyn Listener>, limits: InboxLimits) -> FileInbox {
+        FileInbox { saves, listener, limits, transfers: Vec::new(), history: Default::default() }
     }
 
     /// Count towards the hourly limits in `history`, together with the other
     /// inboxes that do, before and after this one.
     pub fn counting_in(mut self, history: SentLately) -> FileInbox {
         self.history = history;
-        self
-    }
-
-    /// Ask `free_space` how much disk space is free, instead of the file system.
-    pub fn with_free_space(mut self, free_space: FreeSpace) -> FileInbox {
-        self.free_space = free_space;
         self
     }
 
@@ -958,20 +1190,12 @@ impl FileInbox {
         self.check_budget(sender, part.size)?;
         // From here on it counts, on every link, unless it is refused after all.
         let (under_way, promised) = self.take_place(sender, part.size)?;
-        let folder = self.sender_folder(sender)?;
-        let free = (self.free_space)(&folder)?;
-        if part.size.saturating_add(promised).saturating_add(self.limits.keep_free) > free {
-            let pending =
-                if promised > 0 { format!(", {} is promised to files on their way,", human_size(promised)) } else { String::new() };
-            return Err(FileError(format!(
-                "only {} of disk space is free{pending} and {} is kept free",
-                human_size(free),
-                human_size(self.limits.keep_free)
-            )));
+        if crate::protocol::check_username("sender", sender).is_err() {
+            return Err(FileError("the sender's name is not a contact's name".into()));
         }
-        // Readable only by you (0600), in the folder the file will be saved in.
-        let temp = tempfile::Builder::new().prefix(PART_PREFIX).suffix(PART_SUFFIX).tempfile_in(&folder)?;
-        let preallocated = self.preallocate && preallocate(temp.as_file(), part.size)?;
+        let spare = promised.saturating_add(self.limits.keep_free);
+        let (file, preallocated) = self.saves.begin(sender, part.size, spare).map_err(|why| self.why(why, sender, "", promised))?;
+        let begun = Begun { saves: self.saves.clone(), file };
         if preallocated {
             under_way.promise(0);
         }
@@ -979,11 +1203,10 @@ impl FileInbox {
         Ok(Transfer {
             sender: sender.to_owned(),
             id: part.transfer,
-            folder,
             first_name: part.name.clone(),
             size: part.size,
             count: part.count,
-            temp: Some(temp),
+            begun: Some(begun),
             preallocated,
             under_way,
             digest: Sha256::new(),
@@ -1023,35 +1246,40 @@ impl FileInbox {
         Ok(())
     }
 
-    /// `folder/<sender>`, made and private. Contacts' names are plain (a-z, 0-9, _),
-    /// so the name is safe as a folder name; anything else is refused.
-    fn sender_folder(&self, sender: &str) -> Result<PathBuf, FileError> {
-        if crate::protocol::check_username("sender", sender).is_err() {
-            return Err(FileError("the sender's name is not a contact's name".into()));
-        }
-        let folder = self.folder.join(sender);
-        make_private_dir(&self.folder)?;
-        if fs::symlink_metadata(&folder).is_ok_and(|info| !info.is_dir()) {
-            return Err(FileError(format!("{} is in the way (not a folder)", folder.display())));
-        }
-        make_private_dir(&folder)?;
-        Ok(folder)
+    /// Why a file from `sender`, called `name`, is not saved, in words.
+    fn why(&self, why: NotSaved, sender: &str, name: &str, promised: u64) -> FileError {
+        FileError(match why {
+            NotSaved::Full(free) => {
+                let pending =
+                    if promised > 0 { format!(", {} is promised to files on their way,", human_size(promised)) } else { String::new() };
+                let kept = human_size(self.limits.keep_free);
+                format!("only {} of disk space is free{pending} and {kept} is kept free", human_size(free))
+            }
+            NotSaved::NoSpace(number) => format!("there is not enough disk space for it ({})", os_reason(number)),
+            NotSaved::InTheWay => format!("{} is in the way (not a folder)", self.saves.folder(sender).display()),
+            NotSaved::TooManyNamed => format!("there are too many files named {name} already"),
+            NotSaved::System(number) => format!("{}: {}", self.saves.folder(sender).display(), os_reason(number)),
+            NotSaved::TooSlow => TOO_SLOW.into(),
+            NotSaved::NoSuch => "Chatty lost track of it".into(),
+        })
     }
 
     /// Write one part; returns where the file was saved after the last part.
     fn add(&mut self, index: usize, part: &FilePart) -> Result<Option<PathBuf>, FileError> {
         let timeout = self.limits.timeout;
-        let transfer = &mut self.transfers[index];
+        let transfer = &self.transfers[index];
         if part.name != transfer.first_name || part.size != transfer.size || part.count != transfer.count {
             return Err(FileError("its parts do not belong together".into()));
         }
         if part.index != transfer.received {
             return Err(FileError("a part of it is missing".into()));
         }
-        let Some(temp) = transfer.temp.as_mut() else {
+        let Some(begun) = &transfer.begun else {
             return Err(FileError("it was saved already".into()));
         };
-        temp.as_file_mut().write_all(&part.data)?;
+        let (sender, name, file) = (transfer.sender.clone(), transfer.name(), begun.file);
+        self.saves.write(file, &part.data).map_err(|why| self.why(why, &sender, &name, 0))?;
+        let transfer = &mut self.transfers[index];
         transfer.digest.update(&part.data);
         transfer.received += 1;
         transfer.written += part.data.len() as u64;
@@ -1062,20 +1290,17 @@ impl FileInbox {
         if !part.last() {
             return Ok(None);
         }
-        temp.as_file_mut().sync_all()?;
         let digest: [u8; 32] = transfer.digest.clone().finalize().into();
         if !part.digest.is_some_and(|d| constant_time_eq(&d, &digest)) {
             return Err(FileError("it was damaged on the way (its checksum does not match)".into()));
         }
-        // Marked before it gets its name: it is never there unmarked.
-        mark::untrusted(temp);
-        let (name, folder) = (transfer.name(), transfer.folder.clone());
-        let temp = transfer.temp.take().expect("checked above");
-        Ok(Some(persist_new(temp, &folder, &name)?))
+        let saved = self.saves.finish(file, &sender, &name).map_err(|why| self.why(why, &sender, &name, 0))?;
+        self.transfers[index].begun = None;
+        Ok(Some(saved))
     }
 
     fn drop_transfer(&mut self, index: usize, reason: &str) {
-        let transfer = self.transfers.remove(index); // its temporary file is deleted as it drops
+        let transfer = self.transfers.remove(index); // what there is of it is deleted as it drops
         let (sender, id, name) = (transfer.sender.clone(), transfer.id, transfer.first_name.clone());
         drop(transfer);
         self.refused(&sender, &id, &name, reason);
@@ -1116,13 +1341,13 @@ const PART_SUFFIX: &str = ".part";
 
 /// Set aside `size` bytes for `file`, so a full disk shows now, not halfway.
 /// False where the file system cannot (the space is then counted as promised).
-fn preallocate(file: &File, size: u64) -> Result<bool, FileError> {
+fn preallocate(file: &File, size: u64) -> Result<bool, NotSaved> {
     use fs4::FileExt;
     match FileExt::allocate(file, size) {
         // Some systems only make a sparse file: then nothing was set aside.
         Ok(()) => Ok(FileExt::allocated_size(file).is_ok_and(|allocated| allocated >= size)),
         Err(e) if e.kind() == ErrorKind::StorageFull || e.kind() == ErrorKind::QuotaExceeded => {
-            Err(FileError(format!("there is not enough disk space for it ({})", io_reason(&e))))
+            Err(NotSaved::NoSpace(e.raw_os_error().unwrap_or(0)))
         }
         Err(_) => Ok(false), // not supported here
     }
@@ -1130,7 +1355,7 @@ fn preallocate(file: &File, size: u64) -> Result<bool, FileError> {
 
 /// Give `temp` the name `name` in `folder`, or "stem (n).ext": never replacing
 /// anything there, a symlink to nowhere included.
-fn persist_new(mut temp: tempfile::NamedTempFile, folder: &Path, name: &str) -> Result<PathBuf, FileError> {
+fn persist_new(mut temp: tempfile::NamedTempFile, folder: &Path, name: &str) -> Result<PathBuf, NotSaved> {
     let (stem, suffix) = split_suffix(name);
     for n in 0..1100 {
         let path = folder.join(match n {
@@ -1149,7 +1374,7 @@ fn persist_new(mut temp: tempfile::NamedTempFile, folder: &Path, name: &str) -> 
             Err(e) => return Err(e.error.into()),
         }
     }
-    Err(FileError(format!("there are too many files named {name} already")))
+    Err(NotSaved::TooManyNamed)
 }
 
 /// Delete what files being received left behind when Chatty stopped
@@ -1586,9 +1811,10 @@ pub(crate) mod tests {
         // Without preallocation: the free space stays the same, the promises add up.
         for preallocate in [false, true] {
             let (dir, recorder, inbox) = make_inbox(InboxLimits::default());
-            let mut inbox = inbox.with_free_space(disk_of(2 * size + 1000 + 10, dir.path().join("in")));
+            let mut inbox = inbox;
+            let free_space = disk_of(2 * size + 1000 + 10, dir.path().join("in"));
+            inbox.saves = Arc::new(SavesHere { free_space, preallocate, ..SavesHere::new(dir.path().join("in"), HOUR) });
             inbox.limits.keep_free = 1000;
-            inbox.preallocate = preallocate;
             inbox.receive("bob", &parts_of(&vec![1; TWO_PARTS], "a.bin")[0], None);
             inbox.receive("carol", &parts_of(&vec![1; TWO_PARTS], "b.bin")[0], None);
             assert!(recorder.notices.lock().unwrap().is_empty(), "{:?}", recorder.notices.lock().unwrap());
@@ -1607,11 +1833,9 @@ pub(crate) mod tests {
         let folder = dir.path().join("in");
         let limits = InboxLimits { keep_free: 0, ..InboxLimits::default() };
         let link = |free: u64| {
-            let mut inbox = FileInbox::new(&folder, recorder.clone(), limits)
-                .counting_in(history.clone())
-                .with_free_space(Arc::new(move |_: &Path| Ok(free)));
-            inbox.preallocate = false;
-            inbox
+            let free_space: FreeSpace = Arc::new(move |_: &Path| Ok(free));
+            let saves = SavesHere { free_space, preallocate: false, ..SavesHere::new(&folder, HOUR) };
+            FileInbox::saving(Arc::new(saves), recorder.clone(), limits).counting_in(history.clone())
         };
         let first = |name: &str| parts_of(&vec![1; TWO_PARTS], name).remove(0);
         let notices = || std::mem::take(&mut *recorder.notices.lock().unwrap());

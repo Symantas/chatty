@@ -16,7 +16,9 @@ use super::*;
 
 #[allow(deprecated)] // fixed on Windows since Rust 1.85, which this needs
 pub fn user_home() -> PathBuf {
-    std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    // (found once: without HOME this asks the system's list of users, which a limited part can't)
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))).clone()
 }
 
 pub fn default_home() -> PathBuf {

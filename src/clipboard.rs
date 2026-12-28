@@ -15,6 +15,10 @@ const CLEAR_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Put `text` on the clipboard for a few minutes; false if that did not work.
 pub fn copy(text: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+        return launcher.copy(text);
+    }
     static COPIES: AtomicU64 = AtomicU64::new(0);
     if !system::put(text) {
         return false;
@@ -40,6 +44,11 @@ fn clear_if(text: &str) {
 
 /// What text is on the clipboard, or nothing. (Pasting with the terminal's own keys does not come here.)
 pub fn paste() -> Zeroizing<String> {
+    // (on Windows it takes a program to read it; to put text there, it does not)
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+        return launcher.paste();
+    }
     for mut program in system::readers() {
         if let Ok(output) = program.stdin(Stdio::null()).stderr(Stdio::null()).output() {
             let bytes = Zeroizing::new(output.stdout);

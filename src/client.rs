@@ -52,6 +52,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -59,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::AsyncRead;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep_until, Instant};
 use tokio_rustls::TlsConnector;
@@ -70,7 +71,7 @@ use crate::crypto::{
 };
 use crate::files::{file_saved, fmt_seconds, Fate, FileError, FileInbox, FilePart};
 use crate::group_check::GroupCheck;
-use crate::protocol::{self, FrameReader, FrameWriter, Login, Message, ProtocolError};
+use crate::protocol::{self, FrameReader, FrameWriter, Login, Message, ProtocolError, Stream};
 use crate::server::TokenBucket;
 use crate::tls;
 use crate::tor;
@@ -126,6 +127,10 @@ pub trait Listener: Send + Sync {
 /// Your verified contacts, read anew at every use (they may change while the chat runs).
 pub trait Contacts: Send + Sync {
     fn get(&self, name: &str) -> Option<PublicIdentity>;
+    /// Whether `name` is known, and by this key.
+    fn knows(&self, name: &str, key: &PublicIdentity) -> bool {
+        self.get(name).as_ref() == Some(key)
+    }
     /// Who is in *your* group of this name; nobody if you have none.
     fn group(&self, _name: &str) -> Vec<String> {
         Vec::new()
@@ -217,14 +222,19 @@ pub struct Target {
     /// for that name, so only with a pin (proving it is your relay) is another name allowed.
     pub name: Option<String>,
     pub timeout: Duration,
-    /// Tor's SOCKS5 port, on this computer: the relay is reached only through it, and so never
+    /// Where Tor takes connections on this computer (SOCKS5): the relay is reached only through it, and so never
     /// learns your IP address. Without one, only a relay at a loopback address can be reached.
-    pub proxy: Option<SocketAddr>,
+    pub proxy: Option<tor::Place>,
 }
 
 impl Target {
     pub fn new(host: &str, port: u16, security: Security, owner: PublicIdentity) -> Target {
         Target { host: host.to_owned(), port, security, owner, name: None, timeout: Duration::from_secs(10), proxy: None }
+    }
+
+    /// What it takes to connect: neither whose relay it is, nor who we are.
+    pub fn way(&self) -> Way {
+        Way { host: self.host.clone(), port: self.port, security: self.security.clone(), timeout: self.timeout }
     }
 }
 
@@ -287,102 +297,117 @@ impl Default for Options {
     }
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Reader = FrameReader<tokio::io::ReadHalf<Box<dyn Stream>>>;
 type Writer = FrameWriter<tokio::io::WriteHalf<Box<dyn Stream>>>;
 
-/// Open the connection, check the certificate, and log in.
-/// Returns the connection and the relay's name, as checked.
-async fn login(username: &str, identity: &Identity, target: &Target) -> Result<(Reader, Writer, String), LoginError> {
+/// A connection to a relay that showed the right certificate, before the login.
+pub struct Connection {
+    pub stream: Box<dyn Stream>,
+    /// Ties the login to it (see `tls::login_binding`).
+    pub binding: [u8; 32],
+}
+
+/// Where a connection leads, and how to know that it does.
+#[derive(Clone, Debug)]
+pub struct Way {
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+    /// For each step.
+    pub timeout: Duration,
+}
+
+impl Way {
+    fn unreachable(&self, e: &io::Error) -> LoginError {
+        let kind = if e.kind() == io::ErrorKind::ConnectionRefused { LoginFailure::ConnectionRefused } else { LoginFailure::Other };
+        let reason = e.to_string();
+        self.failed(kind, if reason.is_empty() { "the connection was cut off" } else { &reason })
+    }
+
+    fn failed(&self, kind: LoginFailure, why: &str) -> LoginError {
+        LoginError::new(kind, format!("cannot reach {}:{}: {why}", self.host, self.port))
+    }
+
+    /// Do one step of connecting, in time.
+    async fn in_time<T>(&self, step: impl Future<Output = T>) -> Result<T, LoginError> {
+        let late = |_| self.failed(LoginFailure::Other, &format!("no answer within {} seconds", fmt_seconds(self.timeout)));
+        tokio::time::timeout(self.timeout, step).await.map_err(late)
+    }
+
+    /// Connect over what Tor gives, then check the certificate.
+    pub async fn through_tor(&self, connecting: impl Future<Output = Result<tor::Link, tor::TorError>>) -> Result<Connection, LoginError> {
+        let stream = self.in_time(connecting).await?.map_err(|e| {
+            let kind = if matches!(e, tor::TorError::Refused) { LoginFailure::ConnectionRefused } else { LoginFailure::Other };
+            self.failed(kind, &e.to_string())
+        })?;
+        self.secure(stream).await
+    }
+
+    /// TLS over `stream`, with the certificate checked.
+    async fn secure(&self, stream: tor::Link) -> Result<Connection, LoginError> {
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let config = match &self.security {
+            Security::Plain => return Ok(Connection { stream: Box::new(stream), binding: [0; 32] }),
+            Security::Pinned(pin) => tls::pinned_config(*pin, mismatch.clone()),
+            Security::System => tls::system_relay_config(),
+        };
+        let name = tls::server_name(&self.host).map_err(|e| self.unreachable(&e))?;
+        match self.in_time(TlsConnector::from(config).connect(name, stream)).await? {
+            Ok(stream) => {
+                let binding = tls::login_binding(stream.get_ref().1).map_err(|e| self.unreachable(&io::Error::other(e)))?;
+                Ok(Connection { stream: Box::new(stream), binding })
+            }
+            Err(_) if mismatch.load(Ordering::SeqCst) => Err(LoginError::new(
+                LoginFailure::PinMismatch,
+                format!(
+                    "the relay at {}:{} did not show the certificate you pinned (it may be an \
+                     impostor, or its certificate was replaced); refusing to connect",
+                    self.host, self.port
+                ),
+            )),
+            Err(e) => {
+                let unknown = e
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                    .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
+                let mut error = self.unreachable(&e);
+                if unknown {
+                    error.kind = LoginFailure::UnknownCertificate;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Open the connection, and check the certificate. Nothing is said of who we are.
+pub async fn open(target: &Target) -> Result<Connection, LoginError> {
+    let way = target.way();
+    if let Some(proxy) = target.proxy.as_ref().filter(|_| !tor::is_loopback(&way.host)) {
+        return way.through_tor(tor::connect(proxy, &way.host, way.port)).await;
+    }
+    // Without Tor, only an address on this computer: a name is never looked up (the DNS
+    // query alone would tell your network who you talk to), and nobody else is dialed.
+    let Some(here) = way.host.parse::<IpAddr>().ok().filter(IpAddr::is_loopback) else {
+        return Err(LoginError::new(LoginFailure::Other, format!("{} is not on this computer: only Tor can reach it", way.host)));
+    };
+    let place = tor::Place::from(SocketAddr::new(here, way.port));
+    let stream = way.in_time(place.dial()).await?.map_err(|e| way.unreachable(&e))?;
+    way.secure(stream).await
+}
+
+/// Log in over `connection`.
+/// Returns its two directions and the relay's name, as checked.
+async fn login(
+    username: &str,
+    identity: &Identity,
+    target: &Target,
+    connection: Connection,
+) -> Result<(Reader, Writer, String), LoginError> {
     if target.name.is_some() && !matches!(target.security, Security::Pinned(_)) {
         return Err(LoginError::new(LoginFailure::Other, "a relay's name other than the address dialed needs its certificate pinned"));
     }
-    let (host, port) = (&target.host, target.port);
-    let unreachable = |e: &io::Error| {
-        let kind = if e.kind() == io::ErrorKind::ConnectionRefused { LoginFailure::ConnectionRefused } else { LoginFailure::Other };
-        let reason = e.to_string();
-        LoginError::new(
-            kind,
-            format!("cannot reach {host}:{port}: {}", if reason.is_empty() { "the connection was cut off".into() } else { reason }),
-        )
-    };
-    let no_answer = || {
-        LoginError::new(
-            LoginFailure::Other,
-            format!("cannot reach {host}:{port}: no answer within {} seconds", fmt_seconds(target.timeout)),
-        )
-    };
-    let via_tor = match target.proxy {
-        Some(proxy) if !tor::is_loopback(host) => Some(proxy),
-        _ => None,
-    };
-    // Without Tor, only an address on this computer: a name is never looked up (the DNS
-    // query alone would tell your network who you talk to), and nobody else is dialed.
-    let here = host.parse::<IpAddr>().ok().filter(IpAddr::is_loopback);
-    let tcp = match via_tor {
-        Some(proxy) => match tokio::time::timeout(target.timeout, tor::connect(proxy, host, port)).await {
-            Err(_) => return Err(no_answer()),
-            Ok(Err(tor::TorError::Refused)) => {
-                return Err(LoginError::new(
-                    LoginFailure::ConnectionRefused,
-                    format!("cannot reach {host}:{port}: {}", tor::TorError::Refused),
-                ))
-            }
-            Ok(Err(e)) => return Err(LoginError::new(LoginFailure::Other, format!("cannot reach {host}:{port}: {e}"))),
-            Ok(Ok(tcp)) => tcp,
-        },
-        None => {
-            let Some(here) = here else {
-                return Err(LoginError::new(LoginFailure::Other, format!("{host} is not on this computer: only Tor can reach it")));
-            };
-            match tokio::time::timeout(target.timeout, tor::dial_here(SocketAddr::new(here, port))).await {
-                Err(_) => return Err(no_answer()),
-                Ok(Err(e)) => return Err(unreachable(&e)),
-                Ok(Ok(tcp)) => tcp,
-            }
-        }
-    };
-    let _ = tcp.set_nodelay(true);
-    let mismatch = Arc::new(AtomicBool::new(false));
-    let config = match &target.security {
-        Security::Plain => None,
-        Security::Pinned(pin) => Some(tls::pinned_config(*pin, mismatch.clone())),
-        Security::System => Some(tls::system_relay_config()),
-    };
-    let (stream, binding): (Box<dyn Stream>, [u8; 32]) = match config {
-        None => (Box::new(tcp), [0; 32]),
-        Some(config) => {
-            let name = tls::server_name(host).map_err(|e| unreachable(&e))?;
-            match tokio::time::timeout(target.timeout, TlsConnector::from(config).connect(name, tcp)).await {
-                Err(_) => return Err(no_answer()),
-                Ok(Ok(stream)) => {
-                    let binding = tls::login_binding(stream.get_ref().1).map_err(|e| unreachable(&io::Error::other(e)))?;
-                    (Box::new(stream), binding)
-                }
-                Ok(Err(_)) if mismatch.load(Ordering::SeqCst) => {
-                    return Err(LoginError::new(
-                        LoginFailure::PinMismatch,
-                        format!(
-                            "the relay at {host}:{port} did not show the certificate you pinned (it may be an \
-                             impostor, or its certificate was replaced); refusing to connect"
-                        ),
-                    ))
-                }
-                Ok(Err(e)) => {
-                    let unknown = e
-                        .get_ref()
-                        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-                        .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)));
-                    let mut error = unreachable(&e);
-                    if unknown {
-                        error.kind = LoginFailure::UnknownCertificate;
-                    }
-                    return Err(error);
-                }
-            }
-        }
-    };
+    let Connection { stream, binding } = connection;
     let (read, write) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read, Some(target.timeout));
     reader.max_frame = protocol::MAX_LOGIN_FRAME; // nothing bigger is part of a login
@@ -498,12 +523,14 @@ impl Client {
         target: &Target,
     ) -> Result<Client, LoginError> {
         let checks = Arc::new(GroupCheck::new(contacts.clone(), listener.clone(), options.check_grace));
-        Client::connect_with(username, identity, contacts, listener, inbox, options, target, checks).await
+        let connection = open(target).await?;
+        Client::connect_over(connection, username, identity, contacts, listener, inbox, options, target, checks).await
     }
 
-    /// The same, for one of several connections that share what arrived in groups.
+    /// The same over an open connection to `target`, for one of several that share what arrived in groups.
     #[allow(clippy::too_many_arguments)]
-    pub async fn connect_with(
+    pub async fn connect_over(
+        connection: Connection,
         username: &str,
         identity: Arc<Identity>,
         contacts: Arc<dyn Contacts>,
@@ -513,7 +540,7 @@ impl Client {
         target: &Target,
         checks: Arc<GroupCheck>,
     ) -> Result<Client, LoginError> {
-        let (reader, writer, relay) = login(username, &identity, target).await?;
+        let (reader, writer, relay) = login(username, &identity, target, connection).await?;
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (finished_tx, finished) = watch::channel(false);
         let (incoming_tx, incoming) = mpsc::channel(INCOMING_BACKLOG);

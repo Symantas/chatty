@@ -13,17 +13,17 @@ use tokio::sync::watch;
 use crate::app::{ChatApp, Check};
 use crate::client::Options;
 use crate::crypto::{Identity, PublicIdentity};
-use crate::files::{FileInbox, InboxLimits, SentLately};
+use crate::files::{FileInbox, InboxLimits, Prepares, PreparesHere, Saves, SentLately};
 use crate::hardening::harden_process;
 use crate::keystore::{KeyStore, Relay};
 use crate::layers::{self, Shown};
 use crate::logging::Log;
 use crate::mesh::{self, Mesh, MeshConfig};
 use crate::profiles::{self, Open};
-use crate::screen::{notice, PlainScreen, Screen, SimpleScreen};
+use crate::screen::{notice, BoxFuture, PlainScreen, Screen, SimpleScreen};
 use crate::server::RelayConfig;
 use crate::tls::{certificate_fingerprint, ensure_certificate, server_config};
-use crate::tor::OnionService;
+use crate::tor::{OnionService, Place};
 use crate::tor_bundle;
 
 use super::*;
@@ -79,7 +79,11 @@ pub(super) fn cmd_chat(args: &ChatArgs, store: &Arc<KeyStore>, identity: Option<
             store.direct()?.expect("just made")
         }
     };
-    runtime()?.block_on(chat_direct(own, store.clone(), identity, args, open))
+    let runtime = runtime()?;
+    let ended = runtime.block_on(chat_direct(own, store.clone(), identity, args, open));
+    // (something may still wait for a part of Chatty that stands still)
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    ended
 }
 
 /// The app for a person at a terminal (or the simple screen, if asked for);
@@ -197,12 +201,12 @@ pub(super) async fn chat_direct_on(
         let notices = notices.clone();
         Arc::new(move |level, text: &str| notices.log(level, text))
     };
-    let mut config = RelayConfig::new(&own.host, identity.clone(), Some(server_config(&cert, &key)?), log.clone());
-    config.members = Some(Arc::new(LiveMembers { store: store.clone(), log: log.clone() }));
-    let mut inbox = mesh::Inbox::start(config, &me, 0).await.map_err(|e| CliError::Message(e.to_string()))?;
-    let (tor_port, access) = (inbox.tor_port(), live_access(store.clone()));
+    let folder = downloads_folder(&store.home);
+    let parts = Parts::find(&store, &folder)?;
+    let mut inbox = run_inbox(parts.network, &directory, &cert, &key, &own, &me, &identity, &store, &log).await?;
+    let (tor_place, access) = (inbox.tor_place().clone(), live_access(store.clone()));
     let started = match &open {
-        Some(_) => run_onion_service(&directory, &own.host, own.port, tor_port, access, log.clone()).await,
+        Some(_) => run_onion_service(&directory, &own.host, own.port, tor_place.clone(), access, log.clone()).await,
         None => run_unpublished(&directory, access, log.clone()).await,
     };
     let service = match started {
@@ -213,7 +217,7 @@ pub(super) async fn chat_direct_on(
         }
     };
     let listener = Arc::new(TerminalListener::new(screen.clone(), store.clone()));
-    let (folder, saves) = (downloads_folder(&store.home), listener.clone());
+    let (saves, receives) = (parts.saves, listener.clone());
     let history = SentLately::default(); // one for every link, so that a new one starts no new hour
     let config = MeshConfig {
         username: me.clone(),
@@ -223,12 +227,16 @@ pub(super) async fn chat_direct_on(
         listener,
         files: Arc::new(move || {
             let limits = InboxLimits { max_size: max_file_size, ..InboxLimits::default() };
-            Some(FileInbox::new(folder.clone(), saves.clone(), limits).counting_in(history.clone()))
+            let inbox = match &saves {
+                Some(saves) => FileInbox::saving(saves.clone(), receives.clone(), limits),
+                None => FileInbox::new(folder.clone(), receives.clone(), limits),
+            };
+            Some(inbox.counting_in(history.clone()))
         }),
         options: Options::default(),
         timing: mesh::Timing::default(),
         own: own.clone(),
-        proxy: service.socks.expect("asked for"),
+        proxy: service.socks.clone().expect("asked for"),
     };
     let online = open.is_some();
     let mesh = if online { Mesh::start(config, inbox).await } else { Mesh::start_hidden(config, inbox).await };
@@ -238,7 +246,7 @@ pub(super) async fn chat_direct_on(
     let presence = Arc::new(Presence {
         store: store.clone(),
         own,
-        tor_port,
+        tor_place,
         log,
         mesh: mesh.clone(),
         app: app.clone(),
@@ -263,7 +271,12 @@ pub(super) async fn chat_direct_on(
         None => Shown::Nowhere,
     };
     hello.push(layers::line(&layers::all(&store, shown)));
-    let friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, presence.clone()).await;
+    let friends_here = tokio::select! {
+        friends_here = chat_until_done(screen.clone(), app, mesh, &store, max_file_size, hello, presence.clone(), parts.prepares) => friends_here,
+        why = parts.over => {
+            return fail(format!("{why}, so all of Chatty has ended. Open it again to chat"));
+        }
+    };
     watching.abort();
     following.abort();
     if friends_here {
@@ -271,6 +284,113 @@ pub(super) async fn chat_direct_on(
     }
     presence.running.lock().await.service = None; // and its Tor
     Ok(())
+}
+
+/// The other parts of a chat, where there are any (see [`crate::parts`]).
+struct Parts {
+    /// What runs your inbox, and speaks to your friends'. None: this process.
+    #[cfg(any(target_os = "linux", windows))]
+    network: Option<(crate::parts::channel::Channel, Arc<crate::parts::launcher::Launcher>, crate::parts::Over)>,
+    #[cfg(not(any(target_os = "linux", windows)))]
+    network: Option<()>,
+    /// Where received files are written. None: by this process.
+    saves: Option<Arc<dyn Saves>>,
+    prepares: Arc<dyn Prepares>,
+    /// Ends once the chat can't go on without one of them, and says why.
+    over: BoxFuture<'static, &'static str>,
+}
+
+impl Parts {
+    /// This process gives up all that it needs no more, once the others are there to do it.
+    fn find(store: &KeyStore, downloads: &Path) -> Result<Parts> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(others) = crate::parts::take() {
+            let (over, launcher) = (crate::parts::Over::default(), Arc::new(others.launcher));
+            let home = std::path::absolute(&store.home)?;
+            let files = crate::parts::files::Files::start(others.files, launcher.clone(), &home, downloads, over.clone());
+            let files = Arc::new(files.map_err(CliError::Message)?);
+            keep_only_the_keys(&launcher, store, home).map_err(CliError::Message)?;
+            let ended = over.clone();
+            return Ok(Parts {
+                network: Some((others.network, launcher, over)),
+                saves: Some(files.clone()),
+                prepares: files,
+                over: Box::pin(async move { ended.wait().await }),
+            });
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if crate::hardening::has_starter() {
+            return fail("the other parts of Chatty were not started, so there is no chat");
+        }
+        let _ = (store, downloads);
+        Ok(Parts { network: None, saves: None, prepares: Arc::new(PreparesHere), over: Box::pin(std::future::pending()) })
+    }
+}
+
+/// Tell the launcher what holds for this chat, and leave the rest to it: from here on this process has your keys
+/// and your Chatty folder, and can reach no network, no program, and no other file. (On Windows only programs are out
+/// of its reach: see `crate::sandbox::windows`.)
+#[cfg(any(target_os = "linux", windows))]
+fn keep_only_the_keys(
+    launcher: &Arc<crate::parts::launcher::Launcher>,
+    store: &KeyStore,
+    home: PathBuf,
+) -> std::result::Result<(), String> {
+    use crate::sandbox::{enter, Allowed, Part};
+    let bridges = crate::bridges::Bridges::find(&home.join(INBOX_DIR));
+    let begin = crate::parts::wire::Begin {
+        bridges: bridges.map(|bridges| bridges.map_or_else(String::new, |bridges| bridges.text())),
+        own_tor: store.protection().is_ok_and(|known| known.own_tor),
+        looks: crate::integrity::watching_others(),
+        home: home.clone(),
+    };
+    let pids = launcher.begin(begin)?;
+    crate::integrity::launcher_erases();
+    launcher.erase_on_debugger(store.erase().map_err(|e| e.to_string())?);
+    for (part, pid) in [Part::Launcher, Part::Network, Part::Files].into_iter().zip(pids).chain([(Part::KeyHolder, std::process::id())]) {
+        crate::sandbox::watch(part, pid);
+    }
+    // (what asks the list of users once, while that is still allowed)
+    super::ask::user_home();
+    enter(Part::KeyHolder, &Allowed { home: Some(home), downloads: None })
+}
+
+/// Start your inbox: in the part of Chatty that speaks to the network, where there is one, and else here.
+#[allow(clippy::too_many_arguments)]
+async fn run_inbox(
+    #[cfg(any(target_os = "linux", windows))] network: Option<(
+        crate::parts::channel::Channel,
+        Arc<crate::parts::launcher::Launcher>,
+        crate::parts::Over,
+    )>,
+    #[cfg(not(any(target_os = "linux", windows)))] _: Option<()>,
+    directory: &Path,
+    cert: &Path,
+    key: &Path,
+    own: &Relay,
+    me: &str,
+    identity: &Arc<Identity>,
+    store: &Arc<KeyStore>,
+    log: &Log,
+) -> Result<mesh::Inbox> {
+    let place = Place::inbox_in(directory).map_err(CliError::Message)?;
+    let members = Arc::new(LiveMembers { store: store.clone(), log: log.clone() });
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some((network, launcher, over)) = network {
+        let inbox = crate::parts::network::Inbox {
+            host: own.host.clone(),
+            username: me.to_owned(),
+            certificate: std::fs::read(cert)?,
+            key: zeroize::Zeroizing::new(std::fs::read(key)?),
+            identity: identity.clone(),
+            members,
+            log: log.clone(),
+        };
+        return crate::parts::network::Network::start(network, launcher, inbox, place, over).await.map_err(CliError::Message);
+    }
+    let mut config = RelayConfig::new(&own.host, identity.clone(), Some(server_config(cert, key)?), log.clone());
+    config.members = Some(members);
+    mesh::Inbox::start_at(config, me, 0, place).await.map_err(|e| CliError::Message(e.to_string()))
 }
 
 /// What appearing offline means, said each time you start to.
@@ -282,7 +402,7 @@ struct Presence {
     store: Arc<KeyStore>,
     own: Relay,
     /// Where your inbox takes connections from Tor.
-    tor_port: u16,
+    tor_place: Place,
     log: Log,
     mesh: Mesh,
     app: Option<Arc<ChatApp>>,
@@ -320,7 +440,7 @@ impl Presence {
         let service =
             service.map_err(|e| CliError::Message(format!("you appear offline, but cannot reach anybody: {e}. Try again: /offline")))?;
         look_again_with(&service, &self.mesh);
-        self.mesh.appear(false, service.socks).await;
+        self.mesh.appear(false, service.socks.clone()).await;
         running.service = Some(service);
         Ok(HIDDEN.into())
     }
@@ -337,10 +457,10 @@ impl Presence {
         end(running.service.take()).await;
         let directory = self.store.home.join(INBOX_DIR);
         let access = live_access(self.store.clone());
-        let service = run_onion_service(&directory, &self.own.host, self.own.port, self.tor_port, access, self.log.clone()).await;
+        let service = run_onion_service(&directory, &self.own.host, self.own.port, self.tor_place.clone(), access, self.log.clone()).await;
         let service = service.map_err(|e| CliError::Message(format!("you still appear offline: {e}. Try again: /online")))?;
         look_again_with(&service, &self.mesh);
-        self.mesh.appear(true, service.socks).await;
+        self.mesh.appear(true, service.socks.clone()).await;
         *running = Running { service: Some(service), open: Some(open) };
         if let Some(app) = &self.app {
             app.set_connection("connected");
@@ -425,10 +545,13 @@ pub(super) async fn chat_until_done(
     max_file_size: u64,
     hello: Vec<String>,
     presence: Arc<dyn Appear>,
+    prepares: Arc<dyn Prepares>,
 ) -> bool {
     let state = Arc::new(ChatState { store: store.clone(), current: Mutex::new(None), linked: Some(mesh.watch_linked()) });
-    let mut shell =
-        ChatShell::new(Arc::new(mesh.clone()), state.clone(), screen.clone(), max_file_size).for_app(app.is_some()).with_presence(presence);
+    let mut shell = ChatShell::new(Arc::new(mesh.clone()), state.clone(), screen.clone(), max_file_size)
+        .for_app(app.is_some())
+        .with_presence(presence)
+        .with_files(prepares);
     if let Some(app) = &app {
         app.attach(state);
         app.set_connection(if mesh.is_hidden() { crate::app::HIDDEN } else { "connected" });

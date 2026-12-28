@@ -845,6 +845,7 @@ fn a_full_queue_bounces_to_the_sender_and_the_recipient_stays() {
         let (mut bob, _) = login(&relay, "bob", &Identity::generate()).await; // and never reads
         let (alice, _) = login(&relay, "alice", &Identity::generate()).await;
         let Conn { mut reader, mut writer } = alice;
+        reader.read_timeout = None; // it can take a busy computer a while to fill the queue
         let bounced = tokio::spawn(async move {
             loop {
                 match reader.receive().await {

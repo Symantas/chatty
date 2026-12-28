@@ -373,6 +373,55 @@ fn a_watchdog_that_stops_looking_stops_chatty() {
     assert!(said.contains("and for a while after") && said.contains("was halted"), "{said}");
 }
 
+/// Halted again and again, each time for less than half a minute, it isn't looking either.
+#[test]
+fn waits_for_the_watchdog_count_together() {
+    const STOPPED: Duration = Duration::from_secs(30);
+    struct Clock(heartbeat::Unseen, Duration);
+    impl Clock {
+        /// For so many seconds somebody asks each second, and then the watchdog looks. Whether that is taken for stopped.
+        fn wait(&mut self, seconds: u64) -> bool {
+            let longest = (0..seconds).map(|_| self.ask(Duration::from_secs(1))).max().unwrap_or_default();
+            self.0.looked();
+            longest >= STOPPED
+        }
+        fn ask(&mut self, after: Duration) -> Duration {
+            self.1 += after;
+            self.0.ask(self.1)
+        }
+        fn on_time(&mut self, minutes: u64) {
+            assert!((0..minutes * 30).all(|_| !self.wait(2)));
+        }
+    }
+    let clock = || Clock(heartbeat::Unseen::new(), Duration::ZERO);
+
+    let mut again = clock();
+    let after = (1..100).find(|_| again.wait(28) || again.wait(2));
+    assert_eq!(after, Some(3));
+    // One look on time after each doesn't make up for it, and nor does a minute of them.
+    let mut again = clock();
+    let after = (1..100).find(|_| {
+        let stopped = again.wait(28);
+        again.on_time(if stopped { 0 } else { 1 });
+        stopped
+    });
+    assert_eq!(after, Some(4));
+
+    // A computer that is busy for a moment, every quarter of an hour. Or a little slow all day.
+    let mut busy = clock();
+    for _ in 0..100 {
+        assert!(!busy.wait(28) && !busy.wait(20));
+        busy.on_time(15);
+    }
+    assert!((0..10_000).all(|_| !busy.wait(5)));
+    // One that goes to sleep all the time: between two questions nobody could look.
+    let mut asleep = clock();
+    for _ in 0..1000 {
+        assert!(asleep.ask(Duration::from_secs(600)) < STOPPED);
+        assert!(!asleep.wait(3));
+    }
+}
+
 #[cfg(windows)]
 mod windows_only {
     use super::*;

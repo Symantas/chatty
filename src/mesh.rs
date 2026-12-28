@@ -55,7 +55,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,13 +62,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::chats::{new_id, Conversation};
-use crate::client::{not_sent_to, Client, ClientError, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target};
+use crate::client::{
+    self, not_sent_to, Client, ClientError, Connection, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target,
+};
 use crate::crypto::{Identity, PublicIdentity};
 use crate::files::{FileInbox, FilePart, OutgoingFile};
 use crate::group_check::GroupCheck;
 use crate::keystore::{plausible_inboxes, Relay};
+use crate::screen::BoxFuture;
 use crate::server::{RelayConfig, RelayServer, StartError};
-use crate::tor;
+use crate::tor::{self, Place};
 
 /// How long a message waits for your own login to your inbox to be renewed.
 const RETURN_PATIENCE: Duration = Duration::from_secs(3);
@@ -145,31 +147,82 @@ pub struct MeshConfig {
     pub timing: Timing,
     /// Your inbox, as friends know it: its onion name, port and certificate.
     pub own: Relay,
-    /// Tor's SOCKS port, for dialing friends' inboxes.
-    pub proxy: SocketAddr,
+    /// Where Tor takes connections (SOCKS5), for dialing friends' inboxes.
+    pub proxy: Place,
 }
 
-/// Your inbox, running: a relay on 127.0.0.1 that carries messages only to
-/// and from you, and tells the mesh who arrives and leaves.
+/// What connects you with others, and runs your inbox: in this process, or (on Linux) in one without your keys.
+pub trait Network: Send + Sync {
+    /// Connect to a friend's inbox.
+    fn dial(&self, target: &Target) -> BoxFuture<'static, Result<Connection, LoginError>>;
+    /// Connect to your own.
+    fn home(&self, target: &Target) -> BoxFuture<'static, Result<Connection, LoginError>>;
+    /// Whether someone is at your inbox now.
+    fn is_online(&self, name: &str) -> bool;
+    /// Stop your inbox.
+    fn stop(&self) -> BoxFuture<'_, ()>;
+}
+
+/// All of it in this process.
+struct Here {
+    /// None once it was stopped.
+    server: Mutex<Option<RelayServer>>,
+    port: u16,
+}
+
+impl Network for Here {
+    fn dial(&self, target: &Target) -> BoxFuture<'static, Result<Connection, LoginError>> {
+        let target = target.clone();
+        Box::pin(async move { client::open(&target).await })
+    }
+
+    fn home(&self, target: &Target) -> BoxFuture<'static, Result<Connection, LoginError>> {
+        self.dial(&Target { host: "127.0.0.1".into(), port: self.port, ..target.clone() })
+    }
+
+    fn is_online(&self, name: &str) -> bool {
+        self.server.lock().unwrap().as_ref().is_some_and(|server| server.is_online(name))
+    }
+
+    fn stop(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            let server = self.server.lock().unwrap().take();
+            if let Some(mut server) = server {
+                server.stop().await;
+            }
+        })
+    }
+}
+
+/// Your inbox, running: a relay that carries messages only to and from you,
+/// and tells the mesh who arrives and leaves.
 pub struct Inbox {
-    server: RelayServer,
+    network: Arc<dyn Network>,
     presence: mpsc::UnboundedReceiver<String>,
-    tor_port: u16,
+    tor_place: Place,
 }
 
 impl Inbox {
     /// Start it on 127.0.0.1:`port` (0: any free port), for `owner`. Its onion
-    /// service must point at [`Inbox::tor_port`], which takes connections from
+    /// service must point at [`Inbox::tor_place`], which takes connections from
     /// Tor only (each must start with Tor's PROXY header).
-    pub async fn start(mut config: RelayConfig, owner: &str, port: u16) -> Result<Inbox, StartError> {
+    pub async fn start(config: RelayConfig, owner: &str, port: u16) -> Result<Inbox, StartError> {
+        Self::start_at(config, owner, port, None).await
+    }
+
+    /// As [`start`](Self::start), taking connections from Tor at `place`. None: at any port.
+    pub async fn start_at(mut config: RelayConfig, owner: &str, port: u16, place: Option<Place>) -> Result<Inbox, StartError> {
         let (told, presence) = mpsc::unbounded_channel();
         config.owner = Some(owner.to_owned());
         config.on_presence = Some(Arc::new(move |name: &str, _| {
             let _ = told.send(name.to_owned());
         }));
         let mut server = RelayServer::start(config, "127.0.0.1", port).await?;
-        match server.accept_from_tor().await {
-            Ok(tor_port) => Ok(Inbox { server, presence, tor_port }),
+        match server.accept_from_tor(place).await {
+            Ok(tor_place) => {
+                let port = server.port();
+                Ok(Inbox { network: Arc::new(Here { server: Mutex::new(Some(server)), port }), presence, tor_place })
+            }
             Err(e) => {
                 server.stop().await;
                 Err(StartError::Io(e))
@@ -177,19 +230,20 @@ impl Inbox {
         }
     }
 
-    /// Where your own Chatty logs in to it.
-    pub fn port(&self) -> u16 {
-        self.server.port()
+    /// One that `network` runs, which has its onion service at `tor_place`. `presence` has the name of whoever
+    /// arrives or leaves.
+    pub fn run_by(network: Arc<dyn Network>, presence: mpsc::UnboundedReceiver<String>, tor_place: Place) -> Inbox {
+        Inbox { network, presence, tor_place }
     }
 
     /// Stop it (when it is not handed to a [`Mesh`]).
     pub async fn stop(&mut self) {
-        self.server.stop().await;
+        self.network.stop().await;
     }
 
     /// Where its onion service points.
-    pub fn tor_port(&self) -> u16 {
-        self.tor_port
+    pub fn tor_place(&self) -> &Place {
+        &self.tor_place
     }
 }
 
@@ -263,7 +317,7 @@ enum Event {
     /// Appear online or offline from now on, dialing through this Tor if it is another one.
     Appear {
         online: bool,
-        proxy: Option<SocketAddr>,
+        proxy: Option<Place>,
         done: oneshot::Sender<()>,
     },
     /// Your Tor started again.
@@ -291,17 +345,17 @@ impl Mesh {
         Self::start_as(config, inbox, true).await
     }
 
-    async fn start_as(config: MeshConfig, mut inbox: Inbox, hidden: bool) -> Result<Mesh, LoginError> {
+    async fn start_as(config: MeshConfig, inbox: Inbox, hidden: bool) -> Result<Mesh, LoginError> {
         let Some(pin) = config.own.fingerprint else {
-            inbox.server.stop().await;
+            inbox.network.stop().await;
             return Err(LoginError { message: "your inbox has no certificate".into(), kind: LoginFailure::Other });
         };
         let checks = Arc::new(GroupCheck::new(config.contacts.clone(), config.listener.clone(), config.options.check_grace));
-        let local = log_in_at_home(&config, inbox.port(), pin, checks.clone()).await;
+        let local = log_in_at_home(&config, &*inbox.network, pin, checks.clone()).await;
         let local = match local {
             Ok(local) => local,
             Err(e) => {
-                inbox.server.stop().await;
+                inbox.network.stop().await;
                 return Err(e);
             }
         };
@@ -312,7 +366,7 @@ impl Mesh {
         let listener = config.listener.clone();
         let coordinator = Coordinator {
             config,
-            server: inbox.server,
+            network: inbox.network,
             pin,
             checks,
             returning: None,
@@ -364,7 +418,7 @@ impl Mesh {
     /// reaching others through the Tor at `proxy` from now on, if given.
     ///
     /// The links that friends made to your inbox end with the Tor that published it.
-    pub async fn appear(&self, online: bool, proxy: Option<SocketAddr>) {
+    pub async fn appear(&self, online: bool, proxy: Option<Place>) {
         let (done, wait) = oneshot::channel();
         if self.inner.events.send(Event::Appear { online, proxy, done }).is_ok() {
             let _ = wait.await;
@@ -521,18 +575,18 @@ fn joined(failed: Vec<String>) -> Result<(), ClientError> {
     }
 }
 
-/// Your own login to your inbox, which listens on 127.0.0.1:`port`.
+/// Your own login to your inbox.
 fn log_in_at_home(
     config: &MeshConfig,
-    port: u16,
+    network: &dyn Network,
     pin: [u8; 32],
     checks: Arc<GroupCheck>,
 ) -> impl Future<Output = Result<Client, LoginError>> + Send + 'static {
-    let mut target = Target::new("127.0.0.1", port, Security::Pinned(pin), *config.identity.public());
-    target.name = Some(config.own.host.clone());
+    let target = Target::new(&config.own.host, config.own.port, Security::Pinned(pin), *config.identity.public());
     let (username, identity, contacts) = (config.username.clone(), config.identity.clone(), config.contacts.clone());
     let (listener, files, options) = (config.listener.clone(), (config.files)(), config.options);
-    async move { Client::connect_with(&username, identity, contacts, listener, files, options, &target, checks).await }
+    let connecting = network.home(&target);
+    async move { Client::connect_over(connecting.await?, &username, identity, contacts, listener, files, options, &target, checks).await }
 }
 
 /// A link to a friend's inbox carries that friend only.
@@ -554,7 +608,7 @@ impl Contacts for Only {
 /// Owns everything that changes: one event at a time.
 struct Coordinator {
     config: MeshConfig,
-    server: RelayServer,
+    network: Arc<dyn Network>,
     /// Your inbox's certificate.
     pin: [u8; 32],
     /// What arrived in groups, over any link.
@@ -653,7 +707,7 @@ impl Coordinator {
             return false;
         }
         let wait = waits.remove(0);
-        let login = log_in_at_home(&self.config, self.server.port(), self.pin, self.checks.clone());
+        let login = log_in_at_home(&self.config, &*self.network, self.pin, self.checks.clone());
         let events = self.events.clone();
         let renewing = tokio::spawn(async move {
             tokio::time::sleep(wait).await;
@@ -705,7 +759,7 @@ impl Coordinator {
         self.routes.lock().unwrap().hidden
     }
 
-    fn on_appear(&mut self, online: bool, proxy: Option<SocketAddr>) {
+    fn on_appear(&mut self, online: bool, proxy: Option<Place>) {
         if let Some(proxy) = proxy {
             self.config.proxy = proxy;
         }
@@ -722,6 +776,13 @@ impl Coordinator {
         };
         for link in dialed.into_values() {
             self.retire(link.client, Duration::ZERO);
+        }
+        if !online {
+            // Nor does one stay that was to be closed later: whoever has it would still see you.
+            self.retire_timers.abort_all();
+            for client in std::mem::take(&mut self.retiring) {
+                self.retire(client, Duration::ZERO);
+            }
         }
     }
 
@@ -744,7 +805,7 @@ impl Coordinator {
             return;
         }
         // The relay's word is a hint (a reconnect can report out of order): ask it.
-        if self.server.is_online(name) {
+        if self.network.is_online(name) {
             self.routes.lock().unwrap().present.insert(name.to_owned());
             self.came.entry(name.to_owned()).or_insert_with(Instant::now);
             self.settle(name);
@@ -818,7 +879,7 @@ impl Coordinator {
         self.dialing.insert(name.clone());
         self.tried.insert(name.clone(), inbox.clone());
         let mut target = Target::new(&inbox.host, inbox.port, Security::Pinned(pin), owner);
-        target.proxy = Some(self.config.proxy);
+        target.proxy = Some(self.config.proxy.clone());
         target.timeout = self.config.timing.dial_timeout;
         let config = &self.config;
         let (username, identity, listener, options) =
@@ -826,8 +887,14 @@ impl Coordinator {
         let contacts: Arc<dyn Contacts> = Arc::new(Only { contacts: config.contacts.clone(), name: name.clone() });
         let files = (config.files)();
         let (events, checks) = (self.events.clone(), self.checks.clone());
+        let connecting = self.network.dial(&target);
         tokio::spawn(async move {
-            let result = Client::connect_with(&username, identity, contacts, listener, files, options, &target, checks).await;
+            let result = match connecting.await {
+                Ok(connection) => {
+                    Client::connect_over(connection, &username, identity, contacts, listener, files, options, &target, checks).await
+                }
+                Err(e) => Err(e),
+            };
             let _ = events.send(Event::Dialed { name, inbox, waits, result });
         });
     }
@@ -979,7 +1046,7 @@ impl Coordinator {
             closing.spawn(async move { client.close().await });
         }
         while closing.join_next().await.is_some() {}
-        self.server.stop().await;
+        self.network.stop().await;
         self.linked.send_if_modified(|current| {
             let changed = !current.is_empty();
             current.clear();
@@ -1024,7 +1091,7 @@ mod tests {
             options: Options::default(),
             timing: Timing { returns: vec![Duration::ZERO, Duration::from_millis(100)], ..Timing::default() },
             own,
-            proxy: "127.0.0.1:9".parse().unwrap(),
+            proxy: Place::here(9),
         };
         let mesh = Mesh::start(config, Inbox::start(relay, "alice", 0).await.unwrap()).await.unwrap();
         let login = || mesh.inner.routes.lock().unwrap().local.clone();

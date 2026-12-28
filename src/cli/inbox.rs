@@ -42,8 +42,8 @@ pub fn address_ends(address: &Relay) -> String {
 /// are kept), and a certificate for its address. Tor runs only for a moment, and nobody can find it then.
 pub(super) fn make_onion(directory: &Path, port: u16) -> Result<Relay> {
     prepare_relay_directory(directory)?; // before Tor writes anything there
-    let service =
-        tor::OnionService::start(directory, port, port, false, tor_auth::nobody(), logging::silent()).map_err(CliError::Message)?;
+    let service = tor::OnionService::start(directory, port, tor::Place::here(port), false, tor_auth::nobody(), logging::silent())
+        .map_err(CliError::Message)?;
     let address = service.address.clone();
     drop(service);
     let (cert, _) = ensure_certificate(directory, &address)?;
@@ -55,12 +55,12 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 /// Start a Tor of Chatty's own for the onion service `name`, whose keys are in
-/// `directory`, sending connections to `tor_port` and a way to reach others.
+/// `directory`, sending connections to `inbox` and a way to reach others.
 pub(super) async fn run_onion_service(
     directory: &Path,
     name: &str,
     port: u16,
-    tor_port: u16,
+    inbox: tor::Place,
     access: FindAccess,
     log: Log,
 ) -> Result<tor::OnionService> {
@@ -68,10 +68,14 @@ pub(super) async fn run_onion_service(
         log(Level::Warning, &note);
     }
     let owned = directory.to_owned();
-    let service = tokio::task::spawn_blocking(move || tor::OnionService::start(&owned, port, tor_port, true, access, log))
-        .await
-        .map_err(|e| CliError::Message(e.to_string()))?
-        .map_err(CliError::Message)?;
+    let start = move || {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+            return launcher.start_tor(Some(port), access, log); // (it knows the folder and your inbox)
+        }
+        tor::OnionService::start(&owned, port, inbox, true, access, log)
+    };
+    let service = tokio::task::spawn_blocking(start).await.map_err(|e| CliError::Message(e.to_string()))?.map_err(CliError::Message)?;
     if service.address != name {
         return fail(format!(
             "the onion service's keys are for {}, not {name}; did they change? Put {} back from a backup, or remove it and run 'chatty direct on' for a new address",
@@ -88,10 +92,14 @@ pub(super) async fn run_unpublished(directory: &Path, access: FindAccess, log: L
         log(Level::Warning, &note);
     }
     let owned = directory.to_owned();
-    tokio::task::spawn_blocking(move || tor::OnionService::unpublished(&owned, access, log))
-        .await
-        .map_err(|e| CliError::Message(e.to_string()))?
-        .map_err(CliError::Message)
+    let start = move || {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(launcher) = crate::parts::launcher::does_the_rest() {
+            return launcher.start_tor(None, access, log);
+        }
+        tor::OnionService::unpublished(&owned, access, log)
+    };
+    tokio::task::spawn_blocking(start).await.map_err(|e| CliError::Message(e.to_string()))?.map_err(CliError::Message)
 }
 
 /// The warnings of your inbox, while this chat is open.

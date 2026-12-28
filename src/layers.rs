@@ -8,7 +8,7 @@
 use std::fmt;
 
 use crate::keystore::{KeyStore, Protection};
-use crate::{guard, hardening, hardware, integrity, lockdown, locked, starter, tor, tor_bundle, vault};
+use crate::{guard, hardening, hardware, integrity, lockdown, locked, sandbox, starter, tor, tor_bundle, vault};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -72,10 +72,14 @@ pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
         Layer { name: "key tied to this computer", state: tied(store) },
     ];
     #[cfg(target_os = "linux")]
-    layers.insert(6, Layer { name: "hidden keys", state: hidden() });
+    {
+        layers.insert(6, Layer { name: "hidden keys", state: hidden() });
+        layers.insert(3, Layer { name: "fixed code", state: fixed_code() });
+    }
     if let Some(closed) = starter::closed_from_start() {
         layers.insert(3, Layer { name: "closed from the start", state: closed.map_or_else(State::Missing, |()| State::On) });
     }
+    layers.extend(sandbox(sandbox::state(), shown, sandbox::limits_files()).map(|state| Layer { name: "sandbox", state }));
     let Ok(chosen) = store.protection() else { return layers };
     let devices = if hardware::supported() {
         on_or(hardware::watching(), ON)
@@ -119,6 +123,16 @@ pub fn line(layers: &[Layer]) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn fixed_code() -> State {
+    use crate::sandbox::{code_is_fixed, Open};
+    match code_is_fixed() {
+        Ok(()) => State::On,
+        Err(Open::TooOld(why)) => State::NotHere(why.into()),
+        Err(Open::Failed(why)) => State::Missing(why),
+    }
+}
+
 fn program() -> State {
     if lockdown::running_locked() {
         return locked_program();
@@ -154,6 +168,19 @@ fn kernel_guard(status: guard::Status, unsupported: Option<String>) -> State {
         (guard::Status::Off, None) => State::Missing(ON.into()),
         (guard::Status::Unsupported, None) => State::NotHere("this system cannot run it".into()),
         (status, None) => State::Missing(status.to_string()),
+    }
+}
+
+/// Whether each part of this chat may only do what it needs. What is no chat has one process, and no such
+/// limits: it says only if this system couldn't limit all that a chat has.
+fn sandbox(parts: Option<sandbox::State>, shown: Shown, files: Result<(), String>) -> Option<State> {
+    match (parts, files) {
+        (Some(sandbox::State::Limited), _) => Some(State::On),
+        (Some(sandbox::State::Open(why)), _) => Some(State::Missing(why)),
+        (Some(sandbox::State::NotHere(why)), _) => Some(State::NotHere(why)),
+        (None, Err(why)) => Some(State::NotHere(why)),
+        (None, Ok(())) if shown == Shown::Nowhere => None,
+        (None, Ok(())) => Some(State::Missing("this chat is one process, which may do all that you may".into())),
     }
 }
 
@@ -261,6 +288,17 @@ mod tests {
             assert!(matches!(kernel_guard(status, None), State::Missing(_)), "{status:?}");
         }
         assert!(matches!(kernel_guard(Off, Some("no".into())), State::NotHere(_)));
+    }
+
+    #[test]
+    fn a_chat_without_its_limits_says_so() {
+        use sandbox::State::*;
+        let of = |parts, shown| sandbox(parts, shown, Ok(()));
+        assert_eq!(of(Some(Limited), Shown::Window), Some(State::On));
+        assert!(matches!(of(Some(Open("x".into())), Shown::Window), Some(State::Missing(_))));
+        assert!(matches!(of(None, Shown::Lines), Some(State::Missing(_))));
+        assert_eq!(of(None, Shown::Nowhere), None, "a command is no chat");
+        assert_eq!(sandbox(None, Shown::Nowhere, Err("old".into())), Some(State::NotHere("old".into())));
     }
 
     #[test]

@@ -82,6 +82,16 @@ struct Person {
     /// `Timing::lasted`: none, so that any link counts as one that lasted
     lasted: Duration,
     options: Options,
+    /// Your inbox and connections are run as in the program: by another part of Chatty (on Linux a thread here, on Windows a
+    /// process with all its limits).
+    #[cfg(any(target_os = "linux", windows))]
+    apart: bool,
+    /// The part that handles their files, then.
+    #[cfg(any(target_os = "linux", windows))]
+    handles: Mutex<Option<Arc<chatty::parts::files::Files>>>,
+    /// Its certificate and key, as files.
+    #[cfg(any(target_os = "linux", windows))]
+    pem: [std::path::PathBuf; 2],
     _dir: tempfile::TempDir,
 }
 
@@ -101,6 +111,12 @@ impl Person {
             first: vec![],
             lasted: Duration::ZERO,
             options: fast(),
+            #[cfg(any(target_os = "linux", windows))]
+            apart: false,
+            #[cfg(any(target_os = "linux", windows))]
+            handles: Mutex::default(),
+            #[cfg(any(target_os = "linux", windows))]
+            pem: [cert, key],
             _dir: dir,
         }
     }
@@ -109,6 +125,10 @@ impl Person {
     fn files(&self) -> chatty::mesh::FileInboxes {
         let (folder, listener) = (self._dir.path().join("downloads"), self.recorder.clone());
         std::fs::create_dir_all(&folder).unwrap();
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(files) = self.handles.lock().unwrap().clone() {
+            return Arc::new(move || Some(FileInbox::saving(files.clone(), listener.clone(), InboxLimits::default())));
+        }
         Arc::new(move || Some(FileInbox::new(&folder, listener.clone(), InboxLimits::default())))
     }
 
@@ -135,8 +155,11 @@ impl Person {
         let mut relay = RelayConfig::new(&self.own.host, self.identity.clone(), Some(self.tls.clone()), logging::silent());
         relay.members = Some(Arc::new(Members { me: (self.name.clone(), self.key()), book: self.book.clone() }));
         relay.limits = Limits { member_recheck: Duration::from_millis(100), login_burst: 20, ..Limits::default() };
+        #[cfg(any(target_os = "linux", windows))]
+        let inbox = if self.apart { self.inbox_apart().await } else { Inbox::start(relay, &self.name, 0).await.unwrap() };
+        #[cfg(not(any(target_os = "linux", windows)))]
         let inbox = Inbox::start(relay, &self.name, 0).await.unwrap();
-        tor.publish(&self.own.host, inbox.tor_port());
+        tor.publish(&self.own.host, inbox.tor_place());
         let config = MeshConfig {
             username: self.name.clone(),
             identity: self.identity.clone(),
@@ -155,9 +178,69 @@ impl Person {
                 dial_timeout: Duration::from_secs(3),
             },
             own: self.own.clone(),
-            proxy: tor.address(),
+            proxy: tor.address().into(),
         };
         self.mesh = Some(Mesh::start(config, inbox).await.unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    async fn inbox_apart(&self) -> Inbox {
+        use chatty::parts::{launcher, network, Over};
+        let over = Over::default();
+        #[cfg(windows)]
+        let (to_network, launcher) = {
+            let made = chatty::parts::start::make(|_| vec!["--exact", "a_part_of_chatty", "--nocapture"]).unwrap();
+            let (pids, (keeps, begun)) = (launcher::Pids::default(), made.saves);
+            let serving = launcher::Serving::start(made.to_key_holder, made.to_network, Some(made.to_files), pids).unwrap();
+            serving.save(keeps, begun).unwrap();
+            let others = made.key_holder.others().unwrap();
+            // (they end with their links)
+            std::mem::forget(made.workers);
+            let (launcher, home) = (Arc::new(others.launcher), self._dir.path());
+            let start = chatty::parts::files::Files::start;
+            let handles = start(others.files, launcher.clone(), home, &home.join("downloads"), over.clone()).unwrap();
+            *self.handles.lock().unwrap() = Some(Arc::new(handles));
+            (others.network, launcher)
+        };
+        #[cfg(not(windows))]
+        let (to_network, launcher) = {
+            use chatty::parts::{channel::pair, files};
+            let (launcher_to_us, to_launcher) = launcher::lanes().unwrap();
+            let (launcher_to_network, network_to_launcher) = pair().unwrap();
+            let (to_network, network_to_us) = pair().unwrap();
+            std::thread::spawn(move || network::run(network_to_us, network_to_launcher).unwrap());
+            let (launcher_to_files, files_to_launcher) = pair().unwrap();
+            let [(a, x), (b, y), (c, z)] = std::array::from_fn(|_| pair().unwrap());
+            std::thread::spawn(move || {
+                let folder = files::begin(&x, |_| Ok(())).unwrap().unwrap();
+                files::run([x, y, z], files_to_launcher, folder).unwrap();
+            });
+            launcher::Serving::start(launcher_to_us, launcher_to_network, Some(launcher_to_files), launcher::Pids::default()).unwrap();
+            let (launcher, home) = (Arc::new(launcher::Launcher::new(to_launcher).unwrap()), self._dir.path());
+            let handles = files::Files::start([a, b, c], launcher.clone(), home, &home.join("downloads"), over.clone()).unwrap();
+            *self.handles.lock().unwrap() = Some(Arc::new(handles));
+            (to_network, launcher)
+        };
+        let inbox = network::Inbox {
+            host: self.own.host.clone(),
+            username: self.name.clone(),
+            certificate: std::fs::read(&self.pem[0]).unwrap(),
+            key: std::fs::read(&self.pem[1]).unwrap().into(),
+            identity: self.identity.clone(),
+            members: Arc::new(Members { me: (self.name.clone(), self.key()), book: self.book.clone() }),
+            log: logging::silent(),
+        };
+        network::Network::start(to_network, launcher, inbox, None, over).await.unwrap()
+    }
+
+    /// A file as the chat sends it.
+    #[cfg(any(target_os = "linux", windows))]
+    fn to_send(&self, path: &std::path::Path) -> OutgoingFile {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(files) = &*self.handles.lock().unwrap() {
+            return chatty::files::Prepares::for_sending(&**files, path, MAX_FILE_SIZE, true).unwrap();
+        }
+        OutgoingFile::for_sending(path, MAX_FILE_SIZE, true).unwrap()
     }
 
     async fn stop(&mut self, tor: &FakeTor) {
@@ -239,8 +322,8 @@ fn starting_at_once_leaves_one_link_at_the_lower_keys_inbox_and_loses_nothing() 
         // whoever saw the friend arrive first would not dial at all, and there would be one link.
         tor.together.store(2, Ordering::Relaxed);
         let (a, b) = (Inbox::start(config(&alice), "alice", 0).await.unwrap(), Inbox::start(config(&bob), "bob", 0).await.unwrap());
-        tor.publish(&alice.own.host, a.tor_port());
-        tor.publish(&bob.own.host, b.tor_port());
+        tor.publish(&alice.own.host, a.tor_place());
+        tor.publish(&bob.own.host, b.tor_place());
         let (ma, mb) = tokio::join!(Mesh::start(mesh_config(&alice, &tor), a), Mesh::start(mesh_config(&bob, &tor), b));
         (alice.mesh, bob.mesh) = (Some(ma.unwrap()), Some(mb.unwrap()));
         alice.linked_with(&["bob"]).await;
@@ -295,7 +378,7 @@ fn mesh_config(person: &Person, tor: &FakeTor) -> MeshConfig {
             ..Timing::default()
         },
         own: person.own.clone(),
-        proxy: tor.address(),
+        proxy: tor.address().into(),
     }
 }
 
@@ -363,7 +446,7 @@ fn a_friend_who_drops_in_between_is_not_dialed_without_end_either() {
         bob.start(&tor).await;
         let dials = || tor.asked.lock().unwrap().iter().filter(|n| **n == alice.own.host).count();
         let mut target = Target::new(&bob.own.host, bob.own.port, Security::Pinned(bob.own.fingerprint.unwrap()), bob.key());
-        target.proxy = Some(tor.address());
+        target.proxy = Some(tor.address().into());
         for drops in 1..=4 {
             bob.linked_with(&["alice"]).await;
             assert_eq!(dials(), drops);
@@ -506,7 +589,7 @@ fn a_first_dial_that_fails_is_tried_again_until_the_friend_can_be_reached() {
         tor.withdraw(&alice.own.host);
         tor.missed(&bob.own.host).await;
         let port = tor.withdrawn(&bob.own.host);
-        tor.publish(&bob.own.host, port);
+        tor.publish(&bob.own.host, &port);
         alice.linked_with(&["bob"]).await;
         bob.linked_with(&["alice"]).await;
         alice.say("bob", "found you").await;
@@ -717,6 +800,99 @@ fn friends_in_a_group_compare_what_they_got_whatever_link_it_came_by() {
         carol.recorder.wait_for_notice(&["alice says bob", "friends", "did not reach you"]).await;
         for person in &mut people {
             person.stop(&tor).await;
+        }
+    });
+}
+
+/// This test program as a part of one of the tests below, which starts it so.
+#[cfg(windows)]
+#[test]
+fn a_part_of_chatty() {
+    if std::env::var_os("CHATTY_PART").is_some() {
+        std::process::exit(chatty::starter::run(&[]).unwrap());
+    }
+}
+
+/// Two friends, linked: with `apart`, another part of Chatty runs their connections.
+#[cfg(any(target_os = "linux", windows))]
+async fn two_linked(tor: &FakeTor, apart: bool, options: Options) -> (Person, Person) {
+    let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
+    friends(&[&alice, &bob]);
+    for person in [&mut alice, &mut bob] {
+        (person.apart, person.options) = (apart, options);
+    }
+    bob.start(tor).await;
+    tor.missed(&alice.own.host).await;
+    alice.start(tor).await;
+    alice.linked_with(&["bob"]).await;
+    bob.linked_with(&["alice"]).await;
+    (alice, bob)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn friends_chat_through_parts_of_chatty_that_have_no_keys() {
+    run(async {
+        let tor = FakeTor::start().await;
+        let (mut alice, mut bob) = two_linked(&tor, true, Options::default()).await;
+        alice.say("bob", "hello").await;
+        bob.say("alice", "hi").await;
+        assert_eq!((bob.recorder.next_text().await, alice.recorder.next_text().await), ("hello".into(), "hi".into()));
+        // A file, larger than all that waits on the way.
+        let (data, path) = (vec![7u8; 3 << 20], alice._dir.path().join("a.bin"));
+        std::fs::write(&path, &data).unwrap();
+        let file = alice.to_send(&path);
+        alice.mesh().send_file(&direct("bob"), &file, Box::new(|_| {})).await.unwrap();
+        assert!(until(|| !bob.recorder.files.lock().unwrap().is_empty()).await, "{:?}", bob.recorder.notices());
+        assert_eq!(std::fs::read(&bob.recorder.files.lock().unwrap()[0].3).unwrap(), data);
+        // A link that drops is seen to, and made again.
+        tor.cut(&bob.own.host);
+        assert!(until(|| bob.linked().is_empty()).await);
+        alice.linked_with(&["bob"]).await;
+        bob.linked_with(&["alice"]).await;
+        alice.say("bob", "again").await;
+        assert_eq!(bob.recorder.next_text().await, "again");
+        // Who is no friend any more is not let in.
+        bob.remove("alice");
+        alice.stop(&tor).await;
+        assert!(until(|| bob.linked().is_empty()).await);
+        alice.start(&tor).await;
+        assert!(until(|| alice.recorder.notices().iter().any(|text| text.contains("did not let you in"))).await);
+        assert!(bob.linked().is_empty());
+        alice.stop(&tor).await;
+        bob.stop(&tor).await;
+    });
+}
+
+/// How fast a file goes from one friend to another, with the network code in the same part as the keys and in
+/// another. Not part of the normal run:
+///
+///     cargo test --release --test mesh file_speed -- --ignored --nocapture
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore]
+fn file_speed_with_and_without_parts() {
+    run(async {
+        let size = std::env::var("CHATTY_BENCH_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(32) << 20;
+        // As fast as it goes: by default Chatty paces itself, which would hide a slower way.
+        for (paced, options) in [(true, Options::default()), (false, Options { file_rate: 1e6, ..Options::default() })] {
+            for apart in [false, true, false, true] {
+                let tor = FakeTor::start().await;
+                let (mut alice, mut bob) = two_linked(&tor, apart, options).await;
+                let path = alice._dir.path().join("a.bin");
+                std::fs::write(&path, vec![7u8; size]).unwrap();
+                let file = alice.to_send(&path);
+                let start = std::time::Instant::now();
+                alice.mesh().send_file(&direct("bob"), &file, Box::new(|_| {})).await.unwrap();
+                while bob.recorder.files.lock().unwrap().is_empty() {
+                    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", bob.recorder.notices());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let speed = (size >> 20) as f64 / start.elapsed().as_secs_f64();
+                println!("paced: {paced}, in parts: {apart}: {speed:.1} MiB/s");
+                alice.stop(&tor).await;
+                bob.stop(&tor).await;
+            }
         }
     });
 }

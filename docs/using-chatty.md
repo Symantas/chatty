@@ -231,7 +231,9 @@ passphrase: whoever can start Chatty as you could delete the files anyway.
   aren't followed. What stays in Chatty's folder is listed. A `bridges.txt` you
   put there for Chatty does go.
 - **If it is cut short,** by a power cut for example, the next start of Chatty
-  finishes it before anything else.
+  finishes it before anything else. If it was to take received files, the program
+  or other profiles too, that start asks you once more. Without a yes they stay,
+  and Chatty says how to erase them.
 
 While a Chatty is open in the same folder, `chatty wipe` erases nothing and says
 so: close that one first. In a script, add `--yes`.

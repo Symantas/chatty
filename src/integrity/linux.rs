@@ -375,16 +375,19 @@ pub fn modules() -> Vec<String> {
     text.lines().filter_map(|line| Some(line.split(' ').next()?.to_owned())).collect()
 }
 
-/// Every file that is this process's memory: /proc has one for the process
+/// Every file that is the memory of process `pid`: /proc has one for the process
 /// and more for each of its threads.
-fn our_memory() -> Vec<FileId> {
-    let own = std::process::id();
-    let threads = proc::list(format!("/proc/{own}/task")).into_iter().flatten();
+fn memory_of(pid: u32) -> Vec<FileId> {
+    let threads = proc::list(format!("/proc/{pid}/task")).into_iter().flatten();
     threads
-        .flat_map(|thread| [format!("/proc/{own}/task/{thread}/mem"), format!("/proc/{thread}/mem")])
-        .chain([format!("/proc/{own}/mem")])
+        .flat_map(|thread| [format!("/proc/{pid}/task/{thread}/mem"), format!("/proc/{thread}/mem")])
+        .chain([format!("/proc/{pid}/mem")])
         .filter_map(|path| file_id(&path))
         .collect()
+}
+
+fn our_memory() -> Vec<FileId> {
+    memory_of(std::process::id())
 }
 
 /// Whether the open file `fd` of process `pid` is one of `memory`. What the
@@ -427,13 +430,35 @@ pub fn memory_holders() -> Vec<String> {
         proc::blind("which file is Chatty's memory can't be told, so neither who has it open".into());
         return Vec::new();
     }
+    open_in_others(&memory, &[own])
+}
+
+/// The same for all of Chatty's processes, `parts`. An error if which files their memory is can't be told.
+pub fn holders_of(parts: &[u32]) -> Result<Vec<String>, String> {
+    // Where /proc hides the programs of others (hidepid), it hides those too, as they are closed: then only
+    // what can be seen is looked at, as `not_inspected` says.
+    let hidden = !Path::new("/proc/1").exists();
+    let mut memory = Vec::new();
+    for &pid in parts {
+        let files = memory_of(pid);
+        // (one that has ended has none)
+        if files.is_empty() && !hidden && Path::new(&format!("/proc/{pid}/mem")).exists() {
+            return Err("which file is Chatty's memory can't be told, so neither who has it open".into());
+        }
+        memory.extend(files);
+    }
+    Ok(open_in_others(&memory, parts))
+}
+
+/// Who has one of the files `memory` open, but for the processes `own`.
+fn open_in_others(memory: &[FileId], own: &[u32]) -> Vec<String> {
     let holds = |pid: u32| {
         let fds = proc::list(format!("/proc/{pid}/fd")).ok()?;
         fds.iter()
-            .any(|fd| is_open_in(pid, fd, &memory))
+            .any(|fd| is_open_in(pid, fd, memory))
             .then(|| format!("{} (process {pid}) has Chatty's memory open, to read or change it", name_of(pid)))
     };
-    pids().filter(|&pid| pid != own).filter_map(holds).collect()
+    pids().filter(|pid| !own.contains(pid)).filter_map(holds).collect()
 }
 
 /// Whether the text of a /proc stat file is that of a thread of the kernel's own.
