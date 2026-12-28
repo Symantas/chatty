@@ -65,7 +65,7 @@ use crate::chats::{new_id, Conversation};
 use crate::client::{
     self, not_sent_to, Client, ClientError, Connection, Contacts, Listener, LoginError, LoginFailure, Options, Security, Target,
 };
-use crate::crypto::{Identity, PublicIdentity};
+use crate::crypto::{PublicIdentity, Signer};
 use crate::files::{FileInbox, FilePart, OutgoingFile};
 use crate::group_check::GroupCheck;
 use crate::keystore::{plausible_inboxes, Relay};
@@ -136,7 +136,7 @@ impl Default for Timing {
 
 pub struct MeshConfig {
     pub username: String,
-    pub identity: Arc<Identity>,
+    pub identity: Arc<Signer>,
     /// Live: who may chat with you.
     pub contacts: Arc<dyn Contacts>,
     pub inboxes: Arc<dyn Inboxes>,
@@ -589,6 +589,9 @@ fn log_in_at_home(
     async move { Client::connect_over(connecting.await?, &username, identity, contacts, listener, files, options, &target, checks).await }
 }
 
+/// How often to look whether you typed your passphrase again (see [`Signer`]).
+const LOOK_FOR_KEY: Duration = Duration::from_millis(500);
+
 /// A link to a friend's inbox carries that friend only.
 struct Only {
     contacts: Arc<dyn Contacts>,
@@ -708,9 +711,13 @@ impl Coordinator {
         }
         let wait = waits.remove(0);
         let login = log_in_at_home(&self.config, &*self.network, self.pin, self.checks.clone());
-        let events = self.events.clone();
+        let (events, identity) = (self.events.clone(), self.config.identity.clone());
         let renewing = tokio::spawn(async move {
             tokio::time::sleep(wait).await;
+            // Without a helper key that counts there is no login: not a try that failed, but one that waits for your passphrase.
+            while !identity.counts(identity.now()) {
+                tokio::time::sleep(LOOK_FOR_KEY).await;
+            }
             let result = login.await;
             let _ = events.send(Event::Returned { waits, result });
         });
@@ -963,6 +970,10 @@ impl Coordinator {
                 "{name}'s inbox hung up, or runs another version of Chatty. If one of you has not upgraded yet, you can't chat with \
                  each other: everyone has to upgrade"
             ),
+            LoginFailure::Clock => format!(
+                "could not connect to {name}: your two computers do not have the same time. Check the date, the time and the time \
+                 zone on both"
+            ),
             _ => return, // offline, most likely: they dial you when they start
         };
         if self.told.insert(name.to_owned()) {
@@ -1076,7 +1087,7 @@ mod tests {
         let host = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
         let (cert, key) = crate::tls::ensure_certificate(dir.path(), host).unwrap();
         let own = Relay::new(host, 7878, Some(crate::tls::certificate_fingerprint(&cert).unwrap())).unwrap();
-        let identity = Arc::new(Identity::generate());
+        let identity = Arc::new(Signer::generate());
         let mut relay =
             RelayConfig::new(host, identity.clone(), Some(crate::tls::server_config(&cert, &key).unwrap()), crate::logging::silent());
         relay.members = Some(Arc::new(HashMap::from([("alice".to_string(), *identity.public())])));
@@ -1114,7 +1125,7 @@ mod tests {
 
     #[test]
     fn a_link_to_a_friends_inbox_knows_that_friend_only() {
-        let (bob, carol) = (*Identity::generate().public(), *Identity::generate().public());
+        let (bob, carol) = (*Signer::generate().public(), *Signer::generate().public());
         let everyone: Arc<dyn Contacts> = Arc::new(HashMap::from([("bob".to_string(), bob), ("carol".to_string(), carol)]));
         let only = Only { contacts: everyone.clone(), name: "bob".into() };
         assert_eq!((only.get("bob"), only.get("carol"), only.get("dave")), (Some(bob), None, None));

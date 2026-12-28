@@ -29,6 +29,9 @@
 //!   keyring, a file), one lookup at a time, and again every few seconds for
 //!   everyone the relay remembers: a removed contact is disconnected within
 //!   two rechecks (20 seconds).
+//! * A login lasts no longer than the helper keys that signed it, the visitor's and the
+//!   owner's (see `crypto::Lasts`). Either side renews it on the open connection: it signs the same
+//!   login again with its new helper key, in another `auth` or `challenge`.
 //! * Each user has a message rate limit and a login rate limit, which last
 //!   across reconnects; every connection has an idle timeout.
 //! * Each client has an outbound queue with its own writer task, bounded in
@@ -46,7 +49,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
@@ -57,11 +60,11 @@ use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 use crate::client::Contacts;
-use crate::crypto::{constant_time_eq, random_bytes, Identity, PublicIdentity, SIGNATURE_SIZE};
+use crate::crypto::{constant_time_eq, random_bytes, Clock, Lasts, Proof, ProofError, PublicIdentity, Signer};
 use crate::logging::{Level, Log};
 use crate::protocol::{
     check_server_name, frame, FrameReader, FrameWriter, Login, Message, ProtocolError, Stream, MAX_FRAME, MAX_LOGIN_FRAME, OTHER_OWNER,
-    PROTOCOL_VERSION,
+    OTHER_TIME, PROTOCOL_VERSION,
 };
 use crate::screen::BoxFuture;
 use crate::tls::login_binding;
@@ -90,22 +93,26 @@ const MAX_TRACKED_NETWORKS: usize = 4096;
 const DETAILED_REFUSALS: usize = 5;
 /// How long a kicked client has to take the reason before it is cut off.
 const KICK_GRACE: Duration = Duration::from_secs(1);
+/// Whoever has the owner's key has this long to renew a login with it.
+const RENEW_WITHIN: Duration = Duration::from_secs(5);
+/// Why someone is disconnected whose login was not renewed in time.
+const RAN_OUT: &str = "your login has run out, as it does once a day: connect again";
 
 /// Whose relay it is. Where the relay runs apart from the owner's key, that is asked for each signature.
 pub trait Owner: Send + Sync {
     fn public(&self) -> &PublicIdentity;
     /// The signature of [`Login::owner_payload`] with the relay's `nonce`, and of nothing else.
-    /// None: whoever has the key is gone.
-    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<[u8; SIGNATURE_SIZE]>>;
+    /// None: whoever has the key is gone, or the key has run out.
+    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<Proof>>;
 }
 
-impl Owner for Identity {
+impl Owner for Signer {
     fn public(&self) -> &PublicIdentity {
-        Identity::public(self)
+        Signer::public(self)
     }
 
-    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<[u8; SIGNATURE_SIZE]>> {
-        Box::pin(std::future::ready(Some(self.sign(&login.owner_payload(&nonce)))))
+    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<Proof>> {
+        Box::pin(std::future::ready(self.sign(|by| login.owner_payload(&nonce, by)).ok()))
     }
 }
 
@@ -323,10 +330,26 @@ struct ClientHandle {
     /// The user's message rate, shared by all their connections.
     rate: Arc<Mutex<TokenBucket>>,
     log: Log,
+    login: OpenLogin,
+}
+
+/// A login that was let in: what its signatures were for, and until when it lasts.
+struct OpenLogin {
+    binding: [u8; 32],
+    theirs: [u8; 32],
+    ours: [u8; 32],
+    lasts: Mutex<Lasts>,
+}
+
+impl OpenLogin {
+    fn signed<'a>(&'a self, shared: &'a Shared) -> Login<'a> {
+        Login { owner: shared.identity.public(), server: &shared.name, binding: &self.binding, nonce: &self.theirs }
+    }
 }
 
 impl ClientHandle {
     /// A handle, with the receiving ends of its queue and kill switch (for its writer).
+    #[allow(clippy::too_many_arguments)]
     fn new(
         username: &str,
         identity: PublicIdentity,
@@ -334,6 +357,7 @@ impl ClientHandle {
         total: Arc<AtomicUsize>,
         rate: Arc<Mutex<TokenBucket>>,
         log: Log,
+        login: OpenLogin,
     ) -> (Arc<ClientHandle>, mpsc::UnboundedReceiver<Out>, watch::Receiver<bool>) {
         let (queue, queue_rx) = mpsc::unbounded_channel();
         let (kill, killed) = watch::channel(false);
@@ -352,6 +376,7 @@ impl ClientHandle {
             kill,
             rate,
             log,
+            login,
         });
         (handle, queue_rx, killed)
     }
@@ -651,6 +676,7 @@ struct Shared {
     /// Only to and from this user, if set (see [`RelayConfig::owner`]).
     owner: Option<String>,
     meddle: Option<Meddler>,
+    clock: Clock,
     state: Mutex<State>,
     /// One member lookup at a time: each may be slow, and a stranger can ask for one.
     lookups: Arc<Semaphore>,
@@ -720,6 +746,8 @@ pub struct RelayConfig {
     pub owner: Option<String>,
     #[doc(hidden)]
     pub meddle: Option<Meddler>,
+    #[doc(hidden)]
+    pub clock: Clock,
 }
 
 impl RelayConfig {
@@ -735,6 +763,7 @@ impl RelayConfig {
             log,
             owner: None,
             meddle: None,
+            clock: SystemTime::now,
         }
     }
 }
@@ -799,6 +828,7 @@ impl RelayServer {
             log: config.log,
             owner: config.owner,
             meddle: config.meddle,
+            clock: config.clock,
             state: Mutex::new(state),
             lookups: Arc::new(Semaphore::new(1)),
             refusals: Mutex::new(Throttle::default()),
@@ -1031,9 +1061,37 @@ async fn housekeeping(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) 
             _ = until_set(&mut stopping) => return,
             _ = recheck.tick() => {
                 forget_old(&shared);
+                renew_or_end_logins(&shared).await;
                 recheck_members(&shared, &mut suspects).await;
             }
             _ = report.tick() => shared.report_refusals(),
+        }
+    }
+}
+
+/// End the logins whose time is over, and renew the owner's side of those that end soon.
+async fn renew_or_end_logins(shared: &Shared) {
+    let online: Vec<Arc<ClientHandle>> = shared.state.lock().unwrap().online.values().cloned().collect();
+    let lasts = |handle: &ClientHandle| *handle.login.lasts.lock().unwrap();
+    let (over, open): (Vec<_>, Vec<_>) = online.into_iter().partition(|handle| lasts(handle).is_over((shared.clock)()));
+    for handle in over {
+        (shared.log)(Level::Info, "disconnecting someone whose login has run out");
+        handle.kick(RAN_OUT);
+    }
+    for handle in open {
+        let now = (shared.clock)();
+        // (whether there is a new helper key shows only once it has signed)
+        if !lasts(&handle).ends_soon(now) {
+            continue;
+        }
+        let nonce = handle.login.ours;
+        let proving = shared.identity.prove(handle.login.signed(shared), nonce);
+        let Ok(Some(proof)) = tokio::time::timeout(RENEW_WITHIN, proving).await else { return };
+        if !lasts(&handle).is_due(proof.expires(), now) {
+            return; // it is the old one still, for the others too
+        }
+        if handle.deliver(&Message::Challenge { nonce, server: shared.name.clone(), proof }) {
+            handle.login.lasts.lock().unwrap().renew_ours(&proof, now);
         }
     }
 }
@@ -1165,6 +1223,7 @@ type Writer = FrameWriter<WriteHalf<Box<dyn Stream>>>;
 struct Entered {
     username: String,
     identity: PublicIdentity,
+    login: OpenLogin,
     reader: Reader,
     writer: Writer,
 }
@@ -1224,7 +1283,7 @@ async fn enter(shared: &Shared, arrived: Arrived) -> Option<Entered> {
     reader.max_frame = MAX_LOGIN_FRAME;
     let mut writer = FrameWriter::new(write);
     match login(shared, &binding, &mut reader, &mut writer).await {
-        Ok((username, identity)) => Some(Entered { username, identity, reader, writer }),
+        Ok((username, identity, login)) => Some(Entered { username, identity, login, reader, writer }),
         Err(Failure::Refused(refused)) => {
             shared.refused(Level::Info, &refused.log_text());
             refuse(&mut reader, &mut writer, refused.reason).await;
@@ -1247,8 +1306,8 @@ async fn refuse(reader: &mut Reader, writer: &mut Writer, reason: String) {
 
 /// A logged-in connection, from registering it until it ends.
 async fn serve(shared: &Shared, entered: Entered, mut stopping: watch::Receiver<bool>) {
-    let Entered { username, identity, mut reader, mut writer } = entered;
-    let (handle, queue_rx, killed, old) = match register(shared, &username, identity) {
+    let Entered { username, identity, login, mut reader, mut writer } = entered;
+    let (handle, queue_rx, killed, old) = match register(shared, &username, identity, login) {
         Ok(registered) => registered,
         Err(refused) => {
             shared.refused(Level::Info, &refused.log_text());
@@ -1303,7 +1362,7 @@ type Registered = (Arc<ClientHandle>, mpsc::UnboundedReceiver<Out>, watch::Recei
 /// Make `username` (a member, logged in with `identity`) the online client of
 /// that name, with Welcome queued first. Returns their handle, its queue and
 /// kill switch, and the connection it replaces, if any.
-fn register(shared: &Shared, username: &str, identity: PublicIdentity) -> Result<Registered, LoginRefused> {
+fn register(shared: &Shared, username: &str, identity: PublicIdentity, login: OpenLogin) -> Result<Registered, LoginRefused> {
     let limits = &shared.limits;
     let mut state = shared.state.lock().unwrap();
     if state.online.len() >= limits.max_connections && !state.online.contains_key(username) {
@@ -1321,7 +1380,7 @@ fn register(shared: &Shared, username: &str, identity: PublicIdentity) -> Result
     }
     user.offline_since = None;
     let rate = user.messages.clone();
-    let (handle, queue_rx, killed) = ClientHandle::new(username, identity, limits, shared.queued.clone(), rate, shared.log.clone());
+    let (handle, queue_rx, killed) = ClientHandle::new(username, identity, limits, shared.queued.clone(), rate, shared.log.clone(), login);
     handle.deliver(&Message::Welcome); // before anyone can route a message to it
     let old = state.online.insert(username.to_owned(), handle.clone());
     Ok((handle, queue_rx, killed, old))
@@ -1355,7 +1414,7 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     binding: &[u8; 32],
     reader: &mut FrameReader<R>,
     writer: &mut FrameWriter<W>,
-) -> Result<(String, PublicIdentity), Failure> {
+) -> Result<(String, PublicIdentity, OpenLogin), Failure> {
     let (theirs, proof) = match reader.receive().await? {
         Message::Hello { nonce, proof } => (nonce, proof),
         Message::OtherHello { version } => return Err(Failure::Refused(who_should_upgrade(version))),
@@ -1370,21 +1429,26 @@ async fn login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }));
     }
     let nonce: [u8; 32] = random_bytes();
-    let Some(signature) = shared.identity.prove(login, nonce).await else {
-        return Err(Failure::Ended(ProtocolError::Closed("the owner's key is gone".into())));
+    let Some(owner_proof) = shared.identity.prove(login, nonce).await else {
+        // The owner's key is gone, or has run out. Why is not said.
+        return Err(Failure::Refused(LoginRefused::new("this inbox takes nobody just now")));
     };
-    writer.send(&Message::Challenge { nonce, server: shared.name.clone(), signature }).await?;
-    let Message::Auth { username, identity, signature } = reader.receive().await? else {
+    writer.send(&Message::Challenge { nonce, server: shared.name.clone(), proof: owner_proof }).await?;
+    let Message::Auth { username, identity, proof } = reader.receive().await? else {
         return Err(Failure::Refused(LoginRefused::new("expected auth")));
     };
     let Ok(identity) = PublicIdentity::from_raw(&identity) else {
         return Err(Failure::Refused(LoginRefused::new("invalid identity key")));
     };
-    if identity.verify(&signature, &login.visitor_payload(&nonce, &identity, &username)).is_err() {
-        return Err(Failure::Refused(LoginRefused::new("authentication failed")));
+    let now = (shared.clock)();
+    match proof.check(&identity, now, |by| login.visitor_payload(&nonce, &identity, &username, by)) {
+        Ok(()) => {}
+        Err(ProofError::Invalid) => return Err(Failure::Refused(LoginRefused::new("authentication failed"))),
+        Err(ProofError::Clock) => return Err(Failure::Refused(LoginRefused::new(OTHER_TIME))),
     }
     check_membership(shared, &username, identity).await.map_err(Failure::Refused)?;
-    Ok((username, identity))
+    let lasts = Mutex::new(Lasts::new(&owner_proof, &proof, now));
+    Ok((username, identity, OpenLogin { binding: *binding, theirs, ours: nonce, lasts }))
 }
 
 /// What someone with another version of Chatty is told. An older one shows these words to its user.
@@ -1446,17 +1510,34 @@ async fn relay<R: AsyncRead + Unpin>(shared: &Shared, handle: &ClientHandle, rea
     reader.max_frame = MAX_FRAME;
     loop {
         let message = reader.receive().await?;
-        if message.routed_peer().is_none() && message != Message::Ping {
-            return Err(ProtocolError::invalid("only routed messages and pings are allowed after login"));
+        if message.routed_peer().is_none() && !matches!(message, Message::Ping | Message::Auth { .. }) {
+            return Err(ProtocolError::invalid("only routed messages, pings and renewals are allowed after login"));
         }
         if !handle.rate.lock().unwrap().allow() {
             handle.deliver(&Message::Error { reason: "rate limit exceeded".into() });
             return Ok(());
         }
-        if message.routed_peer().is_some() {
+        if let Message::Auth { username, identity, proof } = &message {
+            renew_login(shared, handle, username, identity, proof)?;
+        } else if message.routed_peer().is_some() {
             route(shared, handle, message);
         }
     }
+}
+
+/// The client signed its login again, with a new helper key.
+fn renew_login(shared: &Shared, handle: &ClientHandle, name: &str, key: &[u8; 32], proof: &Proof) -> Result<(), ProtocolError> {
+    let (login, now) = (&handle.login, (shared.clock)());
+    let payload = |by: &_| login.signed(shared).visitor_payload(&login.ours, &handle.identity, name, by);
+    if name != handle.username || key != handle.identity.raw() {
+        return Err(ProtocolError::invalid("a login is renewed only by whoever logged in"));
+    }
+    match proof.check(&handle.identity, now, payload) {
+        Ok(()) => login.lasts.lock().unwrap().renew_theirs(proof, now),
+        Err(ProofError::Clock) => {} // it ends when it would have
+        Err(ProofError::Invalid) => return Err(ProtocolError::invalid("a renewal that they did not sign")),
+    }
+    Ok(())
 }
 
 fn route(shared: &Shared, sender: &ClientHandle, message: Message) {
@@ -1582,9 +1663,12 @@ mod tests {
         limits: Limits,
         total: Arc<AtomicUsize>,
     ) -> (Arc<ClientHandle>, Option<JoinHandle<()>>) {
-        let identity = *crate::crypto::Identity::generate().public();
+        let signer = Signer::generate();
+        let (identity, proof) = (*signer.public(), signer.sign(|_| vec![]).unwrap());
+        let lasts = Mutex::new(Lasts::new(&proof, &proof, SystemTime::now()));
+        let login = OpenLogin { binding: [0; 32], theirs: [0; 32], ours: [0; 32], lasts };
         let rate = Arc::new(Mutex::new(TokenBucket::new(limits.rate, limits.burst)));
-        let (handle, queue_rx, killed) = ClientHandle::new("bob", identity, &limits, total, rate, crate::logging::silent());
+        let (handle, queue_rx, killed) = ClientHandle::new("bob", identity, &limits, total, rate, crate::logging::silent(), login);
         let writer = tokio::spawn(write_loop(FrameWriter::new(stream), queue_rx, handle.clone(), killed));
         (handle, Some(writer))
     }
@@ -1728,7 +1812,7 @@ mod tests {
 
     #[test]
     fn a_relay_name_must_be_a_lowercase_host_name() {
-        let config = RelayConfig::new("Bad Name", Arc::new(Identity::generate()), None, crate::logging::silent());
+        let config = RelayConfig::new("Bad Name", Arc::new(Signer::generate()), None, crate::logging::silent());
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let error = runtime.block_on(RelayServer::start(config, "127.0.0.1", 0)).err().unwrap();
         assert!(error.to_string().contains("use its lowercase hostname or IP"));

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chatty::client::{Client, Security, Target};
-use chatty::crypto::{Identity, PublicIdentity};
+use chatty::crypto::{PublicIdentity, Signer};
 use chatty::logging;
 use chatty::server::{Limits, RelayConfig, RelayServer};
 #[cfg(unix)]
@@ -116,8 +116,8 @@ fn friends_chat_through_tor_and_the_relay_name_is_never_looked_up_here() {
     run(async {
         let mut server = relay().await;
         let (proxy, requests) = fake_tor(server.port()).await;
-        let (alice_id, bob_id) = (Arc::new(Identity::generate()), Arc::new(Identity::generate()));
-        let contacts = |name: &str, key: &Identity| Arc::new(Mutex::new(HashMap::from([(name.to_owned(), *key.public())])));
+        let (alice_id, bob_id) = (Arc::new(Signer::generate()), Arc::new(Signer::generate()));
+        let contacts = |name: &str, key: &Signer| Arc::new(Mutex::new(HashMap::from([(name.to_owned(), *key.public())])));
         let target = through(Some(proxy), RELAY_NAME, server.port());
         let alice_events = Arc::new(Recorder::default());
         let bob_events = Arc::new(Recorder::default());
@@ -151,13 +151,20 @@ fn with_tor_on_a_stopped_tor_means_no_connection_never_a_direct_one() {
         // The relay runs, but its name resolves nowhere but in Tor: a fallback
         // to a direct connection would fail on the lookup, with another message.
         let target = through(Some(closed), RELAY_NAME, server.port());
-        let error =
-            match Client::connect("alice", Arc::new(Identity::generate()), live(), Arc::new(Recorder::default()), None, fast(), &target)
-                .await
-            {
-                Err(error) => error,
-                Ok(_) => panic!("connected without Tor"),
-            };
+        let error = match Client::connect(
+            "alice",
+            Arc::new(Signer::generate()),
+            live(),
+            Arc::new(Recorder::default()),
+            None,
+            fast(),
+            &target,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("connected without Tor"),
+        };
         assert!(error.message.contains("Is Tor running?"), "{}", error.message);
         server.stop().await;
     });
@@ -167,13 +174,20 @@ fn with_tor_on_a_stopped_tor_means_no_connection_never_a_direct_one() {
 fn an_onion_relay_is_never_dialed_without_tor() {
     run(async {
         let target = through(None, ONION, 7878);
-        let error =
-            match Client::connect("alice", Arc::new(Identity::generate()), live(), Arc::new(Recorder::default()), None, fast(), &target)
-                .await
-            {
-                Err(error) => error,
-                Ok(_) => panic!("reached an onion service without Tor"),
-            };
+        let error = match Client::connect(
+            "alice",
+            Arc::new(Signer::generate()),
+            live(),
+            Arc::new(Recorder::default()),
+            None,
+            fast(),
+            &target,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("reached an onion service without Tor"),
+        };
         assert!(error.message.contains("only Tor can reach it"), "{}", error.message);
     });
 }
@@ -184,7 +198,7 @@ fn nothing_but_this_computer_is_dialed_without_tor() {
         // Addresses that lead nowhere, and names that would be looked up: each is refused before that.
         for host in ["192.0.2.1", "2001:db8::1", "0.0.0.0", "10.0.0.1", RELAY_NAME, "localhost", "127.0.0.1.chatty-test.invalid"] {
             let asked = std::time::Instant::now();
-            let me = Arc::new(Identity::generate());
+            let me = Arc::new(Signer::generate());
             let result =
                 Client::connect("alice", me, live(), Arc::new(Recorder::default()), None, fast(), &through(None, host, 7878)).await;
             let error = result.err().expect("nothing to reach there");
@@ -199,13 +213,20 @@ fn an_onion_relay_goes_to_tor_by_name() {
     run(async {
         let (proxy, requests) = fake_tor(1).await;
         let target = through(Some(proxy), ONION, 7878);
-        let error =
-            match Client::connect("alice", Arc::new(Identity::generate()), live(), Arc::new(Recorder::default()), None, fast(), &target)
-                .await
-            {
-                Err(error) => error,
-                Ok(_) => panic!("the stand-in Tor knows no onion services"),
-            };
+        let error = match Client::connect(
+            "alice",
+            Arc::new(Signer::generate()),
+            live(),
+            Arc::new(Recorder::default()),
+            None,
+            fast(),
+            &target,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("the stand-in Tor knows no onion services"),
+        };
         assert!(error.message.contains("Tor could not reach it"), "{}", error.message);
         let requests = requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
@@ -228,7 +249,7 @@ async fn onion_relay() -> (RelayServer, u16) {
 
 async fn join(
     name: &str,
-    identity: &Arc<Identity>,
+    identity: &Arc<Signer>,
     contacts: Arc<Mutex<HashMap<String, PublicIdentity>>>,
     target: &Target,
 ) -> Option<(Client, Arc<Recorder>)> {
@@ -243,8 +264,8 @@ fn behind_tor_each_circuit_has_its_own_limits() {
         let (mut server, tor_port) = onion_relay().await;
         let (proxy, _) = fake_tor_with(tor_port, Some(Arc::new(|n| n as u32 + 1))).await;
         let target = through(Some(proxy), RELAY_NAME, tor_port);
-        let (alice_id, bob_id) = (Arc::new(Identity::generate()), Arc::new(Identity::generate()));
-        let knows = |name: &str, key: &Identity| Arc::new(Mutex::new(HashMap::from([(name.to_owned(), *key.public())])));
+        let (alice_id, bob_id) = (Arc::new(Signer::generate()), Arc::new(Signer::generate()));
+        let knows = |name: &str, key: &Signer| Arc::new(Mutex::new(HashMap::from([(name.to_owned(), *key.public())])));
         // Every connection comes from 127.0.0.1; with one connection per network, the
         // second friend would be refused if 127.0.0.1 were the network.
         let (alice, _) = join("alice", &alice_id, knows("bob", &bob_id), &target).await.expect("alice, on circuit 1");
@@ -261,9 +282,9 @@ fn behind_tor_one_circuit_is_limited_like_one_network() {
         let (mut server, tor_port) = onion_relay().await;
         let (proxy, _) = fake_tor_with(tor_port, Some(Arc::new(|_| 7))).await;
         let target = through(Some(proxy), RELAY_NAME, tor_port);
-        let first = Arc::new(Identity::generate());
+        let first = Arc::new(Signer::generate());
         assert!(join("alice", &first, live(), &target).await.is_some());
-        let second = Arc::new(Identity::generate());
+        let second = Arc::new(Signer::generate());
         assert!(join("bob", &second, live(), &target).await.is_none(), "a second connection on the same circuit, past its limit");
         server.stop().await;
     });
@@ -301,10 +322,10 @@ fn the_tor_port_closes_a_connection_without_tors_header() {
         // to the Tor port without the header (as a program on this computer could
         // connect): the same relay name, so the header is all that is missing
         let (headerless, _) = fake_tor(tor_port).await;
-        assert!(join("alice", &Arc::new(Identity::generate()), live(), &through(Some(headerless), RELAY_NAME, tor_port)).await.is_none());
+        assert!(join("alice", &Arc::new(Signer::generate()), live(), &through(Some(headerless), RELAY_NAME, tor_port)).await.is_none());
         // the relay's own port works as before
         let (plain, _) = fake_tor(server.port()).await;
-        assert!(join("bob", &Arc::new(Identity::generate()), live(), &through(Some(plain), RELAY_NAME, server.port())).await.is_some());
+        assert!(join("bob", &Arc::new(Signer::generate()), live(), &through(Some(plain), RELAY_NAME, server.port())).await.is_some());
         server.stop().await;
     });
 }

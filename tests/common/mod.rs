@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chatty::chats::Conversation;
 use chatty::client::{Client, Contacts, Listener, LoginError, Options, Security, Target};
-use chatty::crypto::{Identity, PublicIdentity};
+use chatty::crypto::{Certificate, Identity, Proof, PublicIdentity, Signer};
 use chatty::files::FileInbox;
 use chatty::logging;
 use chatty::protocol::{FrameReader, FrameWriter, Login, Message, ProtocolError};
@@ -26,9 +26,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub const HOST: &str = "127.0.0.1";
 
 /// The owner of every relay in the tests that is not somebody's own.
-pub fn host() -> Arc<Identity> {
-    static OWNER: std::sync::OnceLock<Arc<Identity>> = std::sync::OnceLock::new();
-    OWNER.get_or_init(|| Arc::new(Identity::generate())).clone()
+pub fn host() -> Arc<Signer> {
+    static OWNER: std::sync::OnceLock<Arc<Signer>> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| Arc::new(Signer::generate())).clone()
 }
 
 /// The host's relay on this port, without TLS.
@@ -62,9 +62,9 @@ impl Visit {
     }
 
     /// The answer to a challenge with `nonce`.
-    pub fn auth(&self, nonce: &[u8; 32], username: &str, identity: &Identity) -> Message {
-        let signature = identity.sign(&self.login().visitor_payload(nonce, identity.public(), username));
-        Message::Auth { username: username.into(), identity: *identity.public().raw(), signature }
+    pub fn auth(&self, nonce: &[u8; 32], username: &str, identity: &Signer) -> Message {
+        let proof = identity.sign(|by| self.login().visitor_payload(nonce, identity.public(), username, by)).unwrap();
+        Message::Auth { username: username.into(), identity: *identity.public().raw(), proof }
     }
 
     /// Log in, up to the relay's last word.
@@ -73,7 +73,7 @@ impl Visit {
         reader: &mut FrameReader<R>,
         writer: &mut FrameWriter<W>,
         username: &str,
-        identity: &Identity,
+        identity: &Signer,
     ) -> Result<Message, ProtocolError>
     where
         R: tokio::io::AsyncRead + Unpin,
@@ -86,10 +86,21 @@ impl Visit {
     }
 }
 
+/// What a Chatty signs whose clock says `now`, or that plays back what was signed then.
+pub fn proof_at(identity: &Identity, now: SystemTime, payload: impl FnOnce(&Certificate) -> Vec<u8>) -> Proof {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let from = now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() / 3600 * 3600;
+    let said = [&[1], key.verifying_key().as_bytes().as_slice(), &from.to_be_bytes(), &(from + 25 * 3600).to_be_bytes()].concat();
+    let signature = identity.sign(&[b"chatty/helper-key/v1", identity.public().raw().as_slice(), &said].concat());
+    let certificate = Certificate::from_bytes([said.as_slice(), &signature].concat().try_into().unwrap());
+    Proof { certificate, signature: key.sign(&payload(&certificate)).to_bytes() }
+}
+
 /// What the relay `server` of `owner`, without TLS, answers a hello with `nonce`.
-pub fn challenge(nonce: &[u8; 32], owner: &Identity, server: &str) -> Message {
+pub fn challenge(nonce: &[u8; 32], owner: &Signer, server: &str) -> Message {
     let visit = Visit { owner: *owner.public(), server: server.into(), nonce: *nonce, ..Visit::default() };
-    Message::Challenge { nonce: [9; 32], server: server.into(), signature: owner.sign(&visit.login().owner_payload(&[9; 32])) }
+    Message::Challenge { nonce: [9; 32], server: server.into(), proof: owner.sign(|by| visit.login().owner_payload(&[9; 32], by)).unwrap() }
 }
 
 pub type Received = (String, String, Option<String>);
@@ -220,7 +231,7 @@ impl Spy {
 pub struct Network {
     pub server: RelayServer,
     pub spy: Arc<Spy>,
-    pub identities: HashMap<String, Arc<Identity>>,
+    pub identities: HashMap<String, Arc<Signer>>,
     pub clients: HashMap<String, Client>,
     pub listeners: HashMap<String, Arc<Recorder>>,
     /// Everything the relay logged, at every level (`--verbose` included).
@@ -260,7 +271,7 @@ impl Network {
         config.meddle = Some(meddler);
         config.owner = owner.map(str::to_owned);
         let server = RelayServer::start(config, HOST, 0).await.unwrap();
-        let identities = names.iter().map(|n| (n.to_string(), Arc::new(Identity::generate()))).collect();
+        let identities = names.iter().map(|n| (n.to_string(), Arc::new(Signer::generate()))).collect();
         Network { server, spy, identities, clients: HashMap::new(), listeners: HashMap::new(), relay_log }
     }
 
@@ -295,7 +306,7 @@ impl Network {
         contacts: Arc<dyn Contacts>,
         inbox: Option<Box<dyn FnOnce(Arc<Recorder>) -> FileInbox>>,
     ) -> Result<(Client, Arc<Recorder>), LoginError> {
-        let identity = self.identities.entry(name.to_owned()).or_insert_with(|| Arc::new(Identity::generate())).clone();
+        let identity = self.identities.entry(name.to_owned()).or_insert_with(|| Arc::new(Signer::generate())).clone();
         let recorder = Arc::new(Recorder::default());
         let inbox = inbox.map(|make| make(recorder.clone()));
         let client = Client::connect(name, identity, contacts, recorder.clone(), inbox, options, &self.target()).await?;
@@ -328,7 +339,7 @@ pub fn run<F: Future<Output = ()>>(future: F) {
 /// plays the relay and every other user, with hand-made messages.
 pub struct FakeRelay {
     pub client: Client,
-    pub identity: Arc<Identity>,
+    pub identity: Arc<Signer>,
     pub recorder: Arc<Recorder>,
     pub reader: chatty::protocol::FrameReader<tokio::net::tcp::OwnedReadHalf>,
     pub writer: chatty::protocol::FrameWriter<tokio::net::tcp::OwnedWriteHalf>,
@@ -336,7 +347,7 @@ pub struct FakeRelay {
 
 impl FakeRelay {
     /// Log `name` (holding `identity`, knowing `contacts`) in to a fake relay.
-    pub async fn start(name: &str, identity: Arc<Identity>, contacts: &[(&str, PublicIdentity)], options: Options) -> FakeRelay {
+    pub async fn start(name: &str, identity: Arc<Signer>, contacts: &[(&str, PublicIdentity)], options: Options) -> FakeRelay {
         let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
         Self::start_on(listener, name, identity, contacts, options).await
     }
@@ -345,7 +356,7 @@ impl FakeRelay {
     pub async fn start_on(
         listener: tokio::net::TcpListener,
         name: &str,
-        identity: Arc<Identity>,
+        identity: Arc<Signer>,
         contacts: &[(&str, PublicIdentity)],
         options: Options,
     ) -> FakeRelay {

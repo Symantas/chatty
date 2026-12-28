@@ -261,12 +261,250 @@ fn tracer_in_status(status: &str) -> Option<u32> {
 /// Call it right after a function that kept secrets in local variables
 /// returns (deriving a key from the passphrase, decrypting the identity):
 /// their copies are left on the stack below the caller, where the next deep
-/// call would only partly overwrite them.
+/// call would only partly overwrite them. What is left in the large registers
+/// goes too: a halted thread shows them, and the next call may save them.
 #[inline(never)]
 pub fn scrub_stack() {
+    clear_registers();
     let mut area = [0u8; 64 * 1024];
     // The compiler must assume black_box reads the zeros, so it keeps writing them.
     std::hint::black_box(&mut area);
+}
+
+/// Zero the vector registers of this thread, and the others that a caller doesn't count on. Whatever copies or
+/// encrypts goes through them.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[inline(never)]
+fn clear_registers() {
+    use std::arch::{asm, is_x86_feature_detected};
+    if is_x86_feature_detected!("avx") {
+        // SAFETY: the processor has the instruction, and "sysv64" names all of these registers as changed, also where the
+        // system's own rules would have some of them kept.
+        unsafe { asm!("vzeroall", clobber_abi("sysv64"), options(nomem, nostack)) };
+    } else {
+        // SAFETY: as above; every x86-64 processor has these.
+        unsafe {
+            asm!(
+                "xorps xmm0, xmm0",
+                "xorps xmm1, xmm1",
+                "xorps xmm2, xmm2",
+                "xorps xmm3, xmm3",
+                "xorps xmm4, xmm4",
+                "xorps xmm5, xmm5",
+                "xorps xmm6, xmm6",
+                "xorps xmm7, xmm7",
+                "xorps xmm8, xmm8",
+                "xorps xmm9, xmm9",
+                "xorps xmm10, xmm10",
+                "xorps xmm11, xmm11",
+                "xorps xmm12, xmm12",
+                "xorps xmm13, xmm13",
+                "xorps xmm14, xmm14",
+                "xorps xmm15, xmm15",
+                clobber_abi("sysv64"),
+                options(nomem, nostack)
+            )
+        };
+    }
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: as above. These sixteen exist only with AVX-512, and `vzeroall` leaves them.
+        unsafe {
+            asm!(
+                "vpxorq zmm16, zmm16, zmm16",
+                "vpxorq zmm17, zmm17, zmm17",
+                "vpxorq zmm18, zmm18, zmm18",
+                "vpxorq zmm19, zmm19, zmm19",
+                "vpxorq zmm20, zmm20, zmm20",
+                "vpxorq zmm21, zmm21, zmm21",
+                "vpxorq zmm22, zmm22, zmm22",
+                "vpxorq zmm23, zmm23, zmm23",
+                "vpxorq zmm24, zmm24, zmm24",
+                "vpxorq zmm25, zmm25, zmm25",
+                "vpxorq zmm26, zmm26, zmm26",
+                "vpxorq zmm27, zmm27, zmm27",
+                "vpxorq zmm28, zmm28, zmm28",
+                "vpxorq zmm29, zmm29, zmm29",
+                "vpxorq zmm30, zmm30, zmm30",
+                "vpxorq zmm31, zmm31, zmm31",
+                clobber_abi("sysv64"),
+                options(nomem, nostack)
+            )
+        };
+    }
+    // The small ones that a caller doesn't count on: two of them hold half a key.
+    // SAFETY: "sysv64" names all of them as changed, and the flags are not said to be kept.
+    unsafe {
+        asm!(
+            "xor eax, eax",
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "xor esi, esi",
+            "xor edi, edi",
+            "xor r8d, r8d",
+            "xor r9d, r9d",
+            "xor r10d, r10d",
+            "xor r11d, r11d",
+            clobber_abi("sysv64"),
+            options(nomem, nostack)
+        )
+    };
+}
+
+/// See above.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline(never)]
+fn clear_registers() {
+    // SAFETY: every such processor that Chatty is built for has these registers, and "C" names all of them as changed.
+    unsafe {
+        std::arch::asm!(
+            "mov x0, xzr",
+            "mov x1, xzr",
+            "mov x2, xzr",
+            "mov x3, xzr",
+            "mov x4, xzr",
+            "mov x5, xzr",
+            "mov x6, xzr",
+            "mov x7, xzr",
+            "mov x8, xzr",
+            "mov x9, xzr",
+            "mov x10, xzr",
+            "mov x11, xzr",
+            "mov x12, xzr",
+            "mov x13, xzr",
+            "mov x14, xzr",
+            "mov x15, xzr",
+            "mov x16, xzr",
+            "mov x17, xzr",
+            "movi v0.16b, #0",
+            "movi v1.16b, #0",
+            "movi v2.16b, #0",
+            "movi v3.16b, #0",
+            "movi v4.16b, #0",
+            "movi v5.16b, #0",
+            "movi v6.16b, #0",
+            "movi v7.16b, #0",
+            "movi v8.16b, #0",
+            "movi v9.16b, #0",
+            "movi v10.16b, #0",
+            "movi v11.16b, #0",
+            "movi v12.16b, #0",
+            "movi v13.16b, #0",
+            "movi v14.16b, #0",
+            "movi v15.16b, #0",
+            "movi v16.16b, #0",
+            "movi v17.16b, #0",
+            "movi v18.16b, #0",
+            "movi v19.16b, #0",
+            "movi v20.16b, #0",
+            "movi v21.16b, #0",
+            "movi v22.16b, #0",
+            "movi v23.16b, #0",
+            "movi v24.16b, #0",
+            "movi v25.16b, #0",
+            "movi v26.16b, #0",
+            "movi v27.16b, #0",
+            "movi v28.16b, #0",
+            "movi v29.16b, #0",
+            "movi v30.16b, #0",
+            "movi v31.16b, #0",
+            clobber_abi("C"),
+            options(nomem, nostack)
+        )
+    };
+}
+
+/// Chatty is not released for other processors: there only the stack is wiped.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn clear_registers() {}
+
+/// Chatty was attacked and its keys are wiped: put random bits where [`scrub_stack`] puts zeros. Whoever changes or reads
+/// this thread's registers and stack finds noise there, and can't tell where anything was.
+#[inline(never)]
+pub fn poison() {
+    clear_registers();
+    let mut noise = [0u8; 64 * 1024];
+    // (without random bits there are zeros, which hide the same)
+    let _ = getrandom::fill(&mut noise);
+    fill_registers(noise.first_chunk().expect("64 KiB hold 512 bytes"));
+    std::hint::black_box(&mut noise);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[inline(never)]
+fn fill_registers(noise: &[u8; 512]) {
+    // SAFETY: reads the first 256 bytes of `noise`, and "sysv64" names all registers that change.
+    unsafe {
+        std::arch::asm!(
+            "movups xmm0, [{0} + 0]", "movups xmm1, [{0} + 16]", "movups xmm2, [{0} + 32]", "movups xmm3, [{0} + 48]",
+            "movups xmm4, [{0} + 64]", "movups xmm5, [{0} + 80]", "movups xmm6, [{0} + 96]", "movups xmm7, [{0} + 112]",
+            "movups xmm8, [{0} + 128]", "movups xmm9, [{0} + 144]", "movups xmm10, [{0} + 160]", "movups xmm11, [{0} + 176]",
+            "movups xmm12, [{0} + 192]", "movups xmm13, [{0} + 208]", "movups xmm14, [{0} + 224]", "movups xmm15, [{0} + 240]",
+            in(reg) noise.as_ptr(), clobber_abi("sysv64"), options(readonly, nostack)
+        )
+    };
+}
+
+/// See above.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline(never)]
+fn fill_registers(noise: &[u8; 512]) {
+    // SAFETY: reads the 512 bytes of `noise`, and "C" names all registers that change.
+    unsafe {
+        std::arch::asm!(
+            "ldp q0, q1, [{0}, #0]", "ldp q2, q3, [{0}, #32]", "ldp q4, q5, [{0}, #64]", "ldp q6, q7, [{0}, #96]",
+            "ldp q8, q9, [{0}, #128]", "ldp q10, q11, [{0}, #160]", "ldp q12, q13, [{0}, #192]", "ldp q14, q15, [{0}, #224]",
+            "ldp q16, q17, [{0}, #256]", "ldp q18, q19, [{0}, #288]", "ldp q20, q21, [{0}, #320]", "ldp q22, q23, [{0}, #352]",
+            "ldp q24, q25, [{0}, #384]", "ldp q26, q27, [{0}, #416]", "ldp q28, q29, [{0}, #448]", "ldp q30, q31, [{0}, #480]",
+            in(reg) noise.as_ptr(), clobber_abi("C"), options(readonly, nostack)
+        )
+    };
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn fill_registers(_: &[u8; 512]) {}
+
+/// The low half of the large registers of this thread, the parts that every x86-64 processor has.
+#[cfg(all(test, unix, target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+#[inline(never)]
+pub(crate) fn registers() -> [u8; 256] {
+    let mut all = [0u8; 256];
+    // SAFETY: writes 16 registers of 16 bytes into `all`, which has room for them, and changes no register.
+    unsafe {
+        std::arch::asm!(
+            "movups [{0}], xmm0", "movups [{0} + 16], xmm1", "movups [{0} + 32], xmm2", "movups [{0} + 48], xmm3",
+            "movups [{0} + 64], xmm4", "movups [{0} + 80], xmm5", "movups [{0} + 96], xmm6", "movups [{0} + 112], xmm7",
+            "movups [{0} + 128], xmm8", "movups [{0} + 144], xmm9", "movups [{0} + 160], xmm10", "movups [{0} + 176], xmm11",
+            "movups [{0} + 192], xmm12", "movups [{0} + 208], xmm13", "movups [{0} + 224], xmm14", "movups [{0} + 240], xmm15",
+            in(reg) all.as_mut_ptr(), options(nostack, preserves_flags)
+        )
+    };
+    all
+}
+
+/// All of the large registers of this thread.
+#[cfg(all(test, unix, target_arch = "aarch64"))]
+#[allow(unsafe_code)]
+#[inline(never)]
+pub(crate) fn registers() -> [u8; 512] {
+    let mut all = [0u8; 512];
+    // SAFETY: writes 32 registers of 16 bytes into `all`, which has room for them, and changes no register.
+    unsafe {
+        std::arch::asm!(
+            "stp q0, q1, [{0}, #0]", "stp q2, q3, [{0}, #32]", "stp q4, q5, [{0}, #64]",
+            "stp q6, q7, [{0}, #96]", "stp q8, q9, [{0}, #128]", "stp q10, q11, [{0}, #160]",
+            "stp q12, q13, [{0}, #192]", "stp q14, q15, [{0}, #224]", "stp q16, q17, [{0}, #256]",
+            "stp q18, q19, [{0}, #288]", "stp q20, q21, [{0}, #320]", "stp q22, q23, [{0}, #352]",
+            "stp q24, q25, [{0}, #384]", "stp q26, q27, [{0}, #416]", "stp q28, q29, [{0}, #448]",
+            "stp q30, q31, [{0}, #480]",
+            in(reg) all.as_mut_ptr(), options(nostack, preserves_flags)
+        )
+    };
+    all
 }
 
 /// The user this process acts as (its effective user id).
@@ -991,5 +1229,35 @@ pub(crate) mod tests {
     #[test]
     fn the_stack_scrubber_runs() {
         super::scrub_stack();
+    }
+
+    /// (elsewhere the system has some of them kept for whoever called)
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[allow(unsafe_code)]
+    #[test]
+    fn the_large_registers_are_cleared() {
+        let ones = [0xffu8; 16];
+        // SAFETY: reads 16 bytes of `ones`; the registers that change are named.
+        unsafe {
+            std::arch::asm!(
+                "movups xmm5, [{0}]", "movups xmm8, [{0}]", "movups xmm15, [{0}]",
+                in(reg) ones.as_ptr(), out("xmm5") _, out("xmm8") _, out("xmm15") _, options(nostack)
+            )
+        };
+        super::clear_registers();
+        assert_eq!(super::registers(), [0; 256]);
+        // After an attack there is noise in each of them, another each time.
+        let mut noise = [0u8; 512];
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2 {
+            getrandom::fill(&mut noise).unwrap();
+            super::fill_registers(&noise);
+            let registers = super::registers();
+            // (looking takes one or two of them, in a release build)
+            let kept = registers.chunks(16).zip(noise.chunks(16)).filter(|(here, noise)| here == noise).count();
+            assert!(kept >= 14, "{kept} of 16");
+            seen.extend(registers.chunks(16).map(<[u8]>::to_vec));
+        }
+        assert!(seen.len() >= 28);
     }
 }

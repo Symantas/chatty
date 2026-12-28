@@ -99,7 +99,10 @@ fn a_name_that_linux_cut_short_is_recognised() {
 
 #[test]
 fn only_the_installed_program_itself_is_proof() {
-    let helper = Helper::start(&mut Command::new("cat")); // waits for its input
+    let mut helper = Helper::start(&mut Command::new("cat"));
+    // (until it answers, Linux may still show the program that started it)
+    helper.0.stdin.as_mut().unwrap().write_all(b"ready\n").unwrap();
+    assert!(helper.ready());
     let pid = helper.0.id();
     let program = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
     let program = program.to_str().unwrap();

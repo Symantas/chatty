@@ -209,6 +209,12 @@ key, so keep the code *and* a copy of your Chatty folder somewhere else.
 - **Older copies** of `identity.key`, in a backup for example, still open the way
   they did when they were made. Replace them after tying your key or changing
   your passphrase (`chatty passphrase`).
+- **The old key file** is overwritten once the new one is safely on the disk, so that your old
+  passphrase opens nothing any more. A power cut in between leaves one that opens. But
+  overwriting doesn't reach everything: an SSD may keep the old data in its spare parts, file systems that
+  never write in place (btrfs, ZFS, APFS, ReFS) keep it until they need the room, and
+  snapshots and backups keep it for good. If someone may know your old passphrase and
+  has such a copy, make a new identity. Encrypting your disk helps against a stolen one.
 - **Over SSH** the keyring is often out of reach. Then a tied key doesn't open.
 - **Going back:** Chatty 0.5.0 and older can't open a tied key, and call it
   corrupted.

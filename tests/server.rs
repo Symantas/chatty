@@ -5,16 +5,16 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use std::collections::HashMap;
 
 use chatty::client::Contacts;
-use chatty::crypto::{Confirm, Identity, PublicIdentity, Step};
+use chatty::crypto::{Certificate, Confirm, Helper, Identity, Proof, PublicIdentity, Signer, Step, CERTIFICATE_SIZE};
 use chatty::logging::{Level, Log};
 use chatty::protocol::{FrameReader, FrameWriter, Message, MAX_FRAME, PROTOCOL_VERSION};
 use chatty::server::{Limits, RelayConfig, RelayServer};
-use common::{host, run, Visit, HOST};
+use common::{host, proof_at, run, Visit, HOST};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -91,7 +91,7 @@ async fn connect(relay: &Relay) -> Conn {
     Conn { reader: FrameReader::new(read, Some(Duration::from_secs(2))), writer: FrameWriter::new(write) }
 }
 
-async fn login(relay: &Relay, username: &str, identity: &Identity) -> (Conn, Message) {
+async fn login(relay: &Relay, username: &str, identity: &Signer) -> (Conn, Message) {
     let mut conn = connect(relay).await;
     let reply = Visit::default().run(&mut conn.reader, &mut conn.writer, username, identity).await.unwrap();
     (conn, reply)
@@ -100,9 +100,10 @@ async fn login(relay: &Relay, username: &str, identity: &Identity) -> (Conn, Mes
 /// Say hello, and take the challenge.
 async fn challenged(conn: &mut Conn, visit: &Visit) -> [u8; 32] {
     conn.send(&visit.hello()).await;
-    let Message::Challenge { nonce, server, signature } = conn.receive().await else { panic!("no challenge") };
+    let Message::Challenge { nonce, server, proof } = conn.receive().await else { panic!("no challenge") };
     assert_eq!(server, visit.server); // as an honest client checks
-    visit.owner.verify(&signature, &visit.login().owner_payload(&nonce)).expect("the owner's signature");
+    let signed = |by: &Certificate| visit.login().owner_payload(&nonce, by);
+    proof.check(&visit.owner, SystemTime::now(), signed).expect("the owner's signature");
     nonce
 }
 
@@ -120,7 +121,7 @@ fn is_error(message: &Message) -> bool {
 #[test]
 fn the_log_names_no_user_and_no_network() {
     run(async {
-        let (alice, mallory) = (Identity::generate(), Identity::generate());
+        let (alice, mallory) = (Signer::generate(), Signer::generate());
         let limits = Limits { login_burst: 1, login_rate: 0.001, connect_burst: 5, connect_rate: 0.001, ..Limits::default() };
         let relay = running(limits, Some(vec![("alice", *alice.public())])).await;
         let (_online, welcome) = login(&relay, "alice", &alice).await;
@@ -145,7 +146,7 @@ fn the_log_names_no_user_and_no_network() {
 fn login_succeeds_and_wrong_signatures_are_rejected() {
     run(async {
         let relay = running(Limits::default(), None).await;
-        let (alice, mallory) = (Identity::generate(), Identity::generate());
+        let (alice, mallory) = (Signer::generate(), Signer::generate());
         let (_conn, reply) = login(&relay, "alice", &alice).await;
         assert_eq!(reply, Message::Welcome);
 
@@ -154,7 +155,7 @@ fn login_succeeds_and_wrong_signatures_are_rejected() {
         type Change = fn(&mut Visit);
         let changes: [Change; 4] = [
             |v| v.server = "other.example.org".into(), // another relay
-            |v| v.owner = *Identity::generate().public(),
+            |v| v.owner = *Signer::generate().public(),
             |v| v.binding = [1; 32], // another TLS connection
             |v| v.nonce = [1; 32],   // another login
         ];
@@ -169,24 +170,97 @@ fn login_succeeds_and_wrong_signatures_are_rejected() {
         }
 
         // Every field of a genuine auth, changed.
-        for field in 0..4 {
+        for field in 0..5 {
             let mut conn = connect(&relay).await;
             let mut nonce = challenged(&mut conn, &visit).await;
             if field == 3 {
                 nonce[0] ^= 1; // of the relay's nonce
             }
-            let Message::Auth { mut username, mut identity, mut signature } = visit.auth(&nonce, "bob", &mallory) else { panic!() };
+            let Message::Auth { mut username, mut identity, mut proof } = visit.auth(&nonce, "bob", &mallory) else { panic!() };
             match field {
                 0 => username = "carol".into(),
                 1 => identity = *alice.public().raw(),
-                2 => signature[40] ^= 1,
+                2 => proof.signature[40] ^= 1,
+                4 => proof.certificate = alice.sign(|_| vec![]).unwrap().certificate,
                 _ => {}
             }
-            conn.send(&Message::Auth { username, identity, signature }).await;
+            conn.send(&Message::Auth { username, identity, proof }).await;
             assert_eq!(conn.receive().await, Message::Error { reason: "authentication failed".into() }, "field {field}");
             conn.assert_closed().await;
         }
         assert!(!relay.server.is_online("bob") && !relay.server.is_online("carol"));
+    });
+}
+
+/// A helper key serves for its day only, and whoever's clock is wrong is told that much.
+#[test]
+fn a_login_of_another_day_is_refused() {
+    run(async {
+        let relay = running(Limits::default(), None).await;
+        let (alice, visit) = (Identity::generate(), Visit::default());
+        let hour = Duration::from_secs(3600);
+        let now = SystemTime::now();
+        for (at, good) in [(now, true), (now - 23 * hour, true), (now - 26 * hour, false), (now + 2 * hour, false)] {
+            let mut conn = connect(&relay).await;
+            let nonce = challenged(&mut conn, &visit).await;
+            let proof = proof_at(&alice, at, |by| visit.login().visitor_payload(&nonce, alice.public(), "alice", by));
+            conn.send(&Message::Auth { username: "alice".into(), identity: *alice.public().raw(), proof }).await;
+            let answer = conn.receive().await;
+            let expected = if good { Message::Welcome } else { Message::Error { reason: chatty::protocol::OTHER_TIME.into() } };
+            assert_eq!(answer, expected);
+        }
+    });
+}
+
+/// On an open connection only whoever logged in renews the login, for that same one.
+#[test]
+fn a_login_is_renewed_only_by_whoever_logged_in() {
+    run(async {
+        let relay = running(Limits { login_burst: 20, ..Limits::default() }, None).await;
+        let (alice, mallory) = (Identity::generate(), Signer::generate());
+        let signer = Signer::new(Helper::new(&alice, SystemTime::now()));
+        let visit = Visit::default();
+        type Change = fn(&mut Visit, &mut [u8; 32]);
+        let stay: Change = |_, _| {};
+        let changes: [(&str, bool, &str, Change); 5] = [
+            ("alice", true, "", stay),
+            ("bob", true, "renewed only by whoever", stay),
+            ("alice", false, "renewed only by whoever", stay),
+            ("alice", true, "did not sign", |_, nonce| nonce[0] ^= 1),
+            ("alice", true, "did not sign", |visit, _| visit.binding = [1; 32]),
+        ];
+        for (at, (name, hers, refused, change)) in changes.into_iter().enumerate() {
+            let mut conn = connect(&relay).await;
+            let mut nonce = challenged(&mut conn, &visit).await;
+            conn.send(&visit.auth(&nonce, "alice", &signer)).await;
+            assert_eq!(conn.receive().await, Message::Welcome);
+            // Another helper key, for the same login or not.
+            let mut other = visit.clone();
+            change(&mut other, &mut nonce);
+            let newer = Signer::new(Helper::new(&alice, SystemTime::now()));
+            conn.send(&other.auth(&nonce, name, if hers { &newer } else { &mallory })).await;
+            if refused.is_empty() {
+                conn.send(&cipher("nobody")).await;
+            }
+            if refused.is_empty() {
+                assert!(matches!(conn.receive().await, Message::Undeliverable { .. }));
+            } else {
+                assert!(closed_within(conn, Duration::from_secs(1)).await, "change {at}");
+                let log = relay.log.lock().unwrap().clone();
+                assert!(log.iter().rev().take(2).any(|(_, text)| text.contains(refused)), "change {at}: {log:?}");
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        // One of a day that is over changes nothing.
+        let mut conn = connect(&relay).await;
+        let nonce = challenged(&mut conn, &visit).await;
+        conn.send(&visit.auth(&nonce, "alice", &signer)).await;
+        assert_eq!(conn.receive().await, Message::Welcome);
+        let old = SystemTime::now() - Duration::from_secs(26 * 3600);
+        let proof = proof_at(&alice, old, |by| visit.login().visitor_payload(&nonce, alice.public(), "alice", by));
+        conn.send(&Message::Auth { username: "alice".into(), identity: *alice.public().raw(), proof }).await;
+        conn.send(&cipher("nobody")).await;
+        assert!(matches!(conn.receive().await, Message::Undeliverable { .. }));
     });
 }
 
@@ -204,7 +278,7 @@ fn a_visitor_without_the_owner_s_key_gets_no_signature() {
         let hellos = [
             Message::Hello { nonce: other_nonce, proof },
             Message::Hello { nonce, proof: other_proof },
-            Visit { owner: *Identity::generate().public(), ..honest.clone() }.hello(),
+            Visit { owner: *Signer::generate().public(), ..honest.clone() }.hello(),
             Visit { server: "other.example.org".into(), ..honest.clone() }.hello(),
             Visit { binding: [1; 32], ..honest.clone() }.hello(),
         ];
@@ -254,7 +328,7 @@ fn another_protocol_version_is_told_who_should_upgrade() {
 #[test]
 fn the_allowlist_rejects_strangers_and_wrong_keys_and_tells_the_operator() {
     run(async {
-        let (alice, mallory) = (Identity::generate(), Identity::generate());
+        let (alice, mallory) = (Signer::generate(), Signer::generate());
         let relay = running(Limits::default(), Some(vec![("alice", *alice.public())])).await;
         let (_ok, reply) = login(&relay, "alice", &alice).await;
         assert_eq!(reply, Message::Welcome);
@@ -273,7 +347,7 @@ fn the_allowlist_rejects_strangers_and_wrong_keys_and_tells_the_operator() {
 fn without_an_allowlist_a_username_is_bound_to_its_first_key() {
     run(async {
         let relay = running(Limits::default(), None).await;
-        let (alice, mallory) = (Identity::generate(), Identity::generate());
+        let (alice, mallory) = (Signer::generate(), Signer::generate());
         let (first, reply) = login(&relay, "alice", &alice).await;
         assert_eq!(reply, Message::Welcome);
         drop(first);
@@ -295,10 +369,10 @@ fn a_silent_connection_is_closed_after_the_login_timeout() {
 fn logged_in_clients_are_capped_and_a_reconnect_takes_no_new_place() {
     run(async {
         let relay = running(Limits { max_connections: 1, ..Limits::default() }, None).await;
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let (_alice, reply) = login(&relay, "alice", &alice).await;
         assert_eq!(reply, Message::Welcome);
-        let (bob, reply) = login(&relay, "bob", &Identity::generate()).await;
+        let (bob, reply) = login(&relay, "bob", &Signer::generate()).await;
         assert_eq!(reply, Message::Error { reason: "relay is full".into() });
         bob.assert_closed().await;
         let (_again, reply) = login(&relay, "alice", &alice).await;
@@ -310,12 +384,12 @@ fn logged_in_clients_are_capped_and_a_reconnect_takes_no_new_place() {
 fn pings_keep_an_idle_connection_alive_and_silence_ends_it() {
     run(async {
         let relay = running(Limits { idle_timeout: Duration::from_millis(200), ..Limits::default() }, None).await;
-        let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
+        let (mut alice, _) = login(&relay, "alice", &Signer::generate()).await;
         for _ in 0..4 {
             sleep(Duration::from_millis(100)).await;
             alice.send(&Message::Ping).await;
         }
-        let (mut bob, _) = login(&relay, "bob", &Identity::generate()).await;
+        let (mut bob, _) = login(&relay, "bob", &Signer::generate()).await;
         bob.send(&cipher("alice")).await;
         assert_eq!(alice.receive().await.routed_peer(), Some("bob")); // still connected
         drop(bob);
@@ -329,10 +403,10 @@ fn pings_keep_an_idle_connection_alive_and_silence_ends_it() {
 fn messages_are_routed_with_the_authenticated_sender() {
     run(async {
         let relay = running(Limits::default(), None).await;
-        let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
-        let (mut bob, _) = login(&relay, "bob", &Identity::generate()).await;
-        let offer =
-            Message::Offer { peer: "bob".into(), step: Step::Confirm(Confirm { init: [1; 32], answers: [3; 32], signature: [2; 64] }) };
+        let (mut alice, _) = login(&relay, "alice", &Signer::generate()).await;
+        let (mut bob, _) = login(&relay, "bob", &Signer::generate()).await;
+        let proof = Proof { certificate: Certificate::from_bytes([4; CERTIFICATE_SIZE]), signature: [2; 64] };
+        let offer = Message::Offer { peer: "bob".into(), step: Step::Confirm(Confirm { init: [1; 32], answers: [3; 32], proof }) };
         alice.send(&offer).await;
         alice.send(&cipher("bob")).await;
         assert_eq!(bob.receive().await, offer.with_peer("alice").unwrap());
@@ -344,7 +418,7 @@ fn messages_are_routed_with_the_authenticated_sender() {
 fn an_offline_recipient_is_reported_undeliverable() {
     run(async {
         let relay = running(Limits::default(), None).await;
-        let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
+        let (mut alice, _) = login(&relay, "alice", &Signer::generate()).await;
         alice.send(&cipher("bob")).await;
         assert_eq!(alice.receive().await, Message::Undeliverable { peer: "bob".into() });
     });
@@ -354,7 +428,7 @@ fn an_offline_recipient_is_reported_undeliverable() {
 fn sending_to_yourself_is_refused() {
     run(async {
         let relay = running(Limits::default(), None).await;
-        let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
+        let (mut alice, _) = login(&relay, "alice", &Signer::generate()).await;
         alice.send(&cipher("alice")).await;
         assert_eq!(alice.receive().await, Message::Error { reason: "you cannot message yourself".into() });
     });
@@ -365,7 +439,7 @@ fn clients_may_send_only_routed_messages_and_pings_after_login() {
     run(async {
         let relay = running(Limits::default(), None).await;
         for (name, message) in [("alice", Message::Welcome), ("bob", Message::Undeliverable { peer: "carol".into() })] {
-            let (mut conn, _) = login(&relay, name, &Identity::generate()).await;
+            let (mut conn, _) = login(&relay, name, &Signer::generate()).await;
             conn.send(&message).await;
             conn.assert_closed().await;
         }
@@ -376,11 +450,11 @@ fn clients_may_send_only_routed_messages_and_pings_after_login() {
 fn a_reconnect_replaces_the_old_connection_and_going_away_takes_you_offline() {
     run(async {
         let relay = running(Limits::default(), None).await;
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let (old, _) = login(&relay, "alice", &alice).await;
         let (mut new, _) = login(&relay, "alice", &alice).await;
         old.assert_closed().await;
-        let (mut bob, _) = login(&relay, "bob", &Identity::generate()).await;
+        let (mut bob, _) = login(&relay, "bob", &Signer::generate()).await;
         bob.send(&cipher("alice")).await;
         assert_eq!(new.receive().await, cipher("bob"));
         assert!(relay.server.is_online("alice"));
@@ -404,7 +478,7 @@ fn an_oversized_frame_or_garbage_disconnects_and_the_server_survives() {
         let mut raw = TcpStream::connect((HOST, relay.server.port())).await.unwrap();
         raw.write_all(b"\x00\x00\x00\x07garbage").await.unwrap();
         drop(raw);
-        let (_alice, reply) = login(&relay, "alice", &Identity::generate()).await;
+        let (_alice, reply) = login(&relay, "alice", &Signer::generate()).await;
         assert_eq!(reply, Message::Welcome);
     });
 }
@@ -413,8 +487,8 @@ fn an_oversized_frame_or_garbage_disconnects_and_the_server_survives() {
 fn flooding_is_rate_limited() {
     run(async {
         let relay = running(Limits { rate: 5.0, burst: 5, ..Limits::default() }, None).await;
-        let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
-        let (_bob, _) = login(&relay, "bob", &Identity::generate()).await;
+        let (mut alice, _) = login(&relay, "alice", &Signer::generate()).await;
+        let (_bob, _) = login(&relay, "bob", &Signer::generate()).await;
         for _ in 0..20 {
             if alice.writer.send(&cipher("bob")).await.is_err() {
                 break;
@@ -432,7 +506,7 @@ fn flooding_is_rate_limited() {
 fn stopping_the_relay_closes_every_connection() {
     run(async {
         let mut relay = running(Limits::default(), None).await;
-        let (alice, _) = login(&relay, "alice", &Identity::generate()).await;
+        let (alice, _) = login(&relay, "alice", &Signer::generate()).await;
         let idle = connect(&relay).await;
         relay.server.stop().await;
         alice.assert_closed().await;
@@ -461,7 +535,7 @@ fn strangers_get_small_frames_and_one_deadline_before_login() {
 
         // The whole login has one deadline: answering each step just in time is not enough.
         let mut slow = connect(&relay).await;
-        let identity = Identity::generate();
+        let identity = Signer::generate();
         sleep(Duration::from_millis(400)).await;
         let visit = Visit::default();
         let nonce = challenged(&mut slow, &visit).await;
@@ -470,7 +544,7 @@ fn strangers_get_small_frames_and_one_deadline_before_login() {
         assert!(!matches!(slow.reader.receive().await, Ok(Message::Welcome)));
 
         // After login, full-size frames are fine.
-        let (alice, bob) = (Identity::generate(), Identity::generate());
+        let (alice, bob) = (Signer::generate(), Signer::generate());
         let (mut a, _) = login(&relay, "alice", &alice).await;
         let (mut b, _) = login(&relay, "bob", &bob).await;
         let large = Message::Cipher { peer: "bob".into(), counter: 0, ciphertext: vec![7; MAX_FRAME / 2] };
@@ -641,7 +715,7 @@ fn a_relayed_login_is_refused_at_both_ends() {
         let relay = running_tls(Limits::default()).await;
         let port = relay.relay.server.port();
         let connect = || async { tls_handshake(&relay, TcpStream::connect((HOST, port)).await.unwrap()).await.unwrap() };
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let (_, _, at_visitor) = connect().await; // what alice's own connection, to the one in the middle, is bound to
         let (mut reader, mut writer, at_inbox) = connect().await;
         assert_ne!(at_visitor.binding, at_inbox.binding);
@@ -654,9 +728,10 @@ fn a_relayed_login_is_refused_at_both_ends() {
         let (mut reader, mut writer, middle) = connect().await;
         let passed_on = Visit { nonce: at_visitor.nonce, ..middle.clone() }; // even with her nonce
         writer.send(&passed_on.hello()).await.unwrap();
-        let Message::Challenge { nonce, signature, .. } = reader.receive().await.unwrap() else { panic!("no challenge") };
-        assert!(middle.owner.verify(&signature, &passed_on.login().owner_payload(&nonce)).is_ok());
-        assert!(at_visitor.owner.verify(&signature, &at_visitor.login().owner_payload(&nonce)).is_err());
+        let Message::Challenge { nonce, proof, .. } = reader.receive().await.unwrap() else { panic!("no challenge") };
+        let now = SystemTime::now();
+        assert!(proof.check(&middle.owner, now, |by| passed_on.login().owner_payload(&nonce, by)).is_ok());
+        assert!(proof.check(&at_visitor.owner, now, |by| at_visitor.login().owner_payload(&nonce, by)).is_err());
 
         // And had she signed all the same, it would not log anyone in here.
         writer.send(&at_visitor.auth(&nonce, "alice", &alice)).await.unwrap();
@@ -673,7 +748,7 @@ fn a_relayed_login_is_refused_at_both_ends() {
 fn the_relay_speaks_tls_1_3_and_one_deadline_covers_the_handshake_and_the_login() {
     run(async {
         let relay = running_tls(Limits { login_timeout: Duration::from_millis(800), ..Limits::default() }).await;
-        let identity = Identity::generate();
+        let identity = Signer::generate();
         // Each step in time on its own (the handshake at 500 ms, the login 500 ms
         // after it), together past the deadline: the login does not succeed.
         let tcp = TcpStream::connect((HOST, relay.relay.server.port())).await.unwrap();
@@ -709,7 +784,7 @@ const OPEN_DOOR: Limits = Limits { connect_rate: 1e6, connect_burst: 1_000_000, 
 #[test]
 fn strangers_holding_every_waiting_place_cannot_lock_a_member_out() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let limits = Limits { max_pending: 32, max_pending_per_network: 1000, login_timeout: Duration::from_secs(10), ..OPEN_DOOR };
         let relay = running(limits, Some(vec![("alice", *alice.public())])).await;
         // Twice as many idle connections as the waiting pool holds.
@@ -781,7 +856,7 @@ impl Contacts for SlowMembers {
 #[test]
 fn slow_member_lookups_for_strangers_delay_no_member() {
     run(async {
-        let (alice, bob) = (Identity::generate(), Identity::generate());
+        let (alice, bob) = (Signer::generate(), Signer::generate());
         let members = Arc::new(SlowMembers {
             members: [("alice".to_string(), *alice.public()), ("bob".to_string(), *bob.public())].into(),
             running: Default::default(),
@@ -804,7 +879,7 @@ fn slow_member_lookups_for_strangers_delay_no_member() {
                 let mut conn = connect(&relay).await;
                 conn.reader.read_timeout = Some(Duration::from_secs(10));
                 let _ = tokio::time::timeout(Duration::from_secs(10), async {
-                    let stranger = Identity::generate();
+                    let stranger = Signer::generate();
                     let name = format!("s{i}");
                     let _ = Visit::default().run(&mut conn.reader, &mut conn.writer, &name, &stranger).await;
                 })
@@ -842,8 +917,8 @@ fn a_full_queue_bounces_to_the_sender_and_the_recipient_stays() {
     run(async {
         let limits = Limits { max_queue_bytes: 1 << 20, max_queue_bytes_per_sender: 1 << 20, ..Limits::default() };
         let relay = running(limits, None).await;
-        let (mut bob, _) = login(&relay, "bob", &Identity::generate()).await; // and never reads
-        let (alice, _) = login(&relay, "alice", &Identity::generate()).await;
+        let (mut bob, _) = login(&relay, "bob", &Signer::generate()).await; // and never reads
+        let (alice, _) = login(&relay, "alice", &Signer::generate()).await;
         let Conn { mut reader, mut writer } = alice;
         reader.read_timeout = None; // it can take a busy computer a while to fill the queue
         let bounced = tokio::spawn(async move {
@@ -872,8 +947,8 @@ fn a_client_whose_socket_takes_nothing_is_dropped() {
     run(async {
         let limits = Limits { write_stall: Duration::from_millis(300), max_queue_bytes: 1 << 20, ..Limits::default() };
         let relay = running(limits, None).await;
-        let (_bob, _) = login(&relay, "bob", &Identity::generate()).await; // never reads
-        let (alice, _) = login(&relay, "alice", &Identity::generate()).await;
+        let (_bob, _) = login(&relay, "bob", &Signer::generate()).await; // never reads
+        let (alice, _) = login(&relay, "alice", &Signer::generate()).await;
         let Conn { mut reader, mut writer } = alice;
         let _reading = tokio::spawn(async move { while reader.receive().await.is_ok() {} });
         let big = Message::Cipher { peer: "bob".into(), counter: 0, ciphertext: vec![7; 256 * 1024] };
@@ -897,9 +972,9 @@ fn reconnecting_does_not_reset_the_rate_limit() {
     run(async {
         let limits = Limits { rate: 1.0, burst: 10, login_burst: 10, ..Limits::default() };
         let relay = running(limits, None).await;
-        let (bob, _) = login(&relay, "bob", &Identity::generate()).await;
+        let (bob, _) = login(&relay, "bob", &Signer::generate()).await;
         let received = count_routed(bob);
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut told = 0;
         for _ in 0..3 {
             // Each connection sends a full burst; the bucket is the user's, not the connection's.
@@ -923,7 +998,7 @@ fn reconnecting_does_not_reset_the_rate_limit() {
 #[test]
 fn logging_in_too_often_is_refused_but_strangers_cannot_use_up_a_member_s_logins() {
     run(async {
-        let (alice, mallory) = (Identity::generate(), Identity::generate());
+        let (alice, mallory) = (Signer::generate(), Signer::generate());
         let limits = Limits { login_rate: 0.001, login_burst: 2, ..Limits::default() };
         let relay = running(limits, Some(vec![("alice", *alice.public())])).await;
         for _ in 0..5 {
@@ -944,7 +1019,7 @@ fn logging_in_too_often_is_refused_but_strangers_cannot_use_up_a_member_s_logins
 #[test]
 fn a_removed_member_is_disconnected_and_told_why() {
     run(async {
-        let (alice, bob) = (Identity::generate(), Identity::generate());
+        let (alice, bob) = (Signer::generate(), Signer::generate());
         let list: HashMap<String, PublicIdentity> = [("alice".to_string(), *alice.public()), ("bob".to_string(), *bob.public())].into();
         let members = Arc::new(Mutex::new(list));
         let limits = Limits { member_recheck: Duration::from_millis(100), ..Limits::default() };
@@ -970,7 +1045,7 @@ fn a_removed_member_is_disconnected_and_told_why() {
 fn the_relay_pings_its_clients() {
     run(async {
         let relay = running(Limits { ping_interval: Duration::from_millis(100), ..Limits::default() }, None).await;
-        let (mut alice, _) = login(&relay, "alice", &Identity::generate()).await;
+        let (mut alice, _) = login(&relay, "alice", &Signer::generate()).await;
         assert_eq!(alice.receive().await, Message::Ping);
         assert_eq!(alice.receive().await, Message::Ping);
     });
@@ -996,7 +1071,7 @@ fn refusals_are_logged_a_few_at_a_time_then_counted() {
 #[test]
 fn a_bounce_does_not_tell_members_from_strangers() {
     run(async {
-        let (alice, bob) = (Identity::generate(), Identity::generate());
+        let (alice, bob) = (Signer::generate(), Signer::generate());
         let relay = running(Limits::default(), Some(vec![("alice", *alice.public()), ("bob", *bob.public())])).await;
         let (mut a, _) = login(&relay, "alice", &alice).await;
         a.send(&cipher("bob")).await; // a member, offline
@@ -1029,7 +1104,7 @@ impl Contacts for FlakyMembers {
 #[test]
 fn a_member_list_unreadable_for_a_moment_disconnects_nobody() {
     run(async {
-        let (alice, bob) = (Identity::generate(), Identity::generate());
+        let (alice, bob) = (Signer::generate(), Signer::generate());
         let members = Arc::new(FlakyMembers {
             members: [("alice".to_string(), *alice.public()), ("bob".to_string(), *bob.public())].into(),
             failures: Default::default(),

@@ -961,11 +961,16 @@ pub struct InboxLimits {
     pub files_per_hour: usize,
     /// Bytes each friend may start sending you in an hour.
     pub bytes_per_hour: u64,
+    /// Bytes of each friend's files that are written while your window is locked.
+    pub while_locked: u64,
 }
 
 /// The defaults for [`InboxLimits::files_per_hour`] and [`InboxLimits::bytes_per_hour`].
 pub const FILES_PER_HOUR: usize = 500;
 pub const BYTES_PER_HOUR: u64 = 20 << 30;
+/// The default for [`InboxLimits::while_locked`]: nobody is there to see what a friend's program sends, and a
+/// disk wears out by being written to.
+pub const WHILE_LOCKED: u64 = 1 << 30;
 /// "did not save" notices shown per friend and minute; more are counted, then summed up.
 const REFUSALS_PER_MINUTE: u32 = 5;
 /// Files remembered per friend whose end may still come, though you were told that they are not saved.
@@ -982,6 +987,7 @@ impl Default for InboxLimits {
             keep_free: KEEP_FREE,
             files_per_hour: FILES_PER_HOUR,
             bytes_per_hour: BYTES_PER_HOUR,
+            while_locked: WHILE_LOCKED,
         }
     }
 }
@@ -1008,16 +1014,45 @@ pub type SentLately = Arc<Mutex<Lately>>;
 pub struct Lately {
     /// By name.
     senders: HashMap<String, SenderHistory>,
-    /// By a number of its own, each file on its way: its sender, and the disk space it
-    /// will still take, not yet taken from the free space.
-    under_way: HashMap<u64, (String, u64)>,
+    /// By a number of its own, each file on its way.
+    under_way: HashMap<u64, Coming>,
     begun: u64,
+    /// While your window is locked: how many bytes of each friend's files were written since.
+    locked: Option<HashMap<String, u64>>,
+}
+
+/// A file on its way.
+struct Coming {
+    sender: String,
+    /// The disk space it will still take, not yet taken from the free space.
+    promised: u64,
 }
 
 impl Lately {
     fn of(&mut self, sender: &str) -> &mut SenderHistory {
         self.senders.entry(sender.to_owned()).or_default()
     }
+
+    /// Your window was locked, or opened again. Each lock starts the count of [`InboxLimits::while_locked`] anew.
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked.then(|| self.locked.take().unwrap_or_default());
+    }
+
+    /// Count `bytes` of a file from `sender` that are written now, unless that would be more than `most`. The size that
+    /// a file claims doesn't count: a claim costs nothing, and refusing one would tell its sender that you are locked.
+    fn write_while_locked(&mut self, sender: &str, bytes: u64, most: u64) -> Result<(), FileError> {
+        let Some(locked) = &mut self.locked else { return Ok(()) };
+        let written = locked.entry(sender.to_owned()).or_default();
+        if written.saturating_add(bytes) > most {
+            return Err(too_much_while_locked(most));
+        }
+        *written += bytes;
+        Ok(())
+    }
+}
+
+fn too_much_while_locked(most: u64) -> FileError {
+    FileError(format!("Chatty saves at most {} of each friend's files while it is locked", human_size(most)))
 }
 
 /// A file's place in [`Lately::under_way`]; it is free again once this is dropped.
@@ -1028,8 +1063,8 @@ struct UnderWay {
 
 impl UnderWay {
     fn promise(&self, bytes: u64) {
-        if let Some((_, promised)) = self.history.lock().unwrap().under_way.get_mut(&self.number) {
-            *promised = bytes;
+        if let Some(file) = self.history.lock().unwrap().under_way.get_mut(&self.number) {
+            file.promised = bytes;
         }
     }
 }
@@ -1061,7 +1096,8 @@ pub enum Fate {
 /// listener about every file saved (`on_file`) or refused, and returns what became of this one. At most
 /// `max_transfers` files per friend are received at once, none larger than
 /// `max_size`, and no more than `files_per_hour` files or `bytes_per_hour`
-/// bytes per friend in an hour. A file is refused unless it fits on the disk
+/// bytes per friend in an hour, and `while_locked` bytes while your window is
+/// locked (see [`Lately::set_locked`]). A file is refused unless it fits on the disk
 /// with `keep_free` bytes to spare, counting what files already on their way
 /// will still take; its space is set aside when it starts where the file
 /// system allows. An unfinished file is discarded after `timeout` without a
@@ -1076,6 +1112,8 @@ pub struct FileInbox {
     limits: InboxLimits,
     transfers: Vec<Transfer>,
     history: SentLately,
+    /// The files refused since [`FileInbox::take_unwanted`] was called.
+    unwanted: Vec<[u8; 16]>,
 }
 
 impl FileInbox {
@@ -1085,7 +1123,7 @@ impl FileInbox {
 
     /// The same, where `saves` writes the files.
     pub fn saving(saves: Arc<dyn Saves>, listener: Arc<dyn Listener>, limits: InboxLimits) -> FileInbox {
-        FileInbox { saves, listener, limits, transfers: Vec::new(), history: Default::default() }
+        FileInbox { saves, listener, limits, transfers: Vec::new(), history: Default::default(), unwanted: Vec::new() }
     }
 
     /// Count towards the hourly limits in `history`, together with the other
@@ -1093,6 +1131,11 @@ impl FileInbox {
     pub fn counting_in(mut self, history: SentLately) -> FileInbox {
         self.history = history;
         self
+    }
+
+    /// The files that `receive` refused since this was called last: their sender need not send more of them.
+    pub fn take_unwanted(&mut self) -> Vec<[u8; 16]> {
+        std::mem::take(&mut self.unwanted)
     }
 
     fn find(&self, sender: &str, id: &[u8; 16]) -> Option<usize> {
@@ -1110,6 +1153,7 @@ impl FileInbox {
                     self.transfers.len() - 1
                 }
                 Err(e) => {
+                    self.unwanted.push(part.transfer);
                     self.refused(sender, &part.transfer, &part.name, &e.0);
                     return self.leftover(sender, part);
                 }
@@ -1131,6 +1175,7 @@ impl FileInbox {
                 Fate::Saved
             }
             Err(e) => {
+                self.unwanted.push(part.transfer);
                 self.drop_transfer(index, &e.0);
                 self.leftover(sender, part)
             }
@@ -1143,6 +1188,7 @@ impl FileInbox {
             return Fate::Ignored;
         }
         if !self.was_told(sender, part) {
+            self.unwanted.push(part.transfer);
             self.refused(sender, &part.transfer, &part.name, "its beginning is not here");
             if !self.was_told(sender, part) {
                 return Fate::Ignored;
@@ -1219,13 +1265,13 @@ impl FileInbox {
     /// Count a file as on its way, on whichever link it comes; also the space promised to the others.
     fn take_place(&self, sender: &str, size: u64) -> Result<(UnderWay, u64), FileError> {
         let mut lately = self.history.lock().unwrap();
-        if lately.under_way.values().filter(|(name, _)| name == sender).count() >= self.limits.max_transfers {
+        if lately.under_way.values().filter(|file| file.sender == sender).count() >= self.limits.max_transfers {
             return Err(FileError(format!("{sender} is already sending you {} files", self.limits.max_transfers)));
         }
-        let promised = lately.under_way.values().fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        let promised = lately.under_way.values().fold(0u64, |sum, file| sum.saturating_add(file.promised));
         lately.begun += 1;
         let number = lately.begun;
-        lately.under_way.insert(number, (sender.to_owned(), size));
+        lately.under_way.insert(number, Coming { sender: sender.to_owned(), promised: size });
         Ok((UnderWay { number, history: self.history.clone() }, promised))
     }
 
@@ -1278,6 +1324,7 @@ impl FileInbox {
             return Err(FileError("it was saved already".into()));
         };
         let (sender, name, file) = (transfer.sender.clone(), transfer.name(), begun.file);
+        self.history.lock().unwrap().write_while_locked(&sender, part.data.len() as u64, self.limits.while_locked)?;
         self.saves.write(file, &part.data).map_err(|why| self.why(why, &sender, &name, 0))?;
         let transfer = &mut self.transfers[index];
         transfer.digest.update(&part.data);
@@ -1896,6 +1943,100 @@ pub(crate) mod tests {
             inbox.receive("bob", &big[1], None);
         }
         assert_eq!(inbox.receive("bob", &big[1], None), Fate::Ignored);
+    }
+
+    /// Nobody sees what comes while the window is locked: only so much of it is written, whatever they start or break off.
+    #[tokio::test]
+    async fn a_friend_who_floods_a_locked_chatty_is_stopped() {
+        const LIMIT: u64 = 3 * CHUNK_SIZE;
+        let limits = InboxLimits { while_locked: LIMIT, keep_free: 0, ..InboxLimits::default() };
+        let (dir, recorder, history) = (tempfile::tempdir().unwrap(), Arc::new(Recorder::default()), SentLately::default());
+        /// Counts what is written, and where it goes does not matter.
+        struct Counts(SavesHere, std::sync::atomic::AtomicU64);
+        impl Saves for Counts {
+            fn begin(&self, sender: &str, size: u64, spare: u64) -> Result<(u32, bool), NotSaved> {
+                self.0.begin(sender, size, spare)
+            }
+            fn write(&self, file: u32, data: &[u8]) -> Result<(), NotSaved> {
+                self.1.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                self.0.write(file, data)
+            }
+            fn finish(&self, file: u32, sender: &str, name: &str) -> Result<PathBuf, NotSaved> {
+                self.0.finish(file, sender, name)
+            }
+            fn discard(&self, file: u32) {
+                self.0.discard(file)
+            }
+            fn folder(&self, sender: &str) -> PathBuf {
+                self.0.folder(sender)
+            }
+        }
+        let saves = Arc::new(Counts(SavesHere::new(dir.path().join("in"), HOUR), Default::default()));
+        let written = || saves.1.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let link = || FileInbox::saving(saves.clone(), recorder.clone(), limits).counting_in(history.clone());
+        let lock = |locked| history.lock().unwrap().set_locked(locked);
+        let data = |chunks: u64| vec![1; (chunks * CHUNK_SIZE) as usize];
+        let send = |inbox: &mut FileInbox, sender: &str, chunks: u64| -> Vec<Fate> {
+            parts_of(&data(chunks), "a.bin").iter().map(|part| inbox.receive(sender, part, None)).collect()
+        };
+        let mut inbox = link();
+        for _ in 0..4 {
+            assert_eq!(send(&mut inbox, "bob", 1), [Fate::Saved]); // as many as they like while you are there
+        }
+        lock(true);
+        written();
+        assert_eq!(send(&mut inbox, "bob", 2), [Fate::OnItsWay, Fate::Saved]);
+        lock(true); // once more, by the other of two reasons
+                    // As much as may be is written, over all links together. Then their files are refused, and they are told.
+        assert_eq!(send(&mut inbox, "bob", 2), [Fate::OnItsWay, Fate::Refused]);
+        let mut second = link();
+        assert_eq!(send(&mut second, "bob", 1), [Fate::Refused]);
+        assert_eq!((inbox.take_unwanted().len(), second.take_unwanted().len()), (1, 1));
+        assert_eq!(written(), LIMIT);
+        assert!(recorder.notices.lock().unwrap()[0].contains("from bob: Chatty saves at most"));
+        // Each friend has a count of their own. Files begun and broken off count with what was written of them.
+        for _ in 0..20 {
+            inbox.receive("carol", &parts_of(&data(2), "b.bin")[0], None);
+            inbox.discard("gone", Some("carol"));
+        }
+        assert_eq!(written(), LIMIT);
+        // Your passphrase starts the count again.
+        lock(false);
+        assert_eq!(send(&mut inbox, "bob", 4).last(), Some(&Fate::Saved));
+        lock(true);
+        assert_eq!(send(&mut inbox, "bob", 3).last(), Some(&Fate::Saved));
+        written();
+        // One on its way as you lock goes on, but not beyond what is left.
+        lock(false);
+        let (big, small) = (parts_of(&data(5), "big.bin"), parts_of(&data(4), "small.bin"));
+        for part in [&big[0], &small[0]] {
+            assert_eq!(inbox.receive("dave", part, None), Fate::OnItsWay);
+        }
+        lock(true);
+        written();
+        let fates = [&big[1], &small[1], &small[2], &small[3], &big[2]].map(|part| inbox.receive("dave", part, None));
+        assert_eq!(fates, [Fate::OnItsWay, Fate::OnItsWay, Fate::OnItsWay, Fate::Refused, Fate::Ignored]);
+        assert_eq!(written(), LIMIT);
+    }
+
+    /// To claim a size costs nothing: what comes of it must not tell a friend whether the window is locked.
+    #[tokio::test]
+    async fn a_claimed_size_does_not_tell_that_chatty_is_locked() {
+        for locked in [false, true] {
+            let (dir, recorder, history) = (tempfile::tempdir().unwrap(), Arc::new(Recorder::default()), SentLately::default());
+            let limits = InboxLimits { keep_free: 0, ..InboxLimits::default() };
+            let mut inbox = FileInbox::saving(Arc::new(SavesHere::new(dir.path().join("in"), HOUR)), recorder, limits);
+            inbox = inbox.counting_in(history.clone());
+            history.lock().unwrap().set_locked(locked);
+            for id in [1, 2] {
+                let size = 600 << 20;
+                let data = vec![7; CHUNK_SIZE as usize];
+                let name = format!("{id}.bin");
+                let part = FilePart { transfer: [id; 16], name, size, index: 0, count: size.div_ceil(CHUNK_SIZE), digest: None, data };
+                assert_eq!(inbox.receive("bob", &part, None), Fate::OnItsWay, "locked: {locked}");
+            }
+            assert!(inbox.take_unwanted().is_empty());
+        }
     }
 
     #[tokio::test]

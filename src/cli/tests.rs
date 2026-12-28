@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::app::Check;
 use crate::chats::Conversation;
 use crate::client::{ClientError, Contacts, Listener};
-use crate::crypto::Identity;
+use crate::crypto::{Helper, Identity, Signer};
 use crate::files::{FilePart, OutgoingFile, MAX_FILE_SIZE};
 use crate::invite::Invite;
 use crate::keystore::{KeyStore, Relay};
@@ -35,9 +36,12 @@ fn alice(home: &Path) -> Arc<KeyStore> {
     store
 }
 
-/// Records what is shown; answers questions with `replies` (then "the user left").
+/// Records what is shown; answers questions with `replies` (then "the user left"), and the page for your
+/// passphrase with `passphrases` (then you cancel). None: no such page.
 #[derive(Default)]
 struct Recording {
+    passphrases: Mutex<Option<Vec<&'static [u8]>>>,
+    asked: Mutex<Vec<String>>,
     lines: Mutex<Vec<Line>>,
     replies: Mutex<Vec<String>>,
 }
@@ -64,6 +68,15 @@ impl Screen for Recording {
     fn read_line(&self, _prompt: String) -> BoxFuture<'_, Option<String>> {
         let mut replies = self.replies.lock().unwrap();
         let answer = if replies.is_empty() { None } else { Some(replies.remove(0)) };
+        Box::pin(async move { answer })
+    }
+
+    fn passphrase_for(&self, why: String, check: Check) -> BoxFuture<'_, Option<bool>> {
+        self.asked.lock().unwrap().push(why);
+        let tried = self.passphrases.lock().unwrap().take();
+        let text = |typed: &[u8]| zeroize::Zeroizing::new(String::from_utf8(typed.to_vec()).unwrap());
+        let right = |typed: &[u8]| check(Typed { text: text(typed), ..Typed::default() }).is_ok();
+        let answer = tried.map(|tried| tried.into_iter().any(right));
         Box::pin(async move { answer })
     }
 }
@@ -1006,13 +1019,26 @@ fn only_the_passphrase_of_who_chats_opens_the_window() {
     let me = store.public_key().unwrap();
     let typed = |text: &[u8]| Typed { text: zeroize::Zeroizing::new(String::from_utf8(text.to_vec()).unwrap()), ..Typed::default() };
     let same = dir.path().to_owned();
-    let opens = opens_for(move || store_at(&same), me);
+    let opened = Arc::new(Mutex::new(0));
+    let opens = {
+        let count = opened.clone();
+        opens_for(
+            move || store_at(&same),
+            me,
+            move |store, identity| {
+                assert_eq!((identity.public(), store.has_private_key()), (&me, true));
+                *count.lock().unwrap() += 1;
+                Ok(())
+            },
+        )
+    };
     assert_eq!(opens(typed(PW)), Ok(()));
     assert!(opens(typed(b"not the passphrase")).is_err());
+    assert_eq!(*opened.lock().unwrap(), 1);
     // Someone put their own keys there, to open the window with their own passphrase.
     let other = dir.path().join("other");
     store_at(&other).create("alice", b"mallory's own").unwrap();
-    let opens = opens_for(move || store_at(&other), me);
+    let opens = opens_for(move || store_at(&other), me, |_, _| panic!("opened"));
     assert!(opens(typed(b"mallory's own")).unwrap_err().contains("not the ones"));
 }
 
@@ -1093,4 +1119,162 @@ fn going_offline_calls_off_all_that_waits_to_be_sent() {
         shell.close().await;
     });
     assert_eq!(said("not sent to bob: the chat ended"), 1);
+}
+
+// --- without your identity key ------------------------------------------------------
+
+/// A chat as it runs: the identity key is gone.
+fn running() -> Shell {
+    let mut sh = Shell::new();
+    sh.store.set_direct(Some(own_inbox())).unwrap();
+    let home = sh.store.home.clone();
+    sh.shell = std::mem::replace(&mut sh.shell, Shell::new().shell).for_app(true).with_stores(move || store_at(&home));
+    let identity = store_at(&sh.store.home).unlock(PW).unwrap();
+    helper_for(&sh.store, identity).unwrap();
+    assert!(!sh.store.has_private_key());
+    sh
+}
+
+impl Shell {
+    /// Type `line` with these passphrases, and what was asked and said last.
+    fn with_passphrases(&mut self, line: &str, passphrases: Option<Vec<&'static [u8]>>) -> (Vec<String>, String) {
+        *self.screen.passphrases.lock().unwrap() = passphrases;
+        self.feed(&[line]);
+        (std::mem::take(&mut *self.screen.asked.lock().unwrap()), self.screen.last())
+    }
+}
+
+#[test]
+fn a_change_is_signed_by_your_passphrase_and_nothing_else_changes() {
+    let mut sh = running();
+    let before = sh.store.snapshot().unwrap();
+    let same = |sh: &Shell| {
+        let now = sh.store.snapshot().unwrap();
+        assert_eq!((&now.contacts, &now.groups, &now.inboxes), (&before.contacts, &before.groups, &before.inboxes));
+    };
+    // Not typed, or not right: all stays as it was. A screen without the page names the command.
+    let (asked, said) = sh.with_passphrases("/newgroup pair bob carol", Some(vec![b"wrong"]));
+    assert!(asked.len() == 1 && asked[0].contains("pair: bob, carol") && said.contains("no group made"), "{asked:?} {said}");
+    same(&sh);
+    let (_, said) = sh.with_passphrases("/newgroup pair bob carol", None);
+    assert!(said.contains("use 'chatty group create pair bob carol' in a terminal"), "{said}");
+    sh.screen.reply("yes");
+    let (_, said) = sh.with_passphrases("/remove bob", Some(vec![]));
+    assert!(said.contains("kept bob"), "{said}");
+    same(&sh);
+    // What can't be done is said before you are asked.
+    let (asked, said) = sh.with_passphrases("/newgroup pair nobody", Some(vec![PW]));
+    assert!(asked.is_empty() && said.contains("no group made"), "{asked:?} {said}");
+
+    let (_, said) = sh.with_passphrases("/newgroup pair bob", Some(vec![b"wrong", PW]));
+    assert!(said.contains("made group pair"), "{said}");
+    sh.with_passphrases("/groupadd pair carol", Some(vec![PW]));
+    assert_eq!(sh.store.group("pair").unwrap().unwrap(), names(&["bob", "carol"]));
+
+    let dave = Identity::generate();
+    let line = format!("/add {}", code("dave", &dave, 1).encode());
+    sh.screen.reply("yes");
+    let (asked, _) = sh.with_passphrases(&line, Some(vec![]));
+    assert!(asked[0].contains(&dave.public().fingerprint()), "{asked:?}");
+    assert_eq!(sh.store.contact("dave").unwrap(), None);
+    sh.screen.reply("yes");
+    let (asked, said) = sh.with_passphrases(&line, Some(vec![PW]));
+    assert!(asked.len() == 1 && said.contains("saved dave's address"), "once, for both: {said}");
+    assert_eq!(sh.store.snapshot().unwrap().clients["dave"], code("dave", &dave, 1).client);
+    sh.screen.reply("yes");
+    sh.with_passphrases("/remove dave", Some(vec![PW]));
+    assert_eq!(sh.store.contact("dave").unwrap(), None);
+    assert!(!sh.store.has_private_key());
+}
+
+/// While the question stands, another terminal puts another key under that name: that one was not confirmed.
+#[test]
+fn a_change_is_the_one_that_you_confirmed() {
+    let mut sh = running();
+    let home = sh.store.home.clone();
+    sh.shell = std::mem::replace(&mut sh.shell, Shell::new().shell).with_stores(move || {
+        let elsewhere = store_at(&home);
+        elsewhere.unlock(PW).unwrap();
+        if elsewhere.contact("bob").unwrap().is_some() {
+            elsewhere.remove_contact("bob").unwrap();
+        }
+        elsewhere.add_contact("bob", *Identity::generate().public()).unwrap();
+        store_at(&home)
+    });
+    sh.screen.reply("yes");
+    let (_, said) = sh.with_passphrases("/remove bob", Some(vec![PW]));
+    assert!(said.contains("not the contact any more that you were asked about"), "{said}");
+    assert!(sh.store.contact("bob").unwrap().is_some());
+}
+
+#[test]
+fn a_chat_starts_only_once_the_identity_key_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = alice(dir.path());
+    store.set_direct(Some(own_inbox())).unwrap();
+    let code = store.invite().unwrap().encode();
+    let identity = store.unlock(PW).unwrap();
+    let kept = identity.clone();
+    assert!(helper_for(&store, identity).unwrap_err().to_string().contains("could not wipe"));
+    let signer = helper_for(&store, kept).unwrap(); // the last of it
+    assert!(signer.counts(SystemTime::now()) && *signer.public() == store.public_key().unwrap());
+    // Your code can still be shown, unless your address is another one by now.
+    assert!(!store.has_private_key() && store.invite().unwrap().encode() == code);
+    let elsewhere = store_at(dir.path());
+    elsewhere.unlock(PW).unwrap();
+    elsewhere.set_direct(Some(inbox(3))).unwrap();
+    assert!(store.invite().unwrap_err().is_locked());
+}
+
+#[derive(Clone, Default)]
+struct Told(Arc<Mutex<Vec<Option<Left>>>>);
+
+impl RunsOut for Told {
+    fn tell(&self, left: Left) -> BoxFuture<'_, ()> {
+        self.0.lock().unwrap().push(Some(left));
+        Box::pin(async {})
+    }
+
+    fn go_on(&self) -> BoxFuture<'_, ()> {
+        self.0.lock().unwrap().push(None);
+        Box::pin(async {})
+    }
+}
+
+#[test]
+fn you_are_asked_once_a_day_and_go_on_once_you_typed_it() {
+    let me = Identity::generate();
+    let hour = 1_800_000_000 / 3600;
+    let at = move |minutes: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(hour * 3600 + minutes * 60);
+    let signer = Arc::new(Signer::new(Helper::new(&me, at(5))));
+    let (clock, told, look) = (Arc::new(Mutex::new(at(5))), Told::default(), Arc::new(tokio::sync::Notify::new()));
+    let now = clock.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let watching = tokio::spawn(once_a_day(signer.clone(), look.clone(), move || *now.lock().unwrap(), told.clone()));
+        let step = async |minutes: u64| {
+            *clock.lock().unwrap() = at(minutes);
+            for _ in 0..3 {
+                look.notify_one();
+                tokio::task::yield_now().await;
+            }
+            std::mem::take(&mut *told.0.lock().unwrap())
+        };
+        let day = 25 * 60;
+        assert_eq!(step(23 * 60).await, []);
+        assert_eq!(step(day - 60).await, [Some(Left::AnHour)]);
+        assert_eq!(step(day - 30).await, []);
+        assert_eq!(step(day - 10).await, [Some(Left::Minutes)]);
+        signer.renew(Helper::new(&me, at(day - 9))).unwrap();
+        assert_eq!(step(day - 9).await, [], "typed in time: nothing was lost");
+        assert_eq!(step(day + 10).await, []);
+        // The computer slept for two days.
+        assert_eq!(step(4 * day).await, [Some(Left::Nothing)]);
+        assert_eq!(step(4 * day + 1).await, []);
+        signer.renew(Helper::new(&me, at(4 * day + 2))).unwrap();
+        assert_eq!(step(4 * day + 2).await, [None]);
+        // Its clock is set back to before the unlock.
+        assert_eq!(step(day).await, [Some(Left::Nothing)]);
+        watching.abort();
+    });
 }

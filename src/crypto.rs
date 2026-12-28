@@ -5,9 +5,11 @@
 //! Everything here is built from well-reviewed primitives (the dalek and
 //! RustCrypto crates); no cryptographic algorithm is implemented by hand.
 //!
-//! * Identity keys:   Ed25519 (long-term, used only for signing).
+//! * Identity keys:   Ed25519 (long-term, used only for signing, and in memory only while you unlock).
+//! * Helper keys:     Ed25519, one for each unlock, certified by the identity key for a day. They sign
+//!   logins and handshakes.
 //! * Key agreement:   X25519 and ML-KEM-768 together, with fresh *ephemeral* keys per
-//!   session, signed by the identity key so a man-in-the-middle cannot substitute his
+//!   session, signed by the helper key so a man-in-the-middle cannot substitute his
 //!   own. Whoever records a chat must break both, so a quantum computer is not enough.
 //! * Key derivation:  HKDF-SHA256 for session keys, HMAC-SHA256 for the ratchet,
 //!   scrypt (memory-hard) for the passphrase-protected key file.
@@ -18,25 +20,28 @@
 //! Python version of Chatty could not do. The RustCrypto crates wipe their own
 //! keys and states too (their `zeroize` features). This is best effort: secrets
 //! are kept behind a pointer or in `Zeroizing` so that moving them leaves no
-//! copy behind, but HMAC and HKDF leave the block they make from the key and
-//! what they compute on the way on the stack, and the compiler may leave
-//! copies there or in registers.
+//! copy behind. HMAC and HKDF leave the block they make from the key and what
+//! they compute on the way on the stack, and the compiler copies there too: after
+//! work with long-lived or one-time keys that part of the stack is wiped
+//! (`traceless`), and the large registers are cleared.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::digest::FixedOutput;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use x25519_dalek::{EphemeralSecret, PublicKey as XPublic};
+use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::json::{self, Value};
@@ -51,8 +56,8 @@ pub const SIGNATURE_SIZE: usize = 64;
 pub const KEM_KEY_SIZE: usize = 1184;
 pub const KEM_CIPHERTEXT_SIZE: usize = 1088;
 const FINGERPRINT_DOMAIN: &[u8] = b"chatty/fingerprint/v1";
-const HANDSHAKE_DOMAIN: &[u8] = b"chatty/handshake/v4";
-const SESSION_DOMAIN: &[u8] = b"chatty/session/v3";
+const HANDSHAKE_DOMAIN: &[u8] = b"chatty/handshake/v5";
+const SESSION_DOMAIN: &[u8] = b"chatty/session/v4";
 
 /// scrypt cost for the identity file, as log2(N): N = 2^17 costs ~128 MiB of memory per guess.
 pub const PRODUCTION_SCRYPT_LOG_N: u8 = 17;
@@ -121,6 +126,33 @@ pub fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
 /// Equality that takes the same time wherever the inputs differ.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
+}
+
+/// Do something with a secret, and leave no copy of it on the stack. The libraries wipe the values
+/// they are done with, but not what a function was given or gave back by value, nor what the compiler put
+/// aside. All of that lies just below this function's own frame, and is overwritten there.
+/// What `work` returns must keep its secrets behind a pointer.
+#[inline(never)]
+fn traceless<R>(work: impl FnOnce() -> R) -> R {
+    #[inline(never)]
+    fn apart<R>(work: impl FnOnce() -> R) -> R {
+        work()
+    }
+    let done = apart(work);
+    crate::hardening::scrub_stack();
+    done
+}
+
+fn sign_with(seed: &Locked<32>, data: &[u8]) -> [u8; SIGNATURE_SIZE] {
+    traceless(|| seed.with(|seed| SigningKey::from_bytes(seed).sign(data).to_bytes()))
+}
+
+/// A signature of our own that does not hold: a bit was changed while it was made, in memory or in a register. Whoever has
+/// it and the right one for the same text could work out the key, so it goes nowhere and Chatty stops.
+fn stop_if_wrong(wrong: bool) {
+    if wrong {
+        crate::integrity::tamper(crate::integrity::Finding::SecretModified);
+    }
 }
 
 // --- public identities -----------------------------------------------------------
@@ -220,7 +252,7 @@ impl Identity {
     }
 
     pub fn generate() -> Self {
-        loop {
+        traceless(|| loop {
             // A weak public key from a random seed is astronomically unlikely; never accept one.
             // A random 32-byte seed, exactly as ed25519's own key generation makes one.
             let mut seed = Zeroizing::new([0u8; 32]);
@@ -228,7 +260,7 @@ impl Identity {
             if let Ok(identity) = Self::from_seed(&seed) {
                 return identity;
             }
-        }
+        })
     }
 
     pub fn public(&self) -> &PublicIdentity {
@@ -236,7 +268,9 @@ impl Identity {
     }
 
     pub fn sign(&self, data: &[u8]) -> [u8; SIGNATURE_SIZE] {
-        self.seed.with(|seed| SigningKey::from_bytes(seed).sign(data).to_bytes())
+        let signature = sign_with(&self.seed, data);
+        stop_if_wrong(self.public.verify(&signature, data).is_err());
+        signature
     }
 
     /// Seal the private key under a passphrase.
@@ -252,6 +286,10 @@ impl Identity {
     /// one: then both are needed to open it, so a copy of the file cannot even
     /// be guessed at without the device's secret.
     pub fn export(&self, passphrase: &[u8], device: Option<&DeviceKey>, log_n: u8) -> Result<Vec<u8>, CryptoError> {
+        traceless(|| self.export_here(passphrase, device, log_n))
+    }
+
+    fn export_here(&self, passphrase: &[u8], device: Option<&DeviceKey>, log_n: u8) -> Result<Vec<u8>, CryptoError> {
         if passphrase.is_empty() {
             return Err(CryptoError::new("a passphrase is required"));
         }
@@ -425,6 +463,10 @@ impl KeyFile {
 
     /// `secret` is the one of [`KeyFile::tie`], if the file has one.
     pub fn open(&self, passphrase: &[u8], secret: Option<&DeviceSecret>) -> Result<Identity, CryptoError> {
+        traceless(|| self.open_here(passphrase, secret))
+    }
+
+    fn open_here(&self, passphrase: &[u8], secret: Option<&DeviceSecret>) -> Result<Identity, CryptoError> {
         if self.tie.is_some() != secret.is_some() {
             return Err(Self::refused());
         }
@@ -476,6 +518,357 @@ fn passphrase_key(passphrase: &[u8], salt: &[u8], log_n: u8) -> Result<Zeroizing
     let mut key = Zeroizing::new([0u8; KEY_SIZE]);
     scrypt::scrypt(passphrase, salt, &params, key.as_mut()).map_err(|_| CryptoError::new("key derivation failed"))?;
     Ok(key)
+}
+
+// --- the helper key ----------------------------------------------------------------
+
+/// How long a helper key counts, at least: it is made at each unlock, so you type your passphrase once a day.
+const HELPER_HOURS: u64 = 24;
+const HOUR: u64 = 3600;
+/// The longest that a certificate may be valid: its start is rounded down to the hour.
+const LONGEST: u64 = (HELPER_HOURS + 1) * HOUR;
+/// A friend's clock may be so much ahead of ours. (One that is behind needs no allowance: a certificate
+/// counts from before it was made. None is made at its end, or a stolen key would work for longer.)
+const CLOCK_ERROR: u64 = 10 * 60;
+const HELPER_VERSION: u8 = 1;
+const HELPER_DOMAIN: &[u8] = b"chatty/helper-key/v1";
+/// A [`Certificate`] in bytes.
+pub const CERTIFICATE_SIZE: usize = 1 + KEY_SIZE + 8 + 8 + SIGNATURE_SIZE;
+
+/// What an identity key says about a helper key: that it signs logins and handshakes in its place, and for
+/// how long. Whose it is goes into what is signed, but is not told: whoever checks it has to know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Certificate([u8; CERTIFICATE_SIZE]);
+
+impl Certificate {
+    fn new(identity: &Identity, helper: &[u8; KEY_SIZE], from: u64, until: u64) -> Certificate {
+        let mut all = [0; CERTIFICATE_SIZE];
+        let (said, signature) = all.split_at_mut(CERTIFICATE_SIZE - SIGNATURE_SIZE);
+        said.copy_from_slice(&[&[HELPER_VERSION], helper.as_slice(), &from.to_be_bytes(), &until.to_be_bytes()].concat());
+        signature.copy_from_slice(&identity.sign(&Self::payload(identity.public(), said)));
+        Certificate(all)
+    }
+
+    fn payload(identity: &PublicIdentity, said: &[u8]) -> Vec<u8> {
+        [HELPER_DOMAIN, identity.raw(), said].concat()
+    }
+
+    /// Any bytes: they are looked at by [`Proof::check`], which needs to know whose they should be.
+    pub fn from_bytes(bytes: [u8; CERTIFICATE_SIZE]) -> Certificate {
+        Certificate(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; CERTIFICATE_SIZE] {
+        &self.0
+    }
+
+    /// Since when it counts, and until when: seconds since 1970.
+    fn times(&self) -> (u64, u64) {
+        let at = |start: usize| u64::from_be_bytes(*self.0[start..].first_chunk().expect("it is longer"));
+        (at(1 + KEY_SIZE), at(1 + KEY_SIZE + 8))
+    }
+
+    /// The helper key, if `identity` signed this for it, and it counts at `now`.
+    fn helper_of(&self, identity: &PublicIdentity, now: u64) -> Result<VerifyingKey, ProofError> {
+        let (said, signature) = self.0.split_at(CERTIFICATE_SIZE - SIGNATURE_SIZE);
+        identity.verify(signature, &Self::payload(identity, said)).map_err(|_| ProofError::Invalid)?;
+        let (from, until) = self.times();
+        // Even their own identity key gives nobody a helper key that counts for longer, or that tells more of the time.
+        let ours = said[0] == HELPER_VERSION && from % HOUR == 0 && until % HOUR == 0;
+        if !ours || until.checked_sub(from).is_none_or(|long| long == 0 || long > LONGEST) {
+            return Err(ProofError::Invalid);
+        }
+        let key = PublicIdentity::from_raw(&said[1..=KEY_SIZE]).map_err(|_| ProofError::Invalid)?.key;
+        if now.saturating_add(CLOCK_ERROR) < from || now >= until {
+            return Err(ProofError::Clock);
+        }
+        Ok(key)
+    }
+}
+
+/// Why a [`Proof`] does not count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofError {
+    /// Not signed by them, or not this.
+    Invalid,
+    /// Their helper key does not count at this time: a clock is wrong, or it is an old message played back.
+    Clock,
+}
+
+/// A signature by a helper key, with the certificate that says whose it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub certificate: Certificate,
+    pub signature: [u8; SIGNATURE_SIZE],
+}
+
+impl Proof {
+    /// Whether `identity` signed this through a helper key that counts at `now`. The certificate is checked first,
+    /// then its time, then the signature. `payload` is given the certificate, which has to be in what is signed.
+    pub fn check(
+        &self,
+        identity: &PublicIdentity,
+        now: SystemTime,
+        payload: impl FnOnce(&Certificate) -> Vec<u8>,
+    ) -> Result<(), ProofError> {
+        let helper = self.certificate.helper_of(identity, seconds(now))?;
+        let signature = Signature::from_bytes(&self.signature);
+        helper.verify_strict(&payload(&self.certificate), &signature).map_err(|_| ProofError::Invalid)
+    }
+
+    /// When the helper key runs out. (Of a proof that was checked: anyone can write anything into another.)
+    pub fn expires(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(self.certificate.times().1.min(u64::MAX / 4))
+    }
+
+    /// Only a place for one that is made next.
+    fn none() -> Proof {
+        Proof { certificate: Certificate([0; CERTIFICATE_SIZE]), signature: [0; SIGNATURE_SIZE] }
+    }
+}
+
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// What time it is. Tests have one of their own.
+pub type Clock = fn() -> SystemTime;
+
+/// What a helper key opened, a login or a session, ends this long after the key has run out. A new key may take over
+/// only as the old one ends (see [`Signer`]), and a friend's clock may be ahead: until then it is renewed with the new one.
+pub const LEFT_OPEN: Duration = Duration::from_secs(CLOCK_ERROR);
+/// From this long before a helper key runs out, what it opened is renewed, if there is a new one.
+const RENEWED_FROM: Duration = Duration::from_secs(HOUR);
+
+/// When a helper key runs out, by both clocks: the one that can be set, and the one that nobody sets.
+#[derive(Clone, Copy, Debug)]
+struct RunsOut {
+    at: SystemTime,
+    by: Instant,
+}
+
+impl RunsOut {
+    fn of(proof: &Proof, now: SystemTime) -> RunsOut {
+        let at = proof.expires();
+        let left = at.duration_since(now).unwrap_or_default().min(Duration::from_secs(LONGEST + CLOCK_ERROR));
+        RunsOut { at, by: Instant::now() + left }
+    }
+}
+
+/// Until when a login or a session lasts: no longer than the helper keys of both that opened it, or renewed it since.
+/// Or whoever stole one would only have to keep a connection open.
+#[derive(Clone, Copy, Debug)]
+pub struct Lasts {
+    ours: RunsOut,
+    theirs: RunsOut,
+}
+
+impl Lasts {
+    /// Both proofs were checked, or made, at `now`.
+    pub fn new(ours: &Proof, theirs: &Proof, now: SystemTime) -> Lasts {
+        Lasts { ours: RunsOut::of(ours, now), theirs: RunsOut::of(theirs, now) }
+    }
+
+    pub fn is_over(&self, now: SystemTime) -> bool {
+        self.is_over_by(now, Instant::now())
+    }
+
+    fn is_over_by(&self, now: SystemTime, by: Instant) -> bool {
+        [self.ours, self.theirs].iter().any(|end| now >= end.at + LEFT_OPEN || by >= end.by + LEFT_OPEN)
+    }
+
+    /// Whether our helper key runs out soon, or has: a newer one should renew it.
+    pub fn ends_soon(&self, now: SystemTime) -> bool {
+        now + RENEWED_FROM >= self.ours.at
+    }
+
+    /// Whether to renew it now with a helper key of ours that runs out at `expires`.
+    pub fn is_due(&self, expires: SystemTime, now: SystemTime) -> bool {
+        expires > self.ours.at && self.ends_soon(now)
+    }
+
+    /// Our helper key ran out already: it is high time.
+    pub fn is_late(&self, now: SystemTime) -> bool {
+        now >= self.ours.at
+    }
+
+    /// We signed with a newer helper key.
+    pub fn renew_ours(&mut self, proof: &Proof, now: SystemTime) {
+        Self::renew(&mut self.ours, proof, now);
+    }
+
+    /// They did, and it was checked.
+    pub fn renew_theirs(&mut self, proof: &Proof, now: SystemTime) {
+        Self::renew(&mut self.theirs, proof, now);
+    }
+
+    fn renew(end: &mut RunsOut, proof: &Proof, now: SystemTime) {
+        if proof.expires() > end.at {
+            *end = RunsOut::of(proof, now);
+        }
+    }
+}
+
+/// The helper key has run out: nothing is signed until the next unlock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expired;
+
+impl fmt::Display for Expired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("your passphrase is needed again: that is so once a day")
+    }
+}
+
+impl std::error::Error for Expired {}
+
+/// A fresh key that signs logins and handshakes in place of the identity key, for a day. So the identity key
+/// is needed only for the moment of an unlock, and whoever steals this one from memory has it for no longer than that.
+pub struct Helper {
+    /// Guarded as the identity's.
+    seed: Locked<32>,
+    identity: PublicIdentity,
+    certificate: Certificate,
+    /// By the clock that nobody sets.
+    made: Instant,
+    /// From then to the next full hour.
+    to_the_hour: Duration,
+}
+
+impl Helper {
+    pub fn new(identity: &Identity, now: SystemTime) -> Helper {
+        let seed = Locked::new(|slot| fill_random(slot));
+        let public = traceless(|| seed.with(|seed| SigningKey::from_bytes(seed).verifying_key().to_bytes()));
+        let from = seconds(now) / HOUR * HOUR;
+        let certificate = Certificate::new(identity, &public, from, from.saturating_add(LONGEST));
+        let to_the_hour = Duration::from_secs(HOUR - seconds(now) % HOUR);
+        Helper { seed, identity: *identity.public(), certificate, made: Instant::now(), to_the_hour }
+    }
+
+    pub fn expires(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(self.certificate.times().1)
+    }
+
+    /// Whether it may still sign. A clock that was just set right may be a little behind, as a friend's may. One that
+    /// was set back gives it no more time, but for what the computer sleeps where that clock stands still meanwhile:
+    /// friends refuse it then by their own clocks.
+    pub fn counts(&self, now: SystemTime) -> bool {
+        let ((from, until), now) = (self.certificate.times(), seconds(now));
+        now.saturating_add(CLOCK_ERROR) >= from && now < until && self.made.elapsed() < Duration::from_secs(LONGEST)
+    }
+
+    /// Whether a full hour has come since it was made.
+    fn hour_is_over(&self, now: SystemTime) -> bool {
+        seconds(now) >= self.certificate.times().0.saturating_add(HOUR) || self.made.elapsed() >= self.to_the_hour
+    }
+
+    /// Sign what `payload` makes of the certificate.
+    fn sign_at(&self, now: SystemTime, payload: impl FnOnce(&Certificate) -> Vec<u8>) -> Result<Proof, Expired> {
+        if !self.counts(now) {
+            return Err(Expired);
+        }
+        let payload = payload(&self.certificate);
+        let proof = Proof { certificate: self.certificate, signature: sign_with(&self.seed, &payload) };
+        stop_if_wrong(proof.check(&self.identity, now, |_| payload) == Err(ProofError::Invalid));
+        Ok(proof)
+    }
+}
+
+impl fmt::Debug for Helper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Helper(for {:?})", self.identity.fingerprint())
+    }
+}
+
+/// What a running chat signs with: a helper key, and from the full hour after an unlock on the new one.
+/// Friends see which key signs, so one that changed at once would tell them when you unlocked.
+#[derive(Debug)]
+pub struct Signer {
+    public: PublicIdentity,
+    keys: Mutex<Keys>,
+    clock: Clock,
+}
+
+#[derive(Debug)]
+struct Keys {
+    /// Whoever is signing now keeps it for that long; then it is wiped.
+    now: Arc<Helper>,
+    /// Of the last unlock, until its turn comes.
+    next: Option<Arc<Helper>>,
+}
+
+impl Signer {
+    pub fn new(helper: Helper) -> Signer {
+        Self::with_clock(helper, SystemTime::now)
+    }
+
+    /// For tests: one that goes by this clock.
+    #[doc(hidden)]
+    pub fn with_clock(helper: Helper, clock: Clock) -> Signer {
+        Signer { public: helper.identity, keys: Mutex::new(Keys { now: Arc::new(helper), next: None }), clock }
+    }
+
+    /// The time it goes by.
+    pub fn now(&self) -> SystemTime {
+        (self.clock)()
+    }
+
+    /// For tests: someone new, whose identity key nobody has.
+    #[doc(hidden)]
+    pub fn generate() -> Signer {
+        Self::new(Helper::new(&Identity::generate(), SystemTime::now()))
+    }
+
+    /// Sign with this one from the next full hour on, or from now on if the last one no longer counts. The last one
+    /// is wiped then. Handshakes under way go on: each message of one says itself which key signed it.
+    pub fn renew(&self, helper: Helper) -> Result<(), CryptoError> {
+        if helper.identity != self.public {
+            return Err(CryptoError::new("this helper key is for someone else"));
+        }
+        self.keys().next = Some(Arc::new(helper));
+        self.at(self.now());
+        Ok(())
+    }
+
+    fn keys(&self) -> std::sync::MutexGuard<'_, Keys> {
+        self.keys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The helper key to sign with at `now`. If it is the turn of the last unlock's, the one before is wiped.
+    fn at(&self, now: SystemTime) -> Arc<Helper> {
+        let mut keys = self.keys();
+        let over = !keys.now.counts(now);
+        if let Some(next) = keys.next.take_if(|next| over || next.hour_is_over(now)) {
+            keys.now = next;
+        }
+        keys.now.clone()
+    }
+
+    pub fn public(&self) -> &PublicIdentity {
+        &self.public
+    }
+
+    /// When the helper key runs out that signs now.
+    pub fn signs_until(&self) -> SystemTime {
+        self.at(self.now()).expires()
+    }
+
+    /// When your passphrase is needed again.
+    pub fn expires(&self) -> SystemTime {
+        let keys = self.keys();
+        keys.next.as_ref().unwrap_or(&keys.now).expires()
+    }
+
+    /// Whether anything can be signed. A chat asks this every few seconds, so a helper key whose time is over is
+    /// wiped also if nothing is signed.
+    pub fn counts(&self, now: SystemTime) -> bool {
+        self.at(now).counts(now)
+    }
+
+    /// Sign what `payload` makes of the certificate, which has to be in it.
+    pub fn sign(&self, payload: impl FnOnce(&Certificate) -> Vec<u8>) -> Result<Proof, Expired> {
+        let now = self.now();
+        self.at(now).sign_at(now, payload)
+    }
 }
 
 // --- the handshake ------------------------------------------------------------------
@@ -539,7 +932,7 @@ pub struct Init {
     pub ephemeral: [u8; KEY_SIZE],
     /// The initiator's fresh ML-KEM encapsulation key.
     pub kem_key: Box<[u8; KEM_KEY_SIZE]>,
-    pub signature: [u8; SIGNATURE_SIZE],
+    pub proof: Proof,
 }
 
 impl Init {
@@ -557,7 +950,7 @@ pub struct Reply {
     pub kem_ciphertext: Box<[u8; KEM_CIPHERTEXT_SIZE]>,
     /// [`Init::hash`] of the Init this answers.
     pub answers: [u8; 32],
-    pub signature: [u8; SIGNATURE_SIZE],
+    pub proof: Proof,
 }
 
 impl Reply {
@@ -574,7 +967,7 @@ pub struct Confirm {
     pub init: [u8; 32],
     /// [`Reply::hash`] of the Reply this answers.
     pub answers: [u8; 32],
-    pub signature: [u8; SIGNATURE_SIZE],
+    pub proof: Proof,
 }
 
 /// Any one message of a handshake.
@@ -594,32 +987,40 @@ impl Step {
         }
     }
 
-    /// The bytes its sender signs; `context` is the sender's view (`own_name` is the sender).
-    pub fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity) -> Vec<u8> {
+    pub fn proof(&self) -> &Proof {
         match self {
-            Step::Init(init) => init.payload(context, sender, recipient),
-            Step::Reply(reply) => reply.payload(context, sender, recipient),
-            Step::Confirm(confirm) => confirm.payload(context, sender, recipient),
+            Step::Init(init) => &init.proof,
+            Step::Reply(reply) => &reply.proof,
+            Step::Confirm(confirm) => &confirm.proof,
+        }
+    }
+
+    /// The bytes its sender signs with the helper key of `by`; `context` is the sender's view (`own_name` is the sender).
+    pub fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity, by: &Certificate) -> Vec<u8> {
+        match self {
+            Step::Init(init) => init.payload(context, sender, recipient, by),
+            Step::Reply(reply) => reply.payload(context, sender, recipient, by),
+            Step::Confirm(confirm) => confirm.payload(context, sender, recipient, by),
         }
     }
 }
 
 impl Init {
-    fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity) -> Vec<u8> {
-        handshake_payload(Stage::Init, context, sender, recipient, &[&self.ephemeral, self.kem_key.as_slice()])
+    fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity, by: &Certificate) -> Vec<u8> {
+        handshake_payload(Stage::Init, context, sender, recipient, by, &[&self.ephemeral, self.kem_key.as_slice()])
     }
 }
 
 impl Reply {
-    fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity) -> Vec<u8> {
+    fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity, by: &Certificate) -> Vec<u8> {
         let parts: [&[u8]; 3] = [&self.answers, &self.ephemeral, self.kem_ciphertext.as_slice()];
-        handshake_payload(Stage::Reply, context, sender, recipient, &parts)
+        handshake_payload(Stage::Reply, context, sender, recipient, by, &parts)
     }
 }
 
 impl Confirm {
-    fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity) -> Vec<u8> {
-        handshake_payload(Stage::Confirm, context, sender, recipient, &[&self.init, &self.answers])
+    fn payload(&self, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity, by: &Certificate) -> Vec<u8> {
+        handshake_payload(Stage::Confirm, context, sender, recipient, by, &[&self.init, &self.answers])
     }
 }
 
@@ -634,6 +1035,26 @@ pub enum HandshakeError {
     Stale,
     /// This handshake was already completed.
     Used,
+    /// The peer's, but their helper key does not count at this time: their clock or ours is
+    /// wrong, or an old message is played back.
+    Clock,
+    /// Our own helper key has run out.
+    Expired,
+}
+
+impl From<ProofError> for HandshakeError {
+    fn from(e: ProofError) -> HandshakeError {
+        match e {
+            ProofError::Invalid => HandshakeError::Invalid,
+            ProofError::Clock => HandshakeError::Clock,
+        }
+    }
+}
+
+impl From<Expired> for HandshakeError {
+    fn from(_: Expired) -> HandshakeError {
+        HandshakeError::Expired
+    }
 }
 
 impl fmt::Display for HandshakeError {
@@ -642,6 +1063,8 @@ impl fmt::Display for HandshakeError {
             HandshakeError::Invalid => "invalid handshake",
             HandshakeError::Stale => "a handshake that answers an older one",
             HandshakeError::Used => "handshake already completed",
+            HandshakeError::Clock => "a handshake signed for another time",
+            HandshakeError::Expired => return Expired.fmt(f),
         })
     }
 }
@@ -652,12 +1075,20 @@ impl std::error::Error for HandshakeError {}
 ///
 /// domain, stage, version, then the relay and both usernames (each
 /// length-prefixed, so no two different lists give the same bytes), both
-/// identity keys, and `parts`: what the message itself says, each of a size
+/// identity keys, the certificate of the helper key that signs, and `parts`: what the message itself says, each of a size
 /// that the stage fixes. `context` is the sender's view (`own_name` is the sender).
-fn handshake_payload(stage: Stage, context: &Context, sender: &PublicIdentity, recipient: &PublicIdentity, parts: &[&[u8]]) -> Vec<u8> {
+fn handshake_payload(
+    stage: Stage,
+    context: &Context,
+    sender: &PublicIdentity,
+    recipient: &PublicIdentity,
+    by: &Certificate,
+    parts: &[&[u8]],
+) -> Vec<u8> {
     let mut out = HANDSHAKE_DOMAIN.to_vec();
     out.push(stage.byte());
     push_context(&mut out, context, sender, recipient);
+    out.extend_from_slice(by.as_bytes());
     parts.iter().for_each(|part| out.extend_from_slice(part));
     out
 }
@@ -710,11 +1141,11 @@ impl Transcript<'_> {
     }
 
     /// Both directions' keys, bound to everything in the transcript.
-    fn session(&self, kem: &[u8], shared: &x25519_dalek::SharedSecret, initiator: bool) -> Result<Session, HandshakeError> {
-        if !shared.was_contributory() {
+    fn session(&self, kem: &[u8], shared: &[u8; KEY_SIZE], initiator: bool) -> Result<Session, HandshakeError> {
+        if constant_time_eq(shared, &[0; KEY_SIZE]) {
             return Err(HandshakeError::Invalid); // a low-order point
         }
-        let okm = session_keys(&self.hash(), kem, shared.as_bytes())?;
+        let okm = session_keys(&self.hash(), kem, shared)?;
         let mut to_responder = Zeroizing::new([0u8; KEY_SIZE]);
         let mut to_initiator = Zeroizing::new([0u8; KEY_SIZE]);
         to_responder.copy_from_slice(&okm[..KEY_SIZE]);
@@ -737,9 +1168,26 @@ fn session_keys(transcript: &[u8; 32], kem: &[u8], x25519: &[u8; 32]) -> Result<
     Ok(okm)
 }
 
+/// A fresh X25519 secret, for one handshake. It never moves, so it is wiped where it lies.
+struct Ephemeral(Locked<KEY_SIZE>);
+
+impl Ephemeral {
+    fn random() -> Ephemeral {
+        Ephemeral(Locked::new(|secret| fill_random(secret))) // (clamped at each use)
+    }
+
+    fn public(&self) -> [u8; KEY_SIZE] {
+        self.0.with(|secret| x25519(*secret, X25519_BASEPOINT_BYTES))
+    }
+
+    fn shared_with(&self, theirs: &[u8; KEY_SIZE]) -> Zeroizing<[u8; KEY_SIZE]> {
+        self.0.with(|secret| Zeroizing::new(x25519(*secret, *theirs)))
+    }
+}
+
 /// The initiator's fresh secrets: used once, then wiped.
 struct Ephemerals {
-    x25519: EphemeralSecret,
+    x25519: Ephemeral,
     /// AWS-LC wipes it as it frees it.
     kem: DecapsulationKey,
 }
@@ -752,8 +1200,8 @@ struct Ephemerals {
 /// initiator signs the hashes of both). Each side installs the session only
 /// once the peer has signed *its own* fresh key, so a replayed or delayed
 /// message can never start a session: the replayer would have to sign the
-/// fresh key with the peer's identity key. Verifying signatures against the
-/// *pinned* identity of the contact is what stops a man-in-the-middle.
+/// fresh key with a helper key that the peer's identity key certified for this day.
+/// Checking that against the *pinned* identity of the contact is what stops a man-in-the-middle.
 /// Ephemeral keys give forward secrecy: once a session ends and its keys are
 /// wiped, a later theft of the identity key does not reveal old messages.
 /// Identity keys are Ed25519 only: a quantum computer could one day forge
@@ -767,39 +1215,50 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    pub fn initiate(own: &Identity, peer: PublicIdentity, context: Context) -> Result<(Handshake, Init), HandshakeError> {
+    pub fn initiate(own: &Signer, peer: PublicIdentity, context: Context) -> Result<(Handshake, Init), HandshakeError> {
+        traceless(|| Self::initiate_here(own, peer, context))
+    }
+
+    fn initiate_here(own: &Signer, peer: PublicIdentity, context: Context) -> Result<(Handshake, Init), HandshakeError> {
         if peer == own.public {
             return Err(HandshakeError::Invalid); // no session with yourself
         }
-        let x25519 = EphemeralSecret::random(); // from the operating system's generator
+        let x25519 = Ephemeral::random();
         let (kem, kem_key) = new_kem_key().ok_or(HandshakeError::Invalid)?;
-        let mut init = Init { ephemeral: XPublic::from(&x25519).to_bytes(), kem_key, signature: [0; SIGNATURE_SIZE] };
-        init.signature = own.sign(&init.payload(&context, &own.public, &peer));
+        let mut init = Init { ephemeral: x25519.public(), kem_key, proof: Proof::none() };
+        init.proof = own.sign(|by| init.payload(&context, &own.public, &peer, by))?;
         let offered = Offered::from(&init);
         Ok((Handshake { own: own.public, peer, context, secrets: Some(Ephemerals { x25519, kem }), offered }, init))
     }
 
     /// Check the peer's reply; derive the session and the confirmation to send. Usable only once.
-    pub fn complete(&mut self, own: &Identity, reply: &Reply) -> Result<(Session, Confirm), HandshakeError> {
+    pub fn complete(&mut self, own: &Signer, reply: &Reply) -> Result<(Session, Confirm), HandshakeError> {
+        traceless(|| self.complete_here(own, reply))
+    }
+
+    fn complete_here(&mut self, own: &Signer, reply: &Reply) -> Result<(Session, Confirm), HandshakeError> {
         if self.secrets.is_none() {
             return Err(HandshakeError::Used);
         }
         if own.public != self.own {
             return Err(HandshakeError::Invalid);
         }
-        let payload = reply.payload(&self.context.reversed(), &self.peer, &self.own);
-        self.peer.verify(&reply.signature, &payload).map_err(|_| HandshakeError::Invalid)?;
+        let payload = |by: &Certificate| reply.payload(&self.context.reversed(), &self.peer, &self.own, by);
+        let now = own.now();
+        reply.proof.check(&self.peer, now, payload)?;
         if !constant_time_eq(&reply.answers, &self.offered.hash) {
             return Err(HandshakeError::Stale);
         }
+        // Signed before the secrets are used up: without that, the reply would be of no use.
+        let mut confirm = Confirm { init: self.offered.hash, answers: reply.hash(), proof: Proof::none() };
+        confirm.proof = own.sign(|by| confirm.payload(&self.context, &self.own, &self.peer, by))?;
         let secrets = self.secrets.take().expect("checked"); // used once, then wiped
-        let shared = secrets.x25519.diffie_hellman(&XPublic::from(reply.ephemeral));
+        let shared = secrets.x25519.shared_with(&reply.ephemeral);
         let kem = secrets.kem.decapsulate(Ciphertext::from(reply.kem_ciphertext.as_slice())).map_err(|_| HandshakeError::Invalid)?;
         let transcript =
             Transcript { context: self.context.clone(), initiator: self.own, responder: self.peer, init: &self.offered, reply };
-        let session = transcript.session(kem.as_ref(), &shared, true)?;
-        let mut confirm = Confirm { init: self.offered.hash, answers: reply.hash(), signature: [0; SIGNATURE_SIZE] };
-        confirm.signature = own.sign(&confirm.payload(&self.context, &self.own, &self.peer));
+        let mut session = transcript.session(kem.as_ref(), &shared, true)?;
+        session.lasts = Some(Lasts::new(&confirm.proof, &reply.proof, now));
         Ok((session, confirm))
     }
 }
@@ -821,33 +1280,42 @@ pub struct Responder {
     init: [u8; 32],
     reply: [u8; 32],
     session: Option<Session>,
+    /// How we signed the reply.
+    proof: Proof,
+    clock: Clock,
 }
 
 impl Responder {
     /// Check the peer's Init and answer it. The session is derived now and
     /// our ephemeral secrets wiped at once; nothing is usable before `confirm`.
-    pub fn respond(own: &Identity, peer: PublicIdentity, context: Context, init: &Init) -> Result<(Responder, Reply), HandshakeError> {
+    pub fn respond(own: &Signer, peer: PublicIdentity, context: Context, init: &Init) -> Result<(Responder, Reply), HandshakeError> {
+        traceless(|| Self::respond_here(own, peer, context, init))
+    }
+
+    fn respond_here(own: &Signer, peer: PublicIdentity, context: Context, init: &Init) -> Result<(Responder, Reply), HandshakeError> {
         if peer == own.public {
             return Err(HandshakeError::Invalid);
         }
         let seen = context.reversed();
-        peer.verify(&init.signature, &init.payload(&seen, &peer, &own.public)).map_err(|_| HandshakeError::Invalid)?;
+        init.proof.check(&peer, own.now(), |by| init.payload(&seen, &peer, &own.public, by))?;
         let offered = Offered::from(init);
         // A key that is not a proper one (FIPS 203, 7.2) is refused here.
         let kem_key = EncapsulationKey::new(&ML_KEM_768, init.kem_key.as_slice()).map_err(|_| HandshakeError::Invalid)?;
         let (sealed, kem) = kem_key.encapsulate().map_err(|_| HandshakeError::Invalid)?;
-        let secret = EphemeralSecret::random();
+        let secret = Ephemeral::random();
         let mut reply = Reply {
-            ephemeral: XPublic::from(&secret).to_bytes(),
+            ephemeral: secret.public(),
             kem_ciphertext: sealed.as_ref().to_vec().try_into().map_err(|_| HandshakeError::Invalid)?,
             answers: offered.hash,
-            signature: [0; SIGNATURE_SIZE],
+            proof: Proof::none(),
         };
-        let shared = secret.diffie_hellman(&XPublic::from(init.ephemeral));
+        let shared = secret.shared_with(&init.ephemeral);
         let transcript = Transcript { context: seen, initiator: peer, responder: own.public, init: &offered, reply: &reply };
         let session = transcript.session(kem.as_ref(), &shared, false)?;
-        reply.signature = own.sign(&reply.payload(&context, &own.public, &peer));
-        let responder = Responder { own: own.public, peer, context, init: offered.hash, reply: reply.hash(), session: Some(session) };
+        reply.proof = own.sign(|by| reply.payload(&context, &own.public, &peer, by))?;
+        let (hash, proof) = (reply.hash(), reply.proof);
+        let responder =
+            Responder { own: own.public, peer, context, init: offered.hash, reply: hash, session: Some(session), proof, clock: own.clock };
         Ok((responder, reply))
     }
 
@@ -856,12 +1324,15 @@ impl Responder {
         if self.session.is_none() {
             return Err(HandshakeError::Used);
         }
-        let payload = confirm.payload(&self.context.reversed(), &self.peer, &self.own);
-        self.peer.verify(&confirm.signature, &payload).map_err(|_| HandshakeError::Invalid)?;
+        let payload = |by: &Certificate| confirm.payload(&self.context.reversed(), &self.peer, &self.own, by);
+        let now = (self.clock)();
+        confirm.proof.check(&self.peer, now, payload)?;
         if !constant_time_eq(&[confirm.init, confirm.answers].concat(), &[self.init, self.reply].concat()) {
             return Err(HandshakeError::Stale);
         }
-        Ok(self.session.take().expect("checked"))
+        let mut session = self.session.take().expect("checked");
+        session.lasts = Some(Lasts::new(&self.proof, &confirm.proof, now));
+        Ok(session)
     }
 }
 
@@ -880,6 +1351,9 @@ pub struct Session {
     recv_counter: u64,
     /// Usually none: see [`Ahead`].
     ahead: Option<Ahead>,
+    /// Of one that a handshake made.
+    lasts: Option<Lasts>,
+    ended: bool,
 }
 
 /// Every so many messages past the next expected one, a receiving chain key is kept.
@@ -936,7 +1410,22 @@ impl Session {
             recv_chain: Locked::from_bytes(&recv_chain),
             recv_counter: 0,
             ahead: None,
+            lasts: None,
+            ended: false,
         }
+    }
+
+    /// Until when it lasts. Whoever uses it has to look at that, and [`end`](Self::end) it.
+    pub fn lasts(&self) -> Option<&Lasts> {
+        self.lasts.as_ref()
+    }
+
+    /// Wipe its keys. Only its counters can still be read.
+    pub fn end(&mut self) {
+        self.ended = true;
+        self.send_chain.update(|chain| chain.zeroize());
+        self.recv_chain.update(|chain| chain.zeroize());
+        self.ahead = None;
     }
 
     /// How many messages were sent in this session.
@@ -969,6 +1458,9 @@ impl Session {
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8], associated_data: &[u8]) -> Result<(u64, Vec<u8>), CryptoError> {
+        if self.ended {
+            return Err(CryptoError::new("this session has ended"));
+        }
         if self.send_counter == u64::MAX {
             return Err(CryptoError::new("session exhausted; start a new one"));
         }
@@ -983,6 +1475,9 @@ impl Session {
     }
 
     pub fn decrypt(&mut self, counter: u64, ciphertext: &[u8], associated_data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if self.ended {
+            return Err(CryptoError::new("this session has ended"));
+        }
         if counter < self.recv_counter {
             return Err(CryptoError::new("replayed or out-of-date message"));
         }
@@ -1038,6 +1533,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x25519_dalek::{EphemeralSecret, PublicKey as XPublic};
 
     thread_local! {
         /// How many times [`Session::step`] ran.
@@ -1141,16 +1637,16 @@ mod tests {
 
     const FAST: u8 = SCRYPT_LOG_N_MIN;
 
-    fn pair() -> (Identity, Identity) {
-        (Identity::generate(), Identity::generate())
+    fn pair() -> (Signer, Signer) {
+        (Signer::generate(), Signer::generate())
     }
 
     fn context(own: &str, peer: &str) -> Context {
-        Context { version: 4, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
+        Context { version: 5, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
     }
 
     /// A whole handshake, a initiating: (a's session, b's session).
-    fn sessions(a: &Identity, b: &Identity) -> (Session, Session) {
+    fn sessions(a: &Signer, b: &Signer) -> (Session, Session) {
         let (mut ha, init) = Handshake::initiate(a, *b.public(), context("a", "b")).unwrap();
         let (mut hb, reply) = Responder::respond(b, *a.public(), context("b", "a"), &init).unwrap();
         let (sa, confirm) = ha.complete(a, &reply).unwrap();
@@ -1159,7 +1655,7 @@ mod tests {
 
     #[test]
     fn sign_and_verify() {
-        let (a, b) = pair();
+        let (a, b) = (Identity::generate(), Identity::generate());
         let sig = a.sign(b"hello");
         a.public().verify(&sig, b"hello").unwrap();
         assert!(a.public().verify(&sig, b"hellO").is_err());
@@ -1287,11 +1783,11 @@ mod tests {
     #[test]
     fn man_in_the_middle_and_misdirected_inits_are_rejected() {
         let (a, b) = pair();
-        let mallory = Identity::generate();
+        let mallory = Signer::generate();
         let (_, init) = Handshake::initiate(&mallory, *b.public(), context("a", "b")).unwrap();
         assert_eq!(Responder::respond(&b, *a.public(), context("b", "a"), &init).err(), Some(HandshakeError::Invalid));
         // An Init a made for someone else.
-        let carol = Identity::generate();
+        let carol = Signer::generate();
         let (_, init) = Handshake::initiate(&a, *carol.public(), context("a", "b")).unwrap();
         assert!(Responder::respond(&b, *a.public(), context("b", "a"), &init).is_err());
     }
@@ -1301,12 +1797,12 @@ mod tests {
     fn changing_any_transcript_field_breaks_verification() {
         let (a, b) = pair();
         let (_, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
-        let carol = Identity::generate();
+        let carol = Signer::generate();
         let honest = context("b", "a");
         assert!(Responder::respond(&b, *a.public(), honest.clone(), &init).is_ok());
         let other_contexts = [
-            Context { version: 3, ..honest.clone() }, // a downgrade
-            Context { version: 5, ..honest.clone() },
+            Context { version: 4, ..honest.clone() }, // a downgrade
+            Context { version: 6, ..honest.clone() },
             Context { relay: "other.example.org".into(), ..honest.clone() },
             Context { own_name: "c".into(), ..honest.clone() },
             Context { peer_name: "c".into(), ..honest.clone() },
@@ -1320,7 +1816,7 @@ mod tests {
         assert!(Responder::respond(&carol, *a.public(), honest.clone(), &init).is_err());
         assert!(Responder::respond(&b, *carol.public(), honest, &init).is_err());
         // The stage is signed: the same parts at another stage are other bytes.
-        let signed = |stage| handshake_payload(stage, &context("a", "b"), a.public(), b.public(), &[&init.hash()]);
+        let signed = |stage| handshake_payload(stage, &context("a", "b"), a.public(), b.public(), &init.proof.certificate, &[&init.hash()]);
         assert_ne!(signed(Stage::Init), signed(Stage::Reply));
         assert_ne!(signed(Stage::Init), signed(Stage::Confirm));
     }
@@ -1337,14 +1833,16 @@ mod tests {
         };
         flips(KEY_SIZE).iter().for_each(|&at| refused(edited(&init, |m| m.ephemeral[at] ^= 1)));
         flips(KEM_KEY_SIZE).iter().for_each(|&at| refused(edited(&init, |m| m.kem_key[at] ^= 1)));
-        flips(SIGNATURE_SIZE).iter().for_each(|&at| refused(edited(&init, |m| m.signature[at] ^= 1)));
+        flips(SIGNATURE_SIZE).iter().for_each(|&at| refused(edited(&init, |m| m.proof.signature[at] ^= 1)));
+        (0..CERTIFICATE_SIZE).for_each(|at| refused(edited(&init, |m| m.proof.certificate.0[at] ^= 1)));
 
         let (mut hb, reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
         let mut refused = |bad: Reply| assert_eq!(ha.complete(&a, &bad).err(), Some(HandshakeError::Invalid));
         flips(KEY_SIZE).iter().for_each(|&at| refused(edited(&reply, |m| m.ephemeral[at] ^= 1)));
         flips(KEM_CIPHERTEXT_SIZE).iter().for_each(|&at| refused(edited(&reply, |m| m.kem_ciphertext[at] ^= 1)));
         flips(32).iter().for_each(|&at| refused(edited(&reply, |m| m.answers[at] ^= 1)));
-        flips(SIGNATURE_SIZE).iter().for_each(|&at| refused(edited(&reply, |m| m.signature[at] ^= 1)));
+        flips(SIGNATURE_SIZE).iter().for_each(|&at| refused(edited(&reply, |m| m.proof.signature[at] ^= 1)));
+        (0..CERTIFICATE_SIZE).for_each(|at| refused(edited(&reply, |m| m.proof.certificate.0[at] ^= 1)));
 
         // None of that used the handshake up.
         let (mut sa, confirm) = ha.complete(&a, &reply).unwrap();
@@ -1352,7 +1850,8 @@ mod tests {
         let mut refused = |bad: Confirm| assert_eq!(hb.confirm(&bad).err(), Some(HandshakeError::Invalid));
         flips(32).iter().for_each(|&at| refused(edited(&confirm, |m| m.init[at] ^= 1)));
         flips(32).iter().for_each(|&at| refused(edited(&confirm, |m| m.answers[at] ^= 1)));
-        flips(SIGNATURE_SIZE).iter().for_each(|&at| refused(edited(&confirm, |m| m.signature[at] ^= 1)));
+        flips(SIGNATURE_SIZE).iter().for_each(|&at| refused(edited(&confirm, |m| m.proof.signature[at] ^= 1)));
+        (0..CERTIFICATE_SIZE).for_each(|at| refused(edited(&confirm, |m| m.proof.certificate.0[at] ^= 1)));
         let mut sb = hb.confirm(&confirm).unwrap();
         assert_eq!(hb.confirm(&confirm).err(), Some(HandshakeError::Used));
         let (counter, ct) = sa.encrypt(b"hi", b"").unwrap();
@@ -1396,7 +1895,7 @@ mod tests {
             } else {
                 reply.ephemeral = XPublic::from(&EphemeralSecret::random()).to_bytes();
             }
-            reply.signature = b.sign(&reply.payload(&context("b", "a"), b.public(), a.public()));
+            reply.proof = b.sign(|by| reply.payload(&context("b", "a"), b.public(), a.public(), by)).unwrap();
             let (mut sa, _) = ha.complete(&a, &reply).unwrap();
             let mut sb = hb.session.unwrap();
             let (counter, ct) = sa.encrypt(b"hi", b"").unwrap();
@@ -1409,7 +1908,7 @@ mod tests {
         let (a, b) = pair();
         let (_, mut init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
         init.kem_key[..1152].fill(0xff); // coefficients of 4095, above the modulus
-        init.signature = a.sign(&init.payload(&context("a", "b"), a.public(), b.public()));
+        init.proof = a.sign(|by| init.payload(&context("a", "b"), a.public(), b.public(), by)).unwrap();
         assert_eq!(Responder::respond(&b, *a.public(), context("b", "a"), &init).err(), Some(HandshakeError::Invalid));
     }
 
@@ -1421,14 +1920,14 @@ mod tests {
         let (a, b) = pair();
         let (_, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
         let (mut hb, reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
-        let mallory = Identity::generate();
-        let mut forged = Confirm { init: init.hash(), answers: reply.hash(), signature: [0; SIGNATURE_SIZE] };
-        forged.signature = mallory.sign(&forged.payload(&context("a", "b"), a.public(), b.public()));
+        let mallory = Signer::generate();
+        let mut forged = Confirm { init: init.hash(), answers: reply.hash(), proof: Proof::none() };
+        forged.proof = mallory.sign(|by| forged.payload(&context("a", "b"), a.public(), b.public(), by)).unwrap();
         assert_eq!(hb.confirm(&forged).err(), Some(HandshakeError::Invalid));
         // Nor does the Init's own signature, or the Reply's, pass for a confirmation.
-        let reused = Confirm { signature: init.signature, ..forged.clone() };
+        let reused = Confirm { proof: init.proof, ..forged.clone() };
         assert_eq!(hb.confirm(&reused).err(), Some(HandshakeError::Invalid));
-        let reflected = Confirm { signature: reply.signature, ..forged };
+        let reflected = Confirm { proof: reply.proof, ..forged };
         assert_eq!(hb.confirm(&reflected).err(), Some(HandshakeError::Invalid));
     }
 
@@ -1450,19 +1949,373 @@ mod tests {
 
     #[test]
     fn cannot_handshake_with_self_and_low_order_points_fail() {
-        let a = Identity::generate();
+        let a = Signer::generate();
         assert!(Handshake::initiate(&a, *a.public(), context("a", "a")).is_err());
-        let b = Identity::generate();
+        let b = Signer::generate();
         // b signs a low-order ephemeral key: the exchange must still refuse it.
         let (_, mut init) = Handshake::initiate(&b, *a.public(), context("b", "a")).unwrap();
         init.ephemeral = [0; 32];
-        init.signature = b.sign(&init.payload(&context("b", "a"), b.public(), a.public()));
+        init.proof = b.sign(|by| init.payload(&context("b", "a"), b.public(), a.public(), by)).unwrap();
         assert_eq!(Responder::respond(&a, *b.public(), context("a", "b"), &init).err(), Some(HandshakeError::Invalid));
         let (mut ha, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
         let (_, mut reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
         reply.ephemeral = [0; 32];
-        reply.signature = b.sign(&reply.payload(&context("b", "a"), b.public(), a.public()));
+        reply.proof = b.sign(|by| reply.payload(&context("b", "a"), b.public(), a.public(), by)).unwrap();
         assert_eq!(ha.complete(&a, &reply).err(), Some(HandshakeError::Invalid));
+    }
+
+    /// Where the first such byte is. (The C library's own search: there are gigabytes to look at, and a debug build of
+    /// ours takes minutes for that.)
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn first_of(byte: u8, within: &[u8]) -> Option<usize> {
+        // SAFETY: reads the bytes of `within` only. What comes out is null or points to one of them.
+        let there = unsafe { libc::memchr(within.as_ptr().cast(), byte.into(), within.len()) };
+        (!there.is_null()).then(|| there.addr() - within.as_ptr().addr())
+    }
+
+    /// Where these secrets are in this process's memory. They are given with every bit flipped, or this would find itself.
+    #[cfg(target_os = "linux")]
+    fn found(flipped: &[(&'static str, Vec<u8>)]) -> std::collections::BTreeMap<&'static str, usize> {
+        use std::os::unix::fs::FileExt;
+        let memory = std::fs::File::open("/proc/self/mem").unwrap();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let mut piece = vec![0; 1 << 20];
+        let mut counts = std::collections::BTreeMap::new();
+        for line in maps.lines().filter(|line| line.split(' ').nth(1).is_some_and(|may| may.ends_with('p')) && !line.ends_with("[vvar]")) {
+            let (start, end) = line.split(' ').next().unwrap().split_once('-').unwrap();
+            let (mut at, end) = (u64::from_str_radix(start, 16).unwrap(), u64::from_str_radix(end, 16).unwrap());
+            while at < end {
+                let length = piece.len().min((end - at) as usize);
+                let Ok(got @ 1..) = memory.read_at(&mut piece[..length], at) else { break };
+                for (what, flipped) in flipped {
+                    let first = !flipped[0];
+                    let mut from = 0;
+                    while let Some(next) = first_of(first, &piece[from..got]) {
+                        from += next + 1;
+                        let here = piece[from - 1..got].get(..flipped.len());
+                        *counts.entry(*what).or_default() +=
+                            usize::from(here.is_some_and(|here| here.iter().zip(flipped).all(|(a, b)| *a == !*b)));
+                    }
+                }
+                piece.fill(0);
+                if at + got as u64 == end || got <= 64 {
+                    break; // (the rest of it may be gone by now)
+                }
+                at += got as u64 - 64; // a secret can lie across two pieces
+            }
+        }
+        counts
+    }
+
+    /// Do `work` on a thread that then stands still until `end` is dropped, with its stack as `work` left it.
+    #[cfg(target_os = "linux")]
+    fn standing<'s, R: Send + 's>(
+        scope: &'s std::thread::Scope<'s, '_>,
+        end: &std::sync::Arc<std::sync::RwLock<()>>,
+        work: impl FnOnce() -> R + Send + 's,
+    ) -> R {
+        let (done, result) = std::sync::mpsc::channel();
+        let end = end.clone();
+        scope.spawn(move || {
+            done.send(Box::new(work())).unwrap();
+            drop(end.read());
+        });
+        *result.recv().unwrap()
+    }
+
+    /// Runs in the release build too, whose compiler puts other copies aside (`cargo test --release --lib traces`).
+    /// That this passes doesn't show that `traceless` could do without `scrub_stack`: what a compiler leaves on the stack
+    /// differs from build to build, and this looks at one moment. In dumps of a running chat without that wipe, the helper
+    /// key's scalar was in 1 of 12.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_handshake_leaves_no_traces_of_its_secrets() {
+        fn flip(secret: &[u8]) -> Vec<u8> {
+            secret.iter().map(|byte| !byte).collect()
+        }
+        // (what the test itself learns is wiped here, not by what it tests)
+        #[inline(never)]
+        fn learn(work: &mut dyn FnMut()) {
+            work();
+            crate::hardening::scrub_stack();
+        }
+        let (a, b) = pair();
+        let (a, b) = (&a, &b);
+        let still = std::sync::Arc::new(std::sync::RwLock::new(()));
+        std::thread::scope(|scope| {
+            let until = still.write().unwrap();
+            let mut secrets = Vec::new();
+            learn(&mut || a.at(SystemTime::now()).seed.with(|seed| secrets.push(("helper key", flip(seed)))));
+            // What is locked away can't even be read this way, where the system has secret memory: then no copy may be found.
+            let kept = found(&secrets)["helper key"];
+            assert!(kept <= 1, "nowhere but where it is kept: {kept}");
+            let (mut ha, init) = standing(scope, &still, move || Handshake::initiate(a, *b.public(), context("a", "b")).unwrap());
+            learn(&mut || {
+                let kept = ha.secrets.as_ref().unwrap();
+                kept.x25519.0.with(|secret| secrets.push(("X25519 key", flip(secret))));
+                let kem = kept.kem.key_bytes().unwrap();
+                secrets.push(("ML-KEM key", flip(&kem.as_ref()[100..164])));
+            });
+            let before = found(&secrets);
+            assert!(before["X25519 key"] <= kept && before["helper key"] <= kept, "nowhere but where it is kept: {before:?}");
+            assert_eq!(before["ML-KEM key"], 1, "the test sees what it looks for, and only where it is kept");
+            let (mut hb, reply) = standing(scope, &still, move || Responder::respond(b, *a.public(), context("b", "a"), &init).unwrap());
+            learn(&mut || {
+                let kept = ha.secrets.as_ref().unwrap();
+                secrets.push(("X25519 secret", flip(kept.x25519.shared_with(&reply.ephemeral).as_slice())));
+                let kem = kept.kem.decapsulate(Ciphertext::from(reply.kem_ciphertext.as_slice())).unwrap();
+                secrets.push(("ML-KEM secret", flip(kem.as_ref())));
+            });
+            let (sa, confirm) = standing(scope, &still, move || ha.complete(a, &reply).unwrap());
+            let sb = standing(scope, &still, move || hb.confirm(&confirm).unwrap());
+            learn(&mut || sa.send_chain.with(|key| secrets.push(("session key", flip(key)))));
+            // (nothing comes after a login's signature that would overwrite what it left)
+            standing(scope, &still, move || a.sign(|_| b"a login".to_vec()).unwrap());
+            let after = found(&secrets);
+            for (what, times) in &after {
+                let may = match *what {
+                    "session key" => 2 * kept, // each side has one
+                    "helper key" => kept,
+                    _ => 0,
+                };
+                assert!(*times <= may, "{what}: {after:?}");
+            }
+            drop((sa, sb));
+            let gone = found(&secrets);
+            assert!(gone.iter().all(|(what, times)| *times == if *what == "helper key" { kept } else { 0 }), "{gone:?}");
+            drop(until);
+        });
+    }
+
+    fn at(hours: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000 / HOUR * HOUR + hours * HOUR)
+    }
+
+    const MINUTES: Duration = Duration::from_secs(60);
+
+    /// One bit of the key is another while it signs, as if it had flipped in a register: the page itself is in order.
+    #[test]
+    fn a_signature_made_with_a_flipped_bit_never_leaves() {
+        let flipped = |seed: &Locked<32>| Locked::new(|slot| seed.with(|seed| (*slot = *seed, slot[7] ^= 1).1));
+        if let Ok(who) = std::env::var("CHATTY_FLIPPED_CHILD") {
+            let mut me = Identity::generate();
+            let mut helper = Helper::new(&me, at(0));
+            assert!(helper.sign_at(at(0), |_| b"right".to_vec()).is_ok() && me.sign(b"right") == me.sign(b"right"));
+            if who == "identity" {
+                me.seed = flipped(&me.seed);
+                me.sign(b"a login"); // must not return
+            } else {
+                helper.seed = flipped(&helper.seed);
+                let _ = helper.sign_at(at(0), |_| b"a login".to_vec()); // nor this
+            }
+            std::process::exit(0);
+        }
+        for who in ["identity", "helper"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "crypto::tests::a_signature_made_with_a_flipped_bit_never_leaves", "--nocapture"]);
+            let status = child.env("CHATTY_FLIPPED_CHILD", who).status().unwrap();
+            assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT), "{who}: {status:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_helper_key_opened_lasts_no_longer_than_it() {
+        let made = |hours| {
+            let signer = Signer::with_clock(Helper::new(&Identity::generate(), at(hours)), SystemTime::now);
+            signer.at(at(hours)).sign_at(at(hours), |_| vec![]).unwrap()
+        };
+        let (early, late) = (made(0), made(9)); // they end at 25 and 34
+        for (ours, theirs) in [(&early, &late), (&late, &early)] {
+            let lasts = Lasts::new(ours, theirs, at(9));
+            assert!(!lasts.is_over(at(25) + 9 * MINUTES) && lasts.is_over(at(25) + LEFT_OPEN), "the earlier of the two counts");
+        }
+        // Only a newer key of ours renews our side, and in the last hour only.
+        let mut lasts = Lasts::new(&early, &late, at(9));
+        assert!(lasts.is_due(late.expires(), at(24)) && !lasts.is_due(late.expires(), at(23)) && !lasts.is_due(early.expires(), at(24)));
+        lasts.renew_ours(&made(24), at(24));
+        assert!(!lasts.is_due(at(49), at(24)) && !lasts.is_over(at(34)) && lasts.is_over(at(35)), "then theirs is the earlier");
+        lasts.renew_theirs(&early, at(24));
+        assert!(!lasts.is_over(at(34)), "an older one changes nothing");
+        lasts.renew_theirs(&made(30), at(30));
+        assert!(!lasts.is_over(at(49)) && lasts.is_over(at(50)));
+        // A clock that is set back doesn't keep it open: the other one goes on.
+        let lasts = Lasts::new(&early, &late, at(9));
+        let after = |time: Duration| Instant::now() + time;
+        assert!(!lasts.is_over_by(at(9), after(960 * MINUTES)) && lasts.is_over_by(at(9), after(960 * MINUTES + LEFT_OPEN)));
+    }
+
+    #[test]
+    fn an_ended_session_has_no_keys_left() {
+        let (a, b) = pair();
+        let (mut ha, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        let (mut hb, reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
+        let (mut sa, confirm) = ha.complete(&a, &reply).unwrap();
+        let mut sb = hb.confirm(&confirm).unwrap();
+        assert!(sa.lasts().is_some() && sb.lasts().is_some());
+        let (counter, sealed) = sa.encrypt(b"hello", b"").unwrap();
+        let (skipped, later) = sa.encrypt(b"more", b"").unwrap();
+        assert_eq!(sb.decrypt(counter, &sealed, b"").unwrap(), b"hello");
+        sb.end();
+        sb.send_chain.with(|key| assert_eq!(key, &[0; 32]));
+        sb.recv_chain.with(|key| assert_eq!(key, &[0; 32]));
+        assert!(sb.decrypt(skipped, &later, b"").is_err() && sb.encrypt(b"no", b"").is_err());
+    }
+
+    /// What a helper key signs counts for a day, and only as whose it is.
+    #[test]
+    fn a_helper_key_counts_for_a_day_and_for_its_owner() {
+        let (me, other) = (Identity::generate(), Identity::generate());
+        let made = at(0) + 59 * MINUTES;
+        let helper = Helper::new(&me, made);
+        assert_eq!(helper.expires(), at(25), "a day, from a time that says only the hour");
+        let payload = |by: &Certificate| [b"a login".as_slice(), by.as_bytes()].concat();
+        let proof = helper.sign_at(made, payload).unwrap();
+        let check = |now| proof.check(me.public(), now, payload);
+        for good in [made, at(0) - 10 * MINUTES, at(24) + 59 * MINUTES] {
+            assert_eq!(check(good), Ok(()));
+        }
+        // No leave at the end: that would be time for whoever stole it.
+        for bad in [at(0) - 11 * MINUTES, at(25), at(1000), UNIX_EPOCH] {
+            assert_eq!(check(bad), Err(ProofError::Clock));
+        }
+        assert_eq!(proof.check(other.public(), made, payload), Err(ProofError::Invalid));
+        assert_eq!(proof.check(me.public(), made, |_| b"another".to_vec()), Err(ProofError::Invalid));
+        // The certificate of one key does not serve another, though both are hers.
+        let second = Helper::new(&me, made).sign_at(made, payload).unwrap();
+        let mixed = Proof { certificate: second.certificate, ..proof };
+        assert_eq!(mixed.check(me.public(), made, payload), Err(ProofError::Invalid));
+        // The identity key itself signs no login and no handshake.
+        let direct = Proof { signature: me.sign(&payload(&proof.certificate)), ..proof };
+        assert_eq!(direct.check(me.public(), made, payload), Err(ProofError::Invalid));
+    }
+
+    /// Whoever has the identity key for a moment gets no more than a day out of it either: what
+    /// is valid for longer, or says a time that Chatty never says, is refused, though signed by it.
+    #[test]
+    fn certificates_that_chatty_would_not_make_are_refused() {
+        let me = Identity::generate();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let start = seconds(at(0));
+        let check = |certificate: Certificate| {
+            let payload = |by: &Certificate| by.as_bytes().to_vec();
+            let signature = key.sign(&payload(&certificate)).to_bytes();
+            Proof { certificate, signature }.check(me.public(), at(0) + MINUTES, payload)
+        };
+        let public = key.verifying_key().to_bytes();
+        assert_eq!(check(Certificate::new(&me, &public, start, start + LONGEST)), Ok(()));
+        for (from, until) in [
+            (start, start + LONGEST + HOUR),
+            (start, u64::MAX / HOUR * HOUR),
+            (0, start + HOUR),
+            (start - 60, start + LONGEST - 60),
+            (start, start + LONGEST - 1),
+            (start, start),
+            (start + HOUR, start),
+        ] {
+            assert_eq!(check(Certificate::new(&me, &public, from, until)), Err(ProofError::Invalid), "{from} to {until}");
+        }
+        // Another version, properly signed.
+        let mut other = Certificate::new(&me, &public, start, start + LONGEST);
+        other.0[0] = 2;
+        let (said, signature) = other.0.split_at_mut(CERTIFICATE_SIZE - SIGNATURE_SIZE);
+        signature.copy_from_slice(&me.sign(&Certificate::payload(me.public(), said)));
+        assert_eq!(check(other), Err(ProofError::Invalid));
+    }
+
+    #[test]
+    fn nothing_is_signed_with_a_helper_key_that_has_run_out() {
+        let me = Identity::generate();
+        let signs = |helper: &Helper, now| helper.sign_at(now, |_| panic!("signed")).unwrap_err();
+        let helper = Helper::new(&me, at(0));
+        for now in [at(0), at(0) - 10 * MINUTES, at(25) - MINUTES] {
+            assert!(helper.counts(now), "also as the clock was just set back a little");
+        }
+        for now in [at(25), at(30), at(0) - 11 * MINUTES] {
+            assert!(!helper.counts(now));
+            assert_eq!(signs(&helper, now), Expired);
+        }
+        let (old, b) = (Signer::new(Helper::new(&me, SystemTime::now() - 26 * 60 * MINUTES)), Signer::generate());
+        assert!(!old.counts(SystemTime::now()));
+        assert_eq!(Handshake::initiate(&old, *b.public(), context("a", "b")).err(), Some(HandshakeError::Expired));
+        let (mut hb, init) = Handshake::initiate(&b, *old.public(), context("b", "a")).unwrap();
+        assert_eq!(Responder::respond(&old, *b.public(), context("a", "b"), &init).err(), Some(HandshakeError::Expired));
+        // A handshake that it ran out under goes on after the next unlock.
+        old.renew(Helper::new(&me, SystemTime::now())).unwrap();
+        let (mut answers, reply) = Responder::respond(&old, *b.public(), context("a", "b"), &init).unwrap();
+        b.renew(Helper::new(&Identity::generate(), SystemTime::now())).unwrap_err();
+        let (mut sb, confirm) = hb.complete(&b, &reply).unwrap();
+        let mut sa = answers.confirm(&confirm).unwrap();
+        let (counter, sealed) = sb.encrypt(b"hi", b"").unwrap();
+        assert_eq!(sa.decrypt(counter, &sealed, b"").unwrap(), b"hi");
+    }
+
+    /// Friends see the certificate of whatever signs, so a new helper key takes over at the full hour, and not as you unlock.
+    #[test]
+    fn friends_do_not_see_when_you_unlock() {
+        let me = Identity::generate();
+        let signer = Signer::new(Helper::new(&me, at(0) + 5 * MINUTES));
+        let shows = |now| signer.at(now).certificate;
+        let first = shows(at(3));
+        let second = Helper::new(&me, at(3) + 20 * MINUTES);
+        let third = Helper::new(&me, at(3) + 40 * MINUTES);
+        let (never, last) = (second.certificate, third.certificate);
+        // (what `renew` does, at a time of the test's own)
+        signer.keys().next = Some(Arc::new(second));
+        assert_eq!(shows(at(3) + 21 * MINUTES), first);
+        signer.keys().next = Some(Arc::new(third));
+        assert_eq!(signer.expires(), at(28), "you are asked a day after the last unlock");
+        let before = Arc::downgrade(&signer.at(at(3) + 41 * MINUTES));
+        for now in [at(3) + 41 * MINUTES, at(4) - Duration::from_secs(1), at(3) - 5 * MINUTES] {
+            assert_eq!(shows(now), first);
+        }
+        assert!(before.upgrade().is_some());
+        assert!(signer.counts(at(4)));
+        assert!(before.upgrade().is_none(), "the one before is wiped, though nothing was signed");
+        assert_eq!(shows(at(4)), last);
+        assert_ne!(last, never);
+        assert!(signer.counts(at(28) - MINUTES) && !signer.counts(at(28)));
+        // One that ran out makes way at once. So does one of a clock that was wrong.
+        for (unlocked, now) in [(at(40) + 7 * MINUTES, at(40) + 8 * MINUTES), (at(2) + 7 * MINUTES, at(2) + 8 * MINUTES)] {
+            let next = Helper::new(&me, unlocked);
+            let certificate = next.certificate;
+            signer.keys().next = Some(Arc::new(next));
+            assert_eq!(shows(now), certificate);
+        }
+        // And in a running chat.
+        let running = Signer::new(Helper::new(&me, SystemTime::now()));
+        let seen = |signer: &Signer| signer.sign(|_| vec![]).unwrap().certificate;
+        let old = seen(&running);
+        running.renew(Helper::new(&me, SystemTime::now() + 60 * MINUTES)).unwrap();
+        assert_eq!(seen(&running), old);
+    }
+
+    /// Unlocking makes a new helper key: neither a handshake under way nor a session notices.
+    #[test]
+    fn a_renewal_breaks_nothing_under_way() {
+        let me = Identity::generate();
+        let (a, b) = (Signer::new(Helper::new(&me, SystemTime::now())), Signer::generate());
+        let change = || a.keys().now = Arc::new(Helper::new(&me, SystemTime::now()));
+        let (mut ha, init) = Handshake::initiate(&a, *b.public(), context("a", "b")).unwrap();
+        change();
+        let (mut hb, reply) = Responder::respond(&b, *a.public(), context("b", "a"), &init).unwrap();
+        let (mut sa, confirm) = ha.complete(&a, &reply).unwrap();
+        assert_ne!(confirm.proof.certificate, init.proof.certificate);
+        change();
+        let mut sb = hb.confirm(&confirm).unwrap();
+        let (counter, sealed) = sa.encrypt(b"hi", b"").unwrap();
+        assert_eq!(sb.decrypt(counter, &sealed, b"").unwrap(), b"hi");
+    }
+
+    /// An old message of theirs is told from a forged one: it warns of a clock, not of an impostor.
+    #[test]
+    fn a_handshake_of_another_day_is_about_the_clock() {
+        let (me, b) = (Identity::generate(), Signer::generate());
+        let made = SystemTime::now() - 48 * 60 * MINUTES;
+        let helper = Helper::new(&me, made);
+        let (_, mut init) = Handshake::initiate(&Signer::new(Helper::new(&me, SystemTime::now())), *b.public(), context("a", "b")).unwrap();
+        init.proof = helper.sign_at(made, |by| init.payload(&context("a", "b"), me.public(), b.public(), by)).unwrap();
+        assert_eq!(Responder::respond(&b, *me.public(), context("b", "a"), &init).err(), Some(HandshakeError::Clock));
     }
 
     #[test]

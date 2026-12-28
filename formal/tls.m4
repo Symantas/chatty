@@ -8,22 +8,32 @@ letfun channel_id(k: bitstring) = kdf(k, exporter).
 letfun inbox_key(k: bitstring) = kdf(k, to_inbox).
 letfun visitor_key(k: bitstring) = kdf(k, to_visitor).
 
-(* What is signed and authenticated in login v4 *)
+(* What is signed and authenticated in login v5 *)
 const knock, by_owner, by_visitor: bitstring.
 letfun knock_proof(o: pkey, nv: bitstring, id: bitstring, server: bitstring) = mac(hash((knock, o)), (nv, id, server)).
-m4_define([[OWNER_SIGNS]], [[(by_owner, m4_ifdef([[NO_BINDING]], [[ok]], [[$1]]), $2, $3, $4)]])m4_dnl
-m4_define([[VISITOR_SIGNS]], [[(by_visitor, m4_ifdef([[NO_BINDING]], [[ok]], [[$1]]), m4_ifdef([[NO_BINDING]], [[ok]], [[$2]]), $3, $4, m4_ifdef([[NO_BINDING]], [[ok]], [[$5]]), $6, $7)]])m4_dnl
+m4_define([[OWNER_SIGNS]], [[(by_owner, m4_ifdef([[NO_BINDING]], [[ok]], [[$1]]), $2, $3, $4, m4_ifdef([[NO_BINDING]], [[ok]], [[$5]]), $6)]])m4_dnl
+m4_define([[SECOND]], [[m4_ifdef([[RENEWED]], [[$1]])]])m4_dnl
+m4_define([[VISITOR_SIGNS]], [[(by_visitor, m4_ifdef([[NO_BINDING]], [[ok]], [[$1]]), m4_ifdef([[NO_BINDING]], [[ok]], [[$2]]), $3, $4, m4_ifdef([[NO_BINDING]], [[ok]], [[$5]]), $6, $7, $8)]])m4_dnl
 
 event OwnerSigned(pkey, bitstring, bitstring, bitstring, bitstring).
 event OwnerProven(pkey, pkey, bitstring, bitstring, bitstring, bitstring).
 event VisitorShown(pkey, pkey, bitstring, bitstring, bitstring, bitstring, bitstring).
 event Admitted(pkey, pkey, bitstring, bitstring, bitstring, bitstring, bitstring).
 event Welcomed(pkey, pkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+event VisitorRenewed(pkey, pkey, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+event OwnerRenewed(pkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+event VisitorSignedBy(pkey, pkey, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+event OwnerSignedBy(pkey, bitstring, bitstring, bitstring, bitstring, bitstring).
 event Attackers(pkey).  (* a key the attacker holds *)
 event Honest(pkey).
 
-(* Dials the inbox with this address and certificate, to reach the owner of `o`. *)
-let VisitorAt(sv: skey, name: bitstring, o: pkey, cert: pkey, server: bitstring) =
+(* A friend's or an owner's keys as a chat has them: the identity, the helper key
+   and its certificate. The identity key itself is not needed any more.
+
+   With RENEWED each has two helper keys, and once logged in signs the same login again with the second.
+
+   Dials the inbox with this address and certificate, to reach the owner of `o`. *)
+let VisitorAt(v: pkey, hv: skey, cv: bitstring, SECOND([[hv2: skey, cv2: bitstring, ]])name: bitstring, o: pkey, cert: pkey, server: bitstring) =
   new d: dkey;
   out(net, ek(d));
   in(net, (ct: bitstring, s: bitstring));
@@ -31,23 +41,32 @@ let VisitorAt(sv: skey, name: bitstring, o: pkey, cert: pkey, server: bitstring)
   let k = session_key(ek(d), ct, cert, decap(d, ct)) in
   let id = channel_id(k) in
   new nv: bitstring;
-  out(net, seal(inbox_key(k), (v4, nv, knock_proof(o, nv, id, server))));
+  out(net, seal(inbox_key(k), (v5, nv, knock_proof(o, nv, id, server))));
   in(net, answer: bitstring);
-  let (no: bitstring, =server, so: bitstring) = open(visitor_key(k), answer) in
-m4_ifdef([[NO_OWNER_PROOF]], [[]], [[  if verify(o, so, OWNER_SIGNS(id, server, nv, no)) then]])
-  event OwnerProven(o, pk(sv), id, server, nv, no);
-  event VisitorShown(pk(sv), o, name, id, server, nv, no);
-  out(net, seal(inbox_key(k), (name, pk(sv), sign(sv, VISITOR_SIGNS(id, server, nv, no, o, pk(sv), name)))));
+  let (no: bitstring, =server, co: bitstring, so: bitstring) = open(visitor_key(k), answer) in
+m4_ifdef([[NO_OWNER_PROOF]], [[]], [[  CHECKED(o, co, ho)
+  if verify(ho, so, OWNER_SIGNS(id, server, nv, no, o, co)) then]])
+  event OwnerProven(o, v, id, server, nv, no);
+  event VisitorShown(v, o, name, id, server, nv, no);
+  SECOND([[event VisitorSignedBy(v, o, name, id, server, nv, no, cv);]])
+  out(net, seal(inbox_key(k), (name, v, cv, sign(hv, VISITOR_SIGNS(id, server, nv, no, o, v, name, cv)))));
   in(net, last: bitstring);
   if open(visitor_key(k), last) = ok then
-  event Welcomed(pk(sv), o, name, id, server, nv, no).
+  event Welcomed(v, o, name, id, server, nv, no)SECOND([[;
+  ( ( event VisitorSignedBy(v, o, name, id, server, nv, no, cv2);
+      out(net, seal(inbox_key(k), (name, v, cv2, sign(hv2, VISITOR_SIGNS(id, server, nv, no, o, v, name, cv2))))) )
+  | ( in(net, again: bitstring);
+      let (=no, =server, co2: bitstring, so2: bitstring) = open(visitor_key(k), again) in
+      CHECKED(o, co2, ho2)
+      if verify(ho2, so2, OWNER_SIGNS(id, server, nv, no, o, co2)) then
+      event OwnerRenewed(o, id, server, nv, no, co2) ) )]]).
 
 (* The same with an invite whose address may be forged: the attacker names any. *)
-let Visitor(sv: skey, name: bitstring, o: pkey) =
-  in(net, (cert: pkey, server: bitstring)); VisitorAt(sv, name, o, cert, server).
+let Visitor(v: pkey, hv: skey, cv: bitstring, SECOND([[hv2: skey, cv2: bitstring, ]])name: bitstring, o: pkey) =
+  in(net, (cert: pkey, server: bitstring)); VisitorAt(v, hv, cv, SECOND([[hv2, cv2, ]])name, o, cert, server).
 
 (* An inbox. It lets in whoever proves a key: who is a contact is looked up after that. *)
-let Inbox(so: skey, scert: skey, server: bitstring) =
+let Inbox(o: pkey, ho: skey, co: bitstring, SECOND([[ho2: skey, co2: bitstring, ]])scert: skey, server: bitstring) =
   in(net, e: ekey);
   new r: coins;
   let ct = encap(e, r) in
@@ -55,16 +74,25 @@ let Inbox(so: skey, scert: skey, server: bitstring) =
   let k = session_key(e, ct, pk(scert), kem_secret(e, r)) in
   let id = channel_id(k) in
   in(net, hello: bitstring);
-  let (=v4, nv: bitstring, p: bitstring) = open(inbox_key(k), hello) in
-m4_ifdef([[NO_KNOCK]], [[]], [[  if p <> knock_proof(pk(so), nv, id, server) then out(net, seal(visitor_key(k), refused)) else]])
+  let (=v5, nv: bitstring, p: bitstring) = open(inbox_key(k), hello) in
+m4_ifdef([[NO_KNOCK]], [[]], [[  if p <> knock_proof(o, nv, id, server) then out(net, seal(visitor_key(k), refused)) else]])
   new no: bitstring;
-  event OwnerSigned(pk(so), id, server, nv, no);
-  out(net, seal(visitor_key(k), (no, server, sign(so, OWNER_SIGNS(id, server, nv, no)))));
+  event OwnerSigned(o, id, server, nv, no);
+  SECOND([[event OwnerSignedBy(o, id, server, nv, no, co);]])
+  out(net, seal(visitor_key(k), (no, server, co, sign(ho, OWNER_SIGNS(id, server, nv, no, o, co)))));
   in(net, auth: bitstring);
-  let (name: bitstring, v: pkey, sv: bitstring) = open(inbox_key(k), auth) in
-  if verify(v, sv, VISITOR_SIGNS(id, server, nv, no, pk(so), v, name)) then
-  event Admitted(pk(so), v, name, id, server, nv, no);
-  out(net, seal(visitor_key(k), ok)).
+  let (name: bitstring, v: pkey, cv: bitstring, sv: bitstring) = open(inbox_key(k), auth) in
+  CHECKED(v, cv, hv)
+  if verify(hv, sv, VISITOR_SIGNS(id, server, nv, no, o, v, name, cv)) then
+  event Admitted(o, v, name, id, server, nv, no);
+  out(net, seal(visitor_key(k), ok))SECOND([[;
+  ( ( event OwnerSignedBy(o, id, server, nv, no, co2);
+      out(net, seal(visitor_key(k), (no, server, co2, sign(ho2, OWNER_SIGNS(id, server, nv, no, o, co2))))) )
+  | ( in(net, again: bitstring);
+      let (=name, =v, cv2: bitstring, sv2: bitstring) = open(inbox_key(k), again) in
+      CHECKED(v, cv2, hv2)
+      if verify(hv2, sv2, VISITOR_SIGNS(id, server, nv, no, o, v, name, cv2)) then
+      event VisitorRenewed(o, v, name, id, server, nv, no, cv2) ) )]]).
 
-(* Everyone's key also signed for the older versions: whatever anyone likes. *)
-let OlderVersion(s: skey) = in(net, m: bitstring); out(net, sign(s, (v3, m))).
+(* Everyone's identity key also signed for the older versions: whatever anyone likes. *)
+let OlderVersion(s: skey) = in(net, m: bitstring); out(net, sign(s, (v4, m))).

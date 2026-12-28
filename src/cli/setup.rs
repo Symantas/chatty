@@ -251,6 +251,7 @@ impl welcome::Host for Pages {
 pub(super) fn unlock_page(store: &Arc<KeyStore>) -> Result<Option<Arc<Identity>>> {
     await_permission(store);
     harden_process();
+    tell_of_attack(true);
     check_startup_risks()?;
     let host = Arc::new(Pages::new(store.clone(), None));
     if welcome::unlock(host.clone())? == End::Left {

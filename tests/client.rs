@@ -7,11 +7,14 @@ mod common;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chatty::chats::{open_body, pad, seal_body, ChatBody, PADDED_SIZES};
 use chatty::client::{Client, LoginFailure, Options, Security, Target};
-use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, PublicIdentity, Reply, Responder, Session, Stage, Step, TAG_SIZE};
+use chatty::crypto::{
+    Certificate, Confirm, Context, Handshake, Identity, Init, Proof, PublicIdentity, Reply, Responder, Session, Signer, Stage, Step,
+    CERTIFICATE_SIZE, TAG_SIZE,
+};
 use chatty::logging::Level;
 use chatty::protocol::{FrameReader, FrameWriter, Message, PROTOCOL_VERSION};
 use chatty::server::Limits;
@@ -23,7 +26,7 @@ use tokio::time::sleep;
 type Conn = (FrameReader<tokio::net::tcp::OwnedReadHalf>, FrameWriter<tokio::net::tcp::OwnedWriteHalf>);
 
 /// Log in without the client, to act like a modified (malicious) client.
-async fn raw_login(net: &Network, username: &str, identity: &Identity) -> Conn {
+async fn raw_login(net: &Network, username: &str, identity: &Signer) -> Conn {
     let (read, write) = TcpStream::connect((HOST, net.server.port())).await.unwrap().into_split();
     let (mut reader, mut writer) = (FrameReader::new(read, Some(TIMEOUT)), FrameWriter::new(write));
     assert_eq!(Visit::default().run(&mut reader, &mut writer, username, identity).await.unwrap(), Message::Welcome);
@@ -98,7 +101,7 @@ impl Between<'_> {
 }
 
 /// As `name`, start a handshake with `peer` and finish it, as an honest client would.
-async fn raw_handshake(reader: &mut Reader, writer: &mut Writer, identity: &Identity, who: &Between<'_>) -> Session {
+async fn raw_handshake(reader: &mut Reader, writer: &mut Writer, identity: &Signer, who: &Between<'_>) -> Session {
     let (mut handshake, init) = Handshake::initiate(identity, who.key, context(who.name, who.peer)).unwrap();
     writer.send(&init_message(who.address(), &init)).await.unwrap();
     let reply = next_reply(reader).await;
@@ -108,7 +111,7 @@ async fn raw_handshake(reader: &mut Reader, writer: &mut Writer, identity: &Iden
 }
 
 /// As `name`, answer `peer`'s next Init and its Confirm, as an honest client would.
-async fn raw_answer(reader: &mut Reader, writer: &mut Writer, identity: &Identity, who: &Between<'_>) -> Session {
+async fn raw_answer(reader: &mut Reader, writer: &mut Writer, identity: &Signer, who: &Between<'_>) -> Session {
     let init = next_init(reader).await;
     let (mut responder, reply) = Responder::respond(identity, who.key, context(who.name, who.peer), &init).unwrap();
     writer.send(&reply_message(who.address(), &reply)).await.unwrap();
@@ -295,7 +298,7 @@ fn the_client_refuses_a_challenge_for_another_relay() {
         let contacts = live_contacts(&[]);
         let error = Client::connect(
             "alice",
-            Arc::new(Identity::generate()),
+            Arc::new(Signer::generate()),
             contacts,
             Arc::new(Recorder::default()),
             None,
@@ -316,10 +319,18 @@ fn the_client_refuses_a_challenge_for_another_relay() {
 /// Dial a relay that answers the hello with `answer`: how it went for "alice", and every byte it got from her.
 async fn dial_a_relay_that_answers(
     answer: impl FnOnce([u8; 32]) -> Message + Send + 'static,
-    alice: Arc<Identity>,
+    alice: Arc<Signer>,
+) -> (LoginFailure, Vec<u8>) {
+    dial_an_inbox_of(*host().public(), answer, alice).await
+}
+
+async fn dial_an_inbox_of(
+    owner: PublicIdentity,
+    answer: impl FnOnce([u8; 32]) -> Message + Send + 'static,
+    alice: Arc<Signer>,
 ) -> (LoginFailure, Vec<u8>) {
     let listener = tokio::net::TcpListener::bind((HOST, 0)).await.unwrap();
-    let target = plain_target(listener.local_addr().unwrap().port());
+    let target = Target { owner, ..plain_target(listener.local_addr().unwrap().port()) };
     let relay = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let (mut read, write) = tcp.into_split();
@@ -344,31 +355,36 @@ async fn dial_a_relay_that_answers(
 fn an_impostor_inbox_never_sees_the_visitor_s_name_or_key() {
     use base64::Engine;
     run(async {
-        let alice = Arc::new(Identity::generate());
+        let alice = Arc::new(Signer::generate());
         let old = [5; 32]; // the nonce of an earlier login, of the impostor's own
         type Answer = Box<dyn FnOnce([u8; 32]) -> Message + Send>;
-        let signature = |edit: fn(&mut [u8; 64], &mut [u8; 32])| -> Answer {
+        let changed = |edit: fn(&mut Proof, &mut [u8; 32])| -> Answer {
             Box::new(move |nonce| {
-                let Message::Challenge { mut nonce, server, mut signature } = challenge(&nonce, &host(), HOST) else { panic!() };
-                edit(&mut signature, &mut nonce);
-                Message::Challenge { nonce, server, signature }
+                let Message::Challenge { mut nonce, server, mut proof } = challenge(&nonce, &host(), HOST) else { panic!() };
+                edit(&mut proof, &mut nonce);
+                Message::Challenge { nonce, server, proof }
             })
         };
         let answers: Vec<(&str, Answer)> = vec![
-            ("signed with a key of its own", Box::new(|nonce| challenge(&nonce, &Identity::generate(), HOST))),
+            ("signed with a key of its own", Box::new(|nonce| challenge(&nonce, &Signer::generate(), HOST))),
             ("a genuine signature of another login", Box::new(move |_| challenge(&old, &host(), HOST))),
             (
                 "a genuine signature of another connection",
                 Box::new(|nonce| {
                     let visit = Visit { nonce, binding: [1; 32], ..Visit::default() };
-                    let signature = host().sign(&visit.login().owner_payload(&[9; 32]));
-                    Message::Challenge { nonce: [9; 32], server: HOST.into(), signature }
+                    let proof = host().sign(|by| visit.login().owner_payload(&[9; 32], by)).unwrap();
+                    Message::Challenge { nonce: [9; 32], server: HOST.into(), proof }
                 }),
             ),
-            ("a changed signature", signature(|signature, _| signature[63] ^= 1)),
-            ("a changed nonce", signature(|_, nonce| nonce[0] ^= 1)),
-            ("no signature", signature(|signature, _| *signature = [0; 64])),
+            ("a changed signature", changed(|proof, _| proof.signature[63] ^= 1)),
+            ("a changed nonce", changed(|_, nonce| nonce[0] ^= 1)),
+            ("no signature", changed(|proof, _| proof.signature = [0; 64])),
+            (
+                "the certificate of someone else",
+                changed(|proof, _| proof.certificate = Signer::generate().sign(|_| vec![]).unwrap().certificate),
+            ),
             ("words that only the owner's own inbox can say", Box::new(|_| Message::Error { reason: "not a member of this relay".into() })),
+            ("a clock said to be wrong", Box::new(|_| Message::Error { reason: chatty::protocol::OTHER_TIME.into() })),
         ];
         for (what, answer) in answers {
             let (failure, seen) = dial_a_relay_that_answers(answer, alice.clone()).await;
@@ -385,11 +401,32 @@ fn an_impostor_inbox_never_sees_the_visitor_s_name_or_key() {
     });
 }
 
+/// A stolen helper key of the owner opens nothing once its day is over, and a wrong clock is called one.
+#[test]
+fn an_inbox_with_a_helper_key_of_another_day_is_told_nothing() {
+    run(async {
+        let (owner, alice) = (Arc::new(Identity::generate()), Arc::new(Signer::generate()));
+        for (hours, fits) in [(1, true), (26, false), (24 * 30, false)] {
+            let now = SystemTime::now() - Duration::from_secs(hours * 3600);
+            let public = *owner.public();
+            let owner = owner.clone();
+            let answer = move |nonce| {
+                let visit = Visit { owner: public, server: HOST.into(), nonce, ..Visit::default() };
+                let proof = proof_at(&owner, now, |by| visit.login().owner_payload(&[9; 32], by));
+                Message::Challenge { nonce: [9; 32], server: HOST.into(), proof }
+            };
+            let (failure, seen) = dial_an_inbox_of(public, answer, alice.clone()).await;
+            assert_eq!(failure == LoginFailure::Clock, !fits, "{failure:?}");
+            assert_eq!(seen.windows(5).any(|w| w == b"alice"), fits);
+        }
+    });
+}
+
 /// An inbox that asks for the older login, or says it speaks only that, gets nothing more either.
 #[test]
 fn an_inbox_cannot_talk_a_visitor_into_an_older_login() {
     run(async {
-        let alice = Arc::new(Identity::generate());
+        let alice = Arc::new(Signer::generate());
         for answer in [Message::OtherHello { version: 3 }, Message::Error { reason: "your Chatty is too new".into() }, Message::Welcome] {
             let (_, seen) = dial_a_relay_that_answers(move |_| answer, alice.clone()).await;
             let hello = Message::decode(&seen).expect("one hello, and nothing after it");
@@ -407,7 +444,7 @@ fn an_impostor_cannot_complete_the_handshake() {
         let mut net = Network::new(&["alice", "bob"]).await;
         // Mallory grabbed the username "bob" on the relay before the real Bob,
         // and runs a modified client that answers handshakes with her own key.
-        let mallory = Identity::generate();
+        let mallory = Signer::generate();
         let (mut reader, mut writer) = raw_login(&net, "bob", &mallory).await;
         let (alice, alice_inbox) = net.join("alice", Options::default()).await;
         alice.send(&direct("bob"), "my secret").await.unwrap();
@@ -417,10 +454,10 @@ fn an_impostor_cannot_complete_the_handshake() {
             ephemeral: [7; 32],
             kem_ciphertext: Box::new([7; chatty::crypto::KEM_CIPHERTEXT_SIZE]),
             answers: init.hash(),
-            signature: [0; 64],
+            proof: Proof { certificate: Certificate::from_bytes([0; CERTIFICATE_SIZE]), signature: [0; 64] },
         };
-        let signed = Step::Reply(reply.clone()).payload(&context("bob", "alice"), mallory.public(), &alice_key);
-        reply.signature = mallory.sign(&signed);
+        let step = Step::Reply(reply.clone());
+        reply.proof = mallory.sign(|by| step.payload(&context("bob", "alice"), mallory.public(), &alice_key, by)).unwrap();
         writer.send(&reply_message("alice", &reply)).await.unwrap();
         alice_inbox.wait_for_notice(&["WARNING", "bob", "impersonating"]).await;
         reader.read_timeout = Some(Duration::from_millis(200));
@@ -436,7 +473,7 @@ fn an_honest_client_refuses_offers_meant_for_another_key() {
         let mut net = Network::new(&["alice", "bob"]).await;
         // A relay that sends Alice's offer to the wrong "bob" gets no answer at all.
         let alice_key = *net.identities["alice"].public();
-        let wrong_bob = Arc::new(Identity::generate());
+        let wrong_bob = Arc::new(Signer::generate());
         let recorder = Arc::new(Recorder::default());
         let _wrong = Client::connect(
             "bob",
@@ -637,7 +674,7 @@ fn a_relay_that_never_answers_gives_a_readable_error() {
         target.timeout = Duration::from_millis(200);
         let error = Client::connect(
             "alice",
-            Arc::new(Identity::generate()),
+            Arc::new(Signer::generate()),
             live_contacts(&[]),
             Arc::new(Recorder::default()),
             None,
@@ -658,7 +695,7 @@ fn a_relay_without_tls_gives_a_readable_error() {
         let target = Target::new(HOST, net.server.port(), Security::Pinned([0; 32]), *host().public());
         let error = Client::connect(
             "alice",
-            Arc::new(Identity::generate()),
+            Arc::new(Signer::generate()),
             live_contacts(&[]),
             Arc::new(Recorder::default()),
             None,
@@ -687,7 +724,7 @@ fn a_relay_that_hangs_up_on_hello_may_need_an_upgrade() {
         let target = plain_target(port);
         let error = Client::connect(
             "alice",
-            Arc::new(Identity::generate()),
+            Arc::new(Signer::generate()),
             live_contacts(&[]),
             Arc::new(Recorder::default()),
             None,
@@ -731,7 +768,7 @@ fn a_changed_contact_key_discards_the_old_session() {
         assert_eq!(bob_inbox.next_text().await, "hi");
         // Alice now trusts a different key for "bob": the session made with
         // the old key must not be used in either direction.
-        contacts.lock().unwrap().insert("bob".into(), *Identity::generate().public());
+        contacts.lock().unwrap().insert("bob".into(), *Signer::generate().public());
         bob.send(&direct("alice"), "from the old key").await.unwrap();
         alice_inbox.wait_for_notice(&["could not decrypt", "bob"]).await;
         let before = net.spy.ciphers("alice").len();
@@ -761,7 +798,7 @@ fn unsent_messages_dropped_by_a_contact_change_are_reported() {
                 contacts.lock().unwrap().remove("bob");
                 assert!(alice.send(&direct("bob"), "three").await.unwrap_err().0.contains("not verified contacts: bob"));
             } else {
-                contacts.lock().unwrap().insert("bob".into(), *Identity::generate().public());
+                contacts.lock().unwrap().insert("bob".into(), *Signer::generate().public());
                 alice.send(&direct("bob"), "three").await.unwrap(); // queued for the new key
             }
             assert!(
@@ -1347,6 +1384,50 @@ fn a_file_travels_whole_and_is_checked() {
     });
 }
 
+/// Bob takes no more: Alice stops sending, and is not told why.
+#[test]
+fn whoever_sends_a_file_that_is_refused_is_told_but_not_why() {
+    use chatty::files::{FileInbox, InboxLimits, OutgoingFile, SentLately, MAX_FILE_SIZE};
+    run(async {
+        let mut net = Network::with_limits(&["alice", "bob"], UNLIMITED, None).await;
+        let folder = tempfile::tempdir().unwrap();
+        let downloads = folder.path().join("downloads");
+        let (alice, alice_inbox) = net.join("alice", Options { file_rate: 200.0, file_window: 4, ..Options::default() }).await;
+        let contacts = net.everyone_but("bob");
+        let history = SentLately::default();
+        let counts = history.clone();
+        let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> = Box::new(move |recorder| {
+            let limits = InboxLimits { keep_free: 0, while_locked: 2 * chatty::files::CHUNK_SIZE, ..InboxLimits::default() };
+            FileInbox::new(downloads, recorder, limits).counting_in(counts)
+        });
+        let (_bob, bob_inbox) = net.join_with("bob", Options::default(), contacts, Some(make)).await.unwrap();
+        history.lock().unwrap().set_locked(true);
+        let send = async |name: &str, size: u64| {
+            let source = folder.path().join(name);
+            std::fs::write(&source, vec![7; size as usize]).unwrap();
+            let file = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap();
+            let mut parts = 0;
+            (alice.send_file(&direct("bob"), file.parts().unwrap(), |_| parts += 1).await, parts)
+        };
+        let words = |text: &str| !text.contains("lock") && !text.contains("save") && text.contains("bob takes no more files right now");
+        send("fits.bin", 2 * chatty::files::CHUNK_SIZE).await.0.unwrap();
+        assert!(until(|| !bob_inbox.files.lock().unwrap().is_empty()).await);
+        // A long one stops on the way. A short one is sent whole before the answer comes, and its name is forgotten by then.
+        let (result, parts) = send("long.bin", 40 * chatty::files::CHUNK_SIZE).await;
+        let error = result.unwrap_err().to_string();
+        assert!(words(&error) && parts < 20, "{error}, after {parts} parts");
+        bob_inbox.wait_for_notice(&["did not save long.bin from alice", "while it is locked"]).await;
+        send("short.bin", 10).await.0.unwrap();
+        alice_inbox.wait_for_notice(&["bob did not get a file that you sent"]).await;
+        assert!(alice_inbox.notices().iter().all(|notice| !notice.contains(".bin") && (!notice.contains("did not get") || words(notice))));
+        // Bob is back.
+        history.lock().unwrap().set_locked(false);
+        send("later.bin", 10).await.0.unwrap();
+        assert!(until(|| bob_inbox.files.lock().unwrap().len() == 2).await);
+        net.close().await;
+    });
+}
+
 #[test]
 fn a_file_to_someone_who_does_not_answer_holds_up_no_other_file() {
     use chatty::files::{FileInbox, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
@@ -1362,7 +1443,9 @@ fn a_file_to_someone_who_does_not_answer_holds_up_no_other_file() {
         let make: Box<dyn FnOnce(Arc<Recorder>) -> FileInbox> =
             Box::new(move |recorder| FileInbox::new(downloads, recorder, InboxLimits { keep_free: 0, ..InboxLimits::default() }));
         let contacts = net.everyone_but("bob");
-        let (_bob, bob_inbox) = net.join_with("bob", fast(), contacts, Some(make)).await.unwrap();
+        // (on a busy computer the handshake takes longer than `fast` allows)
+        let patient = Options { ack_delay: fast().ack_delay, ..Options::default() };
+        let (_bob, bob_inbox) = net.join_with("bob", patient, contacts, Some(make)).await.unwrap();
         let source = folder.path().join("holiday.jpg");
         std::fs::write(&source, vec![7; 2 * chatty::files::CHUNK_SIZE as usize + 1000]).unwrap();
         let file = OutgoingFile::open(&source, MAX_FILE_SIZE).unwrap();
@@ -1404,7 +1487,7 @@ fn a_group_text_reaches_the_others_when_one_cannot_be_sent_it() {
 #[test]
 fn what_a_relay_or_a_friend_can_repeat_is_shown_a_few_times() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
@@ -1439,7 +1522,7 @@ fn only_so_much_of_a_file_is_on_the_way_as_arrives_soon() {
     // it all looks withheld and the file is lost.
     use chatty::files::{OutgoingFile, CHUNK_SIZE, MAX_FILE_SIZE};
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let soon = Duration::from_secs(3);
         let options = Options { confirm_timeout: 6 * soon, ..Options::default() };
         let mut relay = bob_on_a_fake_relay(&alice, options).await;
@@ -1475,14 +1558,14 @@ fn cipher_from_alice(session: &mut Session, body: &ChatBody) -> Message {
     Message::Cipher { peer: "alice".into(), counter, ciphertext }
 }
 
-async fn bob_on_a_fake_relay(alice: &Identity, options: Options) -> FakeRelay {
-    FakeRelay::start("bob", Arc::new(Identity::generate()), &[("alice", *alice.public())], options).await
+async fn bob_on_a_fake_relay(alice: &Signer, options: Options) -> FakeRelay {
+    FakeRelay::start("bob", Arc::new(Signer::generate()), &[("alice", *alice.public())], options).await
 }
 
 #[test]
 fn a_forged_undeliverable_and_a_replayed_init_install_nothing() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         let bob_key = relay.key();
         let (mut handshake, init) = Handshake::initiate(&alice, bob_key, context("alice", "bob")).unwrap();
@@ -1512,9 +1595,9 @@ fn an_old_init_played_back_does_not_hold_up_a_rekey() {
     // signed long ago, again and again: he answers it, but renews all the same.
     for bob_is_lower in [false, true] {
         run(async {
-            let bob = Arc::new(Identity::generate());
+            let bob = Arc::new(Signer::generate());
             let alice = loop {
-                let alice = Identity::generate();
+                let alice = Signer::generate();
                 if (bob.public().raw() < alice.public().raw()) == bob_is_lower {
                     break alice;
                 }
@@ -1551,7 +1634,7 @@ fn an_old_init_played_back_does_not_hold_up_a_rekey() {
 fn notices_after_a_withheld_tail(forge: bool) -> Vec<String> {
     let mut notices = vec![];
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         let alice_to_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &alice_to_bob).await;
@@ -1667,7 +1750,7 @@ fn a_delayed_init_does_not_disturb_a_working_session() {
 #[test]
 fn an_init_made_for_another_relay_is_refused() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         // Signed by the real alice, for the real bob, but on a relay called "a".
         let elsewhere = Context { relay: "a".into(), ..context("alice", "bob") };
@@ -1685,7 +1768,7 @@ fn an_init_made_for_another_relay_is_refused() {
 #[test]
 fn a_late_genuine_reply_is_not_called_impersonation() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let options = Options { confirm_timeout: Duration::from_millis(300), ..Options::default() };
         let mut relay = bob_on_a_fake_relay(&alice, options).await;
         let alice_with_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
@@ -1713,7 +1796,7 @@ fn a_late_genuine_reply_is_not_called_impersonation() {
 fn a_simultaneous_start_settles_on_one_handshake() {
     for bob_is_lower in [false, true] {
         run(async move {
-            let alice = Identity::generate();
+            let alice = Signer::generate();
             let mut relay = loop {
                 let relay = bob_on_a_fake_relay(&alice, Options::default()).await;
                 if (relay.key().raw() < alice.public().raw()) == bob_is_lower {
@@ -1782,7 +1865,7 @@ fn two_clients_starting_at_once_converge() {
 #[test]
 fn a_flood_of_forged_messages_gives_one_warning_and_one_rekey() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         let alice_to_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &alice_to_bob).await;
@@ -1812,7 +1895,7 @@ fn a_flood_of_forged_messages_gives_one_warning_and_one_rekey() {
 #[test]
 fn a_flood_of_handshakes_is_answered_at_a_pace_and_the_newest_wins() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         let mut newest = None;
         for _ in 0..500 {
@@ -1843,7 +1926,7 @@ fn a_flood_of_handshakes_is_answered_at_a_pace_and_the_newest_wins() {
 fn a_flood_of_file_parts_is_confirmed_at_a_pace() {
     use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay =
             bob_on_a_fake_relay(&alice, Options { ack_delay: Duration::from_secs(20), file_ack_rate: 4.0, ..Options::default() }).await;
         let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
@@ -1924,10 +2007,10 @@ fn friends_who_let_messages_pile_up_and_then_all_answer_cannot_end_the_chat() {
 #[test]
 fn a_flood_while_closing_is_not_confirmed_message_by_message() {
     run(async {
-        let alice = Identity::generate();
-        let carol = Identity::generate();
+        let alice = Signer::generate();
+        let carol = Signer::generate();
         let contacts = [("alice", *alice.public()), ("carol", *carol.public())];
-        let mut relay = FakeRelay::start("bob", Arc::new(Identity::generate()), &contacts, Options::default()).await;
+        let mut relay = FakeRelay::start("bob", Arc::new(Signer::generate()), &contacts, Options::default()).await;
         let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         let mut session = raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
         relay.client.send(&direct("carol"), "waits").await.unwrap(); // carol never answers
@@ -1982,10 +2065,10 @@ fn what_waited_for_a_session_is_reported_when_the_connection_fails_midway() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
         socket.bind((HOST.parse::<std::net::IpAddr>().unwrap(), 0).into()).unwrap();
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let options = Options { write_timeout: Duration::from_millis(500), ..Options::default() };
         let contacts = [("alice", *alice.public())];
-        let mut relay = FakeRelay::start_on(socket.listen(1).unwrap(), "bob", Arc::new(Identity::generate()), &contacts, options).await;
+        let mut relay = FakeRelay::start_on(socket.listen(1).unwrap(), "bob", Arc::new(Signer::generate()), &contacts, options).await;
         let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         let large = "\u{1f600}".repeat(chatty::chats::MAX_TEXT);
         for _ in 0..60 {
@@ -2034,9 +2117,9 @@ fn what_waits_is_reported_when_closing_by_force() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
         socket.bind((HOST.parse::<std::net::IpAddr>().unwrap(), 0).into()).unwrap();
-        let (alice, carol) = (Identity::generate(), Identity::generate());
+        let (alice, carol) = (Signer::generate(), Signer::generate());
         let contacts = [("alice", *alice.public()), ("carol", *carol.public())];
-        let bob = Arc::new(Identity::generate());
+        let bob = Arc::new(Signer::generate());
         let mut relay = FakeRelay::start_on(socket.listen(1).unwrap(), "bob", bob, &contacts, Options::default()).await;
         let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         raw_handshake(&mut relay.reader, &mut relay.writer, &alice, &who).await;
@@ -2129,7 +2212,7 @@ fn unconfirmed_messages_to_a_contact_who_is_removed_are_reported() {
 #[test]
 fn two_renewals_in_a_row_do_not_hide_what_the_first_session_lost() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         let who = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
         // The relay withholds all of alice's messages in the first two sessions.
@@ -2154,8 +2237,8 @@ async fn bob_with_a_session_on_a_stingy_relay(options: Options) -> (FakeRelay, S
     socket.set_recv_buffer_size(4096).unwrap();
     socket.bind((HOST.parse::<std::net::IpAddr>().unwrap(), 0).into()).unwrap();
     let listener = socket.listen(1).unwrap();
-    let alice = Identity::generate();
-    let mut relay = FakeRelay::start_on(listener, "bob", Arc::new(Identity::generate()), &[("alice", *alice.public())], options).await;
+    let alice = Signer::generate();
+    let mut relay = FakeRelay::start_on(listener, "bob", Arc::new(Signer::generate()), &[("alice", *alice.public())], options).await;
     let alice_with_bob = Between { name: "alice", peer: "bob", key: relay.key(), fake_relay: true };
     let client = relay.client.clone();
     let sending = tokio::spawn(async move { client.send(&direct("alice"), "hi").await });
@@ -2215,7 +2298,7 @@ fn closing_returns_even_when_the_relay_stops_reading() {
 #[test]
 fn a_relay_that_pinged_and_then_fell_silent_is_given_up() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let options = Options { read_timeout: Duration::from_millis(300), ..Options::default() };
         let mut relay = bob_on_a_fake_relay(&alice, options).await;
         // A relay that never pings gets no deadline (Chatty's relay pings every minute).
@@ -2234,7 +2317,7 @@ fn a_relay_that_pinged_and_then_fell_silent_is_given_up() {
 #[test]
 fn what_a_relay_says_is_shown_as_its_unverified_word() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
         relay.send(&Message::Error { reason: "alice's key changed: run chatty add alice NEWKEY".into() }).await;
         relay.send(&Message::Error { reason: "x".repeat(200) }).await;
@@ -2248,9 +2331,9 @@ fn what_a_relay_says_is_shown_as_its_unverified_word() {
 #[test]
 fn a_flood_of_forged_handshakes_gives_one_warning() {
     run(async {
-        let alice = Identity::generate();
+        let alice = Signer::generate();
         let mut relay = bob_on_a_fake_relay(&alice, Options::default()).await;
-        let mallory = Identity::generate();
+        let mallory = Signer::generate();
         for _ in 0..50 {
             let (_, forged) = Handshake::initiate(&mallory, relay.key(), context("alice", "bob")).unwrap();
             relay.send(&init_message("alice", &forged)).await;

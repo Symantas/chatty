@@ -99,6 +99,8 @@ pub enum Kind {
     File,
     /// What we got in a group, for its other members to compare (see `group_check`).
     Check,
+    /// A file is not saved, whose id it has: no more parts of it are wanted. It never says why.
+    Stop,
 }
 
 /// Names a group message: random, and the same in every member's copy.
@@ -115,6 +117,7 @@ impl Kind {
             Kind::Ack => "ack",
             Kind::File => "file",
             Kind::Check => "check",
+            Kind::Stop => "stop",
         }
     }
 }
@@ -133,7 +136,7 @@ impl Kind {
 /// * `prev_sent`: only in the first message of a session that replaced an
 ///   earlier one: how many messages the sender sent in that earlier session.
 ///
-/// `id` is in each group text, and in the last part of a file for a group.
+/// `id` is in each group text, and in the last part of a file for a group. In a [`Kind::Stop`] it is that of the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatBody {
     pub text: Option<String>,
@@ -175,16 +178,21 @@ impl ChatBody {
         Self::checked(ChatBody { group: Some(group.to_owned()), kind: Kind::Check, checks: items, ..ChatBody::ack() })
     }
 
+    /// The file `transfer` is not wanted.
+    pub fn stop(transfer: [u8; 16]) -> ChatBody {
+        ChatBody { kind: Kind::Stop, id: Some(transfer), ..ChatBody::ack() }
+    }
+
     /// With this id, if it has one: for a message whose copies are made one by one.
     pub fn with_id(mut self, id: MessageId) -> ChatBody {
         self.id = self.id.map(|_| id);
         self
     }
 
-    /// Only for the delivery itself or for `group_check`, nothing the user sent:
+    /// Only for the delivery itself, for a file or for `group_check`, nothing the user sent:
     /// it is neither confirmed on its own nor missed.
     pub fn is_automatic(&self) -> bool {
-        matches!(self.kind, Kind::Ack | Kind::Check)
+        matches!(self.kind, Kind::Ack | Kind::Check | Kind::Stop)
     }
 
     fn checked(body: ChatBody) -> Result<ChatBody, ProtocolError> {
@@ -208,12 +216,12 @@ impl ChatBody {
         if (self.kind == Kind::File) != self.file.is_some() {
             return Err(ProtocolError::invalid("file messages, and only they, carry a file"));
         }
-        if self.kind == Kind::Ack && self.group.is_some() {
-            return Err(ProtocolError::invalid("an ack belongs to no conversation"));
+        if matches!(self.kind, Kind::Ack | Kind::Stop) && self.group.is_some() {
+            return Err(ProtocolError::invalid("an ack or a stop belongs to no conversation"));
         }
         let whole = self.kind == Kind::Text || self.file.as_ref().is_some_and(FilePart::last);
-        if self.id.is_some() != (whole && self.group.is_some()) {
-            return Err(ProtocolError::invalid("group texts and a file's last part, and only they, have an id"));
+        if self.id.is_some() != (whole && self.group.is_some() || self.kind == Kind::Stop) {
+            return Err(ProtocolError::invalid("group texts, a file's last part and a stop, and only they, have an id"));
         }
         if self.kind == Kind::Check && self.group.is_none() {
             return Err(ProtocolError::invalid("a check is about a group"));
@@ -271,6 +279,7 @@ impl ChatBody {
             "ack" => Kind::Ack,
             "file" => Kind::File,
             "check" => Kind::Check,
+            "stop" => Kind::Stop,
             _ => return Err(ProtocolError::invalid("kind: invalid format")),
         };
         let body = ChatBody {

@@ -95,7 +95,7 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | run code inside Chatty from such an opening | not tried | refused |
 | have it run without a sandbox | refused | not tried |
 | have it start without its starter, with a planted variable | no such variable | refused |
-| find a draft, or a message that came since, in a locked Chatty | gets in: phase 4 | not tried |
+| find a draft, or a message that came since, in a locked Chatty | refused | not tried |
 | read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
 | take a picture of the window | not tried | gets in: phase 5 (a friend's name) |
 | switch protections off with `CHATTY_` variables | refused, or named | refused, or named (two of them tried) |
@@ -103,10 +103,12 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 
 Without a test yet:
 
-- An identity key stays in memory while the chat is locked (phase 4). Its test
-  comes with the fix.
+- That no identity key is in a running chat, with a look at its memory from outside. Tests from inside check that a chat
+  starts only once the key is wiped, and that a handshake leaves none of its secrets on the stack.
+- A helper key stolen from memory works for the rest of its day. That is [by design](how-it-works.md#the-helper-key);
+  the [model](../formal/README.md) shows what it gives and what it doesn't.
 - What the timing of messages tells the network (phase 6), and that malware can
-  copy an unlocked identity key (phase 7), need the design of those phases first.
+  copy the identity key as you unlock it (phase 7), need the design of those phases first.
 - On Windows, a program that gets into Chatty's starter in the moment it is open:
   [memory-protection.md](memory-protection.md#what-this-cant-stop) says what that means.
 - On Windows nothing chats in these tests. (Two friends chat with all parts of Chatty and their limits in
@@ -161,8 +163,9 @@ its test with the fix, not before.
 | `src/starter.rs` | the small process that creates the real Chatty, which is closed from its first instruction (Windows, Linux) |
 | `src/sandbox/windows.rs` | the limits of each of Chatty's processes on Windows, and the pipes between them |
 | `src/parts.rs`, `src/parts/` | the processes of a chat: the one that speaks to the network has no keys, and the messages between them (Linux, Windows) |
+| `src/triggers.rs`, `src/triggers/` | what locks the window besides you: sleep, your desktop's lock, another user in front, the clock |
 | `src/hardening.rs`, `src/alloc.rs`, `src/locked.rs` | process hardening, wiping allocator, guarded key memory |
-| `src/integrity.rs`, `src/integrity/`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, spying devices, kernel guard |
+| `src/integrity.rs`, `src/integrity/`, `src/hardware.rs`, `src/guard.rs`, `bpf/` | tamper watchdog, the note it leaves for the next start, spying devices, kernel guard |
 | `src/winapi.rs` | the Windows system calls that these two rows and the key store need |
 
 `tests/` holds the integration tests: the program run for real (`cli.rs`),

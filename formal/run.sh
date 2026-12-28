@@ -61,34 +61,56 @@ check() {
     ) &
 }
 
-# The protocols as they are.
+# The protocols as they are. No helper key ever gives an identity key away, not in the weakened ones either.
+identities="owner_identity_unknown=true visitor_identity_unknown=true"
+friends="a_identity_unknown=true b_identity_unknown=true"
+# shellcheck disable=SC2086
 check login "" admitted=true welcomed=true owner_proven=true visitor_name_secret_forever=true \
-    owner_key_unknown_without_invite=true can_complete=false
+    owner_key_unknown_without_invite=true $identities can_complete=false
+# shellcheck disable=SC2086
+check login "RENEWED" admitted=true welcomed=true owner_proven=true visitor_name_secret_forever=true \
+    owner_key_unknown_without_invite=true $identities visitor_renews=true owner_renews=true can_renew=false can_complete=false
 check login-visitor-hidden "" visitor_hidden=true
 check login-owner-hidden "" owner_hidden=true
-good="a_secret_forever=true b_secret_forever=true a_agrees=true b_agrees=true can_complete=false"
+good="a_secret_forever=true b_secret_forever=true a_agrees=true b_agrees=true $friends can_complete=false"
 # shellcheck disable=SC2086
 {
     check handshake "" $good
     check handshake "BROKEN_X25519" $good
     check handshake "BROKEN_KEM" $good
+    check handshake "UNLOCKED_BETWEEN" $good
 }
 
 # Weakened: each must fail, or a pass above would mean little.
-check login "NO_OWNER_PROOF" admitted=true welcomed=false owner_proven=false visitor_name_secret_forever=false \
-    owner_key_unknown_without_invite=false can_complete=false
-check login "NO_BINDING" admitted=false welcomed=false owner_proven=false visitor_name_secret_forever=false \
-    owner_key_unknown_without_invite=true can_complete=false
-check login "NO_KNOCK" admitted=true welcomed=true owner_proven=true visitor_name_secret_forever=true \
-    owner_key_unknown_without_invite=false can_complete=false
-check handshake "BROKEN_X25519 BROKEN_KEM" a_secret_forever=false b_secret_forever=false a_agrees=true b_agrees=true can_complete=false
-check handshake "BROKEN_X25519 NO_KEM_IN_KEYS" a_secret_forever=false b_secret_forever=false a_agrees=true b_agrees=true can_complete=false
-check handshake "BROKEN_X25519 KEM_UNSIGNED" a_secret_forever=false b_secret_forever=false a_agrees=false b_agrees=false can_complete=false
-check handshake "NO_CONTEXT" a_secret_forever=true b_secret_forever=true a_agrees=false b_agrees=false can_complete=false
-check handshake "NO_ANSWERS" a_secret_forever=true b_secret_forever=true a_agrees=false b_agrees=true can_complete=false
-check handshake "NO_CONFIRM" a_secret_forever=true b_secret_forever=true a_agrees=true b_agrees=false can_complete=false
-check handshake "SAME_DOMAIN" a_secret_forever=false b_secret_forever=true a_agrees=false b_agrees=true can_complete=false
-
+# shellcheck disable=SC2086
+{
+    check login "NO_OWNER_PROOF" admitted=true welcomed=false owner_proven=false visitor_name_secret_forever=false \
+        owner_key_unknown_without_invite=false $identities can_complete=false
+    check login "NO_BINDING" admitted=false welcomed=false owner_proven=false visitor_name_secret_forever=false \
+        owner_key_unknown_without_invite=true $identities can_complete=false
+    check login "NO_KNOCK" admitted=true welcomed=true owner_proven=true visitor_name_secret_forever=true \
+        owner_key_unknown_without_invite=false $identities can_complete=false
+    check handshake "BROKEN_X25519 BROKEN_KEM" a_secret_forever=false b_secret_forever=false a_agrees=true b_agrees=true $friends can_complete=false
+    check handshake "BROKEN_X25519 NO_KEM_IN_KEYS" a_secret_forever=false b_secret_forever=false a_agrees=true b_agrees=true $friends can_complete=false
+    check handshake "BROKEN_X25519 KEM_UNSIGNED" a_secret_forever=false b_secret_forever=false a_agrees=false b_agrees=false $friends can_complete=false
+    check handshake "NO_CONTEXT" a_secret_forever=true b_secret_forever=true a_agrees=false b_agrees=false $friends can_complete=false
+    check handshake "NO_ANSWERS" a_secret_forever=true b_secret_forever=true a_agrees=false b_agrees=true $friends can_complete=false
+    check handshake "NO_CONFIRM" a_secret_forever=true b_secret_forever=true a_agrees=true b_agrees=false $friends can_complete=false
+    check handshake "UNLOCKED_BETWEEN SAME_DOMAIN" a_secret_forever=false b_secret_forever=false a_agrees=false b_agrees=false $friends can_complete=false
+    check login "NO_TIME" admitted=false welcomed=false owner_proven=false visitor_name_secret_forever=false \
+        owner_key_unknown_without_invite=true $identities can_complete=false
+    check handshake "UNLOCKED_BETWEEN NO_TIME" a_secret_forever=false b_secret_forever=false a_agrees=false b_agrees=false $friends can_complete=false
+    check login "STOLEN_TODAY" admitted=false welcomed=false owner_proven=false visitor_name_secret_forever=false \
+        owner_key_unknown_without_invite=true $identities can_complete=false
+    check handshake "UNLOCKED_BETWEEN STOLEN_TODAY" a_secret_forever=false b_secret_forever=false a_agrees=false b_agrees=false $friends can_complete=false
+    # The key of one side only: its thief can pose as them, and not as anyone else to them.
+    check login "STOLEN_OWNER" admitted=true welcomed=false owner_proven=false visitor_name_secret_forever=false \
+        owner_key_unknown_without_invite=true $identities can_complete=false
+    check login "STOLEN_VISITOR" admitted=false welcomed=true owner_proven=true visitor_name_secret_forever=true \
+        owner_key_unknown_without_invite=true $identities can_complete=false
+    check handshake "UNLOCKED_BETWEEN STOLEN_INITIATOR" a_secret_forever=true b_secret_forever=false a_agrees=true b_agrees=false $friends can_complete=false
+    check handshake "UNLOCKED_BETWEEN STOLEN_RESPONDER" a_secret_forever=false b_secret_forever=true a_agrees=false b_agrees=true $friends can_complete=false
+}
 wait
 bad=0
 for one in $(seq "$count"); do

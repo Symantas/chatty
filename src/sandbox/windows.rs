@@ -52,7 +52,7 @@ use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use tokio::net::TcpStream;
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0,
+    GENERIC_READ, GENERIC_WRITE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
@@ -219,6 +219,33 @@ fn new_job(limits: JOB_OBJECT_LIMIT, process: HANDLE) -> Result<Owned, String> {
 
 // --- creating processes ------------------------------------------------------
 
+/// Only one Chatty of this session has a container made at a time: Windows refuses some of those that ask at once, and
+/// undoes for one what it has just made for another.
+struct Turn(Owned);
+
+/// Another program could keep the turn for itself. Then it goes on without, as if nobody else asked.
+const TURN_WITHIN_MS: u32 = 5000;
+
+impl Turn {
+    fn wait() -> Option<Turn> {
+        // SAFETY: no attributes and a name that ends with a zero; what comes out is checked, and closed by `Owned`.
+        let turn = Owned(unsafe { CreateMutexW(null(), 0, wide("Local\\chatty.makes-a-container").as_ptr()) });
+        if !turn.is_open() {
+            return None;
+        }
+        // SAFETY: open. (One that ended while it had the turn leaves it to the next.)
+        let got = unsafe { WaitForSingleObject(turn.0, TURN_WITHIN_MS) };
+        [WAIT_OBJECT_0, WAIT_ABANDONED].contains(&got).then(|| Turn(turn))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // SAFETY: open, and this thread has the turn: a `Turn` never leaves the function that waited for it.
+        unsafe { ReleaseMutex(self.0 .0) };
+    }
+}
+
 /// A container that is allowed nothing, one for each part.
 pub(crate) struct Container {
     name: String,
@@ -247,6 +274,7 @@ impl Container {
 
     /// Have Windows make it, for you alone. Fine if it is there.
     fn make(&self) -> Result<(), String> {
+        let _turn = Turn::wait();
         let (name, about, mut sid) = (wide(&self.name), wide("A part of Chatty that may do nothing by itself"), null_mut());
         // SAFETY: texts that end with a zero, no capabilities; the SID that comes out is freed once (null does no harm).
         let make = || unsafe {

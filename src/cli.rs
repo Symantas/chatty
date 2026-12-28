@@ -93,7 +93,10 @@ fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
         // As you answered just now. (A script is not asked: it is told what is on.)
         Command::Setup => crate::integrity::watch_others(agreed() != Some(false)),
         _ if !store.exists() => return Ok(()), // it only says that you are not set up
-        _ => await_permission(store),
+        _ => {
+            crate::integrity::leave_note_in(&store.home);
+            await_permission(store)
+        }
     }
     harden_process();
     crate::hardening::refuse_debugger().map_err(CliError::Message)

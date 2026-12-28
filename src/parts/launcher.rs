@@ -4,8 +4,8 @@
 //!
 //! It opens the connections that they may have, and the files that you send. For the key holder it also starts
 //! the programs that Chatty needs: Tor (with lyrebird, for your bridges) and the one for the clipboard. It asks
-//! the OS keyring, looks at your other programs, and erases your keys when you press the panic key. That is all
-//! there is: it is asked for a thing, never told how. Which folder, which bridges and what is erased it was told
+//! the OS keyring, looks at your other programs, has Chatty lock when the computer sleeps, and erases your keys when you
+//! press the panic key. That is all there is: it is asked for a thing, never told how. Which folder, which bridges and what is erased it was told
 //! once, before the key holder heard anything from a friend.
 //!
 //! The key holder has a link for each kind of thing ([`Lanes`]), so that a slow one holds up no other. It does
@@ -18,7 +18,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use zeroize::Zeroizing;
 
@@ -30,7 +30,7 @@ use crate::integrity::Finding;
 use crate::logging::{Level, Log};
 use crate::tor::{OnionService, Place};
 use crate::tor_auth::{Access, FindAccess};
-use crate::{integrity, keystore, tor, tor_bundle, vault};
+use crate::{integrity, keystore, tor, tor_bundle, triggers, vault};
 
 /// How long Tor has to take a connection.
 const CONNECT_WITHIN: Duration = Duration::from_secs(5);
@@ -53,25 +53,27 @@ pub struct Lanes {
     erase: Channel,
     /// Only the launcher speaks here.
     looks: Channel,
+    /// Here only the launcher asks, once there is something to lock (see [`crate::triggers`]).
+    locks: Channel,
     /// For the last word of the key holder. It ends with it.
     last: Channel,
 }
 
 /// So many are they.
-pub(super) const LANES: usize = 7;
+pub(super) const LANES: usize = 8;
 
 /// One end of each, always in the same order.
 impl From<[Channel; LANES]> for Lanes {
-    fn from([quick, tor, keyring, clipboard, erase, looks, last]: [Channel; LANES]) -> Lanes {
-        Lanes { quick, tor, keyring, clipboard, erase, looks, last }
+    fn from([quick, tor, keyring, clipboard, erase, looks, locks, last]: [Channel; LANES]) -> Lanes {
+        Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last }
     }
 }
 
 /// The ends for the launcher, and those for the key holder.
 pub fn lanes() -> io::Result<(Lanes, Lanes)> {
     let [(a, t), (b, u), (c, v), (d, w)] = [channel::pair()?, channel::pair()?, channel::pair()?, channel::pair()?];
-    let [(e, x), (f, y), (g, z)] = [channel::pair()?, channel::pair()?, channel::pair()?];
-    Ok(([a, b, c, d, e, f, g].into(), [t, u, v, w, x, y, z].into()))
+    let [(e, x), (f, y), (g, z), (h, s)] = [channel::pair()?, channel::pair()?, channel::pair()?, channel::pair()?];
+    Ok(([a, b, c, d, e, f, g, h].into(), [t, u, v, w, x, y, z, s].into()))
 }
 
 /// A link on which the key holder asks. None once an answer did not come: a late one would be taken for the next.
@@ -108,6 +110,7 @@ pub struct Launcher {
     clipboard: Lane,
     erase: Lane,
     looks: Mutex<Option<Channel>>,
+    locks: Mutex<Option<Channel>>,
     /// (Without a lock: who has this process halted would have what is held in it, too.)
     last: Channel,
 }
@@ -124,12 +127,12 @@ pub fn does_the_rest() -> Option<&'static Arc<Launcher>> {
 
 impl Launcher {
     pub fn new(lanes: Lanes) -> io::Result<Launcher> {
-        let Lanes { quick, tor, keyring, clipboard, erase, looks, last } = lanes;
+        let Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last } = lanes;
         quick.wait_at_most(channel::TRY)?;
         // (The others may wait for you, as the keyring does when it asks for its password.)
         tor.wait_at_most(channel::TRY)?;
         let [quick, tor, keyring, clipboard, erase] = [quick, tor, keyring, clipboard, erase].map(Lane::new);
-        Ok(Launcher { quick, tor, keyring, clipboard, erase, looks: Mutex::new(Some(looks)), last })
+        Ok(Launcher { quick, tor, keyring, clipboard, erase, looks: Mutex::new(Some(looks)), locks: Mutex::new(Some(locks)), last })
     }
 
     fn ask(&self, what: &ToLauncher) -> Result<FromLauncher, String> {
@@ -159,6 +162,11 @@ impl Launcher {
         std::thread::Builder::new().name("chatty-looks".into()).spawn(hears).map_err(|e| e.to_string())?;
         let _ = DOES_THE_REST.set(self.clone());
         Ok(parts)
+    }
+
+    /// Where it asks this process to lock. Once: whoever takes this answers.
+    pub(super) fn take_locks(&self) -> Option<Channel> {
+        lock(&self.locks).take()
     }
 
     /// Open the place where your inbox takes connections from Tor, for the network part. Says where it is.
@@ -310,7 +318,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What the launcher does, for as long as the others ask.
-pub struct Serving(Arc<State>);
+pub struct Serving(Arc<State>, SystemTime);
 
 /// The processes of a chat, apart from the launcher.
 #[derive(Clone, Copy, Debug, Default)]
@@ -333,10 +341,10 @@ impl Serving {
     /// Answer the key holder and the network part, each link in a thread of its own. Only the part that handles
     /// files asks for nothing.
     pub fn start(lanes: Lanes, network: Channel, files: Option<Channel>, pids: Pids) -> io::Result<Serving> {
-        let state = Arc::new(State::default());
+        let (state, begun) = (Arc::new(State::default()), SystemTime::now());
         let network = Arc::new(network);
         let thread = |name: &str| std::thread::Builder::new().name(name.into());
-        let Lanes { quick, tor, keyring, clipboard, erase, looks, last } = lanes;
+        let Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last } = lanes;
         let mut looks = Some(looks);
 
         let (quick_state, to_network) = (state.clone(), network.clone());
@@ -379,6 +387,11 @@ impl Serving {
                 }
             });
         })?;
+        thread("for-locks").spawn(move || {
+            if let Some(asker) = triggers::Asker::once_it_can_lock(locks) {
+                triggers::system::watch(asker);
+            }
+        })?;
         let at_the_end = state.clone();
         thread("for-last-word").spawn(move || {
             let said = last.receive::<Debugged>();
@@ -396,7 +409,7 @@ impl Serving {
                 Erased(crate::cli::panic_erase(home.clone())())
             });
         })?;
-        Ok(Serving(state))
+        Ok(Serving(state, begun))
     }
 
     /// Windows keeps the part that handles files from every folder. So this process makes the received ones, as the key
@@ -419,6 +432,14 @@ impl Serving {
 
     pub fn is_debugged(&self) -> bool {
         self.0.debugged.load(Ordering::SeqCst)
+    }
+
+    /// Tell the next start of what ended this chat, if nobody else could: a part has no way to your Chatty folder, and one
+    /// that a debugger holds may not have come to it.
+    pub fn leave_note(&self, finding: Finding) {
+        if let Some(home) = self.0.home.get().filter(|home| !integrity::noted_since(home, self.1)) {
+            integrity::leave_note(home, &finding.into());
+        }
     }
 
     /// Your Chatty folder, if you chose that a debugger is a reason to erase your keys from the disk too.
@@ -551,6 +572,7 @@ impl State {
         if !cfg!(windows) {
             std::thread::Builder::new().name("chatty-looks".into()).spawn(look).map_err(|e| e.to_string())?;
         }
+        integrity::leave_note_in(&home); // (one on this process)
         let _ = self.home.set(home);
         Ok(FromLauncher::Begun { parts: [own, network, files] })
     }

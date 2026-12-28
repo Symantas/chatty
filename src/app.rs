@@ -37,13 +37,13 @@
 //! formatting has colours. The mouse clicks and scrolls here; to select text,
 //! hold Shift while you drag, which leaves it to your terminal.
 
+mod kept;
 mod private;
 
-use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::buffer::Buffer;
@@ -55,7 +55,7 @@ use tokio::sync::{mpsc, Notify};
 use unicode_width::UnicodeWidthChar;
 
 use crate::chats::Conversation;
-use crate::crypto::PublicIdentity;
+use crate::crypto::{Identity, PublicIdentity};
 use crate::keystore::Protection;
 use crate::look::{
     bold, color, columns, finish, ink, mix, tail, wrap_words, Ability, Canvas, Depth, ALARM, ASH, BONE, FIELD, HOVER, INK, LIME, PANEL,
@@ -64,14 +64,18 @@ use crate::look::{
 use crate::motion::{self, Glide, Melt, FRAME, QUICK};
 use crate::rings::{cast, seal, seed, Gallery, Moving, Place, Scene, SEAL};
 use crate::screen::{chat_key, notice, BoxFuture, Clear, Line, Screen, Style, YES_OR_NO};
+use crate::seal::{Seal, SealError};
 use crate::window::{self, gather, Question, Window};
-use private::{Door, Habits, Kept, Panic};
+use kept::{Input, Kept, Said};
+use private::{Door, Habits, Panic, Trying};
 
-pub use private::{Check, Erase};
+pub use private::{Answer, Check, Erase};
 
 pub const HOME: &str = "Home";
 /// The state of the connection while you appear offline (see [`ChatApp::set_connection`]).
 pub const HIDDEN: &str = "appear offline";
+/// And while friends can reach you.
+pub const CONNECTED: &str = "connected";
 /// Per chat: the oldest go first (memory only, never on disk).
 pub const KEEP_LINES: usize = 2000;
 /// How often the list of chats is read again (changes made in another terminal).
@@ -150,17 +154,34 @@ enum Action {
     Quit,
 }
 
+/// What a menu is about.
+#[derive(Clone, Debug)]
+enum Title {
+    Own(String),
+    /// A question, which may name what is in a chat.
+    Asked(Said),
+}
+
+impl Title {
+    fn text(&self, seal: &Seal) -> String {
+        match self {
+            Title::Own(text) => text.clone(),
+            Title::Asked(said) => said.text(seal),
+        }
+    }
+}
+
 /// A list to pick from: each choice is a label, and what picking it does.
 #[derive(Clone, Debug)]
 struct Menu {
-    title: String,
+    title: Title,
     choices: Vec<(String, Action)>,
     chosen: usize,
 }
 
 impl Menu {
     fn new(title: &str, choices: Vec<(String, Action)>) -> Menu {
-        Menu { title: title.to_owned(), choices, chosen: 0 }
+        Menu { title: Title::Own(title.to_owned()), choices, chosen: 0 }
     }
 }
 
@@ -169,69 +190,6 @@ fn pick_contact(title: &str, contacts: &[Conversation], command: &str) -> Action
         return Action::Open(Menu::new(title, vec![("(nobody to choose: they are all in it already)".into(), Action::Run(String::new()))]));
     }
     Action::Open(Menu::new(title, contacts.iter().map(|c| (c.name().to_owned(), Action::Run(format!("{command} {}", c.name())))).collect()))
-}
-
-/// The line being typed in a chat, and those sent there before.
-#[derive(Default)]
-struct Input {
-    text: Vec<char>,
-    cursor: usize,
-    /// With when each was sent.
-    history: Vec<(Instant, String)>,
-    /// Where the up arrow is in the history (len: the line being typed).
-    browsing: Option<usize>,
-}
-
-impl Input {
-    fn value(&self) -> String {
-        self.text.iter().collect()
-    }
-
-    fn set(&mut self, text: &str) {
-        self.text = text.chars().collect();
-        self.cursor = self.text.len();
-    }
-
-    /// Insert at the cursor, up to [`MAX_INPUT`] characters in all (a huge
-    /// paste is cut, rather than freezing the window).
-    fn insert(&mut self, text: &str) {
-        let room = MAX_INPUT.saturating_sub(self.text.len());
-        let added: Vec<char> = text.chars().take(room).collect();
-        let count = added.len();
-        self.text.splice(self.cursor..self.cursor, added);
-        self.cursor += count;
-    }
-
-    fn take(&mut self) -> String {
-        let value = self.value();
-        if !value.trim().is_empty() {
-            self.history.pop_if(|(_, last)| *last == value);
-            self.history.push((Instant::now(), value.clone())); // memory only
-        }
-        self.set("");
-        self.browsing = None;
-        value
-    }
-
-    fn back_in_history(&mut self, step: isize) {
-        if self.history.is_empty() {
-            return;
-        }
-        let at = self.browsing.unwrap_or(self.history.len()) as isize + step;
-        let at = at.clamp(0, self.history.len() as isize) as usize;
-        self.browsing = Some(at);
-        let text = self.history.get(at).map(|(_, text)| text.clone()).unwrap_or_default();
-        self.set(&text);
-    }
-
-    /// Forget what was sent at a time that `goes`; not what is being typed.
-    fn forget_history(&mut self, goes: impl Fn(Instant) -> bool) {
-        let before = self.history.len();
-        self.history.retain(|(at, _)| !goes(*at));
-        if self.history.len() < before {
-            self.browsing = None;
-        }
-    }
 }
 
 /// Something in the window to click.
@@ -300,6 +258,8 @@ fn sent(glide: &mut Option<Glide>, goal: f32, still: bool) -> f32 {
 }
 
 struct State {
+    /// Opens the lines and what you type, until the window locks.
+    seal: Seal,
     title: String,
     connection: String,
     chats: Option<Arc<dyn ChatList>>,
@@ -315,19 +275,21 @@ struct State {
     /// How wide and high the messages were drawn last.
     room: (i32, usize),
     /// The latest security warning, in the status bar until you open another chat.
-    warning: String,
+    warning: Option<Said>,
     prompt: String,
     /// The prompt asks a question (yes or no), rather than who you talk to.
     question: bool,
     menu: Option<Menu>,
     /// The question the next yes-or-no prompt asks (see `Screen::asking`).
-    asking: Option<String>,
+    asking: Option<Said>,
     asked: Question,
     /// What you type, in the chat `input_of`, or your answer to a question.
     input: Input,
     input_of: Option<String>,
     /// What is half typed in the other chats (and, while a question is asked, in all of them).
     drafts: HashMap<Option<String>, Input>,
+    /// What you typed after an answer, and for which chat, until it can be put with the draft there.
+    ahead: Option<(Option<String>, Input)>,
     answering: bool,
     habits: Habits,
     door: Door,
@@ -372,7 +334,14 @@ impl State {
         // Nothing is kept of someone you removed: another friend may take the name.
         let open = self.open_key();
         let known: Vec<Option<String>> = self.entries().iter().map(|entry| key_of(entry.as_ref())).chain([open]).collect();
-        self.lines.retain(|chat, _| known.contains(chat));
+        let door = &mut self.door;
+        self.lines.retain(|chat, lines| {
+            let stays = known.contains(chat);
+            if !stays {
+                lines.iter().for_each(|kept| door.let_go(kept));
+            }
+            stays
+        });
         self.drafts.retain(|chat, _| known.contains(chat));
         self.unread.retain(|(chat, _)| known.iter().flatten().any(|known| known == chat));
     }
@@ -397,14 +366,18 @@ impl State {
         self.drafts.insert(left, std::mem::replace(&mut self.input, draft));
     }
 
-    fn add(&mut self, chat: Option<String>, line: Kept) {
+    /// Another line in a chat. `copy`: it waits elsewhere for you to read it.
+    fn add(&mut self, chat: Option<String>, line: &Line, copy: bool) {
         let open = self.open_key();
+        let kept = if copy { Kept::copy } else { Kept::new }(&self.seal, line, &kept::place(chat.as_deref()));
+        self.door.came += u64::from(kept.number().is_some());
         let lines = self.lines.entry(chat.clone()).or_default();
-        lines.push(line);
+        lines.push(kept);
         // While you read back, what you read stays where it is: for so long a chat may hold twice as much.
         let most = if chat == open && self.scrolled > 0 { 2 * KEEP_LINES } else { KEEP_LINES };
         while lines.len() - usize::from(lines[0].gone.is_some()) > most {
-            private::drop_one(lines);
+            let Some(dropped) = kept::drop_one(lines) else { break };
+            self.door.let_go(&dropped);
         }
         if chat == open {
             self.arrive();
@@ -414,12 +387,11 @@ impl State {
     /// The open chat has a new line at its end: what is above it moves up, softly.
     fn arrive(&mut self) {
         let (width, height) = self.room;
-        if width == 0 {
-            return; // not drawn yet
+        if width == 0 || self.seal.is_locked() {
+            return; // not drawn yet, or not now
         }
-        let lines = self.lines.get(&self.open_key()).map_or(&[][..], Vec::as_slice);
-        let rows = lay_out(lines, width, usize::MAX, 1).len();
-        let full = lay_out(lines, width, height + rows, usize::MAX).len() > height;
+        let rows = self.rows(width, usize::MAX, 1).len();
+        let full = self.rows(width, height + rows, usize::MAX).len() > height;
         if self.scrolled > 0 {
             self.scrolled += rows; // stay where you were reading
         }
@@ -431,24 +403,34 @@ impl State {
         self.motion.arrived = Some((Glide::from_to(0.0, 1.0, ARRIVING), count));
     }
 
+    /// The open chat, laid out: see [`lay_out`]. Nothing while Chatty is locked.
+    fn rows(&self, width: i32, height: usize, count: usize) -> Vec<Shown> {
+        let (lines, key) = (self.visible(), self.open_key());
+        let (Some(reader), place) = (self.seal.reader(), kept::place(key.as_deref())) else { return Vec::new() };
+        lay_out(lines.len(), |i| lines[i].open(&reader, &place), width, height, count)
+    }
+
+    fn warn(&mut self, text: &str) {
+        self.warning = Some(Said::new(&self.seal, text));
+    }
+
     fn show(&mut self, line: Line) {
-        let text = line.text();
         let here = self.open_key();
         match line.chat.clone() {
             // notices go where you are looking...
             None => {
                 if here.is_some() {
-                    self.add(None, Kept::copy(line.clone())); // ...and to Home, which has them all
+                    self.add(None, &line, true); // ...and to Home, which has them all
                 }
                 if line.is_warning() {
-                    self.warning = text;
+                    self.warn(&line.text());
                 }
-                self.add(here, Kept::new(line));
+                self.add(here, &line, false);
             }
-            Some(chat) if Some(&chat) == here.as_ref() => self.add(here, Kept::new(line)),
+            Some(chat) if Some(&chat) == here.as_ref() => self.add(here, &line, false),
             Some(chat) => {
                 let incoming = line.incoming;
-                self.add(Some(chat.clone()), Kept::new(line));
+                self.add(Some(chat.clone()), &line, false);
                 if incoming {
                     match self.unread.iter_mut().find(|(key, _)| *key == chat) {
                         Some((_, count)) => *count += 1,
@@ -476,16 +458,28 @@ impl State {
             self.answering = true;
         } else if std::mem::take(&mut self.answering) {
             let draft = self.drafts.remove(&self.input_of).unwrap_or_default();
-            let ahead = std::mem::replace(&mut self.input, draft);
-            self.input.insert(&ahead.value()); // you went on typing after your answer
+            // You went on typing after your answer.
+            self.ahead = Some((self.input_of.clone(), std::mem::replace(&mut self.input, draft)));
+            self.join_ahead();
         }
         self.prompt = prompt;
     }
 
+    fn join_ahead(&mut self) {
+        if self.seal.is_locked() {
+            return; // once it can be read
+        }
+        let Some((chat, ahead)) = self.ahead.take() else { return };
+        let here = chat == self.input_of && !self.answering;
+        let draft = if here { &mut self.input } else { self.drafts.entry(chat).or_default() };
+        draft.insert(&self.seal, &ahead.value(&self.seal));
+    }
+
     /// The answers to the question being asked, "No" first: Enter alone never agrees to anything.
     fn yes_or_no(&mut self) -> Menu {
-        let title = self.asking.take().unwrap_or_else(|| "Your answer".to_owned());
-        Menu::new(&title, vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))])
+        let title = self.asking.take().map_or_else(|| Title::Own("Your answer".to_owned()), Title::Asked);
+        let choices = vec![("No".into(), Action::Run("no".into())), ("Yes".into(), Action::Run("yes".into()))];
+        Menu { title, choices, chosen: 0 }
     }
 
     fn entries(&self) -> Vec<Option<Conversation>> {
@@ -503,7 +497,7 @@ impl State {
         let _ = typed.send(Typed::Opened(conversation));
         self.follow();
         if self.connection != "disconnected" {
-            self.warning.clear(); // seen: it stays in its chat, and in Home
+            self.warning = None; // seen: it stays in its chat, and in Home
         }
         self.scrolled = 0;
         // Another chat: the one you leave melts into it.
@@ -539,8 +533,7 @@ impl State {
 
     fn scroll(&mut self, rows: isize) {
         let (width, height) = self.room;
-        let lines = self.lines.get(&self.open_key()).map_or(&[][..], Vec::as_slice);
-        let all = lay_out(lines, width.max(1), usize::MAX, usize::MAX).len();
+        let all = self.rows(width.max(1), usize::MAX, usize::MAX).len();
         self.scrolled = (self.scrolled as isize + rows).clamp(0, all.saturating_sub(height) as isize) as usize;
     }
 
@@ -556,7 +549,7 @@ impl State {
             let before = area(&self.spots);
             self.motion.menu = match &self.shown {
                 Some(shown) if !self.motion.still => {
-                    let at = menu.as_ref().and_then(|menu| self.typing_box().map(|at| menu_area(menu, shown.area, at)));
+                    let at = menu.as_ref().and_then(|menu| self.typing_box().map(|at| menu_area(menu, &self.seal, shown.area, at)));
                     let both = before.into_iter().chain(at).reduce(|a, b| a.union(b));
                     both.map(|area| Melt::new(shown, area, false))
                 }
@@ -641,7 +634,8 @@ impl State {
     /// Complete the command or name before the cursor, as far as it is certain.
     fn complete(&mut self) {
         let Some(chats) = self.chats.clone() else { return };
-        let text: String = self.input.text[..self.input.cursor].iter().collect();
+        let mut after = self.input.chars(&self.seal);
+        let text: String = after.drain(..self.input.cursor.min(after.len())).collect();
         if !text.starts_with('/') {
             return;
         }
@@ -686,9 +680,9 @@ impl State {
             .fold(first.clone(), |common, f| common.chars().zip(f.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect());
         self.hint = if found.len() > 1 { found.iter().map(|f| f.trim_end()).collect::<Vec<_>>().join("  ") } else { String::new() };
         let before: String = text.chars().take(text[..start].chars().count()).collect();
-        let after: String = self.input.text[self.input.cursor..].iter().collect();
+        let after: String = after.into_iter().collect();
         let completed = format!("{before}{}", if common.len() > typed.len() { &common } else { &typed });
-        self.input.set(&format!("{completed}{after}"));
+        self.input.set(&self.seal, &format!("{completed}{after}"));
         self.input.cursor = completed.chars().count();
     }
 }
@@ -720,6 +714,25 @@ fn complete_path(typed: &str) -> Vec<String> {
         .collect()
 }
 
+/// The chat's window, for [`wipe_now`].
+static OPEN: Mutex<Weak<Mutex<State>>> = Mutex::new(Weak::new());
+/// How long that waits for a frame that is being drawn.
+const WIPED_WITHIN: Duration = Duration::from_millis(100);
+
+/// Wipe what the chat's window holds, for good, because Chatty is about to end: the key of all that is kept, what is drawn,
+/// and what is being typed. Any thread may call it, also one that must not wait: it takes a tenth of a second at most.
+/// False if a part of it could not be reached in that time.
+pub fn wipe_now() -> bool {
+    let deadline = Instant::now() + WIPED_WITHIN;
+    let state = window::try_until(&OPEN, deadline).map(|open| open.upgrade());
+    let wiped = match state {
+        Some(Some(state)) => window::try_until(&state, deadline).map(|mut state| state.wipe()).is_some(),
+        Some(None) => true, // there is no window
+        None => false,
+    };
+    window::wipe(deadline) && wiped
+}
+
 /// Chats on the left, the open chat on the right, what you type at the bottom.
 pub struct ChatApp {
     state: Arc<Mutex<State>>,
@@ -728,6 +741,8 @@ pub struct ChatApp {
     redraw: Arc<Notify>,
     leaving: Arc<AtomicBool>,
     running: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Told when what was drawn before a lock is gone from memory.
+    wiped: Arc<Condvar>,
 }
 
 impl ChatApp {
@@ -735,6 +750,7 @@ impl ChatApp {
         let (typed, lines) = mpsc::unbounded_channel();
         let redraw = Arc::new(Notify::new());
         let state = State {
+            seal: Seal::new(),
             title: title.to_owned(),
             connection: "connecting".into(),
             chats: None,
@@ -743,7 +759,7 @@ impl ChatApp {
             lines: HashMap::from([(None, Vec::new())]),
             unread: Vec::new(),
             scrolled: 0,
-            warning: String::new(),
+            warning: None,
             prompt: "> ".into(),
             question: false,
             menu: None,
@@ -752,6 +768,7 @@ impl ChatApp {
             input: Input::default(),
             input_of: None,
             drafts: HashMap::new(),
+            ahead: None,
             answering: false,
             habits: Protection::default().into(),
             door: Door::default(),
@@ -778,6 +795,7 @@ impl ChatApp {
             redraw,
             leaving: Arc::new(AtomicBool::new(false)),
             running: Mutex::new(None),
+            wiped: Arc::default(),
         }
     }
 
@@ -790,6 +808,22 @@ impl ChatApp {
     pub fn set_connection(&self, connection: &str) {
         self.state.lock().unwrap().connection = connection.to_owned();
         self.redraw.notify_one();
+    }
+
+    /// Open what the window holds with your identity: as a chat starts, and at each unlock, before the
+    /// [`Check`] says that the passphrase is right. Until the first time, the window can't lock.
+    pub fn unseal(&self, identity: &Identity) -> Result<(), SealError> {
+        self.state.lock().unwrap().unseal(identity)
+    }
+
+    /// What is told as the window locks (true) and opens (false), and now if it is locked. It must be quick, and may
+    /// not use the window.
+    pub fn when_locked(&self, told: Arc<dyn Fn(bool) + Send + Sync>) {
+        let mut state = self.state.lock().unwrap();
+        if state.door.lock.is_some() {
+            told(true);
+        }
+        state.door.told = Some(told);
     }
 
     /// What opens the window again once it is locked. Without it, it never locks.
@@ -812,6 +846,25 @@ impl ChatApp {
         locked
     }
 
+    /// Lock, because the computer goes to sleep, say: a passphrase being typed or checked is forgotten too. The keys
+    /// go at once. Then this waits, `within` a time, until what was drawn is gone as well, from memory and from the screen.
+    pub fn lock_now(&self, why: &str, within: Duration) -> Answer {
+        if self.running.lock().unwrap().is_none() {
+            return Answer::Cannot;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.lock_now(why) {
+            return Answer::Cannot;
+        }
+        self.redraw.notify_one();
+        let (state, _) = self.wiped.wait_timeout_while(state, within, |state| state.door.lock.is_some() && !state.door.wiped).unwrap();
+        if state.door.wiped {
+            Answer::Locked
+        } else {
+            Answer::Half
+        }
+    }
+
     /// Something the window shows has changed.
     pub fn redraw(&self) {
         self.redraw.notify_one();
@@ -824,8 +877,12 @@ impl ChatApp {
             return;
         }
         let (state, typed, redraw, leaving) = (self.state.clone(), self.typed.clone(), self.redraw.clone(), self.leaving.clone());
+        *OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&self.state);
+        let wiped = self.wiped.clone();
         *running = Some(tokio::spawn(async move {
-            if let Err(e) = run(state, typed.clone(), redraw, leaving).await {
+            let ended = run(state.clone(), typed.clone(), redraw, leaving, wiped).await;
+            state.lock().unwrap().door.asks = None; // nobody can answer any more
+            if let Err(e) = ended {
                 eprintln!("the chat window failed: {e}");
             }
             let _ = typed.send(Typed::Leave);
@@ -859,11 +916,23 @@ impl ChatApp {
 impl Screen for ChatApp {
     fn show(&self, line: Line) {
         self.state.lock().unwrap().show(line);
+        crate::hardening::scrub_stack();
         self.redraw.notify_one();
     }
 
     fn lock(&self) -> bool {
         ChatApp::lock(self, "")
+    }
+
+    fn passphrase_for(&self, why: String, check: Check) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move {
+            if self.running.lock().unwrap().is_none() || self.leaving.load(Ordering::SeqCst) {
+                return None;
+            }
+            let answer = self.state.lock().unwrap().ask_for(why, check);
+            self.redraw.notify_one();
+            Some(answer.await.unwrap_or(false))
+        })
     }
 
     fn clear(&self, what: Clear) -> bool {
@@ -873,7 +942,8 @@ impl Screen for ChatApp {
     }
 
     fn asking(&self, question: &str) {
-        self.state.lock().unwrap().asking = Some(question.to_owned());
+        let mut state = self.state.lock().unwrap();
+        state.asking = Some(Said::new(&state.seal, question));
     }
 
     fn read_line(&self, prompt: String) -> BoxFuture<'_, Option<String>> {
@@ -916,7 +986,7 @@ impl Screen for ChatApp {
                 let mut state = self.state.lock().unwrap();
                 state.connection = "disconnected".into();
                 state.menu = None;
-                state.warning = "Disconnected: press Enter to leave".into();
+                state.warn("Disconnected: press Enter to leave");
                 state.prompt = "press Enter to leave> ".into();
                 state.question = true;
                 state.asked = Question::asked();
@@ -942,9 +1012,25 @@ impl Screen for ChatApp {
     }
 }
 
+/// What a lock left to do. True if what is on the screen is to be forgotten.
+fn before_a_frame(state: &mut State, events: &mut mpsc::UnboundedReceiver<Box<Event>>) -> bool {
+    if std::mem::take(&mut state.door.drain) {
+        // Typed before Chatty locked by itself: no part of your passphrase.
+        while events.try_recv().is_ok() {}
+    }
+    std::mem::take(&mut state.door.forget)
+}
+
 /// The window: draws, and turns keys into what you type, until you leave.
-async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leaving: Arc<AtomicBool>) -> std::io::Result<()> {
-    let mut window = Window::open()?;
+async fn run(
+    state: Arc<Mutex<State>>,
+    typed: Typing,
+    redraw: Arc<Notify>,
+    leaving: Arc<AtomicBool>,
+    wiped: Arc<Condvar>,
+) -> std::io::Result<()> {
+    let ready = redraw.clone();
+    let mut window = Window::open(move || ready.notify_one())?;
     let (events_tx, mut events) = mpsc::unbounded_channel();
     {
         let mut state = state.lock().unwrap();
@@ -961,6 +1047,8 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
                         if events_tx.send(Box::new(event)).is_err() {
                             return;
                         }
+                        // What you type stays in no register of this thread either, while it waits for more.
+                        crate::hardening::scrub_stack();
                     }
                     Err(_) => return,
                 }
@@ -970,9 +1058,24 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
     let mut refresh = tokio::time::interval(REFRESH);
     let (mut last, mut moved, mut changed) = (Instant::now(), false, true);
     let mut erasing = None;
+    // What was on the screen is to go from it: whether the frame that does it was drawn.
+    let mut hidden = None;
     let result = loop {
         if leaving.load(Ordering::SeqCst) {
             break Ok(());
+        }
+        if hidden == Some(true) {
+            match window.written() {
+                Err(e) => break Err(e),
+                Ok(false) => {}
+                Ok(true) => {
+                    hidden = None;
+                    let mut state = state.lock().unwrap();
+                    // (locked meanwhile: that is for the next frame)
+                    state.door.wiped = !state.door.forget;
+                    wiped.notify_all();
+                }
+            }
         }
         let start = Instant::now();
         let moving = {
@@ -982,16 +1085,28 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
             last = start;
             state.motion.step(dt.as_secs_f32())
         };
-        if std::mem::take(&mut state.lock().unwrap().door.forget) {
+        if before_a_frame(&mut state.lock().unwrap(), &mut events) {
             window.forget();
+            hidden = Some(false);
         }
-        if let Err(e) = window.draw(|buf| {
+        match window.try_draw(|buf| {
             let mut state = state.lock().unwrap();
             render(buf, &mut state);
             state.shown = Some(buf.clone());
         }) {
-            break Err(e);
+            Err(e) => break Err(e),
+            // (if the terminal is behind, `ready` has it drawn later)
+            Ok(drawn) => hidden = hidden.map(|before| before | drawn),
         }
+        if hidden == Some(true) {
+            match window.written() {
+                Err(e) => break Err(e),
+                Ok(true) => redraw.notify_one(),
+                Ok(false) => {}
+            }
+        }
+        // What you read or typed stays in no register of a thread that has nothing to do now.
+        crate::hardening::scrub_stack();
         // What was drawn may have sent something on its way: look once more after a change.
         let next = tokio::time::sleep_until((start + FRAME).into());
         let again = moving || changed;
@@ -1011,6 +1126,11 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
                     // Where you are now, whatever else came with it.
                     let left = together.iter().rfind(|event| matches!(event, Event::FocusLost | Event::FocusGained)).cloned();
                     let mut now = state.lock().unwrap();
+                    if std::mem::take(&mut now.door.drain) {
+                        // (it locked just as these came)
+                        while events.try_recv().is_ok() {}
+                        continue;
+                    }
                     now.hear(&together);
                     for event in gather(together) {
                         handle(&mut now, event, &typed);
@@ -1023,11 +1143,11 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
                         erasing = Some(std::thread::spawn(move || erase()));
                         break Ok(());
                     }
-                    if let (Some(passphrase), Some(check)) = (now.door.trying.take(), now.door.check.clone()) {
+                    if let Some(Trying { passphrase, check, page }) = now.door.trying.take() {
                         let (state, redraw) = (state.clone(), redraw.clone());
                         tokio::task::spawn_blocking(move || {
                             let result = check(passphrase);
-                            state.lock().unwrap().tried(result);
+                            state.lock().unwrap().tried(page, result);
                             redraw.notify_one();
                         });
                     }
@@ -1049,6 +1169,7 @@ async fn run(state: Arc<Mutex<State>>, typed: Typing, redraw: Arc<Notify>, leavi
     window.close(false);
     if let Some(erasing) = erasing {
         let said = erasing.join().unwrap_or_default();
+        wipe_now();
         crate::locked::wipe_all();
         eprintln!("{said}");
         std::process::exit(0); // at once: what else runs here has nothing left to do
@@ -1074,7 +1195,7 @@ fn handle(state: &mut State, event: Event, typed: &Typing) {
             if state.menu.is_some() {
                 state.set_menu(None); // typing instead of picking
             }
-            state.input.insert(&text.replace(['\r', '\n', '\t'], " "));
+            state.input.insert(&state.seal, &text.replace(['\r', '\n', '\t'], " "));
         }
         _ => {}
     }
@@ -1126,7 +1247,7 @@ fn act(state: &mut State, action: Action, typed: &Typing) {
             let _ = typed.send(Typed::Line(command));
         }
         Action::Fill(start, hint) => {
-            state.input.set(&start);
+            state.input.set(&state.seal, &start);
             state.show(notice(&hint));
         }
         Action::Select(conversation) => state.select(conversation, typed),
@@ -1149,7 +1270,7 @@ fn act(state: &mut State, action: Action, typed: &Typing) {
 fn handle_key(state: &mut State, key: KeyEvent, typed: &Typing) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let typed_nothing = state.input.text.is_empty();
+    let typed_nothing = state.input.is_empty();
     if key.code != KeyCode::Tab {
         state.hint.clear();
     }
@@ -1178,7 +1299,7 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &Typing) {
     match key.code {
         KeyCode::Enter if typed_nothing && state.chats.is_some() && !state.question => state.open_menu(),
         KeyCode::Enter => {
-            let line = state.input.take();
+            let line = state.input.take(&state.seal);
             state.scrolled = 0;
             let _ = typed.send(Typed::Line(line));
         }
@@ -1194,16 +1315,14 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &Typing) {
             if typed_nothing {
                 let _ = typed.send(Typed::Leave);
             } else {
-                state.input.set(""); // first a half-typed line goes, then the chat
+                state.input.set(&state.seal, ""); // first a half-typed line goes, then the chat
             }
         }
         KeyCode::Char('u') if control => {
-            let after: String = state.input.text[state.input.cursor..].iter().collect();
-            state.input.set(&after);
-            state.input.cursor = 0;
+            state.input.edit(&state.seal, |text, cursor| drop(text.drain(..std::mem::take(cursor))));
         }
         KeyCode::Char('a') if control => state.input.cursor = 0,
-        KeyCode::Char('e') if control => state.input.cursor = state.input.text.len(),
+        KeyCode::Char('e') if control => state.input.cursor = state.input.len(),
         KeyCode::PageUp => state.scroll(state.page as isize),
         KeyCode::PageDown => state.scroll(-(state.page as isize)),
         KeyCode::F(1) if !state.question => state.open_menu(),
@@ -1211,26 +1330,28 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &Typing) {
         // Nothing typed: the arrows go through your friends.
         KeyCode::Up if typed_nothing && state.input.browsing.is_none() => state.move_chat(-1, typed),
         KeyCode::Down if typed_nothing && state.input.browsing.is_none() => state.move_chat(1, typed),
-        KeyCode::Up => state.input.back_in_history(-1),
-        KeyCode::Down => state.input.back_in_history(1),
+        KeyCode::Up => state.input.back_in_history(&state.seal, -1),
+        KeyCode::Down => state.input.back_in_history(&state.seal, 1),
         KeyCode::Left => state.input.cursor = state.input.cursor.saturating_sub(1),
-        KeyCode::Right => state.input.cursor = (state.input.cursor + 1).min(state.input.text.len()),
+        KeyCode::Right => state.input.cursor = (state.input.cursor + 1).min(state.input.len()),
         KeyCode::Home => state.input.cursor = 0,
-        KeyCode::End => state.input.cursor = state.input.text.len(),
+        KeyCode::End => state.input.cursor = state.input.len(),
         KeyCode::Backspace if state.input.cursor > 0 => {
-            state.input.cursor -= 1;
-            let at = state.input.cursor;
-            state.input.text.remove(at);
+            state.input.edit(&state.seal, |text, cursor| {
+                *cursor -= 1;
+                text.remove(*cursor);
+            });
         }
-        KeyCode::Delete if state.input.cursor < state.input.text.len() => {
-            let at = state.input.cursor;
-            state.input.text.remove(at);
+        KeyCode::Delete if state.input.cursor < state.input.len() => {
+            state.input.edit(&state.seal, |text, cursor| {
+                text.remove(*cursor);
+            });
         }
         KeyCode::Char(c) if !control && !alt => {
             if state.menu.is_some() {
                 state.set_menu(None); // typing instead of picking
             }
-            state.input.insert(&c.to_string());
+            state.input.insert(&state.seal, &c.to_string());
         }
         _ => {}
     }
@@ -1286,7 +1407,7 @@ struct Shown {
 }
 
 /// A line of a chat, taken apart: who, when, and what.
-struct Said<'a> {
+struct Words<'a> {
     /// The time, who said it, and whether that was you. None: Chatty itself.
     by: Option<(&'a str, &'a str, bool)>,
     /// The group a message claims, which is not one of yours.
@@ -1300,8 +1421,8 @@ fn own_words() -> Look {
     ink(ASH).add_modifier(ratatui::style::Modifier::ITALIC)
 }
 
-impl Said<'_> {
-    fn of(line: &Line) -> Said<'_> {
+impl Words<'_> {
+    fn of(line: &Line) -> Words<'_> {
         let part = |style: Style| line.parts.iter().find(|(s, _)| *s == style).map(|(_, text)| text.trim());
         let time = part(Style::Time).map(|t| t.trim_matches(['[', ']']));
         let sender = part(Style::Sender).map(|name| (name, false)).or(part(Style::Own).map(|name| (name, true)));
@@ -1311,7 +1432,7 @@ impl Said<'_> {
             let text: String =
                 line.parts.iter().filter(|(s, _)| matches!(s, Style::Plain | Style::File)).map(|(_, text)| text.as_str()).collect();
             let text = text.strip_prefix(": ").or(text.strip_prefix(' ')).unwrap_or(&text).to_owned();
-            return Said {
+            return Words {
                 by: Some((time, name, own)),
                 unconfirmed: part(Style::Warning),
                 text,
@@ -1324,19 +1445,23 @@ impl Said<'_> {
             Some((Style::Notice, _)) => ink(ASH),
             _ => ink(BONE),
         };
-        Said { by: None, unconfirmed: None, text: text.strip_prefix("* ").unwrap_or(&text).to_owned(), style }
+        Words { by: None, unconfirmed: None, text: text.strip_prefix("* ").unwrap_or(&text).to_owned(), style }
     }
 }
 
-/// The last `height` rows of `lines`, `width` columns wide, of at most the last `count` lines.
-fn lay_out<L: Borrow<Line>>(lines: &[L], width: i32, height: usize, count: usize) -> Vec<Shown> {
+/// The last `height` rows of `lines` lines, `width` columns wide, of at most the last `count` of them.
+/// `line` gives each: no more than two are open at once.
+fn lay_out(lines: usize, line: impl Fn(usize) -> Line, width: i32, height: usize, count: usize) -> Vec<Shown> {
     let mut rows: Vec<Shown> = Vec::new(); // the last first
-    for (n, (i, line)) in lines.iter().enumerate().rev().take(count).enumerate() {
+    let mut next = None;
+    for (n, i) in (0..lines).rev().take(count).enumerate() {
         if rows.len() >= height {
             break;
         }
-        let said = Said::of(line.borrow());
-        let before = i.checked_sub(1).map(|i| Said::of(lines[i].borrow()));
+        let this = next.take().unwrap_or_else(|| line(i));
+        next = i.checked_sub(1).map(&line);
+        let said = Words::of(&this);
+        let before = next.as_ref().map(Words::of);
         let own = said.by.is_some_and(|(_, _, own)| own);
         // Yours stand on the right, and leave some of the left free, so they are told apart at a glance.
         let most = if said.by.is_some() { (width * 9 / 10).max(10) } else { width };
@@ -1568,7 +1693,7 @@ fn draw_messages(canvas: &mut Canvas, state: &mut State, at: &Places, current: O
     let width = at.right - at.left;
     state.room = (width, height);
     let below = sent(&mut state.motion.below, state.scrolled as f32, state.motion.still).round().max(0.0) as usize;
-    let mut rows = lay_out(state.visible(), width, height + below, usize::MAX);
+    let mut rows = state.rows(width, height + below, usize::MAX);
     // A chat that does not fill the window starts at the top.
     let full = rows.len() >= height;
     rows.truncate(rows.len().saturating_sub(below).max(height.min(rows.len())));
@@ -1600,7 +1725,7 @@ fn draw_typing(canvas: &mut Canvas, state: &mut State, at: &Places, current: Opt
     let room = (width - 4).max(1) as usize;
     let style = |c| ink(c).bg(color(FIELD));
     canvas.text(at.left + 2, at.typing, &" ".repeat(room), style(BONE));
-    if state.input.text.is_empty() {
+    if state.input.is_empty() {
         let hint = match (state.question, current) {
             (true, _) => state.prompt.trim_end_matches(['>', ' ']).to_owned(),
             (_, Some(chat)) => format!("write to {}", label(Some(chat))),
@@ -1608,11 +1733,12 @@ fn draw_typing(canvas: &mut Canvas, state: &mut State, at: &Places, current: Opt
         };
         canvas.text(at.left + 4, at.typing, &cut(&hint, room.saturating_sub(2)), style(ASH));
     }
-    let (shown, cursor) = tail(&state.input.text, state.input.cursor, room);
+    let text = state.input.chars(&state.seal);
+    let (shown, cursor) = tail(&text, state.input.cursor.min(text.len()), room);
     canvas.text(at.left + 2, at.typing, &shown, style(BONE));
     if state.menu.is_none() {
         let x = at.left + 2 + cursor as i32;
-        let under = state.input.text.get(state.input.cursor).copied().unwrap_or(' ');
+        let under = text.get(state.input.cursor).copied().unwrap_or(' ');
         canvas.text(x, at.typing, under.encode_utf8(&mut [0; 4]), ink(INK).bg(color(LIME)));
     }
 }
@@ -1624,8 +1750,8 @@ fn draw_foot(canvas: &mut Canvas, state: &mut State, at: &Places, width: u16) {
         (state.hint.clone(), ink(BONE))
     } else if state.scrolled > 0 {
         ("reading back: PgDn to return".to_owned(), ink(LIME))
-    } else if !state.warning.is_empty() {
-        (state.warning.clone(), bold(ALARM))
+    } else if let Some(warning) = &state.warning {
+        (warning.text(&state.seal), bold(ALARM))
     } else {
         let after = canvas.text(at.left, at.foot, MENU_KEY, ink(if state.over == Some(Spot::Menu) { LIME } else { BONE }));
         state.spots.push((cells(at.left, at.foot, after - at.left, 1), Spot::Menu));
@@ -1641,17 +1767,18 @@ fn draw_foot(canvas: &mut Canvas, state: &mut State, at: &Places, width: u16) {
 }
 
 /// A menu's title in rows, how wide its text is, and how many of its choices there is room for.
-fn menu_size(menu: &Menu, window: Rect) -> (Vec<String>, usize, usize) {
+fn menu_size(menu: &Menu, seal: &Seal, window: Rect) -> (Vec<String>, usize, usize) {
     let most = (i32::from(window.width) - 6).clamp(10, 66) as usize;
-    let widest = menu.choices.iter().map(|(text, _)| columns(text)).chain([columns(&menu.title)]).max().unwrap_or(10).min(most);
-    let title = wrap_words(&crate::screen::displayable(&menu.title), widest);
+    let title = menu.title.text(seal);
+    let widest = menu.choices.iter().map(|(text, _)| columns(text)).chain([columns(&title)]).max().unwrap_or(10).min(most);
+    let title = wrap_words(&crate::screen::displayable(&title), widest);
     let fit = (i32::from(window.height) - 4 - title.len() as i32).max(1) as usize;
     (title, widest, menu.choices.len().min(fit))
 }
 
 /// Where the menu goes, above the box you type in, whose text is at `typing`.
-fn menu_area(menu: &Menu, window: Rect, (left, typing): (i32, i32)) -> Rect {
-    let (title, widest, shown) = menu_size(menu, window);
+fn menu_area(menu: &Menu, seal: &Seal, window: Rect, (left, typing): (i32, i32)) -> Rect {
+    let (title, widest, shown) = menu_size(menu, seal, window);
     let (width, height) = (widest as i32 + 6, (title.len() + 1 + shown) as i32);
     let (x, y) = (left.min(i32::from(window.width) - width).max(0), (typing - 2 - height).max(1));
     cells(x, y - 1, width, height + 2)
@@ -1661,8 +1788,9 @@ fn menu_area(menu: &Menu, window: Rect, (left, typing): (i32, i32)) -> Rect {
 fn draw_menu(canvas: &mut Canvas, state: &mut State, at: &Places) {
     let Some(menu) = &state.menu else { return };
     let window = canvas.buf.area;
-    let area = menu_area(menu, window, (at.left, at.typing));
-    let (title, widest, shown) = menu_size(menu, window);
+    let seal = &state.seal;
+    let area = menu_area(menu, seal, window, (at.left, at.typing));
+    let (title, widest, shown) = menu_size(menu, seal, window);
     let (x, mut y, width) = (i32::from(area.x), i32::from(area.y) + 1, i32::from(area.width));
     let height = i32::from(area.height) - 2;
     canvas.block(x, y * 2 - 1, width, height * 2 + 2, PANEL);
@@ -1698,6 +1826,27 @@ pub(super) mod tests {
     use super::*;
     use crate::crypto::Identity;
     use crate::screen::Style;
+
+    impl State {
+        /// The lines of a chat, as they can be read.
+        pub(in crate::app) fn open_lines(&self, chat: Option<&str>) -> Vec<Line> {
+            let (reader, place) = (self.seal.reader(), kept::place(chat));
+            let lines = self.lines.get(&chat.map(str::to_owned)).into_iter().flatten();
+            reader.into_iter().flat_map(|reader| lines.clone().map(|kept| kept.open(&reader, &place)).collect::<Vec<_>>()).collect()
+        }
+
+        fn visible_lines(&self) -> Vec<Line> {
+            self.open_lines(self.open_key().as_deref())
+        }
+
+        pub(in crate::app) fn typed(&self) -> String {
+            self.input.value(&self.seal)
+        }
+
+        pub(in crate::app) fn typing(&mut self, text: &str) {
+            self.input.set(&self.seal, text);
+        }
+    }
 
     pub(in crate::app) struct Chats {
         pub current: Mutex<Option<Conversation>>,
@@ -1792,7 +1941,7 @@ pub(super) mod tests {
 
     /// The last line in the open chat.
     fn last(app: &ChatApp) -> String {
-        app.state.lock().unwrap().visible().last().unwrap().text()
+        app.state.lock().unwrap().visible_lines().last().unwrap().text()
     }
 
     pub(in crate::app) fn screen_text(state: &mut State) -> String {
@@ -1843,7 +1992,7 @@ pub(super) mod tests {
         assert_eq!(state.visible().len(), 1);
         assert_eq!(state.lines[&None].len(), 1);
         assert!(screen_text(&mut state).contains("WARNING: invalid handshake"));
-        assert!(state.warning.contains("invalid handshake"));
+        assert!(state.warning.as_ref().unwrap().text(&state.seal).contains("invalid handshake"));
     }
 
     #[test]
@@ -1889,7 +2038,7 @@ pub(super) mod tests {
         // As read_line sets it up (without starting the window).
         let mut state = app.state.lock().unwrap();
         state.wait_for(YES_OR_NO.into());
-        assert!(state.question && state.menu.as_ref().unwrap().title == "Remove bob?");
+        assert!(state.question && state.menu.as_ref().unwrap().title.text(&state.seal) == "Remove bob?");
         state.asked.later();
         let (typed, mut received) = mpsc::unbounded_channel();
         handle(&mut state, key(KeyCode::Enter), &typed);
@@ -1901,15 +2050,15 @@ pub(super) mod tests {
         let (app, chats) = app();
         let (typed, mut received) = mpsc::unbounded_channel();
         let mut state = app.state.lock().unwrap();
-        state.input.set("see you at 8");
+        state.typing("see you at 8");
         state.wait_for(YES_OR_NO.into());
-        assert_eq!(state.input.value(), "", "a half-typed line is no answer");
+        assert_eq!(state.typed(), "", "a half-typed line is no answer");
         // The rest of a paste, a double click on the name before, and "yes" pasted.
         for event in [key(KeyCode::Down), key(KeyCode::Enter), key(KeyCode::Char('y')), Event::Paste("yes".into()), key(KeyCode::Enter)] {
             handle(&mut state, event, &typed);
         }
         mouse(&mut state, MouseEventKind::Down(MouseButton::Left), "Yes", &typed);
-        assert!(received.try_recv().is_err() && state.menu.as_ref().unwrap().chosen == 0 && state.input.text.is_empty());
+        assert!(received.try_recv().is_err() && state.menu.as_ref().unwrap().chosen == 0 && state.input.is_empty());
         handle(&mut state, ctrl('q'), &typed);
         assert_eq!(received.try_recv().unwrap(), Typed::Leave, "you may always leave");
         state.asked.later();
@@ -1917,7 +2066,7 @@ pub(super) mod tests {
         handle(&mut state, key(KeyCode::Enter), &typed);
         assert_eq!(received.try_recv().unwrap(), Typed::Line("yes".into()));
         state.wait_for(chats.prompt());
-        assert_eq!(state.input.value(), "see you at 8", "and it waits for you");
+        assert_eq!(state.typed(), "see you at 8", "and it waits for you");
     }
 
     #[test]
@@ -1948,7 +2097,7 @@ pub(super) mod tests {
         *app.running.lock().unwrap() = Some(runtime.spawn(async {}));
         let type_line = |line: &str| {
             let mut state = app.state.lock().unwrap();
-            state.input.set(line);
+            state.typing(line);
             handle(&mut state, key(KeyCode::Enter), &app.typed);
         };
         let next_chat = || handle(&mut app.state.lock().unwrap(), ctrl('n'), &app.typed);
@@ -1999,7 +2148,7 @@ pub(super) mod tests {
             notice("sent menu.pdf to bob"),
         ];
         let rows = |height| {
-            lay_out(&lines, 30, height, usize::MAX)
+            lay_out(lines.len(), |i| lines[i].clone(), 30, height, usize::MAX)
                 .into_iter()
                 .map(|s| format!("{}{}", " ".repeat(s.from as usize), s.row.spans.iter().map(|p| p.content.as_ref()).collect::<String>()))
                 .collect::<Vec<_>>()
@@ -2027,7 +2176,7 @@ pub(super) mod tests {
         };
         for width in [10, 11, 12, 13, 14, 30, 80] {
             let rows = |line: Line| -> Vec<String> {
-                let rows = lay_out(&[line], width, usize::MAX, usize::MAX);
+                let rows = lay_out(1, |_| line.clone(), width, usize::MAX, usize::MAX);
                 rows.iter().map(|s| s.row.spans.iter().map(|p| p.content.as_ref()).collect()).collect()
             };
             let theirs = rows(said(Style::Sender));
@@ -2049,7 +2198,7 @@ pub(super) mod tests {
         app.show(at("20:14", "carol", "the only one of carol"));
         (0..KEEP_LINES + 50).for_each(|n| app.show(at("20:15", "bob", &format!("m{n}."))));
         let friends = Conversation::group_chat("friends", vec!["bob".into(), "carol".into()]).unwrap();
-        let lines = |state: &State| state.visible().iter().map(|kept| kept.text()).collect::<Vec<_>>();
+        let lines = |state: &State| state.visible_lines().iter().map(Line::text).collect::<Vec<_>>();
         chats.open(Some(friends));
         let mut state = app.state.lock().unwrap();
         let kept = lines(&state);
@@ -2079,10 +2228,13 @@ pub(super) mod tests {
 
     #[test]
     fn a_friend_named_you_and_notices_push_out_neither_your_lines_nor_warnings() {
-        let mut lines = vec![Kept::new(notice("WARNING: look here")), Kept::new(Line::new(vec![(Style::Own, "you".into())]))];
-        (0..10).for_each(|_| lines.push(Kept::new(incoming("you", "hi"))));
-        (0..10).for_each(|_| lines.push(Kept::new(notice("saved"))));
-        (0..16).for_each(|_| private::drop_one(&mut lines));
+        let seal = Seal::new();
+        let kept = |line: Line| Kept::new(&seal, &line, b"");
+        let mut lines = vec![kept(notice("WARNING: look here")), kept(Line::new(vec![(Style::Own, "you".into())]))];
+        (0..10).for_each(|_| lines.push(kept(incoming("you", "hi"))));
+        (0..10).for_each(|_| lines.push(kept(notice("saved"))));
+        (0..16).for_each(|_| assert!(kept::drop_one(&mut lines).is_some()));
+        let lines: Vec<Line> = lines.iter().map(|kept| kept.open(&seal.reader().unwrap(), b"")).collect();
         assert!(lines[0].text().ends_with(": 8 of you, 8 of Chatty's notices"), "{}", lines[0].text());
         assert!(lines[1].is_warning() && lines[2].parts[0].0 == Style::Own);
     }
@@ -2105,7 +2257,7 @@ pub(super) mod tests {
             (Style::Sender, "bob".into()),
             (Style::Plain, ": hi".into()),
         ]);
-        let said = Said::of(&line);
+        let said = Words::of(&line);
         assert_eq!((said.by, said.unconfirmed, said.text.as_str()), (Some(("20:14", "bob", false)), Some("[work (unconfirmed)]"), "hi"));
     }
 
@@ -2125,12 +2277,12 @@ pub(super) mod tests {
         let mut state = app.state.lock().unwrap();
         handle(&mut state, key(KeyCode::Down), &typed);
         assert_eq!(state.current().unwrap().name(), "bob");
-        state.input.set("hi");
+        state.typing("hi");
         handle(&mut state, key(KeyCode::Enter), &typed);
-        state.input.set("half a li");
+        state.typing("half a li");
         handle(&mut state, key(KeyCode::Up), &typed);
         assert_eq!(
-            (state.input.value().as_str(), state.current().unwrap().name()),
+            (state.typed().as_str(), state.current().unwrap().name()),
             ("hi", "bob"),
             "while typing, they go back in what you typed"
         );
@@ -2263,7 +2415,7 @@ pub(super) mod tests {
         app.show(notice("sent menu.pdf to bob"));
         app.show(said(Style::Own, "you", "20:16", "sending you the menu"));
         app.show(incoming("carol", "hello"));
-        app.set_connection("connected");
+        app.set_connection(CONNECTED);
         let mut state = app.state.lock().unwrap();
         let folder = Path::new(&folder);
         state.ability.depth = Depth::Full;
@@ -2287,7 +2439,7 @@ pub(super) mod tests {
         let start = std::time::Instant::now();
         handle(&mut state, Event::Paste("x".repeat(10 * MAX_INPUT).into()), &typed);
         handle(&mut state, Event::Paste("more".into()), &typed);
-        assert_eq!(state.input.text.len(), MAX_INPUT);
+        assert_eq!(state.input.len(), MAX_INPUT);
         assert_eq!(state.input.cursor, MAX_INPUT);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
@@ -2301,25 +2453,25 @@ pub(super) mod tests {
             handle(&mut state, key(KeyCode::Char(c)), &typed);
         }
         handle(&mut state, key(KeyCode::Tab), &typed);
-        assert_eq!(state.input.value(), "/verify ");
+        assert_eq!(state.typed(), "/verify ");
         handle(&mut state, key(KeyCode::Char('c')), &typed);
         handle(&mut state, key(KeyCode::Tab), &typed);
-        assert_eq!(state.input.value(), "/verify carol ");
-        state.input.set("/to b");
+        assert_eq!(state.typed(), "/verify carol ");
+        state.typing("/to b");
         handle(&mut state, key(KeyCode::Tab), &typed);
-        assert_eq!(state.input.value(), "/to b"); // bob or bea: both are offered
+        assert_eq!(state.typed(), "/to b"); // bob or bea: both are offered
         assert!(state.hint.contains("bob") && state.hint.contains("bea"));
         // Your home folder, but not somebody else's.
         for (start, completed) in
             [("/send ~", "/send ~/"), ("/send! ~", "/send! ~/"), ("/send bob ~", "/send bob ~/"), ("/send ~nobody", "/send ~nobody")]
         {
-            state.input.set(start);
+            state.typing(start);
             handle(&mut state, key(KeyCode::Tab), &typed);
-            assert_eq!(state.input.value(), completed);
+            assert_eq!(state.typed(), completed);
         }
         assert!(complete_path("~/").iter().all(|found| found.starts_with("~/")));
         handle(&mut state, ctrl('c'), &typed);
-        assert_eq!(state.input.value(), "");
+        assert_eq!(state.typed(), "");
         assert!(received.try_recv().is_err());
         handle(&mut state, ctrl('c'), &typed);
         assert_eq!(received.try_recv().unwrap(), Typed::Leave);

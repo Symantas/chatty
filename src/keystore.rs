@@ -7,6 +7,7 @@
 //! ```text
 //! identity.key   your Ed25519 private key, sealed with your passphrase and, if it
 //!                is tied to this computer, a secret in its keyring (0600)
+//! identity.key.old  the one from before, only while a new one takes its place: it is overwritten
 //! store.json     username, public key, contacts, groups and relay (0600),
 //!                SIGNED with your identity key
 //! store.lock     lets one Chatty process at a time change store.json
@@ -71,9 +72,14 @@ const NEWER_FIELDS: [&str; 12] =
 /// The longest list of bridges, in bytes: far more than anyone has.
 pub const MAX_BRIDGES_TEXT: usize = 32 * 1024;
 const IDENTITY: &str = "identity.key";
+/// The key file from before, while a new one takes its place: until it is overwritten.
+pub(crate) const OLD_IDENTITY: &str = "identity.key.old";
 const STORE: &str = "store.json";
 const LOCK: &str = "store.lock";
 const LAST: &str = "store.last";
+
+/// What needs your identity key says this without it. The rest of what was asked for is all right then.
+const LOCKED: &str = "unlock your identity with your passphrase first";
 
 /// A key store operation failed: the text says why, the [`Failure`] what kind of failure it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +110,11 @@ impl KeyStoreError {
     /// See [`Failure::Unavailable`].
     pub fn is_unavailable(&self) -> bool {
         self.1 == Failure::Unavailable
+    }
+
+    /// Your passphrase is all that is missing (see [`KeyStore::drop_private_key`]).
+    pub fn is_locked(&self) -> bool {
+        self.0 == LOCKED
     }
 }
 
@@ -934,6 +945,8 @@ struct Unlocked {
     own_key: Option<PublicIdentity>,
     /// Seals and opens store.json; kept after `drop_private_key`.
     store_key: Option<Arc<Locked<32>>>,
+    /// Your invite code as it was made last; kept too.
+    invite: Option<Invite>,
 }
 
 /// The last verified store, and what the file looked like then.
@@ -1319,7 +1332,32 @@ impl KeyStore {
         if !opens.is_ok_and(|again| again.public() == identity.public()) {
             return err("the new key file did not open, so the old one stays. Try again");
         }
-        self.write(IDENTITY, &blob)
+        if is_erased(&self.home) {
+            return Err(KeyStoreError::unavailable("Chatty is being erased"));
+        }
+        let replaced = replace_and_overwrite(&self.home.join(IDENTITY), &self.home.join(OLD_IDENTITY), &blob, &mut || Ok(()));
+        match replaced.map_err(|e| KeyStoreError::unavailable(format!("cannot write {IDENTITY}: {e}")))? {
+            Overwritten::Yes => {}
+            Overwritten::OtherName => self.warn(format!(
+                "the key file from before has another name somewhere, as some backups give it, so it was left as it is. Whoever \
+                 has it and what opened it until now can open your key: look for copies of {IDENTITY}"
+            )),
+            Overwritten::No(why) => self.warn(format!(
+                "the key file from before could not be overwritten ({why}). Whoever finds it on the raw disk, and has what opened \
+                 it until now, can open your key"
+            )),
+        }
+        Ok(())
+    }
+
+    /// Overwrite the key file from before, if a power cut left it. It opens nothing here, so this may wait for another time.
+    fn finish_replacing(&self) {
+        let old = self.home.join(OLD_IDENTITY);
+        if is_there(&old) && !is_erased(&self.home) {
+            if let Ok(_lock) = self.lock(true) {
+                let _ = overwrite_and_remove(&old, &mut || Ok(()));
+            }
+        }
     }
 
     /// Trust the store.json on disk as the newest, e.g. a backup restored on
@@ -1439,6 +1477,7 @@ impl KeyStore {
             return Err(e);
         }
         self.refresh_last();
+        self.finish_replacing();
         Ok(identity)
     }
 
@@ -1447,6 +1486,7 @@ impl KeyStore {
         unlocked.own_key = identity.as_ref().map(|i| *i.public());
         unlocked.store_key = identity.as_ref().map(|i| Arc::new(store_key(i)));
         unlocked.identity = identity;
+        unlocked.invite = None;
         *self.cache.lock().unwrap() = None;
     }
 
@@ -1671,16 +1711,23 @@ impl KeyStore {
     // --- finding each other's inboxes ----------------------------------------------
 
     /// Your invite code, signed. Makes your key for finding friends' inboxes if you have none yet.
+    /// After [`KeyStore::drop_private_key`]: the one made before, for as long as it is right.
     pub fn invite(&self) -> Result<Invite, KeyStoreError> {
         let identity = self.unlocked.lock().unwrap().identity.clone(); // the key you really hold, not what a file claims
-        let identity = identity.ok_or_else(|| KeyStoreError::refused("unlock your identity with your passphrase first"))?;
         let snapshot = self.snapshot()?;
+        let Some(identity) = identity else {
+            let made = self.unlocked.lock().unwrap().invite.clone();
+            let still = |made: &Invite| made.username == snapshot.username && Some(&made.inbox) == snapshot.direct.as_ref();
+            return made.filter(still).ok_or_else(|| KeyStoreError::refused(LOCKED));
+        };
         let inbox = snapshot
             .direct
             .clone()
             .ok_or_else(|| KeyStoreError::refused("you have no address to put in an invite code yet: chatty direct on"))?;
         let salt = self.client_salt()?;
-        Ok(Invite::new(&snapshot.username, &identity, inbox, self.client_secret(&salt)?.public()))
+        let invite = Invite::new(&snapshot.username, &identity, inbox, self.client_secret(&salt)?.public());
+        self.unlocked.lock().unwrap().invite = Some(invite.clone());
+        Ok(invite)
     }
 
     /// Make sure that you have a key for finding friends' inboxes: what it is made from.
@@ -1701,7 +1748,7 @@ impl KeyStore {
 
     fn client_secret(&self, salt: &[u8; 32]) -> Result<ClientSecret, KeyStoreError> {
         let store_key = self.unlocked.lock().unwrap().store_key.clone();
-        let store_key = store_key.ok_or_else(|| KeyStoreError::refused("unlock your identity with your passphrase first"))?;
+        let store_key = store_key.ok_or_else(|| KeyStoreError::refused(LOCKED))?;
         Ok(store_key.with(|store_key| {
             ClientSecret::new(|secret| {
                 hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), store_key)
@@ -1975,7 +2022,7 @@ impl KeyStore {
             let unlocked = self.unlocked.lock().unwrap();
             match (unlocked.own_key, unlocked.store_key.clone()) {
                 (Some(own), Some(key)) => (own, key),
-                _ => return err("unlock your identity with your passphrase first"),
+                _ => return err(LOCKED),
             }
         };
         let data = json::parse(raw).map_err(|_| KeyStoreError::refused("store.json is corrupt"))?;
@@ -2017,7 +2064,7 @@ impl KeyStore {
             let unlocked = self.unlocked.lock().unwrap();
             match (unlocked.identity.clone(), unlocked.store_key.clone()) {
                 (Some(identity), Some(key)) => (identity, key),
-                _ => return err("unlock your identity with your passphrase first"),
+                _ => return err(LOCKED),
             }
         };
         state.version = state.version.checked_add(1).ok_or_else(|| KeyStoreError::refused("store.json cannot be changed any more"))?;
@@ -2417,6 +2464,23 @@ pub(crate) fn read_private(path: &Path) -> std::io::Result<(Vec<u8>, Option<Stri
     Ok((data, warning))
 }
 
+/// Read a file that any program of yours can have put there: only a regular one, with at most `most` bytes.
+pub(crate) fn read_at_most(path: &Path, most: usize) -> std::io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    no_follow(&mut options);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, most as u64 + 1), &mut data)?;
+    if data.len() > most {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(data)
+}
+
 #[cfg(unix)]
 fn exposed_warning(path: &Path, mode: u32) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2580,7 +2644,7 @@ pub(crate) fn erasing(home: &Path) {
     ERASING.lock().unwrap_or_else(|e| e.into_inner()).push(home.to_owned());
 }
 
-fn is_erased(path: &Path) -> bool {
+pub(crate) fn is_erased(path: &Path) -> bool {
     ERASING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|home| path.starts_with(home))
 }
 
@@ -2658,6 +2722,83 @@ fn write_private_new(target: &Path, data: &[u8]) -> std::io::Result<()> {
         Err(_) => durable::replace(&tmp, target)?,
     }
     sync_parent(target)
+}
+
+/// What became of the bytes of a file that another took the place of.
+#[derive(Debug, PartialEq, Eq)]
+enum Overwritten {
+    Yes,
+    /// It has a name that is not Chatty's: what is there is not Chatty's to destroy.
+    OtherName,
+    No(String),
+}
+
+/// As [`write_private`], and then overwrite the file that was at `target`, so that it isn't left on the disk (as far as
+/// the disk goes along with that). The caller holds the lock.
+///
+/// A second name, `old`, keeps hold of it meanwhile. So `target` is always a whole file, the one or the other, and what a
+/// power cut leaves at `old` is found again. An error: the old file is still in its place. `step` comes before each
+/// change to the disk.
+fn replace_and_overwrite(
+    target: &Path,
+    old: &Path,
+    data: &[u8],
+    step: &mut dyn FnMut() -> std::io::Result<()>,
+) -> std::io::Result<Overwritten> {
+    let _ = overwrite_and_remove(old, step); // (one left by a power cut: what can't go stays, and there is no second name)
+    if names_of(&File::open(target)?)? > 1 {
+        step()?;
+        write_private(target, data)?;
+        return Ok(Overwritten::OtherName);
+    }
+    step()?;
+    if let Err(why) = fs::hard_link(target, old).and_then(|()| sync_parent(old)) {
+        // Some file systems have no second names. Unix keeps a file that is open, too, but a power cut would lose it.
+        let mut options = OpenOptions::new();
+        options.write(true);
+        no_follow(&mut options);
+        let held = if cfg!(unix) { options.open(target) } else { Err(why) };
+        step()?;
+        write_private(target, data)?;
+        return Ok(held.and_then(crate::wipe::overwrite_open).map_or_else(|e| Overwritten::No(e.to_string()), |()| Overwritten::Yes));
+    }
+    step()?;
+    write_private(target, data)?;
+    Ok(overwrite_and_remove(old, step).map_or_else(|e| Overwritten::No(e.to_string()), |()| Overwritten::Yes))
+}
+
+/// Overwrite what is at `old`, if this is its only name, and remove that name. Where it has another one, that is the
+/// key file in use: a power cut came before the new one took its place.
+fn overwrite_and_remove(old: &Path, step: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    if !is_there(old) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(old)?.is_file() && names_of(&File::open(old)?)? == 1 {
+        step()?;
+        crate::wipe::overwrite(old)?;
+    }
+    step()?;
+    fs::remove_file(old)?;
+    sync_parent(old)
+}
+
+/// How many names an open file has.
+#[cfg(unix)]
+fn names_of(file: &File) -> std::io::Result<u64> {
+    file.metadata().map(|about| std::os::unix::fs::MetadataExt::nlink(&about))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn names_of(file: &File) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut about = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a handle that is open for as long as `file` is borrowed, and a structure of ours that the call fills in.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut about) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(about.nNumberOfLinks.into())
 }
 
 /// Make a rename in `target`'s folder durable (Unix); Windows' move already is.
@@ -3646,7 +3787,10 @@ pub(crate) mod tests {
         let (_d2, _a2, other) = setup();
         assert_ne!(other.client_secret(&snapshot.client_salt.unwrap()).unwrap().public(), invite.client);
         fresh.drop_private_key();
-        assert!(fresh.invite().unwrap_err().0.contains("unlock"));
+        assert_eq!(fresh.invite().unwrap(), invite, "the one made before");
+        let never = reopen(&store, &anchor);
+        never.drop_private_key();
+        assert!(never.invite().unwrap_err().is_locked());
         assert_eq!(fresh.access(&snapshot).unwrap().secret.unwrap().public(), invite.client);
     }
 
@@ -4176,6 +4320,90 @@ pub(crate) mod tests {
             after.tie(PASS, &device).unwrap(); // and it can be done again
             after.unlock(PASS).unwrap();
         }
+    }
+
+    /// The two names of a key file while it is replaced.
+    fn key_names(home: &Path) -> (PathBuf, PathBuf) {
+        (home.join(IDENTITY), home.join(OLD_IDENTITY))
+    }
+
+    #[test]
+    fn the_key_file_from_before_is_overwritten() {
+        const NEW: &[u8] = b"another passphrase than before";
+        let (_dir, _, store) = setup();
+        let (key, old) = key_names(&store.home);
+        let before = fs::read(&key).unwrap();
+        // Who has it open still sees what is left of it on the disk.
+        let mut held = File::open(&key).unwrap();
+        let changed = store.change_passphrase(PASS, NEW);
+        #[cfg(windows)] // (there nothing takes the place of a file that somebody has open, in every version)
+        if changed.is_err() {
+            drop(held);
+            store.unlock(PASS).unwrap();
+            store.change_passphrase(PASS, NEW).unwrap();
+            assert!(!is_there(&old));
+            return;
+        }
+        changed.unwrap();
+        let mut left = Vec::new();
+        std::io::Read::read_to_end(&mut held, &mut left).unwrap();
+        assert_eq!(left, vec![0; before.len()]);
+        assert!(!is_there(&old));
+        assert_eq!(store.take_warnings(), Vec::<String>::new());
+        assert!(store.unlock(PASS).is_err());
+        store.unlock(NEW).unwrap();
+    }
+
+    #[test]
+    fn a_power_cut_while_the_key_file_is_overwritten_leaves_one_that_opens() {
+        const NEW: &[u8] = b"another passphrase than before";
+        let mut steps = 0;
+        for power in 0.. {
+            let (_dir, _, store) = setup();
+            let (key, old) = key_names(&store.home);
+            let identity = store.unlock(PASS).unwrap();
+            let blob = store.seal_key(&identity, NEW, None).unwrap();
+            let mut left: u32 = power;
+            let done = replace_and_overwrite(&key, &old, &blob, &mut || {
+                left = left.checked_sub(1).ok_or(ErrorKind::Interrupted)?;
+                Ok::<_, std::io::Error>(())
+            });
+            let (opens, not) = if fs::read(&key).unwrap() == blob { (NEW, PASS) } else { (PASS, NEW) };
+            assert_eq!(done.is_ok(), opens == NEW, "cut at {power}");
+            // The next unlock finds what is left, and doesn't take the key in use for it.
+            store.unlock(opens).unwrap();
+            assert!(!is_there(&old), "cut at {power}");
+            store.unlock(opens).unwrap();
+            assert!(store.unlock(not).is_err());
+            store.change_passphrase(opens, b"a third passphrase after that").unwrap(); // and it can be done again
+            store.unlock(b"a third passphrase after that").unwrap();
+            steps = power;
+            if matches!(done, Ok(Overwritten::Yes)) {
+                break;
+            }
+        }
+        assert_eq!(steps, 4, "a second name, the new file, the zeros, the second name gone");
+    }
+
+    #[test]
+    fn a_copy_of_the_key_file_that_is_not_chattys_is_left_and_named() {
+        let (dir, _, store) = setup();
+        let (key, old) = key_names(&store.home);
+        let backup = dir.path().join("backup.key");
+        fs::hard_link(&key, &backup).unwrap();
+        let before = fs::read(&key).unwrap();
+        store.change_passphrase(PASS, b"another passphrase than before").unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        let said = store.take_warnings();
+        assert!(said.iter().any(|warning| warning.contains("another name")), "{said:?}");
+        // Nor is what a planted link leads to.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&backup, &old).unwrap();
+            store.unlock(b"another passphrase than before").unwrap();
+            assert_eq!(fs::read(&backup).unwrap(), before);
+        }
+        assert!(!is_there(&old));
     }
 
     /// A keyring that fails, or keeps nothing.

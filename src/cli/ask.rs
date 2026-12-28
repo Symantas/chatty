@@ -242,6 +242,7 @@ pub(super) fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Re
 /// Every command that handles secrets starts here, so harden the process first.
 pub(super) fn ask_passphrase() -> Result<Typed> {
     harden_process();
+    tell_of_attack(false);
     check_startup_risks()?;
     read_secret("Passphrase: ")
 }

@@ -10,13 +10,13 @@ them, and what it can't stop. `chatty guard` shows what is on for you.
 | [2. Watching itself](#2-watching-itself) | always | notices a debugger, changed or injected code, and changed keys | `integrity.rs`, `integrity/` |
 | [3. Watching for spy tools and devices](#3-watching-for-spy-tools-and-devices) | unless you say no | notices programs and devices that can read other programs' memory | `integrity.rs`, `integrity/`, `hardware.rs` |
 | [4. The kernel guard](#4-the-kernel-guard-linux) | unless you say no, Linux | makes the kernel keep out other programs, root's included | `guard.rs`, `bpf/` |
-| [5. Limits for each part](#5-limits-for-each-part-linux) | always in a chat | keeps someone who gets into one part of Chatty from the rest, and from your computer | `sandbox.rs`, `sandbox/` |
+| [5. Limits for each part](#5-limits-for-each-part-linux-and-windows) | always in a chat | keeps someone who gets into one part of Chatty from the rest, and from your computer | `sandbox.rs`, `sandbox/` |
 
 What Chatty does when layer 2 or 3 finds something depends on how much it proves:
 
 | Chatty | when it finds | why |
 |---|---|---|
-| **stops:** wipes your keys from memory, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted, or kept from seeing | something reached Chatty, or can |
+| **stops:** wipes your keys and what its window shows from memory, fills the registers it used with random bits, says what it saw (up to ten things), exits with status 70 | a debugger; changed or injected code; a changed key; a program that has Chatty's memory open; a kernel module that copies all memory; a device that can read all memory; that the kernel guard saw Chatty being debugged or profiled; that its own watchdog was halted, or kept from seeing | something reached Chatty, or can |
 | **locks its chat window** | a known memory tool that is running, but leaves Chatty alone | it may be there for something else, and Chatty is closed to it. If it does reach for Chatty, Chatty stops |
 | **tells you** | a new keyboard, or a new device that isn't known to reach Chatty's memory; on Linux, a program that only has the name of a memory tool | it is probably yours, or proves nothing |
 
@@ -61,8 +61,11 @@ the simple screen, Chatty stops instead.
   `chatty guard` says whether that worked ("closed from the start"). If it didn't,
   your keys stay locked.
 
-**Your keys.** Your identity key, the two current keys of each chat and the key
-to your contact list each have a page of memory to themselves:
+**Your keys.** Your identity key is in memory only while you unlock Chatty or confirm a change of your
+contacts, and is wiped right after. A chat signs with a [helper key](how-it-works.md#the-helper-key) instead, which
+counts for a day. For up to an hour after an unlock there are two: the old one signs until the full hour. Your identity key,
+the helper keys, the two current keys of each chat, the key to your contact list
+and the keys of the window (they [encrypt what it holds](#what-a-locked-window-still-holds)) each have a page of memory to themselves:
 
 - between two pages that nobody can touch, so a read or write past the end
   crashes Chatty instead of leaking the key;
@@ -71,8 +74,10 @@ to your contact list each have a page of memory to themselves:
   what it might write there is encrypted (see below). If your system refuses to
   lock all keys, Chatty says so as it starts;
 - readable only for the moment Chatty uses the key;
-- sealed with a keyed hash, checked at every use and every two seconds, so a
+- sealed with a keyed hash, checked before and after every use and every two seconds, so a
   change behind Chatty's back shows;
+- checked once more in what is signed with them: a signature that a changed bit spoiled never
+  leaves Chatty, as it could give the key away;
 - on Linux 5.14 or later, where `memfd_secret` is enabled, taken out of the
   kernel's own map of memory. The computer then doesn't hibernate while Chatty
   is open. Chatty has 64 such pages ready before it asks for your passphrase.
@@ -146,6 +151,13 @@ look, Chatty stops: after about five seconds if a debugger did it, otherwise aft
 half a minute. Time in which all of Chatty was halted, as with Ctrl-Z or while the
 computer sleeps, doesn't count. Shorter waits are added up: what they take beyond five
 seconds each may be a minute together, and is given back slowly while looks come on time.
+
+**The next start tells you.** When Chatty stops itself, it writes what it found, and when,
+to a file named `attack-note` in its folder. The next start shows that before it asks
+for your passphrase, and removes the file once your keys are open. Your key file isn't
+touched. The note is a help, not proof: any program of yours can write such a
+file or delete it, and a debugger that halts all of Chatty at once keeps it from
+being written. A note can't stop Chatty from starting.
 
 ## 3. Watching for spy tools and devices
 
@@ -255,7 +267,7 @@ chatty guard remove
   is frozen once it's loaded, for other eBPF programs too.
 - **It doesn't take a simple sandbox's word.** Whoever starts Chatty can put it
   in a sandbox (seccomp) that says the guard is on when it isn't. Under such a
-  filter `chatty guard` says that it can't tell. (Chatty's [own limits](#5-limits-for-each-part-linux) don't count:
+  filter `chatty guard` says that it can't tell. (Chatty's [own limits](#5-limits-for-each-part-linux-and-windows) don't count:
   they give no answers.) A sandbox built to deceive can
   hide itself too.
 - **It keeps a record.** `chatty guard`, run as root, shows who was refused.
@@ -344,6 +356,84 @@ each asks the kernel to take away what its work doesn't need. There is no way ba
 `chatty guard` shows all this as "sandbox". On Linux it asks the kernel whether each part has a list of system calls that it didn't have when Chatty
 started, and rules out more rights. For the folders (Landlock) the kernel shows only that it can limit them, not whether a part is
 limited: there it goes by Chatty's word that a part never goes on without.
+
+## What a locked window still holds
+
+Chatty keeps the lines of your chats, your drafts and what you type encrypted in memory,
+and decrypts only what it is drawing or working on. When the window locks, it wipes the key for
+that, and everything that was drawn. The key is there a second time, encrypted so that
+only your identity key opens it, and your passphrase opens that one. What friends write
+meanwhile is encrypted as it comes, to a key that Chatty can't read with while it's
+locked. Each unlock makes a new key for the window, so one that leaked once opens nothing you keep
+later. When you unlock it, Chatty checks that every line is there, unchanged and in order, and
+warns you if not.
+
+Chatty writes none of this to the disk, however much a friend sends: a chat holds 2,000
+lines at most while it's locked too. A system short of memory can still move some of it to its swap
+file, as with any program. Lines are encrypted there, but not what was on the screen.
+
+Your identity key isn't in memory while it's locked. The helper key is, along with the keys of each chat, as friends still
+reach you.
+
+What this can't do:
+
+- **The helper key and the keys of your chats stay.** Whoever can read Chatty's memory while it's locked can
+  pose as you until the helper key's day is over (and 10 minutes more, where they are connected), also after you unlock Chatty again, and read what is sent
+  in the sessions of that moment, until they get new keys.
+- **An open window is open.** Until it locks, its key is in memory. Whoever can read
+  Chatty's memory then can read your chats.
+- **Who and when, not what.** The names of your friends and groups, who wrote how many lines, how
+  long they are and when you read them can still be read while it's locked.
+- **What you sent and hasn't left yet** stays readable to Chatty, so that it goes out
+  while it's locked: messages that wait for a friend's Chatty, or for a command before them. So does the name of
+  a file until its last part is sent.
+- **A terminal that takes no output,** because you paused it with Ctrl-S, say. Chatty locks
+  all the same, and what it had drawn or not yet handed over goes from its memory. But the terminal
+  goes on showing what it showed until it takes output again. On Windows, up to 256 bytes that were
+  just being handed over can stay in the system's own buffer until then.
+- **The terminal itself** has its own copy of what it showed, which Chatty can't wipe.
+- **A lock while your passphrase is being checked.** That passphrase no longer opens
+  the window, but your identity key is in memory until the check is done, about as long as unlocking takes.
+- **The simple view and plain output** print to your terminal, and can't lock.
+
+## When the computer sleeps, or you lock it
+
+The chat window locks by itself, as with Ctrl-L, when
+
+- **the computer goes to sleep.** It waits until your chats are locked, but not for long:
+  about three seconds on Linux, less than two on Windows. If it had to go first, Chatty locks as it wakes;
+- **you lock your desktop,** or it locks itself;
+- **another user comes to the front,** or your session ends;
+- **the clock shows that the computer slept,** also where nobody announced it.
+
+Only the process that starts the others asks the system about these. The part with
+your keys gets no new rights for it.
+
+- **Linux:** Chatty hears of them from logind, or elogind, over the system's D-Bus.
+  Where there is neither, `chatty guard` says so. Then only the clock and the time
+  without a key or click lock it.
+- **Some screen lockers tell nobody.** GNOME and KDE do. One such as `i3lock` or `swaylock`
+  only does if it's started by `loginctl lock-session`, as with `xss-lock` or
+  `swayidle`. Chatty can't see it otherwise.
+- **Windows:** Chatty asks once a second whether you locked it, so it may take
+  that long. How Windows announces sleep on computers that stay half awake
+  (Modern Standby) isn't documented. There the lock screen and the clock count as well.
+- **A Chatty that you halted,** as with Ctrl-Z, can't lock. It does once it goes on.
+- **Plain lines** (`--simple`) can't lock at all.
+
+### Hibernation
+
+A computer that hibernates writes all its memory to the disk.
+
+- **Linux** doesn't hibernate while Chatty holds keys in memory that the kernel itself
+  can't read (see "Your keys" above). Where it has no such memory, it can.
+- **Windows** writes `hiberfil.sys`, also with pages that are locked in RAM. Your keys are
+  encrypted there between uses, but the Windows key for that is in the same file.
+  Chatty locks first, but what it still holds then gets written, and so does
+  what other programs hold, such as your terminal.
+
+Encrypt your disk, with BitLocker or LUKS: that is what protects this file, and the swap
+file too. Or turn hibernation off: on Windows with `powercfg /h off`, as an administrator.
 
 ## Erasing your key after a debugger
 

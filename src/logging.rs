@@ -78,6 +78,12 @@ pub fn local_time() -> jiff::ZonedDateTime {
     jiff::ZonedDateTime::now().with_time_zone(time_zone(TimeZone::try_system()))
 }
 
+/// The time that was so many seconds after 1970 began, to the minute, where this computer is. None: there is no such time.
+pub fn local_time_of(seconds: i64) -> Option<String> {
+    let time = jiff::Timestamp::from_second(seconds).ok()?;
+    Some(time.to_zoned_datetime(time_zone(TimeZone::try_system())).strftime("%Y-%m-%d at %H:%M").to_string())
+}
+
 /// Other programs read more forms of TZ than jiff does ("CET-1CEST", on Windows).
 /// With one of those, it is the time zone set for the whole computer that counts.
 fn time_zone(from_tz: Result<TimeZone, jiff::Error>) -> TimeZone {

@@ -55,7 +55,7 @@ fn inbox_provider() -> Arc<CryptoProvider> {
     })
 }
 
-const LOGIN_LABEL: &[u8] = b"EXPORTER-chatty-login-v4";
+const LOGIN_LABEL: &[u8] = b"EXPORTER-chatty-login-v5";
 
 /// What ties a login to its TLS connection (RFC 8446, 7.5): the same on both ends,
 /// and another on every other connection. An error only before the handshake is over.

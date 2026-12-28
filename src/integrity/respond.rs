@@ -225,27 +225,40 @@ pub(crate) fn give_back_terminal() {
 pub fn tamper(findings: impl Into<Findings>) -> ! {
     // Several threads may notice at once: the first stops Chatty, the others wait for it.
     if STOPPING.swap(true, Ordering::SeqCst) {
+        crate::hardening::poison();
         // But not for ever: that one may be halted, and the timer with it.
         std::thread::sleep(STOP_WITHIN + Duration::from_secs(1));
         exit_at_once();
     }
     EXIT.run_after(STOP_WITHIN, || exit_at_once());
+    // (what you read and wrote first: a debugger halts Chatty again as it ends, and reads what is left)
+    let _ = crate::app::wipe_now();
     let keys = if crate::locked::wipe_all() {
         "wiped its keys from memory and stopped"
     } else {
         "stopped, and its keys are gone from memory with it (one was in use, so it could not be wiped first)"
     };
+    // (no key can be used any more: noise goes where this thread had them)
+    crate::hardening::poison();
+    let findings = findings.into();
+    let (done, wait) = mpsc::channel::<()>();
+    let (noted, found) = (done.clone(), findings.clone());
+    // (a thread of its own: a disk that hangs must not keep the actions from being done)
+    let _ = std::thread::Builder::new().name("chatty-note".into()).spawn(move || {
+        note::leave(&found);
+        drop(noted);
+    });
     let actions = std::mem::take(&mut *lock(&BEFORE_STOP));
     if !actions.is_empty() {
-        let (done, wait) = mpsc::channel::<()>();
         let _ = std::thread::Builder::new().name("chatty-stop".into()).spawn(move || {
             actions.into_iter().for_each(|action| action());
             drop(done);
         });
-        let _ = wait.recv_timeout(ACTIONS_WITHIN); // nothing is ever sent: it ends when `done` is gone
+    } else {
+        drop(done);
     }
+    let _ = wait.recv_timeout(ACTIONS_WITHIN); // nothing is ever sent: it ends when `done` and `noted` are gone
     give_back_terminal();
-    let findings = findings.into();
     #[cfg(windows)]
     if let Some(say) = lock(&SAY).take() {
         say(findings.to_string());

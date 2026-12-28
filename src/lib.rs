@@ -40,6 +40,7 @@ pub mod protocol;
 pub mod rings;
 pub mod sandbox;
 pub mod screen;
+pub mod seal;
 #[cfg(target_os = "linux")]
 pub mod sealed;
 #[cfg(target_os = "linux")]
@@ -50,6 +51,7 @@ pub mod tls;
 pub mod tor;
 pub mod tor_auth;
 pub mod tor_bundle;
+pub mod triggers;
 pub mod vault;
 pub mod welcome;
 #[cfg(windows)]

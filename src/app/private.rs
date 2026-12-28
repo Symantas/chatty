@@ -6,14 +6,13 @@
 //!
 //! A line counts as read when it was on the screen and you did something after
 //! that. So what comes while you are away stays until you are back, however
-//! often the window locks meanwhile. The lock is a door in front of the chats:
-//! what you have not read yet, and what you have half written, is still in
-//! Chatty's memory behind it.
+//! often the window locks meanwhile. Behind the lock, what you have not read
+//! yet and what you have half written is still in Chatty's memory, encrypted:
+//! only your passphrase brings the key back (see `seal`).
 
-use std::borrow::Borrow;
-use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::time::SystemTime;
+
+use tokio::sync::oneshot;
 
 use zeroize::Zeroizing;
 
@@ -21,6 +20,7 @@ use super::*;
 use crate::cli::{empty_secret, push_secret, Typed as Passphrase, MAX_SECRET_BYTES};
 use crate::keystore::Protection;
 use crate::screen::{notice, Clear};
+use crate::seal::SealError;
 
 /// Says whether a passphrase is yours, or why not. Slow, as key files are.
 pub type Check = Arc<dyn Fn(Passphrase) -> Result<(), String> + Send + Sync>;
@@ -51,123 +51,115 @@ impl ChatApp {
     }
 }
 
-/// A line of a chat, and what became of it.
-pub(super) struct Kept {
-    line: Line,
-    /// It is, or was, on the screen.
-    pub drawn: bool,
-    read: Option<Instant>,
-    /// The first line of a chat that held more: how many lines are gone, by who wrote them.
-    pub gone: Option<Gone>,
-}
-
-/// Whose a line is, where a full chat has to lose some.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Writer {
-    You,
-    Friend(String),
-    Notice,
-    Warning,
-}
-
-type Gone = BTreeMap<Writer, usize>;
-
-/// A chat holds no more: the oldest line goes of whoever has the most there, so that
-/// nobody can push out what others wrote. The first line then says so.
-pub(super) fn drop_one(lines: &mut Vec<Kept>) {
-    let Some(note) = lines.first().map(|line| line.gone.clone()) else { return };
-    let first = usize::from(note.is_some());
-    let writers: Vec<Writer> = lines[first..].iter().map(Kept::writer).collect();
-    let mut counts = Gone::new();
-    writers.iter().for_each(|writer| *counts.entry(writer.clone()).or_default() += 1);
-    let most = counts.values().max().copied();
-    let Some(index) = writers.iter().position(|writer| counts.get(writer).copied() == most) else { return };
-    let mut gone = note.unwrap_or_default();
-    *gone.entry(writers[index].clone()).or_default() += 1;
-    lines.remove(first + index);
-    let note = Kept::note_of(gone);
-    match first {
-        0 => lines.insert(0, note),
-        _ => lines[0] = note,
-    }
-}
-
-impl Kept {
-    /// What you wrote yourself you have read.
-    pub fn new(line: Line) -> Kept {
-        let own = line.parts.iter().any(|(style, _)| *style == Style::Own);
-        Kept { line, drawn: false, read: own.then(Instant::now), gone: None }
-    }
-
-    /// Says that a chat held more than it can.
-    pub fn note_of(gone: Gone) -> Kept {
-        let whose = |(writer, count): (&Writer, &usize)| match writer {
-            Writer::You => format!("{count} of your own"),
-            Writer::Friend(name) => format!("{count} of {name}"),
-            Writer::Notice => format!("{count} of Chatty's notices"),
-            Writer::Warning => format!("{count} of its warnings"),
-        };
-        let whose = gone.iter().map(whose).collect::<Vec<_>>().join(", ");
-        let text = format!("Chatty keeps {} lines of a chat. Older ones are gone: {whose}", super::KEEP_LINES);
-        Kept { gone: Some(gone), ..Kept::new(notice(&text)) }
-    }
-
-    /// Shown elsewhere too, where it waits for you to read it.
-    pub fn copy(line: Line) -> Kept {
-        Kept { read: Some(Instant::now()), ..Kept::new(line) }
-    }
-
-    fn writer(&self) -> Writer {
-        let friend = self.line.parts.iter().find(|(style, _)| *style == Style::Sender);
-        match friend {
-            Some((_, name)) => Writer::Friend(name.trim().to_owned()),
-            None if self.line.parts.iter().any(|(style, _)| *style == Style::Own) => Writer::You,
-            None if self.line.is_warning() => Writer::Warning,
-            None => Writer::Notice,
-        }
-    }
-
-    /// Whether it goes once read. Security warnings stay in Home until you clear it.
-    fn passes(&self, home: bool) -> bool {
-        !(home && self.line.is_warning())
-    }
-}
-
-impl Deref for Kept {
-    type Target = Line;
-    fn deref(&self) -> &Line {
-        &self.line
-    }
-}
-
-impl Borrow<Line> for Kept {
-    fn borrow(&self) -> &Line {
-        &self.line
-    }
-}
-
 /// The page that asks for your passphrase, instead of the chats.
-pub(super) struct Lock {
-    why: String,
+pub(super) struct Page {
+    why: Vec<String>,
     secret: Zeroizing<String>,
     alt_gr: Zeroizing<String>,
     said: String,
     busy: bool,
 }
 
+/// More reasons to lock than this are not kept.
+const REASONS: usize = 4;
+/// A passphrase that is half typed is forgotten after this long.
+const HALF_TYPED: Duration = Duration::from_secs(60);
+
+impl Page {
+    fn new(why: &str) -> Page {
+        let mut page = Page { why: Vec::new(), secret: empty_secret(), alt_gr: empty_secret(), said: String::new(), busy: false };
+        page.also(why);
+        page
+    }
+
+    /// Another reason.
+    fn also(&mut self, why: &str) {
+        if !why.is_empty() && self.why.len() < REASONS && !self.why.iter().any(|known| known == why) {
+            self.why.push(why.to_owned());
+        }
+    }
+
+    fn forget_typed(&mut self) {
+        (self.secret, self.alt_gr) = (empty_secret(), empty_secret());
+    }
+}
+
+/// The same page, while Chatty is not locked: something you do needs your passphrase.
+pub(super) struct Asks {
+    page: Page,
+    check: Check,
+    answer: oneshot::Sender<bool>,
+}
+
+/// Which page a passphrase was typed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Which {
+    Lock,
+    Asks,
+}
+
+/// A passphrase to be checked.
+pub(super) struct Trying {
+    pub passphrase: Passphrase,
+    pub check: Check,
+    pub page: Which,
+}
+
+/// What came of [`ChatApp::lock_now`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The keys are wiped, and what was drawn is gone from memory and from the screen.
+    Locked,
+    /// The keys are wiped, and nothing drawn stays in memory, but the terminal takes no output just now: it still shows what
+    /// was last drawn.
+    Half,
+    /// No window is there that could lock.
+    Cannot,
+}
+
 /// What stands in front of the chats.
 #[derive(Default)]
 pub(super) struct Door {
     pub check: Option<Check>,
-    pub lock: Option<Lock>,
+    pub lock: Option<Page>,
+    pub asks: Option<Asks>,
     /// Another window is in front.
     pub away: bool,
-    /// A passphrase to be checked.
-    pub trying: Option<Passphrase>,
+    pub trying: Option<Trying>,
+    /// It locked again while a passphrase was being checked: that one opens nothing.
+    again: bool,
     /// When you last did something, by both clocks: the first stands still while the computer sleeps.
     active: Option<(Instant, SystemTime)>,
     /// The drawn window has to go from memory too.
     pub forget: bool,
+    /// That was done since it locked.
+    pub wiped: bool,
+    /// What was typed so far was not for the page that came.
+    pub drain: bool,
+    /// Told as it locks and opens.
+    pub told: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    /// Lines that came since it locked, and how many of them went again.
+    pub came: u64,
+    gone: u64,
+}
+
+impl Door {
+    /// A line goes from its chat.
+    pub fn let_go(&mut self, kept: &Kept) {
+        self.gone += u64::from(kept.number().is_some());
+    }
+
+    fn tell(&self, locked: bool) {
+        if let Some(told) = &self.told {
+            told(locked);
+        }
+    }
+
+    /// The page that is there, the lock's first.
+    fn page(&mut self) -> Option<(&mut Page, Which)> {
+        let asks = self.asks.as_mut().map(|asks| (&mut asks.page, Which::Asks));
+        self.lock.as_mut().map(|page| (page, Which::Lock)).or(asks)
+    }
 }
 
 /// Erases your keys from the disk, and returns what to say about it.
@@ -272,25 +264,30 @@ impl Panic {
 impl State {
     /// Whether the chats must not be seen now.
     pub(super) fn hidden(&self) -> bool {
-        self.door.away || self.door.lock.is_some()
+        self.door.away || self.door.lock.is_some() || self.door.asks.is_some()
     }
 
     /// Lock the window, if it is not locked yet. False if nothing could open it again.
     pub(super) fn lock(&mut self, why: &str) -> bool {
-        if self.door.check.is_none() {
+        // The keys first: all that is kept is encrypted already.
+        if self.door.check.is_none() || !self.seal.lock() {
             return false;
         }
-        if let Some(lock) = &mut self.door.lock {
-            if lock.why.is_empty() {
-                lock.why = why.to_owned();
-            }
+        if let Some(page) = &mut self.door.lock {
+            page.also(why);
+            self.door.again |= page.busy;
             return true;
         }
-        self.door.lock =
-            Some(Lock { why: why.to_owned(), secret: empty_secret(), alt_gr: empty_secret(), said: String::new(), busy: false });
+        self.door.lock = Some(Page::new(why));
+        (self.door.again, self.door.wiped, self.door.came, self.door.gone) = (false, false, 0, 0);
+        // (a change that is being made already is answered once it is made)
+        if self.door.asks.as_ref().is_some_and(|asks| !asks.page.busy) {
+            self.end_asking(false);
+        }
         if !self.answering {
             self.menu = None; // a question still wants its answer afterwards
         }
+        self.scrolled = 0;
         self.drop_lines(|kept| kept.read.is_some());
         for input in self.drafts.values_mut().chain([&mut self.input]) {
             input.forget_history(|_| true);
@@ -298,12 +295,115 @@ impl State {
         // Shown, but maybe to an empty chair: it waits for you.
         self.lines.values_mut().flatten().for_each(|kept| kept.drawn = false);
         self.wipe_window();
+        crate::hardening::scrub_stack();
+        self.door.tell(true);
         true
     }
 
+    /// Lock, whatever you were just doing.
+    pub(super) fn lock_now(&mut self, why: &str) -> bool {
+        if !self.lock(why) {
+            return false;
+        }
+        if let Some(page) = &mut self.door.lock {
+            page.forget_typed();
+        }
+        self.door.drain = true;
+        true
+    }
+
+    /// Everything goes, and nothing brings it back: see [`super::wipe_now`].
+    pub(super) fn wipe(&mut self) {
+        self.seal.wipe();
+        self.wipe_window();
+        self.motion = Motion { still: true, ..Motion::default() };
+        [self.door.lock.as_mut(), self.door.asks.as_mut().map(|asks| &mut asks.page)].into_iter().flatten().for_each(Page::forget_typed);
+        self.door.trying = None;
+        crate::hardening::scrub_stack();
+    }
+
+    /// Open what is kept, with your identity. All of it goes under a new open key. What came while
+    /// Chatty was locked has to be all there, in the order it came.
+    pub(super) fn unseal(&mut self, identity: &Identity) -> Result<(), SealError> {
+        if self.door.again {
+            return Err(SealError::LockedAgain);
+        }
+        let locked = self.seal.is_locked();
+        self.seal.open(identity)?;
+        if locked {
+            let mut wrong = self.settle_lines();
+            let menu = self.menu.as_mut().and_then(|menu| if let Title::Asked(said) = &mut menu.title { Some(said) } else { None });
+            if let Some(reader) = self.seal.reader() {
+                [self.warning.as_mut(), self.asking.as_mut(), menu].into_iter().flatten().for_each(|said| said.settle(&reader));
+                let ahead = self.ahead.as_mut().map(|(_, input)| input);
+                self.drafts.values_mut().chain([&mut self.input]).chain(ahead).for_each(|input| input.settle(&reader));
+            }
+            self.seal.settle();
+            self.join_ahead();
+            let (came, gone) = (std::mem::take(&mut self.door.came), std::mem::take(&mut self.door.gone));
+            wrong |= came != gone;
+            if wrong {
+                self.show(notice(
+                    "WARNING: what came while Chatty was locked is not as it was: lines are missing, or were changed in \
+                     Chatty's memory. Ask your friends what they wrote",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any line that came was changed or moved. Each that is right counts as gone from those that came.
+    fn settle_lines(&mut self) -> bool {
+        let Some(reader) = self.seal.reader() else { return true };
+        let mut wrong = false;
+        for (chat, lines) in &mut self.lines {
+            let place = kept::place(chat.as_deref());
+            let mut last = None;
+            for kept in lines {
+                let (number, right) = (kept.number(), kept.settle(&reader, &place));
+                // (an older one that was changed says so itself)
+                let Some(number) = number else { continue };
+                wrong |= last.is_some_and(|last| number <= last) || !right;
+                last = Some(number);
+                self.door.gone += 1;
+            }
+        }
+        wrong
+    }
+
+    /// Put the page in front of the chats that asks for your passphrase, without locking them.
+    pub(super) fn ask_for(&mut self, why: String, check: Check) -> oneshot::Receiver<bool> {
+        let (answer, answered) = oneshot::channel();
+        if self.door.lock.is_none() {
+            // (an earlier one, if there could be any, is dropped, which says no)
+            self.door.asks = Some(Asks { page: Page::new(&why), check, answer });
+        }
+        answered
+    }
+
+    fn end_asking(&mut self, done: bool) {
+        if let Some(asks) = self.door.asks.take() {
+            let _ = asks.answer.send(done);
+        }
+    }
+
     /// What came of the passphrase you typed.
-    pub(super) fn tried(&mut self, result: Result<(), String>) {
-        let Some(lock) = &mut self.door.lock else { return };
+    pub(super) fn tried(&mut self, which: Which, result: Result<(), String>) {
+        if which == Which::Asks {
+            match (result, &mut self.door.asks) {
+                (Err(why), Some(asks)) if self.door.lock.is_none() => (asks.page.busy, asks.page.said) = (false, why),
+                (result, _) => self.end_asking(result.is_ok()),
+            }
+            return;
+        }
+        let again = std::mem::take(&mut self.door.again);
+        let sealed = self.seal.is_locked();
+        let Some(page) = &mut self.door.lock else { return };
+        let result = match result {
+            Ok(()) if again => Err(SealError::LockedAgain.to_string()),
+            Ok(()) if sealed => Err(SealError::Changed.to_string()),
+            result => result,
+        };
         match result {
             Ok(()) => {
                 self.door.lock = None;
@@ -311,8 +411,12 @@ impl State {
                 if self.question {
                     self.asked = Question::asked(); // what you typed was not for it
                 }
+                self.door.tell(false);
             }
-            Err(why) => (lock.busy, lock.said) = (false, why),
+            Err(why) => {
+                (page.busy, page.said) = (false, why);
+                self.seal.lock(); // it was opened, but not for you
+            }
         }
     }
 
@@ -351,9 +455,9 @@ impl State {
         }
         // Some terminals do not say that you are back, but only you can type.
         let was_away = std::mem::take(&mut self.door.away);
-        if self.door.lock.is_some() {
+        if self.door.page().is_some() {
             self.stay();
-            self.unlock_with(event, typed);
+            self.type_passphrase(event, typed);
             return true;
         }
         if !was_away {
@@ -365,30 +469,35 @@ impl State {
 
     /// What AltGr types in your passphrase, as [`Passphrase`] needs to know it.
     pub(super) fn hear(&mut self, events: &[Event]) {
-        if let Some(lock) = &mut self.door.lock {
+        if let Some((lock, _)) = self.door.page() {
             events.iter().filter_map(Event::as_key_event).for_each(|key| Passphrase::heard(&mut lock.alt_gr, &key));
         }
     }
 
-    fn unlock_with(&mut self, event: &Event, typed: &Typing) {
+    fn type_passphrase(&mut self, event: &Event, typed: &Typing) {
         if let Event::Key(key) = event {
             if leaves(key) {
+                self.end_asking(false);
                 let _ = typed.send(Typed::Leave);
                 return;
             }
         }
-        let Some(lock) = self.door.lock.as_mut().filter(|lock| !lock.busy) else { return };
+        let checks = (self.door.check.clone(), self.door.asks.as_ref().map(|asks| asks.check.clone()));
+        let Some((lock, which)) = self.door.page().filter(|(page, _)| !page.busy) else { return };
         let mut fits = true;
         match event {
             Event::Paste(text) => fits = push_secret(&mut lock.secret, text.trim_end_matches(['\r', '\n'])),
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Right) => return self.paste(),
             Event::Key(key) => match key.code {
+                KeyCode::Esc if which == Which::Asks => return self.end_asking(false),
                 KeyCode::Enter if lock.secret.is_empty() => return,
                 KeyCode::Enter => {
                     let text = std::mem::replace(&mut lock.secret, empty_secret());
                     let alt_gr = std::mem::replace(&mut lock.alt_gr, empty_secret());
-                    lock.busy = true;
-                    self.door.trying = Some(Passphrase { text, alt_gr });
+                    let Some(check) = (if which == Which::Lock { checks.0 } else { checks.1 }) else { return };
+                    (lock.busy, lock.said) = (true, String::new());
+                    self.door.trying = Some(Trying { passphrase: Passphrase { text, alt_gr }, check, page: which });
+                    return;
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => lock.secret.clear(),
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -415,6 +524,9 @@ impl State {
         }
         let (active, active_clock) = *self.door.active.get_or_insert((now, clock));
         let idle = now.saturating_duration_since(active).max(clock.duration_since(active_clock).unwrap_or_default());
+        if let Some((page, _)) = self.door.page().filter(|_| idle >= HALF_TYPED) {
+            page.forget_typed();
+        }
         if self.door.lock.is_none() && self.habits.lock_after.is_some_and(|after| idle >= after) {
             self.lock("");
         }
@@ -424,22 +536,25 @@ impl State {
     pub(super) fn clear(&mut self, what: Clear) {
         match what {
             Clear::Chat(key) => {
-                self.lines.remove(&key);
+                self.lines.remove(&key).iter().flatten().for_each(|kept| self.door.let_go(kept));
                 self.unread.retain(|(chat, _)| Some(chat) != key.as_ref());
                 if key.is_none() {
-                    self.warning.clear();
+                    self.warning = None;
                 }
-                let input = if key == self.input_of && !self.answering { Some(&mut self.input) } else { self.drafts.get_mut(&key) };
-                if let Some(input) = input {
-                    input.forget_history(|_| true);
+                self.drafts.remove(&key);
+                self.ahead.take_if(|(chat, _)| *chat == key);
+                if key == self.input_of && !self.answering {
+                    self.input = Input::default();
                 }
             }
             Clear::All => {
+                self.lines.values().flatten().for_each(|kept| self.door.let_go(kept));
                 self.lines.clear();
                 self.unread.clear();
                 self.drafts.clear();
+                self.ahead = None;
                 self.input = Input::default();
-                self.warning.clear();
+                self.warning = None;
             }
         }
         self.scrolled = 0;
@@ -452,7 +567,13 @@ impl State {
         let mut gone = false;
         for (chat, lines) in &mut self.lines {
             let before = lines.len();
-            lines.retain(|kept| !(kept.passes(chat.is_none()) && goes(kept)));
+            lines.retain(|kept| {
+                let stays = !(kept.passes(chat.is_none()) && goes(kept));
+                if !stays {
+                    self.door.let_go(kept);
+                }
+                stays
+            });
             gone |= lines.len() < before;
         }
         if gone {
@@ -488,18 +609,27 @@ impl State {
             1 => "1 new message".into(),
             n => format!("{n} new messages"),
         };
-        let Some(lock) = &self.door.lock else {
+        let asks = self.door.asks.as_ref().map(|asks| &asks.page);
+        let covered = self.door.lock.is_none() && self.door.away;
+        let Some(lock) = self.door.lock.as_ref().or(asks).filter(|_| !covered) else {
             canvas.text(x, y, "Chatty is covered", bold(BONE));
             y = canvas.paragraph(x, y + 2, room, "Come back to this window to see your chats.", ink(ASH));
             canvas.text(x, y + 1, &waiting, bold(VIOLET));
             return;
         };
-        canvas.text(x, y, "Chatty is locked", bold(BONE));
+        let locked = self.door.lock.is_some();
+        canvas.text(x, y, if locked { "Chatty is locked" } else { "Your passphrase is needed" }, bold(BONE));
         y += 2;
-        if !lock.why.is_empty() {
-            y = canvas.paragraph(x, y, room, &crate::screen::displayable(&lock.why), ink(ALARM)) + 1;
+        for why in &lock.why {
+            y = canvas.paragraph(x, y, room, &crate::screen::displayable(why), ink(if locked { ALARM } else { BONE }));
         }
-        y = canvas.paragraph(x, y, room, "Your passphrase opens your chats. Friends can still reach you.", ink(ASH));
+        y += i32::from(!lock.why.is_empty());
+        let says = match locked {
+            true if self.connection == super::CONNECTED => "Your passphrase opens your chats. Friends can still reach you.",
+            true => "Your passphrase opens your chats.",
+            false => "Nothing is changed without it.",
+        };
+        y = canvas.paragraph(x, y, room, says, ink(ASH));
         if !waiting.is_empty() {
             canvas.text(x, y + 1, &waiting, bold(VIOLET));
         }
@@ -516,13 +646,13 @@ impl State {
         }
         y += 3;
         y = if lock.busy {
-            canvas.paragraph(x, y, room, "Unlocking", ink(LIME))
+            canvas.paragraph(x, y, room, if locked { "Unlocking" } else { "Checking" }, ink(LIME))
         } else if !lock.said.is_empty() {
             canvas.paragraph(x, y, room, &crate::screen::displayable(&lock.said), ink(ALARM))
         } else {
             y
         };
-        canvas.text(x, y + 1, "Enter open   Ctrl-Q quit", ink(ASH));
+        canvas.text(x, y + 1, if locked { "Enter open   Ctrl-Q quit" } else { "Enter confirm   Esc cancel   Ctrl-Q quit" }, ink(ASH));
     }
 }
 
@@ -533,10 +663,16 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3600);
 
+    fn me() -> &'static Identity {
+        static ME: std::sync::OnceLock<Identity> = std::sync::OnceLock::new();
+        ME.get_or_init(Identity::generate)
+    }
+
     /// The app with bob's chat open, and a passphrase, "right".
     fn at_bobs() -> (ChatApp, Arc<Chats>, mpsc::UnboundedReceiver<Typed>, Typing) {
         let (app, chats) = app();
         app.open_with(Arc::new(|typed| if *typed.text == *"right" { Ok(()) } else { Err("wrong passphrase".into()) }));
+        app.unseal(me()).unwrap();
         app.state.lock().unwrap().habits = Protection::default().into();
         chats.open(Some(Conversation::Direct("bob".into())));
         let (typed, received) = mpsc::unbounded_channel();
@@ -558,14 +694,17 @@ mod tests {
     /// Enter on the lock's page, and the answer.
     fn enter(state: &mut State, typed: &Typing) {
         handle(state, key(KeyCode::Enter), typed);
-        if let Some(passphrase) = state.door.trying.take() {
-            let result = state.door.check.clone().unwrap()(passphrase);
-            state.tried(result);
+        if let Some(Trying { passphrase, check, page }) = state.door.trying.take() {
+            let mut result = check(passphrase);
+            if result.is_ok() && page == Which::Lock {
+                result = state.unseal(me()).map_err(|e| e.to_string()); // (as `opens_for` has it)
+            }
+            state.tried(page, result);
         }
     }
 
     fn has(state: &State, text: &str) -> bool {
-        state.lines.values().flatten().any(|kept| kept.text().contains(text))
+        state.lines.keys().any(|chat| state.open_lines(chat.as_deref()).iter().any(|line| line.text().contains(text)))
     }
 
     #[test]
@@ -575,13 +714,13 @@ mod tests {
         // Without anything to erase with, there is no such key.
         handle(&mut state, ctrl('x'), &typed);
         type_text(&mut state, "erase", &typed);
-        assert!(state.panic.take_meant().is_none() && state.input.value() == "erase");
-        state.input.set("");
+        assert!(state.panic.take_meant().is_none() && state.typed() == "erase");
+        state.typing("");
         state.panic.erase = Some(Arc::new(|| "erased".into()));
         // Nearly: the wrong word, the key held down, another key on the way, a paste, a release.
         type_text(&mut state, "erase", &typed);
-        assert_eq!(state.input.value(), "erase", "in a message it is a word like others");
-        state.input.set("");
+        assert_eq!(state.typed(), "erase", "in a message it is a word like others");
+        state.typing("");
         let quick = |state: &mut State, events: Vec<Event>| events.into_iter().for_each(|event| handle(state, event, &typed));
         let word = |text: &str| text.chars().map(|c| key(KeyCode::Char(c))).collect::<Vec<_>>();
         for near in [
@@ -597,7 +736,7 @@ mod tests {
             quick(&mut state, near);
             assert!(state.panic.take_meant().is_none());
             handle(&mut state, key(KeyCode::Esc), &typed);
-            state.input.set("");
+            state.typing("");
         }
         // Too late.
         let start = Instant::now();
@@ -629,14 +768,14 @@ mod tests {
         type_text(&mut state, "only for bob", &typed);
         handle(&mut state, key(KeyCode::Left), &typed);
         handle(&mut state, ctrl('n'), &typed);
-        assert_eq!((state.current().unwrap().name(), state.input.value().as_str()), ("carol", ""));
+        assert_eq!((state.current().unwrap().name(), state.typed().as_str()), ("carol", ""));
         type_text(&mut state, "hi carol", &typed);
         handle(&mut state, key(KeyCode::Enter), &typed);
         handle(&mut state, ctrl('p'), &typed);
-        assert_eq!((state.input.value().as_str(), state.input.cursor), ("only for bob", 11));
+        assert_eq!((state.typed().as_str(), state.input.cursor), ("only for bob", 11));
         // what was sent to carol does not come up for bob
         handle(&mut state, key(KeyCode::Up), &typed);
-        assert_eq!(state.input.value(), "only for bob");
+        assert_eq!(state.typed(), "only for bob");
         // and the same when the chat changes in another way, as by /to
         state.opened = None;
         chats.open(Some(Conversation::Direct("carol".into())));
@@ -659,9 +798,9 @@ mod tests {
         handle(&mut state, ctrl('n'), &typed); // to carol, before answering
         type_text(&mut state, "n", &typed);
         state.wait_for("to carol> ".into());
-        assert_eq!(state.input.value(), "n", "typed here, and no more than that");
+        assert_eq!(state.typed(), "n", "typed here, and no more than that");
         handle(&mut state, ctrl('p'), &typed);
-        assert_eq!(state.input.value(), "only for bob");
+        assert_eq!(state.typed(), "only for bob");
     }
 
     #[test]
@@ -672,7 +811,7 @@ mod tests {
         app.show(incoming("dave", "from dave"));
         let mut state = app.state.lock().unwrap();
         state.input_of = Some("dave".into()); // as if his chat was open until now
-        state.input.set("for dave");
+        state.typing("for dave");
         handle(&mut state, ctrl('n'), &typed);
         assert!(state.drafts.contains_key(&Some("dave".into())));
         // Your list can't be read just now: nobody is gone for that.
@@ -712,7 +851,7 @@ mod tests {
         assert!(!state.hidden() && state.current().unwrap().name() == "bob");
         handle(&mut state, Event::FocusLost, &typed);
         type_text(&mut state, "x", &typed);
-        assert!(!state.hidden() && state.input.value() == "x");
+        assert!(!state.hidden() && state.typed() == "x");
         state.habits.cover = false;
         handle(&mut state, Event::FocusLost, &typed);
         assert!(!state.hidden());
@@ -731,8 +870,9 @@ mod tests {
             assert_eq!(received.try_recv().unwrap(), Typed::Line("sent before".into()));
             type_text(&mut state, "half a li", &typed);
             handle(&mut state, ctrl('l'), &typed);
-            assert!(!has(&state, "read this") && has(&state, "not read"));
-            assert!(state.input.history.is_empty() && state.shown.is_none());
+            assert!(state.lines[&Some("bob".into())].is_empty() && state.lines[&Some("carol".into())].len() == 1);
+            assert!(!has(&state, "not read") && state.typed().is_empty(), "nothing can be read now");
+            assert!(!state.input.has_history() && state.shown.is_none());
             assert!(state.lock("a spy tool runs"), "locked already");
         }
         app.show(incoming("bob", "while you were away"));
@@ -779,6 +919,312 @@ mod tests {
         assert_eq!(received.try_recv().unwrap(), Typed::Line("no".into()));
     }
 
+    /// How often each of these texts is in this process's memory, as bytes or with other bytes between its letters.
+    /// They are given turned around, so that looking for them leaves no other copy.
+    #[cfg(target_os = "linux")]
+    fn in_memory(turned: &[&[u8]]) -> Vec<usize> {
+        use std::os::unix::fs::FileExt;
+        let memory = std::fs::File::open("/proc/self/mem").unwrap();
+        let mut found = vec![0; turned.len()];
+        let mut buffer = vec![0u8; 1 << 20];
+        let own = buffer.as_ptr() as u64..buffer.as_ptr() as u64 + buffer.len() as u64;
+        let steps = [1, 4, std::mem::size_of::<ratatui::buffer::Cell>()];
+        let most = 32 * steps[2];
+        for map in std::fs::read_to_string("/proc/self/maps").unwrap().lines() {
+            let (range, rest) = map.split_once(' ').unwrap();
+            let (start, end) = range.split_once('-').unwrap();
+            let (mut at, end) = (u64::from_str_radix(start, 16).unwrap(), u64::from_str_radix(end, 16).unwrap());
+            while rest.starts_with("rw") && at < end {
+                let read = memory.read_at(&mut buffer[..((end - at) as usize).min(1 << 20)], at).unwrap_or(0);
+                for i in 0..read {
+                    for (text, found) in turned.iter().zip(&mut found) {
+                        if buffer[i] == !text[0] && !own.contains(&(at + i as u64)) {
+                            let is = |step: &usize| (1..text.len()).all(|n| buffer[..read].get(i + n * step) == Some(&!text[n]));
+                            *found += usize::from(steps.iter().any(is));
+                        }
+                    }
+                }
+                at += if read > most && at + (read as u64) < end { read - most } else { read.max(4096) } as u64;
+            }
+        }
+        buffer.fill(0);
+        found
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_locked_window_holds_no_word_of_the_chats() {
+        let (app, _, received, typed) = at_bobs();
+        // Made up as it runs, and kept only turned around.
+        let new = || -> Vec<u8> { crate::crypto::random_bytes::<20>().iter().map(|byte| !(b'a' + byte % 26)).collect() };
+        let plain = |turned: &[u8]| turned.iter().map(|byte| char::from(!byte)).collect::<String>();
+        let words: Vec<Vec<u8>> = (0..8).map(|_| new()).collect();
+        let turned: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+        let [read, unread, draft, other, sent, warned, asked, came] = turned[..] else { unreachable!() };
+        app.show(incoming("bob", &plain(read)));
+        app.show(incoming("carol", &plain(unread)));
+        app.show(notice(&format!("WARNING: {}", plain(warned))));
+        let mut state = app.state.lock().unwrap();
+        screen_text(&mut state);
+        type_text(&mut state, &plain(sent), &typed);
+        handle(&mut state, key(KeyCode::Enter), &typed);
+        drop(received);
+        type_text(&mut state, &plain(draft), &typed);
+        let mut draft_for_carol = Input::default();
+        draft_for_carol.set(&state.seal, &plain(other));
+        state.drafts.insert(Some("carol".into()), draft_for_carol);
+        state.asking = Some(Said::new(&state.seal, &plain(asked)));
+        state.shown = Some({
+            let mut buf = Buffer::empty(Rect::new(0, 0, 90, 16));
+            render(&mut buf, &mut state);
+            buf
+        });
+        let before = in_memory(&[read, draft, unread]);
+        assert!(before[0] > 0 && before[1] > 0, "what is drawn is there: {before:?}");
+        assert_eq!(before[2], 0, "what is not drawn is not");
+        assert!(state.lock(""));
+        drop(state);
+        app.show(incoming("bob", &plain(came)));
+        app.show(notice(&format!("WARNING: {}", plain(came))));
+        crate::hardening::scrub_stack();
+        assert_eq!(in_memory(&turned), [0; 8]);
+        // And all of it comes back, but what was read.
+        let mut state = app.state.lock().unwrap();
+        handle(&mut state, Event::Paste("right".into()), &typed);
+        enter(&mut state, &typed);
+        assert!(!has(&state, &plain(read)) && [unread, came, warned].iter().all(|text| has(&state, &plain(text))));
+        assert!(!has(&state, "is not as it was") && state.typed() == plain(draft));
+        assert_eq!(state.drafts[&Some("carol".into())].value(&state.seal), plain(other));
+        assert_eq!(state.asking.as_ref().unwrap().text(&state.seal), plain(asked));
+        assert!(state.warning.as_ref().unwrap().text(&state.seal).contains(&plain(came)));
+    }
+
+    #[test]
+    fn a_wipe_takes_the_keys_for_good() {
+        let (app, _, _received, typed) = at_bobs();
+        app.show(incoming("bob", "read this"));
+        let mut state = app.state.lock().unwrap();
+        type_text(&mut state, "half a li", &typed);
+        state.wipe();
+        assert!(!has(&state, "read this") && state.typed().is_empty() && state.shown.is_none());
+        assert_eq!(state.unseal(me()), Err(SealError::Changed));
+        // It may still be drawn, and typed in, until Chatty ends.
+        type_text(&mut state, "x", &typed);
+        assert!(!screen_text(&mut state).contains("read this"));
+        drop(state);
+        app.show(incoming("bob", "one more"));
+    }
+
+    /// Nobody has to be there for it, and it stays in memory: see `KEEP_LINES`.
+    #[test]
+    fn a_flood_at_a_locked_window_is_bounded_and_pushes_out_only_its_own() {
+        let (app, chats, _received, typed) = at_bobs();
+        chats.open(None);
+        let from = |sender: &str, text: &str| Line { chat: Some("#friends".into()), ..incoming(sender, text) };
+        assert!(app.state.lock().unwrap().lock(""));
+        app.show(from("carol", "one of carol"));
+        (0..KEEP_LINES + 500).for_each(|n| app.show(from("bob", &format!("m{n}."))));
+        app.show(from("carol", "two of carol"));
+        let mut state = app.state.lock().unwrap();
+        assert_eq!(state.lines[&Some("#friends".into())].len(), KEEP_LINES + 1);
+        handle(&mut state, Event::Paste("right".into()), &typed);
+        enter(&mut state, &typed);
+        assert!(state.door.lock.is_none() && !has(&state, "is not as it was"));
+        let lines: Vec<String> = state.open_lines(Some("#friends")).iter().map(Line::text).collect();
+        assert!(lines[0].ends_with("Older ones are gone: 502 of bob"), "{}", lines[0]);
+        assert!(lines[1].ends_with("one of carol") && lines[KEEP_LINES].ends_with("two of carol"));
+        assert!(lines[2..KEEP_LINES].iter().zip(502..).all(|(line, n)| line.ends_with(&format!(": m{n}."))));
+    }
+
+    #[test]
+    fn a_line_that_is_missing_or_moved_since_the_lock_is_noticed() {
+        let bob = Some("bob".to_owned());
+        let spoil: [fn(&mut Vec<Kept>); 4] =
+            [|_| (), |lines| drop(lines.remove(1)), |lines| lines.swap(0, 1), |lines| lines[2].gone = None];
+        for (n, spoil) in spoil.into_iter().enumerate() {
+            let (app, _, _received, typed) = at_bobs();
+            assert!(app.state.lock().unwrap().lock(""));
+            (0..3).for_each(|n| app.show(incoming("bob", &format!("m{n}."))));
+            let mut state = app.state.lock().unwrap();
+            spoil(state.lines.get_mut(&bob).unwrap());
+            handle(&mut state, Event::Paste("right".into()), &typed);
+            enter(&mut state, &typed);
+            assert_eq!(has(&state, "is not as it was"), n == 1 || n == 2, "{n}");
+        }
+        // Moved to another chat.
+        let (app, _, _received, typed) = at_bobs();
+        assert!(app.state.lock().unwrap().lock(""));
+        app.show(incoming("bob", "for bob's chat"));
+        let mut state = app.state.lock().unwrap();
+        let lines = state.lines.remove(&bob).unwrap();
+        state.lines.insert(Some("carol".into()), lines);
+        handle(&mut state, Event::Paste("right".into()), &typed);
+        enter(&mut state, &typed);
+        assert!(has(&state, "is not as it was") && !has(&state, "for bob's chat"));
+    }
+
+    #[test]
+    fn what_came_while_it_was_covered_waits_until_you_saw_it() {
+        let (app, _, _received, typed) = at_bobs();
+        handle(&mut app.state.lock().unwrap(), Event::FocusLost, &typed);
+        app.show(incoming("bob", "while you were away"));
+        let mut state = app.state.lock().unwrap();
+        let unread = |state: &State| state.lines[&Some("bob".into())].iter().filter(|kept| kept.read.is_none()).count();
+        screen_text(&mut state);
+        // Back, and typing before anything was drawn.
+        handle(&mut state, Event::FocusGained, &typed);
+        type_text(&mut state, "x", &typed);
+        assert_eq!(unread(&state), 1);
+        screen_text(&mut state);
+        assert_eq!(unread(&state), 1, "seen, maybe by nobody");
+        type_text(&mut state, "y", &typed);
+        assert_eq!(unread(&state), 0);
+    }
+
+    /// Offline is offline, whatever the lock page says otherwise.
+    #[test]
+    fn a_lock_page_says_that_friends_reach_you_only_while_they_do() {
+        let (app, _, _received, _typed) = at_bobs();
+        let reach = "Friends can still reach"; // (then the line ends)
+        for (connection, reached) in [("connected", true), ("offline until you type your passphrase", false), ("offline", false)] {
+            app.set_connection(connection);
+            let mut state = app.state.lock().unwrap();
+            assert!(state.lock(""));
+            let screen = screen_text(&mut state);
+            assert!(screen.contains("Your passphrase opens your chats.") && screen.contains(reach) == reached, "{connection}: {screen}");
+        }
+    }
+
+    #[test]
+    fn a_passphrase_can_be_asked_for_without_a_lock() {
+        let (app, _, mut received, typed) = at_bobs();
+        app.show(incoming("bob", "read this"));
+        let mut state = app.state.lock().unwrap();
+        screen_text(&mut state);
+        type_text(&mut state, "half a li", &typed);
+        let check: Check = Arc::new(|typed| if *typed.text == *"right" { Ok(()) } else { Err("wrong passphrase".into()) });
+        let mut answer = state.ask_for("To add dave".into(), check.clone());
+        let screen = screen_text(&mut state);
+        assert!(screen.contains("To add dave") && screen.contains("Esc cancel") && !screen.contains("read this"), "{screen}");
+        type_text(&mut state, "wrong", &typed);
+        enter(&mut state, &typed);
+        assert!(screen_text(&mut state).contains("wrong passphrase") && answer.try_recv().is_err());
+        type_text(&mut state, "right", &typed);
+        enter(&mut state, &typed);
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert!(has(&state, "read this") && state.typed() == "half a li" && !state.hidden());
+        // Not after all.
+        let mut answer = state.ask_for("To add dave".into(), check.clone());
+        handle(&mut state, key(KeyCode::Esc), &typed);
+        assert_eq!(answer.try_recv(), Ok(false));
+        // The lock comes first, and still comes when nobody is there.
+        let mut answer = state.ask_for("To add dave".into(), check.clone());
+        state.tidy(Instant::now() + HOUR, SystemTime::now());
+        assert!(state.door.lock.is_some());
+        assert_eq!(answer.try_recv(), Ok(false));
+        assert!(state.ask_for("To add dave".into(), check.clone()).try_recv().is_err() && state.door.asks.is_none(), "not while locked");
+        type_text(&mut state, "right", &typed);
+        enter(&mut state, &typed);
+        // A change that is being made as it locks is told as it ends.
+        let mut answer = state.ask_for("To add dave".into(), check);
+        type_text(&mut state, "right", &typed);
+        handle(&mut state, key(KeyCode::Enter), &typed);
+        let trying = state.door.trying.take().unwrap();
+        assert!(state.lock(""));
+        assert!(answer.try_recv().is_err());
+        state.tried(trying.page, Ok(()));
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert!(state.door.lock.is_some() && state.seal.is_locked());
+        handle(&mut state, ctrl('q'), &typed);
+        assert_eq!(received.try_recv().unwrap(), Typed::Leave);
+    }
+
+    #[test]
+    fn a_passphrase_from_before_the_computer_slept_opens_nothing() {
+        let (app, _, _received, typed) = at_bobs();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tells = told.clone();
+        app.when_locked(Arc::new(move |locked| tells.lock().unwrap().push(locked)));
+        let mut state = app.state.lock().unwrap();
+        state.lock("a spy tool runs");
+        type_text(&mut state, "right", &typed);
+        handle(&mut state, key(KeyCode::Enter), &typed);
+        let trying = state.door.trying.take().unwrap();
+        assert!(state.lock_now("the computer went to sleep") && state.door.drain);
+        assert_eq!(state.unseal(me()), Err(SealError::LockedAgain));
+        assert!(state.seal.is_locked());
+        state.tried(trying.page, Ok(()));
+        let screen = screen_text(&mut state);
+        assert!(screen.contains("a spy tool runs") && screen.contains("went to sleep") && screen.contains("locked again"), "{screen}");
+        // Half typed ones go too, then or after a minute.
+        for minute in [false, true] {
+            type_text(&mut state, "rig", &typed);
+            if minute {
+                state.tidy(Instant::now() + HALF_TYPED, SystemTime::now());
+            } else {
+                state.lock_now("");
+            }
+            assert!(state.door.lock.as_ref().unwrap().secret.is_empty());
+        }
+        type_text(&mut state, "right", &typed);
+        enter(&mut state, &typed);
+        assert!(!state.hidden());
+        assert_eq!(*told.lock().unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn what_was_typed_right_after_an_answer_outlives_a_lock() {
+        for lock in [false, true] {
+            let (app, _, _received, typed) = at_bobs();
+            let mut state = app.state.lock().unwrap();
+            state.wait_for(YES_OR_NO.into());
+            state.asked.later();
+            handle(&mut state, key(KeyCode::Enter), &typed);
+            type_text(&mut state, "my next message", &typed);
+            if lock {
+                assert!(state.lock(""));
+            }
+            state.wait_for("you: ".into());
+            if lock {
+                state.unseal(me()).unwrap();
+            }
+            assert_eq!(state.input.value(&state.seal), "my next message", "locked: {lock}");
+        }
+    }
+
+    #[test]
+    fn the_first_key_after_a_lock_counts_however_late_it_comes() {
+        let (app, _, _received, _typed) = at_bobs();
+        let (sends, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = app.state.lock().unwrap();
+        sends.send(Box::new(key(KeyCode::Char('x')))).unwrap();
+        assert!(state.lock_now("") && crate::app::before_a_frame(&mut state, &mut events));
+        assert!(events.is_empty(), "typed before it locked");
+        assert!(!state.door.drain, "what comes now is the passphrase");
+        sends.send(Box::new(key(KeyCode::Char('r')))).unwrap();
+        assert!(!crate::app::before_a_frame(&mut state, &mut events) && events.len() == 1);
+    }
+
+    #[test]
+    fn all_that_is_kept_goes_under_the_new_key_at_each_unlock() {
+        let (app, _, _received, typed) = at_bobs();
+        let mut state = app.state.lock().unwrap();
+        type_text(&mut state, "a draft", &typed);
+        let mut other = Input::default();
+        other.set(&state.seal, "for carol");
+        state.drafts.insert(Some("carol".into()), other);
+        (state.warning, state.asking) = (Some(Said::new(&state.seal, "careful")), Some(Said::new(&state.seal, "add dave?")));
+        for _ in 0..2 {
+            assert!(state.lock(""));
+            state.unseal(me()).unwrap();
+            let state = &mut *state;
+            let seal = &state.seal;
+            assert_eq!(state.input.value(seal), "a draft");
+            assert_eq!(state.drafts[&Some("carol".into())].value(seal), "for carol");
+            assert_eq!([&state.warning, &state.asking].map(|said| said.as_ref().unwrap().text(seal)), ["careful", "add dave?"]);
+        }
+    }
+
     #[test]
     fn without_a_passphrase_to_open_it_nothing_locks() {
         let (app, _) = app();
@@ -801,11 +1247,11 @@ mod tests {
         assert!(!state.hidden());
         state.tidy(start + minutes(11), clock + minutes(11));
         assert!(state.door.lock.is_some());
-        assert!(!has(&state, "seen") && has(&state, "empty chair"));
         assert!(screen_text(&mut state).contains("1 new message"));
+        handle(&mut state, Event::Paste("right".into()), &typed);
+        enter(&mut state, &typed);
+        assert!(!has(&state, "seen") && has(&state, "empty chair"));
         // The computer slept: only one of the clocks went on.
-        state.door.lock = None;
-        state.stay();
         state.tidy(Instant::now(), SystemTime::now() + HOUR);
         assert!(state.door.lock.is_some());
         // Told not to.
@@ -829,10 +1275,10 @@ mod tests {
         type_text(&mut state, "a draft", &typed);
         let (now, clock) = (Instant::now(), SystemTime::now());
         state.tidy(now + HOUR / 2, clock);
-        assert!(has(&state, "an old one") && !state.input.history.is_empty());
+        assert!(has(&state, "an old one") && state.input.has_history());
         state.tidy(now + HOUR * 2, clock);
         assert!(!has(&state, "an old one") && has(&state, "not opened"));
-        assert!(state.input.history.is_empty() && state.input.value() == "a draft");
+        assert!(!state.input.has_history() && state.typed() == "a draft");
         assert!(state.door.forget && state.shown.is_none());
         assert_eq!(state.lines[&None].len(), 1, "a warning stays in Home");
     }
@@ -844,10 +1290,11 @@ mod tests {
         app.show(incoming("carol", "from carol"));
         type_text(&mut app.state.lock().unwrap(), "sent", &typed);
         handle(&mut app.state.lock().unwrap(), key(KeyCode::Enter), &typed);
+        type_text(&mut app.state.lock().unwrap(), "half a li", &typed);
         assert!(Screen::clear(&app, Clear::Chat(Some("bob".into()))));
         {
             let state = app.state.lock().unwrap();
-            assert!(!has(&state, "from bob") && has(&state, "from carol") && state.input.history.is_empty());
+            assert!(!has(&state, "from bob") && has(&state, "from carol") && !state.input.has_history() && state.input.is_empty());
         }
         Screen::clear(&app, Clear::All);
         let mut state = app.state.lock().unwrap();

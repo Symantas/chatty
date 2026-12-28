@@ -8,7 +8,7 @@
 use std::fmt;
 
 use crate::keystore::{KeyStore, Protection};
-use crate::{guard, hardening, hardware, integrity, lockdown, locked, sandbox, starter, tor, tor_bundle, vault};
+use crate::{guard, hardening, hardware, integrity, lockdown, locked, sandbox, starter, tor, tor_bundle, triggers, vault};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -48,6 +48,8 @@ pub enum Shown {
 
 const ON: &str = "to turn it on: chatty guard on";
 
+const LOCKS_WITH: &str = "lock when the computer sleeps or is locked";
+
 fn on_or(on: bool, why: &str) -> State {
     if on {
         State::On
@@ -80,6 +82,7 @@ pub fn all(store: &KeyStore, shown: Shown) -> Vec<Layer> {
         layers.insert(3, Layer { name: "closed from the start", state: closed.map_or_else(State::Missing, |()| State::On) });
     }
     layers.extend(sandbox(sandbox::state(), shown, sandbox::limits_files()).map(|state| Layer { name: "sandbox", state }));
+    layers.push(Layer { name: LOCKS_WITH, state: locks_with_the_computer(shown) });
     let Ok(chosen) = store.protection() else { return layers };
     let devices = if hardware::supported() {
         on_or(hardware::watching(), ON)
@@ -243,9 +246,7 @@ pub fn no_keyring(before: bool) -> &'static str {
 fn window(chosen: Protection, shown: Shown) -> Vec<Layer> {
     let window = |on: bool, how: &str| match shown {
         Shown::Window | Shown::Nowhere => on_or(on, how),
-        Shown::Lines => {
-            State::Missing("only the full-screen window does that, and this terminal shows plain lines (its TERM, or --simple)".into())
-        }
+        Shown::Lines => State::Missing(ONLY_THE_WINDOW.into()),
     };
     vec![
         Layer { name: "cover", state: window(chosen.cover, "you turned it off; to turn it on: chatty guard cover on") },
@@ -259,6 +260,28 @@ fn window(chosen: Protection, shown: Shown) -> Vec<Layer> {
         },
     ]
 }
+
+/// Whether Chatty hears that the computer sleeps, that you lock it, or that another user is in front.
+fn locks_with_the_computer(shown: Shown) -> State {
+    // (The key holder of a chat could not ask, and one without a window has nothing to lock.)
+    #[cfg(any(target_os = "linux", windows))]
+    let shown = match shown {
+        Shown::Nowhere if crate::parts::launcher::does_the_rest().is_some() => Shown::Lines,
+        shown => shown,
+    };
+    let watching = match shown {
+        Shown::Window => triggers::watching(),
+        Shown::Nowhere => triggers::could_watch(),
+        Shown::Lines => return State::Missing(ONLY_THE_WINDOW.into()),
+    };
+    match watching {
+        triggers::Watching::All => State::On,
+        triggers::Watching::NotHere(why) => State::NotHere(why),
+        triggers::Watching::Failed(why) => State::Missing(why),
+    }
+}
+
+const ONLY_THE_WINDOW: &str = "only the full-screen window does that, and this terminal shows plain lines (its TERM, or --simple)";
 
 #[cfg(test)]
 mod tests {

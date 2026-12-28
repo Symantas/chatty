@@ -18,7 +18,7 @@ use super::launcher::Launcher;
 use super::wire::{FromNetwork, Id, NetworkAsks, NetworkGets, NotOpen, Notice, ToNetwork, Wire};
 use super::Over;
 use crate::client::{Connection, Contacts, LoginError, LoginFailure, Security, Target, Way};
-use crate::crypto::{random_bytes, Identity, PublicIdentity, KEY_SIZE, SIGNATURE_SIZE};
+use crate::crypto::{random_bytes, Proof, PublicIdentity, Signer, KEY_SIZE};
 use crate::logging::{Level, Log};
 use crate::mesh;
 use crate::protocol::Login;
@@ -83,7 +83,7 @@ pub struct Inbox {
     /// In PEM.
     pub certificate: Vec<u8>,
     pub key: Zeroizing<Vec<u8>>,
-    pub identity: Arc<Identity>,
+    pub identity: Arc<Signer>,
     pub members: Arc<dyn Contacts>,
     pub log: Log,
 }
@@ -337,8 +337,8 @@ impl Answering {
             FromNetwork::Open { id, binding } => self.connected(id, Ok(binding)),
             FromNetwork::NotOpen { id, why } => self.connected(id, Err(why)),
             FromNetwork::Sign { id, binding, theirs, ours } => {
-                let signature = self.signed.may().then(|| self.prove(&binding, &theirs, &ours));
-                self.out.try_send((ToNetwork::Signed { id, signature }, None)).ok()?;
+                let proof = if self.signed.may() { self.prove(&binding, &theirs, &ours) } else { None };
+                self.out.try_send((ToNetwork::Signed { id, proof }, None)).ok()?;
             }
             FromNetwork::Member { id, name, key } => {
                 if self.asked.may() {
@@ -376,10 +376,10 @@ impl Answering {
 
     /// All that it can have signed: that the inbox at your own address is yours. The address and whose it is
     /// are the key holder's own, and what is signed can't be taken for anything but that (`protocol::Login`).
-    fn prove(&self, binding: &[u8; 32], theirs: &[u8; 32], ours: &[u8; 32]) -> [u8; SIGNATURE_SIZE] {
+    fn prove(&self, binding: &[u8; 32], theirs: &[u8; 32], ours: &[u8; 32]) -> Option<Proof> {
         let identity = &self.inbox.identity;
         let login = Login { owner: identity.public(), server: &self.inbox.host, binding, nonce: theirs };
-        identity.sign(&login.owner_payload(ours))
+        identity.sign(|by| login.owner_payload(ours, by)).ok()
     }
 }
 
@@ -396,7 +396,7 @@ pub fn run(key_holder: Channel, launcher: Channel) -> io::Result<()> {
 /// What it asked, and waits to hear about.
 #[derive(Default)]
 struct Asked {
-    signatures: Mutex<HashMap<Id, oneshot::Sender<Option<[u8; SIGNATURE_SIZE]>>>>,
+    proofs: Mutex<HashMap<Id, oneshot::Sender<Option<Proof>>>>,
     members: Mutex<HashMap<Id, oneshot::Sender<bool>>>,
     tor: Mutex<HashMap<Id, oneshot::Sender<Result<Handed, String>>>>,
 }
@@ -471,7 +471,7 @@ async fn serve(key_holder: Channel, launcher: Channel) -> io::Result<()> {
                     server.let_in(stream.stream()?, binding);
                 }
             }
-            (ToNetwork::Signed { id, signature }, _) => part.asked.got(id, |asked| &asked.signatures, signature),
+            (ToNetwork::Signed { id, proof }, _) => part.asked.got(id, |asked| &asked.proofs, proof),
             (ToNetwork::Member { id, yes }, _) => part.asked.got(id, |asked| &asked.members, yes),
             (ToNetwork::Alive, _) => drop(part.to_key_holder.send(FromNetwork::Alive)),
             (ToNetwork::Stop, _) => {
@@ -608,10 +608,10 @@ impl Owner for Asks {
         &self.owner
     }
 
-    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<[u8; SIGNATURE_SIZE]>> {
+    fn prove<'a>(&'a self, login: Login<'a>, nonce: [u8; 32]) -> BoxFuture<'a, Option<Proof>> {
         Box::pin(async move {
             let (id, (answer, answered)) = (self.part.id(), oneshot::channel());
-            lock(&self.part.asked.signatures).insert(id, answer);
+            lock(&self.part.asked.proofs).insert(id, answer);
             let ask = FromNetwork::Sign { id, binding: *login.binding, theirs: *login.nonce, ours: nonce };
             self.part.to_key_holder.send(ask).ok()?;
             answered.await.ok().flatten()
@@ -661,6 +661,8 @@ async fn carry(near: impl AsyncRead + AsyncWrite, far: impl AsyncRead + AsyncWri
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
     use crate::parts::launcher::{lanes, Pids, Serving};
     use crate::parts::wire::NetworkAsks;
@@ -679,13 +681,13 @@ mod tests {
     }
 
     /// The key holder's side, and the other end of its link, where a test is the network part: one that was broken into.
-    async fn broken_into(identity: Arc<Identity>) -> (mesh::Inbox, Over, Receiver<ToNetwork>, Sender<FromNetwork>, PublicIdentity) {
+    async fn broken_into(identity: Arc<Signer>) -> (mesh::Inbox, Over, Receiver<ToNetwork>, Sender<FromNetwork>, PublicIdentity) {
         let (launcher, asks) = lanes().unwrap();
         let (gets, _network) = channel::pair().unwrap();
         Serving::start(launcher, gets, None, Pids::default()).unwrap();
         let (key_holder, ours) = channel::pair().unwrap();
         let (mut hears, mut says) = channel::split::<ToNetwork, FromNetwork>(ours).unwrap();
-        let bob = *Identity::generate().public();
+        let bob = *Signer::generate().public();
         let inbox = Inbox {
             host: HOST.into(),
             username: "alice".into(),
@@ -705,19 +707,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_key_holder_signs_only_that_your_inbox_is_yours() {
-        let identity = Arc::new(Identity::generate());
+        let identity = Arc::new(Signer::generate());
         let (_inbox, _ended, mut hears, mut says, bob) = broken_into(identity.clone()).await;
         let (binding, theirs, ours) = ([1; 32], [2; 32], [3; 32]);
         says.send(&FromNetwork::Sign { id: 9, binding, theirs, ours }, None).await.unwrap();
-        let Some((ToNetwork::Signed { id: 9, signature: Some(signature) }, None)) = next(&mut hears).await else { panic!("no signature") };
+        let Some((ToNetwork::Signed { id: 9, proof: Some(proof) }, None)) = next(&mut hears).await else { panic!("no signature") };
         let owner = identity.public();
         let login = |server| Login { owner, server, binding: &binding, nonce: &theirs };
-        owner.verify(&signature, &login(HOST).owner_payload(&ours)).unwrap();
+        let now = SystemTime::now();
+        proof.check(owner, now, |by| login(HOST).owner_payload(&ours, by)).unwrap();
         // It is of no use to log in as Alice, nor for any other inbox.
-        assert!(owner.verify(&signature, &login(HOST).visitor_payload(&ours, owner, "alice")).is_err());
+        assert!(proof.check(owner, now, |by| login(HOST).visitor_payload(&ours, owner, "alice", by)).is_err());
         assert!(
             check_server_name("name", "other.onion").is_ok()
-                && owner.verify(&signature, &login("other.onion").owner_payload(&ours)).is_err()
+                && proof.check(owner, now, |by| login("other.onion").owner_payload(&ours, by)).is_err()
         );
 
         // Whom you know it is told only of those whose key it has: a wrong key and an unknown name are the same.
@@ -730,12 +733,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_key_holder_signs_no_more_than_friends_need() {
-        let (_inbox, _ended, mut hears, mut says, _) = broken_into(Arc::new(Identity::generate())).await;
+        let (_inbox, _ended, mut hears, mut says, _) = broken_into(Arc::new(Signer::generate())).await;
         let mut signed = 0;
         for id in 0..SIGNATURES_PER_MINUTE + 10 {
             says.send(&FromNetwork::Sign { id, binding: [1; 32], theirs: [2; 32], ours: [3; 32] }, None).await.unwrap();
-            let Some((ToNetwork::Signed { signature, .. }, None)) = next(&mut hears).await else { panic!("no answer") };
-            signed += u32::from(signature.is_some());
+            let Some((ToNetwork::Signed { proof, .. }, None)) = next(&mut hears).await else { panic!("no answer") };
+            signed += u32::from(proof.is_some());
         }
         assert_eq!(signed, SIGNATURES_PER_MINUTE);
     }
@@ -743,7 +746,7 @@ mod tests {
     /// One that stands still ends the chat. It answers for a while, so that this is not only about the start.
     #[tokio::test]
     async fn a_network_part_that_stands_still_is_noticed() {
-        let (_inbox, over, mut hears, mut says, _) = broken_into(Arc::new(Identity::generate())).await;
+        let (_inbox, over, mut hears, mut says, _) = broken_into(Arc::new(Signer::generate())).await;
         for _ in 0..channel::TRIES + 2 {
             assert!(matches!(hears.receive().await.unwrap(), Some((ToNetwork::Alive, None))));
             says.send(&FromNetwork::Alive, None).await.unwrap();
@@ -757,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn a_network_part_that_says_what_no_chatty_does_is_heard_no_more() {
         for wrong in ["it starts twice", "a crowd at the inbox", "it hands something over"] {
-            let (_inbox, over, _hears, mut says, _) = broken_into(Arc::new(Identity::generate())).await;
+            let (_inbox, over, _hears, mut says, _) = broken_into(Arc::new(Signer::generate())).await;
             match wrong {
                 "it starts twice" => says.send(&FromNetwork::Started, None).await.unwrap(),
                 "a crowd at the inbox" => {

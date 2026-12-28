@@ -1130,7 +1130,7 @@ fn show(mut pages: Pages) -> std::io::Result<End> {
     let ability = Ability::here();
     let gallery = Gallery::new(|| {}); // looked at again every frame
     pages.motion.still = motion::still() || ability.depth == Depth::None;
-    let mut window = Window::open()?;
+    let mut window = Window::open(|| ())?;
     let result = run(&mut pages, &mut window, &gallery, ability);
     // On to the chat: it takes over from what is shown.
     let done = result.is_ok() && pages.end == Some(End::Done);

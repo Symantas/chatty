@@ -18,11 +18,11 @@ use base64::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use unicode_general_category::{get_general_category, GeneralCategory};
 
-use crate::crypto::{self, Confirm, Init, PublicIdentity, Reply, Stage, Step};
+use crate::crypto::{self, Certificate, Confirm, Init, Proof, PublicIdentity, Reply, Stage, Step};
 use crate::json::{self, Value};
 
-/// The version of this protocol, sent in `hello`. Chatty 0.2 sent none (version 2), 0.3 to 0.6 sent 3.
-pub const PROTOCOL_VERSION: u64 = 4;
+/// The version of this protocol, sent in `hello`. Chatty 0.2 sent none (version 2), 0.3 to 0.6 sent 3, 0.7 sent 4.
+pub const PROTOCOL_VERSION: u64 = 5;
 /// What a `hello` without a version speaks.
 const OLDEST_VERSION: u64 = 2;
 pub const MAX_FRAME: usize = 512 * 1024;
@@ -38,10 +38,12 @@ pub const MAX_CIPHERTEXT: usize = 256 * 1024;
 const HEADER: usize = 4;
 /// How a relay turns away a visitor whose proof is for another owner, relay or connection.
 pub const OTHER_OWNER: &str = "this login does not fit here";
+/// How it turns away one whose helper key does not count at the time it has.
+pub const OTHER_TIME: &str = "the clocks of the two computers are not the same";
 
-const KNOCK_DOMAIN: &[u8] = b"chatty/login/v4/knock";
-const OWNER_DOMAIN: &[u8] = b"chatty/login/v4/owner";
-const VISITOR_DOMAIN: &[u8] = b"chatty/login/v4/visitor";
+const KNOCK_DOMAIN: &[u8] = b"chatty/login/v5/knock";
+const OWNER_DOMAIN: &[u8] = b"chatty/login/v5/owner";
+const VISITOR_DOMAIN: &[u8] = b"chatty/login/v5/visitor";
 pub const MAX_USERNAME: usize = 32;
 pub const MAX_SERVER_NAME: usize = 253;
 
@@ -100,15 +102,15 @@ impl Login<'_> {
         crypto::hmac_sha256(&key, &data)
     }
 
-    /// The bytes the owner signs to prove that the inbox is theirs. `nonce` is the inbox's.
-    pub fn owner_payload(&self, nonce: &[u8; 32]) -> Vec<u8> {
-        self.payload(OWNER_DOMAIN, nonce)
+    /// The bytes that the owner's helper key signs to prove that the inbox is theirs: `by` is its
+    /// certificate, and `nonce` is the inbox's.
+    pub fn owner_payload(&self, nonce: &[u8; 32], by: &Certificate) -> Vec<u8> {
+        self.payload(OWNER_DOMAIN, nonce, by)
     }
 
-    /// The bytes the visitor signs, to log in as `username` with the key `visitor`.
-    pub fn visitor_payload(&self, nonce: &[u8; 32], visitor: &PublicIdentity, username: &str) -> Vec<u8> {
-        let mut out = self.payload(VISITOR_DOMAIN, nonce);
-        out.extend_from_slice(self.owner.raw());
+    /// The bytes that the visitor's helper key signs, to log in as `username` with the identity `visitor`.
+    pub fn visitor_payload(&self, nonce: &[u8; 32], visitor: &PublicIdentity, username: &str, by: &Certificate) -> Vec<u8> {
+        let mut out = self.payload(VISITOR_DOMAIN, nonce, by);
         out.extend_from_slice(visitor.raw());
         crypto::push_prefixed(&mut out, username.as_bytes());
         out
@@ -116,11 +118,13 @@ impl Login<'_> {
 
     /// Every part has a fixed size, except the name, whose length goes before it:
     /// no two different logins give the same bytes.
-    fn payload(&self, domain: &[u8], nonce: &[u8; 32]) -> Vec<u8> {
+    fn payload(&self, domain: &[u8], nonce: &[u8; 32], by: &Certificate) -> Vec<u8> {
         let mut out = [domain, self.binding].concat();
         crypto::push_prefixed(&mut out, self.server.as_bytes());
         out.extend_from_slice(self.nonce);
         out.extend_from_slice(nonce);
+        out.extend_from_slice(self.owner.raw());
+        out.extend_from_slice(by.as_bytes());
         out
     }
 }
@@ -366,6 +370,11 @@ pub fn parse_object(raw: &[u8]) -> Result<Value, ProtocolError> {
     Ok(value)
 }
 
+fn proof(fields: &Fields<'_>) -> Result<Proof, ProtocolError> {
+    let certificate = Certificate::from_bytes(fields.blob_exact("certificate")?);
+    Ok(Proof { certificate, signature: fields.blob_exact("signature")? })
+}
+
 // --- messages ----------------------------------------------------------------------
 
 /// Everything that travels between a client and a relay.
@@ -387,13 +396,13 @@ pub enum Message {
         nonce: [u8; 32],
         server: String,
         /// The inbox owner's, over [`Login::owner_payload`].
-        signature: [u8; 64],
+        proof: Proof,
     },
     Auth {
         username: String,
         identity: [u8; 32],
         /// The visitor's, over [`Login::visitor_payload`].
-        signature: [u8; 64],
+        proof: Proof,
     },
     Welcome,
     /// Keep-alive sent by an idle client so the server does not time it out.
@@ -486,15 +495,17 @@ impl Message {
                 add("proof", blob(proof));
             }
             Message::OtherHello { version } => add("version", Value::int(*version)),
-            Message::Challenge { nonce, server, signature } => {
+            Message::Challenge { nonce, server, proof } => {
                 add("nonce", blob(nonce));
                 add("server", Value::str(server));
-                add("signature", blob(signature));
+                add("certificate", blob(proof.certificate.as_bytes()));
+                add("signature", blob(&proof.signature));
             }
-            Message::Auth { username, identity, signature } => {
+            Message::Auth { username, identity, proof } => {
                 add("username", Value::str(username));
                 add("identity", blob(identity));
-                add("signature", blob(signature));
+                add("certificate", blob(proof.certificate.as_bytes()));
+                add("signature", blob(&proof.signature));
             }
             Message::Welcome | Message::Ping => {}
             Message::Error { reason } => add("reason", Value::str(reason)),
@@ -502,25 +513,24 @@ impl Message {
             Message::Offer { peer, step } => {
                 add("peer", Value::str(peer));
                 add("stage", Value::str(step.stage().name()));
-                let signature = match step {
+                match step {
                     Step::Init(init) => {
                         add("ephemeral", blob(&init.ephemeral));
                         add("kem_key", blob(init.kem_key.as_slice()));
-                        &init.signature
                     }
                     Step::Reply(reply) => {
                         add("ephemeral", blob(&reply.ephemeral));
                         add("kem_ciphertext", blob(reply.kem_ciphertext.as_slice()));
                         add("answers", blob(&reply.answers));
-                        &reply.signature
                     }
                     Step::Confirm(confirm) => {
                         add("init", blob(&confirm.init));
                         add("answers", blob(&confirm.answers));
-                        &confirm.signature
                     }
-                };
-                add("signature", blob(signature));
+                }
+                let proof = step.proof();
+                add("certificate", blob(proof.certificate.as_bytes()));
+                add("signature", blob(&proof.signature));
             }
             Message::Cipher { peer, counter, ciphertext } => {
                 add("peer", Value::str(peer));
@@ -561,20 +571,12 @@ impl Message {
                 }
             }
             "challenge" => {
-                let f = fields(&["nonce", "server", "signature"])?;
-                Message::Challenge {
-                    nonce: f.blob_exact("nonce")?,
-                    server: f.server_name("server")?,
-                    signature: f.blob_exact("signature")?,
-                }
+                let f = fields(&["nonce", "server", "certificate", "signature"])?;
+                Message::Challenge { nonce: f.blob_exact("nonce")?, server: f.server_name("server")?, proof: proof(&f)? }
             }
             "auth" => {
-                let f = fields(&["username", "identity", "signature"])?;
-                Message::Auth {
-                    username: f.username("username")?,
-                    identity: f.blob_exact("identity")?,
-                    signature: f.blob_exact("signature")?,
-                }
+                let f = fields(&["username", "identity", "certificate", "signature"])?;
+                Message::Auth { username: f.username("username")?, identity: f.blob_exact("identity")?, proof: proof(&f)? }
             }
             "welcome" => {
                 fields(&[])?;
@@ -591,31 +593,24 @@ impl Message {
                 let stage = stage.ok_or_else(|| ProtocolError::invalid("stage: expected init, reply or confirm"))?;
                 let (f, step) = match stage {
                     Stage::Init => {
-                        let f = fields(&["peer", "stage", "ephemeral", "kem_key", "signature"])?;
-                        let init = Init {
-                            ephemeral: f.blob_exact("ephemeral")?,
-                            kem_key: Box::new(f.blob_exact("kem_key")?),
-                            signature: f.blob_exact("signature")?,
-                        };
+                        let f = fields(&["peer", "stage", "ephemeral", "kem_key", "certificate", "signature"])?;
+                        let init =
+                            Init { ephemeral: f.blob_exact("ephemeral")?, kem_key: Box::new(f.blob_exact("kem_key")?), proof: proof(&f)? };
                         (f, Step::Init(init))
                     }
                     Stage::Reply => {
-                        let f = fields(&["peer", "stage", "ephemeral", "kem_ciphertext", "answers", "signature"])?;
+                        let f = fields(&["peer", "stage", "ephemeral", "kem_ciphertext", "answers", "certificate", "signature"])?;
                         let reply = Reply {
                             ephemeral: f.blob_exact("ephemeral")?,
                             kem_ciphertext: Box::new(f.blob_exact("kem_ciphertext")?),
                             answers: f.blob_exact("answers")?,
-                            signature: f.blob_exact("signature")?,
+                            proof: proof(&f)?,
                         };
                         (f, Step::Reply(reply))
                     }
                     Stage::Confirm => {
-                        let f = fields(&["peer", "stage", "init", "answers", "signature"])?;
-                        let confirm = Confirm {
-                            init: f.blob_exact("init")?,
-                            answers: f.blob_exact("answers")?,
-                            signature: f.blob_exact("signature")?,
-                        };
+                        let f = fields(&["peer", "stage", "init", "answers", "certificate", "signature"])?;
+                        let confirm = Confirm { init: f.blob_exact("init")?, answers: f.blob_exact("answers")?, proof: proof(&f)? };
                         (f, Step::Confirm(confirm))
                     }
                 };
@@ -739,7 +734,11 @@ pub fn frame(message: &Message) -> Result<Vec<u8>, ProtocolError> {
 mod tests {
     use super::*;
 
-    use crate::crypto::{KEM_CIPHERTEXT_SIZE, KEM_KEY_SIZE};
+    use crate::crypto::{CERTIFICATE_SIZE, KEM_CIPHERTEXT_SIZE, KEM_KEY_SIZE};
+
+    fn proof(byte: u8) -> Proof {
+        Proof { certificate: Certificate::from_bytes([byte; CERTIFICATE_SIZE]), signature: [byte; 64] }
+    }
 
     fn offer(step: Step) -> Message {
         Message::Offer { peer: "bob".into(), step }
@@ -749,20 +748,20 @@ mod tests {
         vec![
             Message::Hello { nonce: [1; 32], proof: [8; 32] },
             Message::OtherHello { version: 3 },
-            Message::Challenge { nonce: [2; 32], server: "relay.example.org".into(), signature: [7; 64] },
-            Message::Auth { username: "alice".into(), identity: [1; 32], signature: [3; 64] },
+            Message::Challenge { nonce: [2; 32], server: "relay.example.org".into(), proof: proof(7) },
+            Message::Auth { username: "alice".into(), identity: [1; 32], proof: proof(3) },
             Message::Welcome,
             Message::Ping,
             Message::Error { reason: "nope".into() },
             Message::Undeliverable { peer: "bob".into() },
-            offer(Step::Init(Init { ephemeral: [4; 32], kem_key: Box::new([9; KEM_KEY_SIZE]), signature: [5; 64] })),
+            offer(Step::Init(Init { ephemeral: [4; 32], kem_key: Box::new([9; KEM_KEY_SIZE]), proof: proof(5) })),
             offer(Step::Reply(Reply {
                 ephemeral: [4; 32],
                 kem_ciphertext: Box::new([9; KEM_CIPHERTEXT_SIZE]),
                 answers: [6; 32],
-                signature: [5; 64],
+                proof: proof(5),
             })),
-            offer(Step::Confirm(Confirm { init: [4; 32], answers: [6; 32], signature: [5; 64] })),
+            offer(Step::Confirm(Confirm { init: [4; 32], answers: [6; 32], proof: proof(5) })),
             Message::Cipher { peer: "bob".into(), counter: u64::MAX, ciphertext: vec![6; 100] },
         ]
     }
@@ -778,12 +777,12 @@ mod tests {
     fn of_the_hello_of_another_version_only_the_version_counts() {
         let key = B64.encode([0u8; 32]);
         let of = |version: &str| format!(r#"{{"type":"hello","username":"alice","identity":"{key}"{version}}}"#);
-        for (raw, version) in [(of(""), 2), (of(r#","version":3"#), 3), (r#"{"type":"hello","version":5,"new":[1]}"#.into(), 5)] {
+        for (raw, version) in [(of(""), 2), (of(r#","version":4"#), 4), (r#"{"type":"hello","version":6,"new":[1]}"#.into(), 6)] {
             assert_eq!(Message::decode(raw.as_bytes()).unwrap(), Message::OtherHello { version });
         }
         // This version's hello names nobody: one that does is refused, not read as an older one.
-        assert!(Message::decode(of(r#","version":4"#).as_bytes()).is_err());
-        let named = format!(r#"{{"type":"hello","version":4,"nonce":"{key}","proof":"{key}","username":"alice"}}"#);
+        assert!(Message::decode(of(r#","version":5"#).as_bytes()).is_err());
+        let named = format!(r#"{{"type":"hello","version":5,"nonce":"{key}","proof":"{key}","username":"alice"}}"#);
         assert!(Message::decode(named.as_bytes()).is_err());
         for bad in ["0", "-1", "\"3\"", "null", "4294967296"] {
             assert!(Message::decode(of(&format!(r#","version":{bad}"#)).as_bytes()).is_err(), "{bad}");
@@ -811,8 +810,8 @@ mod tests {
             br#"{"type":"cipher","peer":"bob","counter":1,"ciphertext":"AB=="}"#,
             br#"{"type":"cipher","peer":"bob","counter":1,"ciphertext":"AA"}"#,
             br#"{"type":"cipher","peer":"Bob","counter":1,"ciphertext":"AA=="}"#,
-            br#"{"type":"offer","peer":"bob","stage":"init","ephemeral":"AA==","kem_key":"AA==","signature":"AA=="}"#,
-            br#"{"type":"hello","version":4}"#,
+            br#"{"type":"offer","peer":"bob","stage":"init","ephemeral":"AA==","kem_key":"AA==","certificate":"AA==","signature":"AA=="}"#,
+            br#"{"type":"hello","version":5}"#,
         ];
         for raw in bad {
             assert!(Message::decode(raw).is_err(), "{}", String::from_utf8_lossy(raw));
@@ -915,19 +914,22 @@ mod tests {
             Login { nonce: &[9; 32], ..login },
         ];
         let (theirs, visitor) = ([3; 32], &keys[1]);
-        let signed = login.visitor_payload(&theirs, visitor, "alice");
+        let by = proof(1).certificate;
+        let signed = login.visitor_payload(&theirs, visitor, "alice", &by);
         for other in others {
             assert_ne!(other.knock(), login.knock());
-            assert_ne!(other.visitor_payload(&theirs, visitor, "alice"), signed);
+            assert_ne!(other.visitor_payload(&theirs, visitor, "alice", &by), signed);
         }
-        for other in &others[1..] {
-            assert_ne!(other.owner_payload(&theirs), login.owner_payload(&theirs));
+        for other in &others {
+            assert_ne!(other.owner_payload(&theirs, &by), login.owner_payload(&theirs, &by));
         }
-        assert_ne!(login.owner_payload(&[9; 32]), login.owner_payload(&theirs));
-        assert_ne!(login.visitor_payload(&[9; 32], visitor, "alice"), signed);
-        assert_ne!(login.visitor_payload(&theirs, &keys[0], "alice"), signed);
-        assert_ne!(login.visitor_payload(&theirs, visitor, "alicia"), signed);
-        assert!(!signed.starts_with(&login.owner_payload(&theirs)));
+        assert_ne!(login.owner_payload(&[9; 32], &by), login.owner_payload(&theirs, &by));
+        assert_ne!(login.visitor_payload(&[9; 32], visitor, "alice", &by), signed);
+        assert_ne!(login.visitor_payload(&theirs, &keys[0], "alice", &by), signed);
+        assert_ne!(login.visitor_payload(&theirs, visitor, "alicia", &by), signed);
+        assert_ne!(login.visitor_payload(&theirs, visitor, "alice", &proof(2).certificate), signed);
+        assert_ne!(login.owner_payload(&theirs, &proof(2).certificate), login.owner_payload(&theirs, &by));
+        assert!(!signed.starts_with(&login.owner_payload(&theirs, &by)));
     }
 
     #[tokio::test]
@@ -953,8 +955,8 @@ mod tests {
     async fn every_login_message_fits_the_login_limit() {
         let longest = [
             Message::Hello { nonce: [0xff; 32], proof: [0xff; 32] },
-            Message::Challenge { nonce: [0xff; 32], server: "z".repeat(MAX_SERVER_NAME), signature: [0xff; 64] },
-            Message::Auth { username: "z".repeat(MAX_USERNAME), identity: [0xff; 32], signature: [0xff; 64] },
+            Message::Challenge { nonce: [0xff; 32], server: "z".repeat(MAX_SERVER_NAME), proof: proof(0xff) },
+            Message::Auth { username: "z".repeat(MAX_USERNAME), identity: [0xff; 32], proof: proof(0xff) },
             Message::Welcome,
             Message::Error { reason: "\u{1f600}".repeat(200) }, // each one escaped as 12 bytes
         ];

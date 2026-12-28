@@ -13,18 +13,23 @@
 //! CHATTY_FUZZ_ROUNDS for a longer run.
 
 use std::io::Write;
+use std::time::SystemTime;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chatty::bridges::Bridges;
 use chatty::chats::{open_body, seal_body, unpad, ChatBody};
-use chatty::crypto::{Confirm, Context, Handshake, Identity, Init, Reply, Responder, Session, Step, KEM_CIPHERTEXT_SIZE, KEM_KEY_SIZE};
+use chatty::crypto::{
+    Certificate, Confirm, Context, Handshake, Helper, Identity, Init, Proof, Reply, Responder, Session, Signer, Step, CERTIFICATE_SIZE,
+    KEM_CIPHERTEXT_SIZE, KEM_KEY_SIZE,
+};
 use chatty::files::{OutgoingFile, MAX_FILE_SIZE};
 use chatty::group_check::Item;
 use chatty::invite::Invite;
 use chatty::json;
 use chatty::keystore::{KeyringAnchor, Relay};
 use chatty::protocol::{FrameReader, Message};
+use chatty::screen::{notice, Line, Style};
 use chatty::tor_bundle::Program;
 
 /// xorshift64*: small, fast, and the same everywhere.
@@ -144,20 +149,24 @@ fn fuzz(name: &str, seed: u64, seeds: Vec<Vec<u8>>, mut target: impl FnMut(&[u8]
     }
 }
 
+fn proof(byte: u8) -> Proof {
+    Proof { certificate: Certificate::from_bytes([byte; CERTIFICATE_SIZE]), signature: [byte; 64] }
+}
+
 fn messages() -> Vec<Vec<u8>> {
     let peer = || "bob".to_owned();
     [
         Message::Hello { nonce: [1; 32], proof: [8; 32] },
         Message::OtherHello { version: 3 },
-        Message::Challenge { nonce: [2; 32], server: "relay.example.org".into(), signature: [7; 64] },
-        Message::Auth { username: "alice".into(), identity: [1; 32], signature: [3; 64] },
+        Message::Challenge { nonce: [2; 32], server: "relay.example.org".into(), proof: proof(7) },
+        Message::Auth { username: "alice".into(), identity: [1; 32], proof: proof(3) },
         Message::Welcome,
         Message::Ping,
         Message::Error { reason: "nope ünï 😀".into() },
         Message::Undeliverable { peer: peer() },
         Message::Offer {
             peer: peer(),
-            step: Step::Init(Init { ephemeral: [4; 32], kem_key: Box::new([6; KEM_KEY_SIZE]), signature: [5; 64] }),
+            step: Step::Init(Init { ephemeral: [4; 32], kem_key: Box::new([6; KEM_KEY_SIZE]), proof: proof(5) }),
         },
         Message::Offer {
             peer: peer(),
@@ -165,10 +174,10 @@ fn messages() -> Vec<Vec<u8>> {
                 ephemeral: [4; 32],
                 kem_ciphertext: Box::new([6; KEM_CIPHERTEXT_SIZE]),
                 answers: [7; 32],
-                signature: [5; 64],
+                proof: proof(5),
             }),
         },
-        Message::Offer { peer: peer(), step: Step::Confirm(Confirm { init: [4; 32], answers: [7; 32], signature: [5; 64] }) },
+        Message::Offer { peer: peer(), step: Step::Confirm(Confirm { init: [4; 32], answers: [7; 32], proof: proof(5) }) },
         Message::Cipher { peer: peer(), counter: u64::MAX, ciphertext: vec![6; 100] },
     ]
     .iter()
@@ -184,6 +193,7 @@ fn chat_bodies() -> Vec<Vec<u8>> {
         ChatBody::text("hello", None).unwrap(),
         ChatBody::text("to the group", Some("friends")).unwrap(),
         ChatBody::check("friends", vec![Item { reference: [1; 16], sender: [2; 16], digest: [3; 32] }; 3]).unwrap(),
+        ChatBody::stop([4; 16]),
         ChatBody { acked: Some(5), prev_sent: Some(3), ..ChatBody::ack() },
     ];
     for part in OutgoingFile::open(&path, MAX_FILE_SIZE).unwrap().parts().unwrap() {
@@ -282,11 +292,11 @@ fn keyring_anchor_values() {
 }
 
 fn context(own: &str, peer: &str) -> Context {
-    Context { version: 4, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
+    Context { version: 5, relay: "relay.example.org".into(), own_name: own.into(), peer_name: peer.into() }
 }
 
 /// A whole handshake: (alice's session, bob's session).
-fn sessions(alice: &Identity, bob: &Identity) -> (Session, Session) {
+fn sessions(alice: &Signer, bob: &Signer) -> (Session, Session) {
     let (mut a, init) = Handshake::initiate(alice, *bob.public(), context("alice", "bob")).unwrap();
     let (mut b, reply) = Responder::respond(bob, *alice.public(), context("bob", "alice"), &init).unwrap();
     let (at_alice, confirm) = a.complete(alice, &reply).unwrap();
@@ -301,7 +311,7 @@ fn offer(step: Step) -> Vec<u8> {
 /// one is ever accepted, at its own stage; anything else is refused, never a panic.
 #[test]
 fn handshakes_refuse_forgeries() {
-    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let (alice, bob) = (Signer::generate(), Signer::generate());
     let (mut a, init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
     let (mut b, reply) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
     let (_, confirm) = a.complete(&alice, &reply).unwrap();
@@ -328,11 +338,29 @@ fn handshakes_refuse_forgeries() {
     });
 }
 
+/// Certificates come from anyone. Only the genuine one counts, and only at its time, whatever the bytes.
+#[test]
+fn certificates_refuse_forgeries() {
+    let (alice, now) = (Identity::generate(), SystemTime::now());
+    let helper = Signer::new(Helper::new(&alice, now));
+    let payload = |by: &Certificate| [b"a login".as_slice(), by.as_bytes()].concat();
+    let genuine = helper.sign(payload).unwrap();
+    let seed = [genuine.certificate.as_bytes().as_slice(), &genuine.signature].concat();
+    fuzz("certificates", 0x5eed_0031, vec![seed], |input| {
+        let Some((certificate, rest)) = input.split_first_chunk::<CERTIFICATE_SIZE>() else { return };
+        let Ok(signature) = rest.try_into() else { return };
+        let proof = Proof { certificate: Certificate::from_bytes(*certificate), signature };
+        if proof.check(alice.public(), now, payload).is_ok() {
+            assert_eq!(proof, genuine, "accepted a forged certificate");
+        }
+    });
+}
+
 /// A signed handshake's keys and ciphertexts come from a contact, who may be malicious:
 /// anything at all that is signed properly may only be refused or answered.
 #[test]
 fn signed_handshake_messages_of_any_content() {
-    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let (alice, bob) = (Signer::generate(), Signer::generate());
     let (_, init) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
     let (_, reply) = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init).unwrap();
     let seed = |ephemeral: &[u8; 32], kem: &[u8]| [ephemeral.as_slice(), kem].concat();
@@ -346,13 +374,15 @@ fn signed_handshake_messages_of_any_content() {
         let mut padded = input.to_vec();
         padded.resize(32 + KEM_KEY_SIZE, 0);
         let ephemeral = padded[..32].try_into().unwrap();
-        let mut init = Init { ephemeral, kem_key: Box::new(padded[32..].try_into().unwrap()), signature: [0; 64] };
-        init.signature = alice.sign(&Step::Init(init.clone()).payload(&context("alice", "bob"), alice.public(), bob.public()));
+        let mut init = Init { ephemeral, kem_key: Box::new(padded[32..].try_into().unwrap()), proof: proof(0) };
+        let step = Step::Init(init.clone());
+        init.proof = alice.sign(|by| step.payload(&context("alice", "bob"), alice.public(), bob.public(), by)).unwrap();
         let _ = Responder::respond(&bob, *alice.public(), context("bob", "alice"), &init);
         let (mut a, honest) = Handshake::initiate(&alice, *bob.public(), context("alice", "bob")).unwrap();
         let kem_ciphertext = Box::new(padded[32..32 + KEM_CIPHERTEXT_SIZE].try_into().unwrap());
-        let mut reply = Reply { ephemeral, kem_ciphertext, answers: honest.hash(), signature: [0; 64] };
-        reply.signature = bob.sign(&Step::Reply(reply.clone()).payload(&context("bob", "alice"), bob.public(), alice.public()));
+        let mut reply = Reply { ephemeral, kem_ciphertext, answers: honest.hash(), proof: proof(0) };
+        let step = Step::Reply(reply.clone());
+        reply.proof = bob.sign(|by| step.payload(&context("bob", "alice"), bob.public(), alice.public(), by)).unwrap();
         let _ = a.complete(&alice, &reply);
     });
 }
@@ -417,7 +447,7 @@ fn photos_to_clean() {
 
 #[test]
 fn sessions_refuse_forged_ciphertexts() {
-    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let (alice, bob) = (Signer::generate(), Signer::generate());
     let (mut to_bob, mut at_bob) = sessions(&alice, &bob);
     let ad = b"alice->bob";
     let sent: Vec<(u64, Vec<u8>)> = (0..4).map(|i| to_bob.encrypt(format!("message {i}").as_bytes(), ad).unwrap()).collect();
@@ -577,11 +607,12 @@ fn what_the_parts_of_chatty_say() {
     use chatty::logging::Level;
     use chatty::parts::wire::{
         Begin, ClipboardAsks, ClipboardSays, Debugged, EraseNow, Erased, FileToSend, FromFiles, FromLauncher, FromNetwork, Kept,
-        KeyringAsks, KeyringSays, Looked, NetworkAsks, NetworkGets, NotOpen, Notice, ToFiles, ToLauncher, ToNetwork, TorAsks, TorIs,
-        TorSays, Wire, HEADER,
+        KeyringAsks, KeyringSays, LockAsks, LockSays, Looked, NetworkAsks, NetworkGets, NotOpen, Notice, ToFiles, ToLauncher, ToNetwork,
+        TorAsks, TorIs, TorSays, Wire, HEADER,
     };
     use chatty::tor::{Memory, Place};
     use chatty::tor_auth::{Access, ClientSecret};
+    use chatty::triggers::{Watching, Why};
 
     fn read<M: Wire>(input: &[u8]) {
         if let Ok(message) = M::decode(input) {
@@ -596,7 +627,8 @@ fn what_the_parts_of_chatty_say() {
         ToNetwork::Start { host: host(), username: "alice".into(), owner: [1; 32], certificate: key(), key: key().into() },
         ToNetwork::Dial { id: 1, host: host(), port: 7878, pin: [2; 32], timeout_ms: 60_000 },
         ToNetwork::Home { binding: [3; 32] },
-        ToNetwork::Signed { id: 2, signature: Some([4; 64]) },
+        ToNetwork::Signed { id: 2, proof: Some(proof(4)) },
+        ToNetwork::Signed { id: 2, proof: None },
         ToNetwork::Member { id: 3, yes: true },
         ToNetwork::Stop,
         ToNetwork::Alive,
@@ -656,6 +688,12 @@ fn what_the_parts_of_chatty_say() {
     seeds.push(EraseNow.encode().to_vec());
     seeds.push(Erased("Erased.\nAll of it.".into()).encode().to_vec());
     seeds.push(Looked(found).encode().to_vec());
+    seeds.push(LockAsks::Lock { id: 1, why: Why::Slept }.encode().to_vec());
+    for watching in [Watching::All, Watching::NotHere(why()), Watching::Failed(why())] {
+        seeds.push(LockAsks::Watching(watching).encode().to_vec());
+    }
+    seeds.push(LockSays::CanLock.encode().to_vec());
+    seeds.push(LockSays::Locked { id: 1, hidden: true }.encode().to_vec());
     let to_files = [
         ToFiles::Folders { home: "/home/alice/.chatty".into(), downloads: "/home/alice/Downloads/chatty".into() },
         ToFiles::Begin { sender: "bob".into(), size: 5, spare: 1 << 30 },
@@ -702,7 +740,27 @@ fn what_the_parts_of_chatty_say() {
             read::<Erased>(input);
             read::<Debugged>(input);
             read::<Looked>(input);
+            read::<LockAsks>(input);
+            read::<LockSays>(input);
         }
+    });
+}
+
+/// What an attack left to say at the next start, mutated: any program of yours can write that file.
+#[test]
+fn notes_of_an_attack() {
+    use chatty::integrity::note::Note;
+    let seeds = [
+        r#"{"version":1,"when":1798464000,"found":[["debugger","gdb, process 7"],["key",""]]}"#,
+        r#"{"version":1,"when":-1,"found":[["part","the network part"],["access","\u001b[2J"]]}"#,
+    ];
+    seeds.iter().for_each(|seed| assert!(Note::parse(seed.as_bytes()).is_some()));
+    fuzz("Note::parse", 0x5eed_0018, seeds.map(|seed| seed.as_bytes().to_vec()).to_vec(), |input| {
+        let Some(note) = Note::parse(input) else { return };
+        assert_eq!(Note::parse(note.text().as_bytes()).as_ref(), Some(&note));
+        let said = note.to_string();
+        assert!(said.lines().count() <= 12 && said.len() < 16 * 1024, "{said}");
+        assert!(said.chars().all(|c| c == '\n' || !c.is_control()), "{said:?}");
     });
 }
 
@@ -765,6 +823,17 @@ fn keys_from_a_terminal() {
             Ok(Some(line)) => assert!(line.as_bytes() == first && line.len() <= 16),
             Ok(None) => assert!(whole.is_empty()),
             Err(_) => assert!(first.len() > 16 || std::str::from_utf8(first).is_err()),
+        }
+    });
+}
+
+#[test]
+fn lines_kept_by_the_window() {
+    let line = Line::new(vec![(Style::Time, "[20:15] ".into()), (Style::Sender, "bob".into()), (Style::Plain, ": hi ž".into())]);
+    let seeds = [line, notice("WARNING: look out"), Line::plain("")].map(|line| line.to_bytes().to_vec());
+    fuzz("lines kept by the window", 29, seeds.to_vec(), |data| {
+        if let Some(line) = Line::from_bytes(data) {
+            assert_eq!(*line.to_bytes(), data);
         }
     });
 }

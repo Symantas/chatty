@@ -5,19 +5,20 @@
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::app::{ChatApp, Check};
 use crate::client::Options;
-use crate::crypto::{Identity, PublicIdentity};
+use crate::crypto::{Helper, Identity, PublicIdentity, Signer};
 use crate::files::{FileInbox, InboxLimits, Prepares, PreparesHere, Saves, SentLately};
 use crate::hardening::harden_process;
 use crate::keystore::{KeyStore, Relay};
 use crate::layers::{self, Shown};
-use crate::logging::Log;
+use crate::logging::{Level, Log};
 use crate::mesh::{self, Mesh, MeshConfig};
 use crate::profiles::{self, Open};
 use crate::screen::{notice, BoxFuture, PlainScreen, Screen, SimpleScreen};
@@ -102,15 +103,19 @@ pub(super) fn open_screen(simple: bool, title: &str) -> (Arc<dyn Screen>, Option
 
 /// What a locked window asks: whether a passphrase opens the keys of who is chatting, `me`,
 /// and nobody else's that were put in their place. `store` gives a store of its own for it:
-/// the one in use is left alone.
-pub(super) fn opens_for(store: impl Fn() -> Arc<KeyStore> + Send + Sync + 'static, me: PublicIdentity) -> Check {
+/// the one in use is left alone. `opened` gets it with the identity, before both are gone again.
+pub(super) fn opens_for(
+    store: impl Fn() -> Arc<KeyStore> + Send + Sync + 'static,
+    me: PublicIdentity,
+    opened: impl Fn(&Arc<KeyStore>, &Identity) -> std::result::Result<(), String> + Send + Sync + 'static,
+) -> Check {
     Arc::new(move |typed| {
         let store = store();
         let identity = typed.open(&store, |passphrase| store.unlock(passphrase)).map_err(|e| e.to_string())?;
         if *identity.public() != me {
             return Err("The keys on this computer are not the ones this chat runs with any more.".into());
         }
-        Ok(())
+        opened(&store, &identity)
     })
 }
 
@@ -122,6 +127,16 @@ fn lock_for_tools(app: Arc<ChatApp>) -> crate::integrity::OnLock {
     })
 }
 
+/// Lock the window when the computer sleeps, you lock it, or another user is in front.
+fn lock_with_the_computer(app: &Arc<ChatApp>) -> Result<crate::triggers::Locks> {
+    let app = Arc::downgrade(app);
+    crate::triggers::lock_with(move |why| {
+        let within = std::time::Duration::from_millis(500);
+        app.upgrade().is_some_and(|app| matches!(app.lock_now(&why.to_string(), within), crate::app::Answer::Locked))
+    })
+    .map_err(CliError::Message)
+}
+
 /// Your contacts' inboxes, re-read on every access. Fails closed, as [`LiveContacts`] does.
 pub(super) struct LiveInboxes(Arc<KeyStore>);
 
@@ -129,6 +144,26 @@ impl mesh::Inboxes for LiveInboxes {
     fn all(&self) -> std::collections::BTreeMap<String, Relay> {
         self.0.inboxes().unwrap_or_default()
     }
+}
+
+/// Do at the start all that a chat needs your identity key for, then wipe that key. What signs from then on is a
+/// helper key, for a day. Fails if anything still holds the identity key: no chat runs beside it.
+pub(super) fn helper_for(store: &KeyStore, identity: Arc<Identity>) -> Result<Signer> {
+    let signer = Signer::new(Helper::new(&identity, SystemTime::now()));
+    if !signer.counts(SystemTime::now()) {
+        return fail("the clock of this computer is not set. Set the date and the time, then start Chatty again");
+    }
+    store.invite()?; // makes your key for finding friends, if you have none yet
+    if store.protection().is_ok_and(|known| !known.own_tor) {
+        let _ = tor_bundle::locate(); // (Tor's start says what is wrong with it)
+        remember_own_tor(store);
+    }
+    store.drop_private_key();
+    match Arc::into_inner(identity) {
+        Some(identity) => drop(identity),
+        None => return fail("could not wipe your identity key from memory, so no chat was started. Please report this"),
+    }
+    Ok(signer)
 }
 
 /// Chat: run your inbox behind Tor, and link up with each friend online.
@@ -142,10 +177,22 @@ pub(super) async fn chat_direct(
 ) -> Result<()> {
     // (also if setup has only just made this home)
     let _in_use = crate::wipe::InUse::share(&store.home).ok().flatten();
+    harden_process();
     let (screen, app) = open_screen(args.simple, &format!("Chatty · {} · over Tor", store.username()?));
     if let Some(app) = &app {
-        let home = store.home.clone();
-        app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *identity.public()));
+        app.unseal(&identity).map_err(|e| CliError::Message(e.to_string()))?;
+    }
+    let signer = Arc::new(helper_for(&store, identity)?);
+    let renewed = Arc::new(Notify::new());
+    if let Some(app) = &app {
+        // (the check is kept in the window: it must not keep the window)
+        let (home, signing, tell, window) = (store.home.clone(), signer.clone(), renewed.clone(), Arc::downgrade(app));
+        let opened = move |_: &Arc<KeyStore>, identity: &Identity| {
+            signing.renew(Helper::new(identity, SystemTime::now())).map_err(|e| e.to_string())?;
+            tell.notify_one();
+            window.upgrade().map_or(Ok(()), |app| app.unseal(identity).map_err(|e| e.to_string()))
+        };
+        app.open_with(opens_for(move || Arc::new(KeyStore::new(&home)), *signer.public(), opened));
         app.erase_with(Arc::new(panic_erase(store.home.clone())));
         app.look_after_itself(store.protection()?);
     }
@@ -154,12 +201,12 @@ pub(super) async fn chat_direct(
     let doing: Box<dyn Fn(&str) + Send + Sync> = match app.clone() {
         Some(app) => {
             app.start();
-            locks = Some(lock_for_tools(app.clone()));
+            locks = Some((lock_for_tools(app.clone()), lock_with_the_computer(&app)?));
             Box::new(move |what| app.set_connection(what))
         }
         None => Box::new(|what| println!("{what}...")),
     };
-    let result = chat_direct_on(&screen, app, own, store, identity, args.max_file_size * (1 << 20), open, &*doing).await;
+    let result = chat_direct_on(&screen, app, own, store, (signer, renewed), args.max_file_size * (1 << 20), open, &*doing).await;
     if result.is_err() {
         screen.close().await; // before saying why
     }
@@ -173,7 +220,7 @@ pub(super) async fn chat_direct_on(
     app: Option<Arc<ChatApp>>,
     own: Relay,
     store: Arc<KeyStore>,
-    identity: Arc<Identity>,
+    (signer, renewed): (Arc<Signer>, Arc<Notify>),
     max_file_size: u64,
     open: Option<Open>,
     doing: &(dyn Fn(&str) + Send + Sync),
@@ -187,7 +234,6 @@ pub(super) async fn chat_direct_on(
         }
     }
     doing("Starting Tor");
-    harden_process(); // before the inbox's private key is read
     let directory = store.home.join(INBOX_DIR);
     let (cert, key) = ensure_certificate(&directory, &own.host)?;
     if Some(certificate_fingerprint(&cert)?) != own.fingerprint {
@@ -195,7 +241,6 @@ pub(super) async fn chat_direct_on(
             "your inbox's certificate is not the one in your invite code; put the inbox folder in your Chatty home back from a backup, or remove it for a new address",
         );
     }
-    store.invite()?; // makes your key for finding friends, if you have none yet
     let notices = Arc::new(InboxNotices::new(screen.clone()));
     let log: Log = {
         let notices = notices.clone();
@@ -203,7 +248,7 @@ pub(super) async fn chat_direct_on(
     };
     let folder = downloads_folder(&store.home);
     let parts = Parts::find(&store, &folder)?;
-    let mut inbox = run_inbox(parts.network, &directory, &cert, &key, &own, &me, &identity, &store, &log).await?;
+    let mut inbox = run_inbox(parts.network, &directory, &cert, &key, &own, &me, &signer, &store, &log).await?;
     let (tor_place, access) = (inbox.tor_place().clone(), live_access(store.clone()));
     let started = match &open {
         Some(_) => run_onion_service(&directory, &own.host, own.port, tor_place.clone(), access, log.clone()).await,
@@ -219,9 +264,13 @@ pub(super) async fn chat_direct_on(
     let listener = Arc::new(TerminalListener::new(screen.clone(), store.clone()));
     let (saves, receives) = (parts.saves, listener.clone());
     let history = SentLately::default(); // one for every link, so that a new one starts no new hour
+    if let Some(app) = &app {
+        let history = history.clone();
+        app.when_locked(Arc::new(move |locked| history.lock().unwrap_or_else(|e| e.into_inner()).set_locked(locked)));
+    }
     let config = MeshConfig {
         username: me.clone(),
-        identity,
+        identity: signer.clone(),
         contacts: Arc::new(LiveContacts(store.clone())),
         inboxes: Arc::new(LiveInboxes(store.clone())),
         listener,
@@ -250,10 +299,18 @@ pub(super) async fn chat_direct_on(
         log,
         mesh: mesh.clone(),
         app: app.clone(),
+        signer: signer.clone(),
         agreed,
+        ran_out: AtomicBool::new(false),
         running: tokio::sync::Mutex::new(Running { service: Some(service), open }),
     });
     let following = tokio::spawn(follow_settings(store.clone(), app.clone()));
+    let daily = tokio::spawn(once_a_day(
+        signer,
+        renewed,
+        SystemTime::now,
+        Daily { screen: screen.clone(), app: app.clone(), mesh: mesh.clone(), presence: presence.clone() },
+    ));
     let watching = tokio::spawn(tell_who_is_online(mesh.watch_linked(), screen.clone(), app.clone()));
     let mut hello = vec![
         format!("chatting over Tor as {me}. Tor can take a few minutes to connect you with friends who are online"),
@@ -262,7 +319,6 @@ pub(super) async fn chat_direct_on(
     if app.is_some() {
         hello.extend(unanchored(&store)); // the command line said it before, but not the pages
     }
-    remember_own_tor(&store);
     hello.extend(tor_bundle::note());
     hello.extend(old_variables(|name| std::env::var_os(name).is_some()));
     let shown = match &app {
@@ -278,6 +334,7 @@ pub(super) async fn chat_direct_on(
         }
     };
     watching.abort();
+    daily.abort();
     following.abort();
     if friends_here {
         tokio::time::sleep(GOODBYE).await;
@@ -369,7 +426,7 @@ async fn run_inbox(
     key: &Path,
     own: &Relay,
     me: &str,
-    identity: &Arc<Identity>,
+    identity: &Arc<Signer>,
     store: &Arc<KeyStore>,
     log: &Log,
 ) -> Result<mesh::Inbox> {
@@ -406,8 +463,11 @@ struct Presence {
     log: Log,
     mesh: Mesh,
     app: Option<Arc<ChatApp>>,
+    signer: Arc<Signer>,
     /// You know that another profile is online beside this one.
     agreed: bool,
+    /// You were online when your helper key ran out.
+    ran_out: AtomicBool,
     running: tokio::sync::Mutex<Running>,
 }
 
@@ -450,6 +510,9 @@ impl Presence {
         if !self.mesh.is_hidden() {
             return Ok("you are online already. To appear offline: /offline".into());
         }
+        if !self.signer.counts(SystemTime::now()) {
+            return fail("you still appear offline: your passphrase is needed again. Leave, and start Chatty again");
+        }
         let open = Open::tell(&self.store.home)?; // before looking, as at the start
         if let Some(why) = company(&self.store)?.filter(|_| !self.agreed) {
             return fail(format!("you still appear offline: {why}. Close it first"));
@@ -463,9 +526,116 @@ impl Presence {
         self.mesh.appear(true, service.socks.clone()).await;
         *running = Running { service: Some(service), open: Some(open) };
         if let Some(app) = &self.app {
-            app.set_connection("connected");
+            app.set_connection(crate::app::CONNECTED);
         }
         Ok("you are online: friends can reach you in a minute or so".into())
+    }
+}
+
+/// How long before a helper key runs out you are told, and then asked.
+const TELL_BEFORE: Duration = Duration::from_secs(60 * 60);
+const ASK_BEFORE: Duration = Duration::from_secs(10 * 60);
+/// The state of the connection once it has run out.
+const RAN_OUT: &str = "offline until you type your passphrase";
+/// A computer that slept wakes up to another time: look at the clock this often.
+const LOOK_EVERY: Duration = Duration::from_secs(20);
+
+/// What is left of the helper key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Left {
+    Enough,
+    AnHour,
+    Minutes,
+    Nothing,
+}
+
+pub(super) fn left_of(signer: &Signer, now: SystemTime) -> Left {
+    let left = signer.expires().duration_since(now).unwrap_or_default();
+    match () {
+        () if !signer.counts(now) => Left::Nothing,
+        () if left <= ASK_BEFORE => Left::Minutes,
+        () if left <= TELL_BEFORE => Left::AnHour,
+        () => Left::Enough,
+    }
+}
+
+/// What is done as the helper key runs out.
+pub(super) trait RunsOut: Send + Sync {
+    fn tell(&self, left: Left) -> BoxFuture<'_, ()>;
+    /// You typed your passphrase, after it had run out.
+    fn go_on(&self) -> BoxFuture<'_, ()>;
+}
+
+/// Ask for your passphrase before the helper key runs out, once for each key. Without it friends no longer
+/// see you from then on, until you type it.
+pub(super) async fn once_a_day(signer: Arc<Signer>, renewed: Arc<Notify>, now: impl Fn() -> SystemTime, does: impl RunsOut) {
+    let mut told = Left::Enough;
+    loop {
+        let left = left_of(&signer, now());
+        if left < told {
+            if told == Left::Nothing {
+                does.go_on().await;
+            }
+            told = Left::Enough;
+        }
+        if left > told {
+            does.tell(left).await;
+            told = left;
+        }
+        tokio::select! {
+            () = renewed.notified() => {}
+            () = tokio::time::sleep(LOOK_EVERY) => {}
+        }
+    }
+}
+
+struct Daily {
+    screen: Arc<dyn Screen>,
+    app: Option<Arc<ChatApp>>,
+    mesh: Mesh,
+    presence: Arc<Presence>,
+}
+
+impl RunsOut for Daily {
+    fn tell(&self, left: Left) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            match (left, &self.app) {
+                (Left::Enough, _) => {}
+                (Left::AnHour, Some(_)) => self.screen.show(notice(
+                    "within the hour Chatty asks for your passphrase again, as it does once a day. To get it done now: /lock, then type it",
+                )),
+                (Left::Minutes, Some(app)) => {
+                    app.lock("Once a day Chatty needs your passphrase again. Without it, you go offline.");
+                }
+                (Left::AnHour, None) => self.screen.show(notice(
+                    "Chatty needs your passphrase again once a day. Within the hour you go offline: leave with /quit, and start Chatty again",
+                )),
+                (Left::Minutes, None) => {
+                    self.screen.show(notice("in a few minutes you go offline: leave with /quit, and start Chatty again"))
+                }
+                (Left::Nothing, app) => {
+                    if let Some(app) = app {
+                        app.set_connection(RAN_OUT); // (it takes a while until Tor has ended)
+                        app.lock("You are offline now, as Chatty needs your passphrase again once a day. Type it to go online.");
+                    }
+                    self.presence.run_out().await;
+                    if app.is_none() {
+                        self.screen.show(notice(
+                            "you are offline now, as Chatty needs your passphrase again once a day: leave with /quit, and start it again",
+                        ));
+                    }
+                }
+            }
+        })
+    }
+
+    fn go_on(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(said) = self.presence.back().await {
+                self.screen.show(notice(&said));
+            }
+            self.mesh.look_again();
+        })
     }
 }
 
@@ -482,6 +652,30 @@ fn look_again_with(service: &OnionService, mesh: &Mesh) {
 /// End a Tor, which waits for it.
 async fn end(service: Option<OnionService>) {
     let _ = tokio::task::spawn_blocking(move || drop(service)).await;
+}
+
+impl Presence {
+    /// Your helper key has run out: end every connection, and be found by nobody.
+    async fn run_out(&self) {
+        self.ran_out.store(!self.mesh.is_hidden(), Ordering::SeqCst);
+        if let Err(e) = self.hide().await {
+            (self.log)(Level::Warning, &e.to_string());
+        }
+        if let Some(app) = &self.app {
+            app.set_connection(RAN_OUT);
+        }
+    }
+
+    /// There is a new one: be as you were. What to say of it, if anything.
+    async fn back(&self) -> Option<String> {
+        if self.ran_out.swap(false, Ordering::SeqCst) {
+            return Some(self.show().await.unwrap_or_else(|e| e.to_string()));
+        }
+        if let Some(app) = &self.app {
+            app.set_connection(crate::app::HIDDEN);
+        }
+        None
+    }
 }
 
 impl Appear for Presence {
@@ -554,7 +748,7 @@ pub(super) async fn chat_until_done(
         .with_files(prepares);
     if let Some(app) = &app {
         app.attach(state);
-        app.set_connection(if mesh.is_hidden() { crate::app::HIDDEN } else { "connected" });
+        app.set_connection(if mesh.is_hidden() { crate::app::HIDDEN } else { crate::app::CONNECTED });
         if let Some(risk) = crate::locked::swap_risk() {
             screen.show(notice(&format!("WARNING: {risk}"))); // said as Chatty started, but hidden by the pages since
         }

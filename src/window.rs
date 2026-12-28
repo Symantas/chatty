@@ -3,22 +3,22 @@
 //! The terminal as a window: opened once, and handed from the pages to the
 //! chat without a flash of the command line in between.
 
-use std::io::{stdout, Stdout};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::io::{stdout, Write};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture,
 };
-use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
 };
+use crossterm::{execute, queue};
 use ratatui::backend::{Backend, ClearType as Part, CrosstermBackend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
-use ratatui::layout::{Position, Size};
-use ratatui::Terminal;
+use ratatui::layout::{Position, Rect, Size};
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use secret_input::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::rings::Moving;
@@ -49,13 +49,13 @@ pub fn left() -> Option<Last> {
 /// Draws through crossterm, and never reads: whoever asks a terminal where its cursor is has to
 /// read the answer, and with it the keys that came before. Only `secret_input` reads those.
 struct Drawing {
-    through: CrosstermBackend<Stdout>,
+    through: CrosstermBackend<Frame>,
     cursor: Position,
 }
 
 impl Drawing {
-    fn new() -> std::io::Result<Terminal<Drawing>> {
-        Terminal::new(Drawing { through: CrosstermBackend::new(stdout()), cursor: Position::ORIGIN })
+    fn to(frame: Frame) -> Drawing {
+        Drawing { through: CrosstermBackend::new(frame), cursor: Position::ORIGIN }
     }
 }
 
@@ -105,16 +105,265 @@ impl Backend for Drawing {
     }
 }
 
-pub struct Window {
+/// What a frame is written to first: memory. A terminal that takes no output must keep nobody waiting.
+#[derive(Clone, Default)]
+struct Frame(Arc<Mutex<Vec<u8>>>);
+
+impl Frame {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Write for Frame {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How the window is drawn. The two buffers in the terminal hold what is on the screen.
+struct Canvas {
     terminal: Terminal<Drawing>,
-    mouse: bool,
+    frame: Frame,
+    /// What is on the screen is not what the buffers hold: the next frame begins with an empty one.
     fresh: bool,
-    forget: bool,
+}
+
+impl Canvas {
+    /// (what is freed is wiped: see `alloc`)
+    fn wipe(&mut self) {
+        let nothing = TerminalOptions { viewport: Viewport::Fixed(Rect::ZERO) };
+        // (this asks the terminal for nothing, so it can't fail; if it did, the buffers are emptied at least)
+        match Terminal::with_options(Drawing::to(self.frame.clone()), nothing) {
+            Ok(empty) => self.terminal = empty,
+            Err(_) => {
+                self.terminal.current_buffer_mut().reset();
+                self.terminal.swap_buffers();
+                self.terminal.current_buffer_mut().reset();
+            }
+        }
+        self.frame.take();
+        self.fresh = true;
+    }
+
+    /// A frame, as it is to be written.
+    fn draw(&mut self, render: impl FnOnce(&mut Buffer)) -> std::io::Result<Vec<u8>> {
+        self.frame.take(); // (from one that failed)
+        queue!(self.frame, BeginSynchronizedUpdate)?;
+        if std::mem::take(&mut self.fresh) {
+            // Whatever was there before must not show through.
+            self.terminal = Terminal::new(Drawing::to(self.frame.clone()))?;
+            queue!(self.frame, Clear(ClearType::All))?;
+        }
+        self.terminal.draw(|frame| render(frame.buffer_mut()))?;
+        queue!(self.frame, EndSynchronizedUpdate)?;
+        Ok(self.frame.take())
+    }
+}
+
+/// The most that is handed to the terminal at once. On Windows a part of this size can stay in the system's
+/// buffers in this process, while the terminal takes nothing.
+const PART: usize = if cfg!(windows) { 256 } else { 1024 };
+
+/// What is being written, by a thread of its own: only that one waits for the terminal.
+struct Output {
+    left: Mutex<Left>,
+    changed: Condvar,
+    /// The part that the terminal is being given. It can be wiped while the thread waits for that.
+    part: [AtomicU8; PART],
+}
+
+#[derive(Default)]
+struct Left {
+    bytes: Vec<u8>,
+    /// How much of them was written, or is being.
+    at: usize,
+    /// The thread is writing a part.
+    busy: bool,
+    /// Somebody wants to know when all is written.
+    asked: bool,
+    failed: Option<std::io::Error>,
+    closed: bool,
+}
+
+impl Left {
+    fn done(&self) -> bool {
+        !self.busy && self.at == self.bytes.len()
+    }
+}
+
+impl Output {
+    /// `write` hands a part to the terminal, and `ready` is called once all is written, if that was asked.
+    fn start(
+        write: impl Fn(&[AtomicU8]) -> std::io::Result<()> + Send + 'static,
+        ready: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Arc<Output>> {
+        let output = Arc::new(Output { left: Mutex::default(), changed: Condvar::new(), part: [const { AtomicU8::new(0) }; PART] });
+        let own = output.clone();
+        std::thread::Builder::new().name("chatty-screen".into()).spawn(move || own.run(write, ready))?;
+        Ok(output)
+    }
+
+    fn left(&self) -> MutexGuard<'_, Left> {
+        self.left.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn run(&self, write: impl Fn(&[AtomicU8]) -> std::io::Result<()>, ready: impl Fn()) {
+        let mut left = self.left();
+        loop {
+            if left.closed {
+                return;
+            }
+            if left.at == left.bytes.len() {
+                (left.bytes, left.at) = (Vec::new(), 0);
+                left = self.changed.wait(left).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let rest = &left.bytes[left.at..];
+            // (no character in two parts: Windows wants whole ones)
+            let whole = |at: &usize| rest.get(*at).is_none_or(|byte| byte & 0xc0 != 0x80);
+            let size = (1..=PART.min(rest.len())).rev().find(whole).unwrap_or(PART.min(rest.len()));
+            self.part.iter().zip(&rest[..size]).for_each(|(to, byte)| to.store(*byte, Ordering::Relaxed));
+            left.at += size;
+            left.busy = true;
+            drop(left);
+            let written = write(&self.part[..size]);
+            left = self.left();
+            self.wipe_part();
+            left.busy = false;
+            if let Err(e) = written {
+                (left.bytes, left.at, left.failed) = (Vec::new(), 0, Some(e));
+            }
+            if left.done() {
+                self.changed.notify_all();
+                if std::mem::take(&mut left.asked) {
+                    drop(left);
+                    ready();
+                    left = self.left();
+                }
+            }
+        }
+    }
+
+    fn wipe_part(&self) {
+        self.part.iter().for_each(|byte| byte.store(0, Ordering::Relaxed));
+    }
+
+    /// What is not written yet goes, and never will be: also what the terminal is being given just now.
+    fn wipe(&self, left: &mut Left) {
+        (left.bytes, left.at) = (Vec::new(), 0);
+        self.wipe_part();
+    }
+
+    /// Whether all is written. If not, `ready` tells when it is.
+    fn written(&self) -> std::io::Result<bool> {
+        let mut left = self.left();
+        if let Some(e) = left.failed.take() {
+            return Err(e);
+        }
+        left.asked = !left.done();
+        Ok(!left.asked)
+    }
+
+    /// Write this, after all before it was written.
+    fn put(&self, bytes: Vec<u8>) {
+        let mut left = self.left();
+        (left.bytes, left.at) = (bytes, 0);
+        self.changed.notify_all();
+    }
+
+    /// Wait until all is written, or for that long.
+    fn wait(&self, within: Option<Duration>) -> std::io::Result<()> {
+        let left = self.left();
+        let mut left = match within {
+            None => self.changed.wait_while(left, |left| !left.done()).unwrap_or_else(|e| e.into_inner()),
+            Some(within) => self.changed.wait_timeout_while(left, within, |left| !left.done()).unwrap_or_else(|e| e.into_inner()).0,
+        };
+        left.failed.take().map_or(Ok(()), Err)
+    }
+
+    fn close(&self) {
+        let mut left = self.left();
+        self.wipe(&mut left);
+        left.closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Hand this to the terminal, past the buffer of the standard library, which is never wiped.
+#[cfg(unix)]
+fn write_part(part: &[AtomicU8]) -> std::io::Result<()> {
+    let mut at = 0;
+    while at < part.len() {
+        let rest = &part[at..];
+        // SAFETY: `rest` is that many bytes, which live until the call is over. They are atomic, so another thread may
+        // write zeros there meanwhile. The kernel only reads them.
+        #[allow(unsafe_code)]
+        let written = unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
+        match usize::try_from(written) {
+            Ok(written) => at += written,
+            Err(_) => match std::io::Error::last_os_error() {
+                e if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // (whoever started Chatty can have it so)
+                e if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                e => return Err(e),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Windows' terminals take text through the standard library only, which has it in two buffers on the way. The next parts
+/// go over it there.
+#[cfg(not(unix))]
+fn write_part(part: &[AtomicU8]) -> std::io::Result<()> {
+    let mut bytes = zeroize::Zeroizing::new([0u8; PART]);
+    bytes.iter_mut().zip(part).for_each(|(to, byte)| *to = byte.load(Ordering::Relaxed));
+    let mut out = stdout().lock();
+    out.write_all(&bytes[..part.len()])?;
+    out.flush()
+}
+
+/// The window that is open, for [`wipe`].
+static OPEN: Mutex<Weak<(Mutex<Canvas>, Arc<Output>)>> = Mutex::new(Weak::new());
+
+/// Wipe what the window has drawn from memory, for a process that is about to end. It writes nothing to the terminal, and
+/// waits only until `deadline` for a frame that is being drawn, never for the terminal. False if that took longer.
+pub fn wipe(deadline: Instant) -> bool {
+    let Some(open) = try_until(&OPEN, deadline).map(|open| open.upgrade()) else { return false };
+    let Some(open) = open else { return true }; // there is no window
+                                                // (first the frame, or it would be written after)
+    let drawn = try_until(&open.0, deadline).map(|mut canvas| canvas.wipe()).is_some();
+    let written = try_until(&open.1.left, deadline).map(|mut left| open.1.wipe(&mut left)).is_some();
+    drawn && written
+}
+
+/// Take a lock that another thread, or this one, may hold: give up at `deadline`.
+pub(crate) fn try_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+pub struct Window {
+    open: Arc<(Mutex<Canvas>, Arc<Output>)>,
+    mouse: bool,
 }
 
 impl Window {
     /// Take the whole terminal (it is given back on a panic too).
-    pub fn open() -> std::io::Result<Window> {
+    /// `ready` is called once the terminal has taken what [`Window::try_draw`] or [`Window::written`] had to wait for.
+    pub fn open(ready: impl Fn() + Send + 'static) -> std::io::Result<Window> {
         if !KEPT.swap(false, Ordering::SeqCst) {
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -125,10 +374,13 @@ impl Window {
             enable_raw_mode()?;
             execute!(stdout(), EnterAlternateScreen)?;
         }
-        let terminal = Drawing::new()?;
+        let frame = Frame::default();
+        let terminal = Terminal::new(Drawing::to(frame.clone()))?;
+        let open = Arc::new((Mutex::new(Canvas { terminal, frame, fresh: true }), Output::start(write_part, ready)?));
+        *OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&open);
         // Many terminals say when you go to another window, and when you are back.
         let _ = execute!(stdout(), EnableBracketedPaste, EnableFocusChange);
-        let mut window = Window { terminal, mouse: false, fresh: true, forget: false };
+        let mut window = Window { open, mouse: false };
         window.mouse(true);
         Ok(window)
     }
@@ -141,30 +393,44 @@ impl Window {
         }
     }
 
-    /// With the next frame, what was drawn before it goes from the screen and from memory:
-    /// the terminal's buffers are freed, which wipes them (see `alloc`).
-    pub fn forget(&mut self) {
-        self.forget = true;
+    fn canvas(&self) -> MutexGuard<'_, Canvas> {
+        self.open.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Draw a frame; the terminal shows it all at once, if it can.
+    /// What was drawn goes from memory at once, also what the terminal has not taken yet, and from the screen with the next
+    /// frame.
+    pub fn forget(&mut self) {
+        self.canvas().wipe();
+        let output = &self.open.1;
+        output.wipe(&mut output.left());
+    }
+
+    /// Draw a frame, and wait until the terminal has it; it shows it all at once, if it can.
     pub fn draw(&mut self, render: impl FnOnce(&mut Buffer)) -> std::io::Result<()> {
-        let _ = execute!(stdout(), BeginSynchronizedUpdate);
-        let mut result = Ok(());
-        if std::mem::take(&mut self.forget) {
-            result = Drawing::new().map(|terminal| self.terminal = terminal);
-            result = result.and_then(|()| execute!(stdout(), Clear(ClearType::All)));
+        self.open.1.wait(None)?;
+        self.try_draw(render)?;
+        self.open.1.wait(None)
+    }
+
+    /// Draw a frame, and wait for nobody. False if the terminal has not taken the one before yet: then nothing is drawn.
+    pub fn try_draw(&mut self, render: impl FnOnce(&mut Buffer)) -> std::io::Result<bool> {
+        if !self.open.1.written()? {
+            return Ok(false);
         }
-        if std::mem::take(&mut self.fresh) {
-            result = result.and_then(|()| self.terminal.clear()); // whatever was there before must not show through
-        }
-        let result = result.and_then(|()| self.terminal.draw(|frame| render(frame.buffer_mut())).map(|_| ()));
-        let _ = execute!(stdout(), EndSynchronizedUpdate);
-        result
+        let frame = self.canvas().draw(render)?;
+        self.open.1.put(frame);
+        Ok(true)
+    }
+
+    /// Whether the terminal has taken all that was drawn.
+    pub fn written(&self) -> std::io::Result<bool> {
+        self.open.1.written()
     }
 
     /// Close it. `keep`: another window follows at once, so what is shown stays until then.
     pub fn close(mut self, keep: bool) {
+        let _ = self.open.1.wait(Some(CLOSES_WITHIN));
+        self.open.1.close();
         self.mouse(false);
         let _ = execute!(stdout(), DisableFocusChange, DisableBracketedPaste);
         KEPT.store(keep, Ordering::SeqCst);
@@ -173,6 +439,15 @@ impl Window {
         }
     }
 }
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.open.1.close();
+    }
+}
+
+/// How long a window that closes waits for the terminal to take its last frame.
+const CLOSES_WITHIN: Duration = Duration::from_secs(1);
 
 /// Give the terminal back if a window kept it: before anything is printed.
 pub fn release() {
@@ -353,6 +628,63 @@ mod tests {
             gather([keys("abcd"), vec![Event::FocusLost], keys("efgh")].concat()),
             [Event::FocusLost, Event::Paste("abcdefgh".into())]
         );
+    }
+
+    /// A terminal that takes `takes` parts, and then nothing until it is told to go on.
+    fn slow(takes: usize) -> (Arc<Output>, std::sync::mpsc::Receiver<Vec<u8>>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+        let ((shows, shown), (go_on, waits), (tell, told)) =
+            (std::sync::mpsc::channel(), std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let taken = std::cell::Cell::new(0);
+        let write = move |part: &[AtomicU8]| {
+            taken.set(taken.get() + 1);
+            shows.send(part.iter().map(|byte| byte.load(Ordering::Relaxed)).collect()).unwrap();
+            if taken.get() > takes {
+                let _ = waits.recv();
+            }
+            Ok(())
+        };
+        (
+            Output::start(write, move || {
+                let _ = tell.send(());
+            })
+            .unwrap(),
+            shown,
+            go_on,
+            told,
+        )
+    }
+
+    #[test]
+    fn a_frame_is_written_whole_and_in_order() {
+        let (output, shown, _go_on, told) = slow(usize::MAX);
+        let frame = "x€😀".repeat(PART);
+        output.put(frame.clone().into_bytes());
+        output.wait(None).unwrap();
+        let parts: Vec<Vec<u8>> = shown.try_iter().collect();
+        assert!(parts.len() > 7 && parts.iter().all(|part| part.len() <= PART && std::str::from_utf8(part).is_ok()));
+        assert_eq!(parts.concat(), frame.as_bytes());
+        assert!(output.written().unwrap() && told.try_recv().is_err(), "nobody asked");
+        output.close();
+    }
+
+    #[test]
+    fn a_terminal_that_takes_nothing_keeps_neither_the_window_nor_its_text() {
+        let within = Duration::from_secs(10);
+        let (output, shown, go_on, told) = slow(1);
+        output.put(vec![b'x'; 3 * PART]);
+        for _ in 0..2 {
+            assert_eq!(shown.recv_timeout(within).unwrap(), [b'x'; PART]);
+        }
+        // It holds the second part now.
+        assert!(!output.written().unwrap());
+        output.wipe(&mut output.left());
+        assert!(output.left().bytes.is_empty() && output.part.iter().all(|byte| byte.load(Ordering::Relaxed) == 0));
+        assert!(!output.written().unwrap(), "it still waits");
+        go_on.send(()).unwrap();
+        told.recv_timeout(within).expect("told once it goes on");
+        assert!(output.written().unwrap());
+        assert!(shown.try_recv().is_err(), "the third part is never written");
+        output.close();
     }
 
     #[test]

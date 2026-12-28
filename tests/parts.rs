@@ -314,15 +314,19 @@ fn a_chat_within_its_limits_does_all_it_should() {
         ("/contacts", "online"),
         ("/verify bob", "bob's safety number:"),
         ("/invite", "chatty3."),
-        ("/newgroup both bob", "made group both"),
-        ("/to both", "both"),
-        ("/to bob", "bob"),
+        ("/newgroup both bob", "use 'chatty group create both bob' in a terminal"), // the chat has no key for it
     ] {
         alice.type_line(says);
         alice.expect(answer);
     }
-    bob.type_line("/newgroup both alice");
-    bob.expect("made group both");
+    for (name, friend, passphrase) in [("alice", "bob", ALICE_PW), ("bob", "alice", BOB_PW)] {
+        let made = run(&dir.path().join(name), &["group", "create", "both", friend], &format!("{passphrase}\n"));
+        assert!(made.status.success(), "{}", text(&made));
+    }
+    for says in ["/to both", "/to bob"] {
+        alice.type_line(says);
+        alice.expect(says.trim_start_matches("/to "));
+    }
     alice.type_line("/msg both to all of us");
     bob.expect("to all of us");
     alice.type_line("/offline");
@@ -353,7 +357,7 @@ fn a_chat_within_its_limits_does_all_it_should() {
     }
 }
 
-/// A friend can be removed and added from the chat itself, where the part with the keys starts Tor through the launcher.
+/// A friend can be removed and added while the chat runs, where the part with the keys starts Tor through the launcher.
 #[test]
 fn friends_come_and_go_within_the_limits() {
     let Chats { mut alice, mut bob, tor, _dir: dir, _runtime } = chats();
@@ -380,14 +384,13 @@ fn friends_come_and_go_within_the_limits() {
     bob.expect("alice is online");
     // (one of them is nobody's)
     let may_find_her = dir.path().join("network").join(format!("{}.clients", fake_tor::onion("alice")));
-    for (line, asks, says, count) in
-        [("/remove bob", "Remove bob?", "removed bob", 1), (&*format!("/add {code}"), "Do they match", "added bob", 2)]
+    for (line, args, count) in
+        [("/remove bob", vec!["remove-contact", "bob"], 1), (&*format!("/add {code}"), vec!["add", &code, "--yes"], 2)]
     {
         enter(&mut alice, line);
-        alice.expect(asks);
-        alice.expect("yes or no>");
-        enter(&mut alice, "yes");
-        alice.expect(says);
+        alice.expect("this needs your passphrase");
+        let done = run(&dir.path().join("alice"), &args, &format!("{ALICE_PW}\n"));
+        assert!(done.status.success(), "{}", text(&done));
         soon("Tor knows who may find her", || std::fs::read_to_string(&may_find_her).is_ok_and(|keys| keys.lines().count() == count));
         alice.seen.clear();
     }

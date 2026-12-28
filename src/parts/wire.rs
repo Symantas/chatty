@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use crate::clean::Kind;
-use crate::crypto::{KEY_SIZE, SIGNATURE_SIZE};
+use crate::crypto::{Certificate, Proof, KEY_SIZE};
 use crate::files::{Look, NotSaved};
 use crate::integrity::Finding;
 use crate::logging::Level;
 use crate::protocol::{check_server_name, check_username, printable};
 use crate::tor::{Memory, Place};
 use crate::tor_auth::{Access, ClientSecret};
+use crate::triggers::{Watching, Why};
 
 pub const HEADER: usize = 5;
 /// After the header, for most: an inbox's certificate and key are the longest.
@@ -124,9 +125,9 @@ impl Out {
         all.for_each(|one| each(self, one));
     }
 
-    /// Several lines.
+    /// Several lines. (Not `str::lines`, which forgets an empty one at the end.)
     fn lines(&mut self, value: &str) {
-        self.list(&value.lines().take(MAX_LINES).collect::<Vec<_>>(), |out, line| out.words(line));
+        self.list(&value.split('\n').take(MAX_LINES).collect::<Vec<_>>(), |out, line| out.words(line));
     }
 
     fn maybe<const N: usize>(&mut self, value: &Option<[u8; N]>) {
@@ -255,8 +256,8 @@ pub enum ToNetwork {
     Dial { id: Id, host: String, port: u16, pin: [u8; 32], timeout_ms: u32 },
     /// Let the stream that comes with this into your own inbox. `binding` ties the login to it.
     Home { binding: [u8; 32] },
-    /// The answer to [`FromNetwork::Sign`]. None: it asked too often.
-    Signed { id: Id, signature: Option<[u8; SIGNATURE_SIZE]> },
+    /// The answer to [`FromNetwork::Sign`]. None: it asked too often, or the helper key has run out.
+    Signed { id: Id, proof: Option<Proof> },
     /// The answer to [`FromNetwork::Member`].
     Member { id: Id, yes: bool },
     /// Close every connection.
@@ -299,9 +300,10 @@ impl Wire for ToNetwork {
                 out.number(*timeout_ms);
             }
             ToNetwork::Home { binding } => out.fixed(binding),
-            ToNetwork::Signed { id, signature } => {
+            ToNetwork::Signed { id, proof } => {
                 out.number(*id);
-                out.maybe(signature);
+                out.maybe(&proof.map(|proof| *proof.certificate.as_bytes()));
+                out.maybe(&proof.map(|proof| proof.signature));
             }
             ToNetwork::Member { id, yes } => {
                 out.number(*id);
@@ -328,7 +330,14 @@ impl Wire for ToNetwork {
                 timeout_ms: body.number()?,
             },
             3 => ToNetwork::Home { binding: body.fixed()? },
-            4 => ToNetwork::Signed { id: body.number()?, signature: body.maybe()? },
+            4 => ToNetwork::Signed {
+                id: body.number()?,
+                proof: match (body.maybe()?, body.maybe()?) {
+                    (Some(certificate), Some(signature)) => Some(Proof { certificate: Certificate::from_bytes(certificate), signature }),
+                    (None, None) => None,
+                    _ => return Err(Malformed),
+                },
+            },
             5 => ToNetwork::Member { id: body.number()?, yes: body.yes()? },
             6 => ToNetwork::Stop,
             7 => ToNetwork::Alive,
@@ -1502,6 +1511,88 @@ impl Wire for FileToSend {
             1 => Ok(FileToSend { id: body.number()? }),
             _ => Err(Malformed),
         }
+    }
+}
+
+/// The launcher to the key holder, on the link for locking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockAsks {
+    /// Lock now, and answer with the same number.
+    Lock { id: Id, why: Why },
+    /// What it hears of from now on.
+    Watching(Watching),
+}
+
+impl Wire for LockAsks {
+    fn kind(&self) -> u8 {
+        match self {
+            LockAsks::Lock { .. } => 1,
+            LockAsks::Watching(_) => 2,
+        }
+    }
+
+    fn write(&self, out: &mut Out) {
+        match self {
+            LockAsks::Lock { id, why } => {
+                out.number(*id);
+                out.byte(place(&Why::ALL, why));
+            }
+            LockAsks::Watching(Watching::All) => out.byte(0),
+            LockAsks::Watching(Watching::NotHere(why)) => {
+                out.byte(1);
+                out.words(why);
+            }
+            LockAsks::Watching(Watching::Failed(why)) => {
+                out.byte(2);
+                out.words(why);
+            }
+        }
+    }
+
+    fn read(kind: u8, body: &mut In<'_>) -> Result<Self, Malformed> {
+        Ok(match kind {
+            1 => LockAsks::Lock { id: body.number()?, why: *Why::ALL.get(usize::from(body.byte()?)).ok_or(Malformed)? },
+            2 => LockAsks::Watching(match body.byte()? {
+                0 => Watching::All,
+                1 => Watching::NotHere(body.words()?),
+                2 => Watching::Failed(body.words()?),
+                _ => return Err(Malformed),
+            }),
+            _ => return Err(Malformed),
+        })
+    }
+}
+
+/// The key holder's side of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockSays {
+    /// First of all, and once: there is a window that can lock.
+    CanLock,
+    /// Whether the chats are hidden now.
+    Locked { id: Id, hidden: bool },
+}
+
+impl Wire for LockSays {
+    fn kind(&self) -> u8 {
+        match self {
+            LockSays::CanLock => 1,
+            LockSays::Locked { .. } => 2,
+        }
+    }
+
+    fn write(&self, out: &mut Out) {
+        if let LockSays::Locked { id, hidden } = self {
+            out.number(*id);
+            out.byte((*hidden).into());
+        }
+    }
+
+    fn read(kind: u8, body: &mut In<'_>) -> Result<Self, Malformed> {
+        Ok(match kind {
+            1 => LockSays::CanLock,
+            2 => LockSays::Locked { id: body.number()?, hidden: body.yes()? },
+            _ => return Err(Malformed),
+        })
     }
 }
 

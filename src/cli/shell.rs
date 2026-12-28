@@ -303,6 +303,19 @@ async fn deliver(client: &dyn Messenger, screen: &dyn Screen, clock: Option<fn()
     }
 }
 
+/// Opens your store anew, beside the one in use.
+type Stores = Arc<dyn Fn() -> Arc<KeyStore> + Send + Sync>;
+
+/// A change to your store that you asked for.
+type Change = Arc<dyn Fn(&KeyStore) -> std::result::Result<(), KeyStoreError> + Send + Sync>;
+
+/// What came of one.
+enum Changed {
+    Done,
+    /// It is as it was, and this is why.
+    Refused(String),
+}
+
 /// Turns typed lines into actions. Kept apart from networking so it is testable.
 ///
 /// `ask` says whether the screen can ask questions (yes or no) for the
@@ -326,12 +339,15 @@ pub struct ChatShell {
     presence: Option<Arc<dyn Appear>>,
     /// Opens the files that you send, and cleans photos.
     prepares: Arc<dyn Prepares>,
+    /// A store of its own, for a change that your passphrase is asked for.
+    stores: Stores,
     /// Why whatever is being sent, or waits for that, is to stop.
     stopping: watch::Sender<Option<&'static str>>,
 }
 
 impl ChatShell {
     pub fn new(client: Arc<dyn Messenger>, state: Arc<ChatState>, screen: Arc<dyn Screen>, max_file_size: u64) -> ChatShell {
+        let home = state.store.home.clone();
         ChatShell {
             client,
             state,
@@ -345,8 +361,15 @@ impl ChatShell {
             waiting: HashMap::new(),
             presence: None,
             prepares: Arc::new(PreparesHere),
+            stores: Arc::new(move || Arc::new(KeyStore::new(&home))),
             stopping: watch::channel(None).0,
         }
+    }
+
+    /// Where a store of its own comes from, for a change that your passphrase is asked for.
+    pub fn with_stores(mut self, stores: impl Fn() -> Arc<KeyStore> + Send + Sync + 'static) -> ChatShell {
+        self.stores = Arc::new(stores);
+        self
     }
 
     pub fn for_app(mut self, app: bool) -> ChatShell {
@@ -467,8 +490,8 @@ impl ChatShell {
                 "/add" => self.add(rest).await,
                 "/verify" => self.verify(rest).map(|()| true),
                 "/remove" => self.remove(rest).await,
-                "/newgroup" => self.new_group(rest).map(|()| true),
-                "/groupadd" => self.group_add(rest).map(|()| true),
+                "/newgroup" => self.new_group(rest).await.map(|()| true),
+                "/groupadd" => self.group_add(rest).await.map(|()| true),
                 "/contacts" => self.contacts().map(|()| true),
                 "/help" => {
                     if self.menu {
@@ -716,6 +739,39 @@ impl ChatShell {
         }
     }
 
+    /// Change your store. Your identity key signs that, and is not in memory while you chat: so your passphrase is asked
+    /// for, with `why`. What it opens signs this change and nothing else, and is wiped again. `command` does the same
+    /// in a terminal, for a screen that has no page to ask on.
+    async fn change(&self, why: &str, command: &str, change: Change) -> std::result::Result<Changed, KeyStoreError> {
+        // All but the signature is looked at first, so that you are not asked in vain.
+        match change(self.store()) {
+            Ok(()) => return Ok(Changed::Done),
+            Err(e) if !e.is_locked() => return Ok(Changed::Refused(e.to_string())),
+            Err(_) => {}
+        }
+        let came = Arc::new(Mutex::new(None));
+        let (stores, told) = (self.stores.clone(), came.clone());
+        let check = opens_for(
+            move || stores(),
+            self.store().public_key()?,
+            move |store, _| {
+                *told.lock().unwrap() = Some(change(store)); // (a change that is refused is no wrong passphrase)
+                Ok(())
+            },
+        );
+        match self.screen.passphrase_for(why.to_owned(), check).await {
+            None => return Ok(Changed::Refused(format!("this needs your passphrase: use '{command}' in a terminal"))),
+            Some(false) => return Ok(Changed::Refused("your passphrase was not typed".into())),
+            Some(true) => {}
+        }
+        let came = came.lock().unwrap().take();
+        Ok(match came {
+            Some(Ok(())) => Changed::Done,
+            Some(Err(e)) => Changed::Refused(e.to_string()),
+            None => Changed::Refused("your store was not opened".into()),
+        })
+    }
+
     /// Ask a yes/no question; None when you left the chat instead of answering.
     async fn yes(&self, question: &str) -> Option<bool> {
         self.screen.asking(question);
@@ -725,10 +781,14 @@ impl ChatShell {
     }
 
     fn needs_terminal(&self, command: &str) -> bool {
-        if !self.ask {
-            self.say(&format!("this chat cannot ask you questions: use '{command}' in a terminal"));
-        }
-        !self.ask
+        // (only the app has a page for your passphrase)
+        let why = match () {
+            () if !self.ask => "this chat cannot ask you questions",
+            () if !self.menu && !self.store().has_private_key() => "this needs your passphrase",
+            () => return false,
+        };
+        self.say(&format!("{why}: use '{command}' in a terminal"));
+        true
     }
 
     /// Returns Ok(false) when you left the chat instead of answering.
@@ -748,24 +808,17 @@ impl ChatShell {
             self.say("not added: that is your own invite code. Send it to friends, and add theirs");
             return Ok(true);
         }
-        let known = self.store().contact(&invite.username)? == Some(invite.key);
-        match self.verify_and_add(&invite.username, invite.key, "chatty add <code>").await? {
-            Some(true) => {}
-            Some(false) => {
-                if known {
-                    self.note_address(&invite)?;
-                }
-                return Ok(true);
-            }
-            None => return Ok(false),
+        if self.store().contact(&invite.username)? == Some(invite.key) {
+            self.say(&format!("{0} is a contact already. /to {0} to talk", invite.username));
+            self.note_address(&invite).await?;
+            return Ok(true);
         }
-        self.note_address(&invite)?;
-        Ok(true)
+        Ok(self.verify_and_add(&invite).await?.is_some())
     }
 
     /// Save the address in a contact's invite, and the key they find yours with, if you have
-    /// none; else say it is new (replacing one asks, which `chatty add` in a terminal does).
-    fn note_address(&self, invite: &Invite) -> std::result::Result<(), KeyStoreError> {
+    /// none; else say if it is new (replacing one asks, which `chatty add` in a terminal does).
+    async fn note_address(&self, invite: &Invite) -> std::result::Result<(), KeyStoreError> {
         let name = &invite.username;
         if replaces(self.store(), invite)? {
             self.say(&format!(
@@ -774,39 +827,42 @@ impl ChatShell {
                 describe_relay(&invite.inbox)
             ));
         } else if !self.store().snapshot()?.clients.contains_key(name) {
-            self.store().set_address(name, invite.inbox.clone(), invite.client)?;
-            self.say(&format!(
-                "saved {name}'s address. {name} needs your invite code too, if they do not have it yet (/invite): you find each \
-                 other only once both have added the other. Tor starts again for it, so other friends go offline for a minute or so"
-            ));
+            let (theirs, key) = (name.clone(), invite.key);
+            let (inbox, client) = (invite.inbox.clone(), invite.client);
+            let change = move |store: &KeyStore| {
+                if store.contact(&theirs)? != Some(key) {
+                    return Err(KeyStoreError::refused(format!("{theirs} is no contact any more")));
+                }
+                store.set_address(&theirs, inbox.clone(), client)
+            };
+            match self.change(&format!("Your passphrase, to save {name}'s address."), "chatty add <code>", Arc::new(change)).await? {
+                Changed::Done => self.say_address(name),
+                Changed::Refused(e) => self.say(&format!("{name}'s address is not saved: {e}")),
+            }
         }
         Ok(())
     }
 
-    /// Compare safety numbers with `name`, then add them with `key`. Some(true)
+    fn say_address(&self, name: &str) {
+        self.say(&format!(
+            "saved {name}'s address. {name} needs your invite code too, if they do not have it yet (/invite): you find each \
+             other only once both have added the other. Tor starts again for it, so other friends go offline for a minute or so"
+        ));
+    }
+
+    /// Compare safety numbers with whose invite it is, then add them, with their address. Some(true)
     /// if added, None if you left the chat instead of answering, else Some(false)
     /// (and you are told why).
-    async fn verify_and_add(
-        &mut self,
-        name: &str,
-        key: PublicIdentity,
-        terminal_command: &str,
-    ) -> std::result::Result<Option<bool>, KeyStoreError> {
-        match self.store().contact(name)? {
-            Some(known) if known == key => {
-                self.say(&format!("{name} is a contact already. /to {name} to talk"));
-                return Ok(Some(false));
-            }
-            Some(_) => {
-                self.say(&format!(
-                    "not added: {name} is already stored with a DIFFERENT key. If you have verified the new one with them, \
-                     /remove {name} first, then add it"
-                ));
-                return Ok(Some(false));
-            }
-            None => {}
+    async fn verify_and_add(&mut self, invite: &Invite) -> std::result::Result<Option<bool>, KeyStoreError> {
+        let (name, key) = (invite.username.as_str(), invite.key);
+        if self.store().contact(name)?.is_some() {
+            self.say(&format!(
+                "not added: {name} is already stored with a DIFFERENT key. If you have verified the new one with them, \
+                 /remove {name} first, then add it"
+            ));
+            return Ok(Some(false));
         }
-        if self.needs_terminal(terminal_command) {
+        if self.needs_terminal("chatty add <code>") {
             return Ok(Some(false));
         }
         let theirs = format!("{name}'s safety number:");
@@ -826,8 +882,17 @@ impl ChatShell {
             }
             Some(true) => {}
         }
-        if let Err(e) = self.store().add_contact(name, key) {
-            self.say(&format!("not added: {e}"));
+        let (theirs, inbox, client) = (name.to_owned(), invite.inbox.clone(), invite.client);
+        let change = move |store: &KeyStore| {
+            store.add_contact(&theirs, key)?;
+            // Both, or neither: you confirmed one thing.
+            store.set_address(&theirs, inbox.clone(), client).inspect_err(|_| {
+                let _ = store.remove_contact(&theirs);
+            })
+        };
+        let why = format!("Your passphrase, to add {name}. Their safety number: {}", key.fingerprint());
+        if let Changed::Refused(e) = self.change(&why, "chatty add <code>", Arc::new(change)).await? {
+            self.say(&format!("{name} not added: {e}"));
             return Ok(Some(false));
         }
         if self.current().is_none() {
@@ -838,6 +903,7 @@ impl ChatShell {
         } else {
             self.say(&format!("added {name}; talk to them with /to {name}"));
         }
+        self.say_address(name);
         Ok(Some(true))
     }
 
@@ -846,10 +912,10 @@ impl ChatShell {
             self.say("usage: /remove <contact>");
             return Ok(true);
         }
-        if self.store().contact(rest)?.is_none() {
+        let Some(key) = self.store().contact(rest)? else {
             self.say(&format!("unknown contact '{rest}'"));
             return Ok(true);
-        }
+        };
         if self.needs_terminal(&format!("chatty remove-contact {rest}")) {
             return Ok(true);
         }
@@ -863,7 +929,18 @@ impl ChatShell {
             }
             Some(true) => {}
         }
-        self.store().remove_contact(rest)?;
+        let name = rest.to_owned();
+        let change = move |store: &KeyStore| {
+            if store.contact(&name)? != Some(key) {
+                return Err(KeyStoreError::refused(format!("{name} is not the contact any more that you were asked about")));
+            }
+            store.remove_contact(&name)
+        };
+        let command = format!("chatty remove-contact {rest}");
+        if let Changed::Refused(e) = self.change(&format!("Your passphrase, to remove {rest}."), &command, Arc::new(change)).await? {
+            self.say(&format!("kept {rest}: {e}"));
+            return Ok(true);
+        }
         if let Some(current) = self.current().filter(|c| c.recipients().iter().any(|r| r == rest)) {
             self.state.open(current.group().is_some().then_some(current));
         }
@@ -871,7 +948,7 @@ impl ChatShell {
         Ok(true)
     }
 
-    fn new_group(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+    async fn new_group(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
         let mut words = rest.split_whitespace();
         let name = words.next().unwrap_or("");
         let members: Vec<String> = words.map(str::to_owned).collect();
@@ -879,7 +956,11 @@ impl ChatShell {
             self.say("usage: /newgroup <name> <contact> [<contact>...]");
             return Ok(());
         }
-        if let Err(e) = self.store().create_group(name, &members) {
+        let why = format!("Your passphrase, to make the group {name}: {}.", members.join(", "));
+        let command = format!("chatty group create {name} {}", members.join(" "));
+        let (group, them) = (name.to_owned(), members.clone());
+        let change = move |store: &KeyStore| store.create_group(&group, &them);
+        if let Changed::Refused(e) = self.change(&why, &command, Arc::new(change)).await? {
             self.say(&format!("no group made: {e}"));
             return Ok(());
         }
@@ -890,14 +971,17 @@ impl ChatShell {
         Ok(())
     }
 
-    fn group_add(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+    async fn group_add(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
         let (name, member) = rest.split_once(' ').unwrap_or((rest, ""));
         let member = member.trim();
         if name.is_empty() || member.is_empty() {
             self.say("usage: /groupadd <group> <contact>");
             return Ok(());
         }
-        if let Err(e) = self.store().add_group_member(name, member) {
+        let (group, them) = (name.to_owned(), member.to_owned());
+        let change = move |store: &KeyStore| store.add_group_member(&group, &them);
+        let (why, command) = (format!("Your passphrase, to add {member} to {name}."), format!("chatty group add {name} {member}"));
+        if let Changed::Refused(e) = self.change(&why, &command, Arc::new(change)).await? {
             self.say(&format!("not added: {e}"));
             return Ok(());
         }

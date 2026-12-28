@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chatty::chats::Conversation;
-use chatty::crypto::{Identity, PublicIdentity};
+use chatty::crypto::{PublicIdentity, Signer};
 use chatty::keystore::Relay;
 use chatty::logging;
 use chatty::mesh::{Inbox, Mesh, MeshConfig, Timing};
@@ -22,7 +22,7 @@ use fake_tor::{onion, FakeTor};
 
 struct Person {
     name: String,
-    identity: Arc<Identity>,
+    identity: Arc<Signer>,
     contacts: Arc<Mutex<HashMap<String, PublicIdentity>>>,
     inboxes: Arc<Mutex<BTreeMap<String, Relay>>>,
     own: Relay,
@@ -37,7 +37,7 @@ impl Person {
         let (cert, key) = ensure_certificate(dir.path(), &onion(name)).unwrap();
         Person {
             name: name.into(),
-            identity: Arc::new(Identity::generate()),
+            identity: Arc::new(Signer::generate()),
             contacts: Arc::default(),
             inboxes: Arc::default(),
             own: Relay::new(&onion(name), 7878, Some(certificate_fingerprint(&cert).unwrap())).unwrap(),

@@ -63,6 +63,25 @@ pub(super) fn await_permission(store: &KeyStore) {
     }
 }
 
+/// Whether you were told of an attack, in this process.
+static TOLD: AtomicBool = AtomicBool::new(false);
+
+/// Before your passphrase: what an earlier Chatty found, if it stopped itself. `page`: what follows covers the terminal.
+pub(super) fn tell_of_attack(page: bool) {
+    let Some(note) = crate::integrity::attack_note_here().filter(|_| !TOLD.swap(true, Ordering::SeqCst)) else { return };
+    eprintln!("\nWARNING: {note}\n");
+    if page {
+        let _ = ask("Press Enter to go on.");
+    }
+}
+
+/// You were told, and opened your keys all the same: it is not said again. (A script doesn't tell you: then it is.)
+fn forget_attack(store: &KeyStore) {
+    if TOLD.load(Ordering::SeqCst) && interactive() {
+        crate::integrity::forget_attack_note(&store.home);
+    }
+}
+
 /// You just said that Chatty may look, so the file that says it may not is out of date.
 pub(super) fn look_from_now_on(store: &KeyStore) {
     let _ = std::fs::remove_file(store.home.join(NOT_WATCHING));
@@ -88,6 +107,8 @@ pub(super) fn ask_about_note() -> Result<()> {
 
 /// Look at other programs for spy tools, and at devices, or do not, as your (unlocked) store says.
 pub(super) fn follow_permission(store: &KeyStore) -> Result<()> {
+    crate::integrity::leave_note_in(&store.home); // (also if it was only made now)
+    forget_attack(store);
     follow_answer(store)?;
     let watch = store.watch()?;
     let note = store.home.join(NOT_WATCHING);

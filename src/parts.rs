@@ -41,7 +41,7 @@ pub mod start;
 pub mod wire;
 
 #[cfg(any(target_os = "linux", windows))]
-pub use mine::{give, take, Ended, Others, Over};
+pub use mine::{give, take, take_locks, Ended, Others, Over};
 #[cfg(any(target_os = "linux", windows))]
 use mine::{FILES_ENDED, FILES_SILENT};
 
@@ -129,5 +129,10 @@ mod mine {
     /// The other parts, for the one chat that they are there for. None if the starter made none.
     pub fn take() -> Option<Others> {
         OTHERS.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Where the launcher says that Chatty is to lock, before the chat [takes](take) the rest: the window is there first.
+    pub fn take_locks() -> Option<Channel> {
+        OTHERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.launcher.take_locks()
     }
 }

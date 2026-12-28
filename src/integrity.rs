@@ -51,7 +51,7 @@
 //! keys may not: see `elsewhere` for how it hears what was found, and that nobody looks any more.
 //!
 //! The parts: `linux` and `windows` do the looking, `tools` knows the spy tools
-//! by name, `respond` tells, locks or stops, and `heartbeat` watches the watchdog.
+//! by name, `respond` tells, locks or stops, `note` tells the next start what it was, and `heartbeat` watches the watchdog.
 
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -63,6 +63,7 @@ mod elsewhere;
 mod heartbeat;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod note;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{parse_maps, proc};
 mod respond;
@@ -73,6 +74,10 @@ mod windows;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use elsewhere::{look_at_others, others_are_looked_at, seen_of_others};
 pub use heartbeat::{still_looking, working};
+pub use note::attack_note;
+pub(crate) use note::{attack_note_here, forget_attack_note, leave_note_in};
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use note::{leave_note, noted_since};
 #[cfg(windows)]
 pub(crate) use respond::say_before_stop;
 pub(crate) use respond::tell;
@@ -131,6 +136,8 @@ pub enum Finding {
     Blinded(String),
     /// The watchdog looked no more.
     WatchdogStopped,
+    /// Another part of the chat ended because of what it found in itself.
+    PartStopped(String),
 }
 
 impl Finding {
@@ -145,7 +152,8 @@ impl Finding {
             | Finding::Hardware(_)
             | Finding::WatchedFromStart
             | Finding::Blinded(_)
-            | Finding::WatchdogStopped => Strength::Stop,
+            | Finding::WatchdogStopped
+            | Finding::PartStopped(_) => Strength::Stop,
             Finding::Interference(_) => Strength::Lock,
             // Any program can take any name: what it does counts.
             Finding::ToolName(_) | Finding::NewDevice(_) => Strength::Notify,
@@ -172,6 +180,7 @@ impl fmt::Display for Finding {
             }
             Finding::Blinded(how) => write!(f, "Chatty can no longer see whether something spies on it: {how}"),
             Finding::WatchdogStopped => f.write_str("the part of Chatty that watches for tampering was halted"),
+            Finding::PartStopped(which) => write!(f, "{which} was changed or watched by another program"),
         }
     }
 }

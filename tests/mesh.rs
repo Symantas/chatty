@@ -13,10 +13,10 @@ mod fake_tor;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chatty::client::{Client, Contacts, Options, Security, Target};
-use chatty::crypto::{Identity, PublicIdentity};
+use chatty::crypto::{Clock, Helper, Identity, PublicIdentity, Signer};
 use chatty::files::{FileInbox, InboxLimits, OutgoingFile, MAX_FILE_SIZE};
 use chatty::keystore::Relay;
 use chatty::logging;
@@ -71,7 +71,7 @@ impl chatty::mesh::Inboxes for Inboxes {
 
 struct Person {
     name: String,
-    identity: Arc<Identity>,
+    identity: Arc<Signer>,
     book: Arc<Book>,
     own: Relay,
     tls: Arc<rustls::ServerConfig>,
@@ -82,6 +82,9 @@ struct Person {
     /// `Timing::lasted`: none, so that any link counts as one that lasted
     lasted: Duration,
     options: Options,
+    clock: Clock,
+    /// How long before each try to log in to your own inbox again.
+    returns: Vec<Duration>,
     /// Your inbox and connections are run as in the program: by another part of Chatty (on Linux a thread here, on Windows a
     /// process with all its limits).
     #[cfg(any(target_os = "linux", windows))]
@@ -102,7 +105,7 @@ impl Person {
         let own = Relay::new(&onion(name), 7878, Some(certificate_fingerprint(&cert).unwrap())).unwrap();
         Person {
             name: name.into(),
-            identity: Arc::new(Identity::generate()),
+            identity: Arc::new(Signer::generate()),
             book: Arc::default(),
             own,
             tls: server_config(&cert, &key).unwrap(),
@@ -111,6 +114,8 @@ impl Person {
             first: vec![],
             lasted: Duration::ZERO,
             options: fast(),
+            clock: SystemTime::now,
+            returns: Timing::default().returns,
             #[cfg(any(target_os = "linux", windows))]
             apart: false,
             #[cfg(any(target_os = "linux", windows))]
@@ -155,6 +160,7 @@ impl Person {
         let mut relay = RelayConfig::new(&self.own.host, self.identity.clone(), Some(self.tls.clone()), logging::silent());
         relay.members = Some(Arc::new(Members { me: (self.name.clone(), self.key()), book: self.book.clone() }));
         relay.limits = Limits { member_recheck: Duration::from_millis(100), login_burst: 20, ..Limits::default() };
+        relay.clock = self.clock;
         #[cfg(any(target_os = "linux", windows))]
         let inbox = if self.apart { self.inbox_apart().await } else { Inbox::start(relay, &self.name, 0).await.unwrap() };
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -172,7 +178,7 @@ impl Person {
                 first: self.first.clone(),
                 redial: vec![Duration::from_millis(100), Duration::from_millis(300), Duration::from_millis(1000)],
                 lasted: self.lasted,
-                returns: Timing::default().returns,
+                returns: self.returns.clone(),
                 retire_after: Duration::from_millis(300),
                 check_every: Duration::from_millis(100),
                 dial_timeout: Duration::from_secs(3),
@@ -437,7 +443,7 @@ fn a_friend_who_drops_in_between_is_not_dialed_without_end_either() {
         let tor = FakeTor::start().await;
         let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
         while bob.key().raw() < alice.key().raw() {
-            bob.identity = Arc::new(Identity::generate()); // else he closes his link once she is there
+            bob.identity = Arc::new(Signer::generate()); // else he closes his link once she is there
         }
         friends(&[&alice, &bob]);
         alice.start(&tor).await;
@@ -545,7 +551,7 @@ fn a_forged_inbox_address_gets_nothing_and_never_wins_over_the_real_friend() {
         let (mut alice, mut bob, mut mallory) = (Person::new("alice"), Person::new("bob"), Person::new("mallory"));
         // bob's key is the higher: the one-link rule alone would keep the link he dialed
         while bob.key().raw() < alice.key().raw() {
-            bob.identity = Arc::new(Identity::generate());
+            bob.identity = Arc::new(Signer::generate());
         }
         alice.add(&bob);
         // bob has alice's real key, but mallory's inbox for her (a forged invite)
@@ -676,7 +682,7 @@ fn an_inbox_that_is_your_own_or_two_friends_is_never_dialed() {
         let (mut alice, mut bob) = (Person::new("alice"), Person::new("bob"));
         let (carol, dave) = (Person::new("carol"), Person::new("dave"));
         friends(&[&alice, &bob]);
-        alice.add_as("mallory", *Identity::generate().public(), alice.own.clone());
+        alice.add_as("mallory", *Signer::generate().public(), alice.own.clone());
         alice.add_as("carol", carol.key(), carol.own.clone());
         alice.add_as("dave", dave.key(), carol.own.clone());
         bob.start(&tor).await;
@@ -894,5 +900,90 @@ fn file_speed_with_and_without_parts() {
                 bob.stop(&tor).await;
             }
         }
+    });
+}
+
+/// Days go by, and everyone types their passphrase once a day: nothing is lost, nobody notices, and no connection is made anew.
+#[test]
+fn a_chat_goes_on_over_the_end_of_every_day() {
+    use std::sync::atomic::AtomicU64;
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+    let clock: Clock = || at(NOW.load(Ordering::SeqCst));
+    run(async {
+        let tor = FakeTor::start().await;
+        let day = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() / HOUR * HOUR;
+        NOW.store(day, Ordering::SeqCst);
+        let keys = [Identity::generate(), Identity::generate()];
+        let mut people = [Person::new("alice"), Person::new("bob")];
+        for (person, key) in people.iter_mut().zip(&keys) {
+            person.identity = Arc::new(Signer::with_clock(Helper::new(key, clock()), clock));
+            person.clock = clock;
+            person.returns = vec![Duration::from_millis(50); 3];
+            person.options.look_every = Duration::from_millis(30);
+        }
+        let [mut alice, mut bob] = people;
+        alice.add(&bob);
+        bob.add(&alice);
+        bob.start(&tor).await;
+        alice.start(&tor).await;
+        assert!(until(|| [(&alice, "bob"), (&bob, "alice")].iter().all(|(p, f)| p.mesh().linked().contains(*f))).await);
+        let mut said = 0;
+        let mut talk = async |alice: &Person, bob: &Person| {
+            for _ in 0..3 {
+                said += 1;
+                for (from, to) in [(alice, bob), (bob, alice)] {
+                    from.mesh().send(&direct(&to.name), &format!("{said}")).await.unwrap();
+                    assert_eq!(to.recorder.next_text().await, format!("{said}"));
+                }
+            }
+        };
+        talk(&alice, &bob).await;
+        let before: Vec<Vec<String>> = [&alice, &bob].iter().map(|person| person.recorder.notices()).collect();
+        // So many minutes before their key ends, each types the passphrase: hours before that, or just in time, together or not.
+        let early: [[u64; 5]; 2] = [[300, 3, 8, 200, 1], [40, 90, 2, 5, 1]];
+        let (mut ends, mut typed) = ([day + 25 * HOUR; 2], [0; 2]);
+        while typed.iter().any(|times| *times < 5) || NOW.load(Ordering::SeqCst) < ends[0].max(ends[1]) - 20 * HOUR {
+            let now = NOW.load(Ordering::SeqCst);
+            for (who, person) in [&alice, &bob].into_iter().enumerate() {
+                if typed[who] < 5 && now >= ends[who] - early[who][typed[who]] * MINUTE {
+                    person.identity.renew(Helper::new(&keys[who], clock())).unwrap();
+                    (ends[who], typed[who]) = (now / HOUR * HOUR + 25 * HOUR, typed[who] + 1);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            // For three days they talk now and then, and after that not at all.
+            let end_is_near = ends.iter().any(|end| now.abs_diff(*end) <= 10 * MINUTE);
+            if typed[0].min(typed[1]) < 3 && (now.is_multiple_of(2 * HOUR) || end_is_near) {
+                talk(&alice, &bob).await;
+            }
+            // Around the ends each minute counts.
+            let near = now % HOUR < 15 * MINUTE || now % HOUR >= 50 * MINUTE;
+            NOW.fetch_add(if near { MINUTE } else { 5 * MINUTE }, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(if near { 20 } else { 2 })).await;
+        }
+        talk(&alice, &bob).await;
+        for (person, before) in [&alice, &bob].iter().zip(before) {
+            assert_eq!(person.recorder.notices(), before, "{}", person.name);
+        }
+
+        // Then Alice comes back hours too late. Her chat has waited for her.
+        NOW.fetch_max(ends[1] - 30 * MINUTE, Ordering::SeqCst);
+        bob.identity.renew(Helper::new(&keys[1], clock())).unwrap();
+        NOW.fetch_max(ends[0].max(ends[1]) + 3 * HOUR, Ordering::SeqCst);
+        assert!(until(|| !bob.mesh().linked().contains("alice")).await);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!alice.mesh().is_closed() && !bob.mesh().is_closed(), "{:?}", alice.recorder.notices());
+        alice.identity.renew(Helper::new(&keys[0], clock())).unwrap();
+        alice.mesh().look_again();
+        assert!(until(|| [(&alice, "bob"), (&bob, "alice")].iter().all(|(p, f)| p.mesh().linked().contains(*f))).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        talk(&alice, &bob).await;
+        alice.mesh().close().await;
+        bob.mesh().close().await;
     });
 }

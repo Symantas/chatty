@@ -77,6 +77,7 @@ impl<const N: usize> Locked<N> {
         region.pages.shut();
         let region = Arc::new(region);
         register(&region);
+        crate::hardening::scrub_stack(); // (the tag was made from the secret)
         Locked { region }
     }
 
@@ -88,6 +89,14 @@ impl<const N: usize> Locked<N> {
     /// Use the secret. The page is readable only while `f` runs; if the secret
     /// was changed since it was made, Chatty stops (see `integrity::tamper`).
     pub fn with<R>(&self, f: impl FnOnce(&[u8; N]) -> R) -> R {
+        let result = self.used(f);
+        // Checking the tag alone leaves copies of the secret on the stack and in registers.
+        crate::hardening::scrub_stack();
+        result
+    }
+
+    #[inline(never)]
+    fn used<R>(&self, f: impl FnOnce(&[u8; N]) -> R) -> R {
         let region = &*self.region;
         let tag = region.tag.lock().unwrap_or_else(|e| e.into_inner());
         let open = region.pages.open(pages::Access::Read);
@@ -97,12 +106,27 @@ impl<const N: usize> Locked<N> {
             crate::integrity::tamper(crate::integrity::Finding::SecretModified);
         }
         let secret: &[u8; N] = region.data()[TAG_KEY..TAG_KEY + N].try_into().expect("N bytes");
-        f(secret)
+        let result = f(secret);
+        // Once more: a bit can also be changed after the check above, however long `f` takes. Then `result` may be wrong, and
+        // goes nowhere.
+        if !constant_time_eq(&region.compute_tag(), &*tag) {
+            drop(open);
+            drop(tag);
+            crate::integrity::tamper(crate::integrity::Finding::SecretModified);
+        }
+        result
     }
 
     /// Change the secret in place. As in [`with`](Self::with), the page is open
     /// only while `f` runs, and a secret changed by someone else stops Chatty.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut [u8; N]) -> R) -> R {
+        let result = self.changed(f);
+        crate::hardening::scrub_stack();
+        result
+    }
+
+    #[inline(never)]
+    fn changed<R>(&mut self, f: impl FnOnce(&mut [u8; N]) -> R) -> R {
         let region = &*self.region;
         let mut tag = region.tag.lock().unwrap_or_else(|e| e.into_inner());
         let open = region.pages.open(pages::Access::ReadWrite);
@@ -162,6 +186,7 @@ impl Region {
         self.pages.slice_mut(TAG_KEY + self.len)
     }
 
+    #[inline(never)]
     fn compute_tag(&self) -> [u8; 32] {
         let data = self.data();
         let mut mac = Hmac::<Sha256>::new_from_slice(&data[..TAG_KEY]).expect("HMAC takes any key");
@@ -175,6 +200,7 @@ impl Region {
         self.pages.kept_in_ram()
     }
 
+    #[inline(never)]
     fn verify(&self) -> bool {
         let tag = self.tag.lock().unwrap_or_else(|e| e.into_inner());
         let _open = self.pages.open(pages::Access::Read);
@@ -205,7 +231,9 @@ fn register(region: &Arc<Region>) {
 /// Check every live secret's tag. False if any was changed.
 pub(crate) fn verify_all() -> bool {
     let live: Vec<Arc<Region>> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    live.iter().all(|r| r.verify())
+    let unchanged = live.iter().all(|r| r.verify());
+    crate::hardening::scrub_stack(); // (as in `with`: the thread that checks them lives on)
+    unchanged
 }
 
 /// How many secrets are in guarded memory now.
@@ -726,13 +754,38 @@ mod tests {
         assert!(threads.into_iter().all(|t| t.join().unwrap()));
     }
 
-    /// Run `name` in a child test process with CHATTY_LOCKED_CHILD set; return its exit status.
+    /// Run `name` in a child test process with CHATTY_LOCKED_CHILD set (to `value`); return its exit status.
     fn in_child(name: &str) -> std::process::ExitStatus {
+        in_child_with(name, "1")
+    }
+
+    fn in_child_with(name: &str, value: &str) -> std::process::ExitStatus {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
-            .env("CHATTY_LOCKED_CHILD", "1")
+            .env("CHATTY_LOCKED_CHILD", value)
             .status()
             .unwrap()
+    }
+
+    /// Between the check before a use and the end of the use: one bit, whether that takes no time or some.
+    #[test]
+    fn a_bit_that_flips_while_a_secret_is_used_stops_the_process() {
+        if let Ok(takes) = std::env::var("CHATTY_LOCKED_CHILD") {
+            let secret = Locked::<32>::from_bytes(&[1; 32]);
+            secret.with(|_| {
+                let takes = Duration::from_millis(takes.parse().unwrap());
+                std::thread::sleep(takes / 2);
+                secret.region.pages.protect(pages::Access::ReadWrite);
+                secret.region.data_mut()[TAG_KEY] ^= 1;
+                secret.region.pages.protect(pages::Access::Read);
+                std::thread::sleep(takes / 2);
+            }); // must not return
+            std::process::exit(0);
+        }
+        for takes in ["0", "300"] {
+            let status = in_child_with("locked::tests::a_bit_that_flips_while_a_secret_is_used_stops_the_process", takes);
+            assert_eq!(status.code(), Some(crate::integrity::TAMPER_EXIT), "{takes} ms: {status:?}");
+        }
     }
 
     #[test]

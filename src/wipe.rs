@@ -221,7 +221,7 @@ pub fn finish(home: &Path, agreed: Choices, tools: &Tools) -> Result<Step<Report
 
 /// Whether there is anything of Chatty's in `home`.
 pub fn anything_in(home: &Path) -> bool {
-    names(home).iter().any(|name| name == KEY || is_home_file(name) || name == "inbox")
+    names(home).iter().any(|name| name == KEY || name == crate::keystore::OLD_IDENTITY || is_home_file(name) || name == "inbox")
 }
 
 /// The friends whose files are in `folder`, and how many files each sent.
@@ -432,6 +432,7 @@ impl Eraser<'_> {
         }
         self.remove(&home.join(KEY), true)?;
         self.remove(&home.join(format!("{KEY}.tmp")), true)?;
+        self.remove(&home.join(crate::keystore::OLD_IDENTITY), true)?;
         self.sync(home);
         self.step()?;
         match store.forget_anchor() {
@@ -662,11 +663,15 @@ impl Eraser<'_> {
     }
 }
 
-fn overwrite(path: &Path) -> std::io::Result<()> {
+pub(crate) fn overwrite(path: &Path) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true);
     no_follow(&mut options);
-    let mut file = options.open(path)?;
+    overwrite_open(options.open(path)?)
+}
+
+/// The same for a file that is open to be written, from its start.
+pub(crate) fn overwrite_open(mut file: File) -> std::io::Result<()> {
     let info = file.metadata()?;
     if !info.is_file() {
         return Err(ErrorKind::InvalidInput.into());
@@ -710,7 +715,8 @@ fn is_bridges_file(name: &str) -> bool {
 
 /// In your Chatty folder, apart from the key.
 fn is_home_file(name: &str) -> bool {
-    const FILES: [&str; 7] = ["store.json", "store.last", "store.lock", IN_USE, "online.lock", "not-watching", "tie-asked"];
+    const FILES: [&str; 8] =
+        ["store.json", "store.last", "store.lock", IN_USE, "online.lock", "not-watching", "tie-asked", crate::integrity::note::FILE];
     // What an earlier setup left: store.json.old1
     let old = |name: &str| name.rsplit_once(".old").is_some_and(|(of, n)| ["store.json", "store.last"].contains(&of) && is_number(n));
     FILES.contains(&name.strip_suffix(".tmp").unwrap_or(name)) || old(name) || is_bridges_file(name)
@@ -924,6 +930,8 @@ mod tests {
         "store.last.old2",
         "store.json.tmp",
         "identity.key.tmp",
+        "identity.key.old",
+        "attack-note",
         "not-watching",
         "tie-asked",
         "bridges.txt",

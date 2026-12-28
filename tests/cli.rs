@@ -668,6 +668,64 @@ fn the_window_covers_and_locks_the_chats() {
     assert!(b.finish().success());
 }
 
+/// A contact changes in a running chat only with your passphrase, which it asks for on a page of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_chat_asks_for_your_passphrase_to_change_a_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let tor = runtime.block_on(fake_tor::FakeTor::start());
+    let [alice, bob, network] = two_friends(dir.path(), &tor);
+    let mut b = Running::start(chatty_on_tor(&bob, "bob", &tor, &["chat"]));
+    b.type_line(BOB_PW);
+    b.expect("chatting over Tor");
+    let mut a = Terminal::start_with(&alice, "chat", "stty cols 90 rows 24; ", |command| {
+        command
+            .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
+            .env("CHATTY_TEST_ONION", fake_tor::onion("alice"))
+            .env("CHATTY_TEST_TOR", &network)
+            .env("CHATTY_TEST_SOCKS", tor.socks())
+            .env("CHATTY_STILL", "1")
+            .env("TERM", "xterm-256color");
+    });
+    let enter = |a: &mut Terminal, text: &str| {
+        a.type_keys(text);
+        std::thread::sleep(Duration::from_millis(300)); // or Enter would be part of a paste
+        a.type_keys("\r");
+    };
+    let contacts = || text(&run(&alice, &["contacts"], &format!("{ALICE_PW}\n")));
+    a.expect("Welcome back");
+    enter(&mut a, ALICE_PW);
+    b.expect("alice is online");
+    b.type_line("pizza");
+    a.expect("pizza");
+    let ask = |a: &mut Terminal| {
+        a.seen.clear();
+        enter(a, "/remove bob");
+        a.expect("yes/no");
+        std::thread::sleep(Duration::from_secs(1)); // (what comes at once is no answer)
+        a.type_keys("\x1b[B"); // from No to Yes
+        a.type_keys("\r");
+        a.expect("is needed"); // (the page)
+    };
+    ask(&mut a);
+    a.type_keys("\x1b");
+    a.expect("kept");
+    a.expect("pizza"); // (what was read is still there)
+    assert!(contacts().contains("bob"));
+    ask(&mut a);
+    enter(&mut a, "not it");
+    a.expect("Caps");
+    enter(&mut a, ALICE_PW);
+    a.expect("removed");
+    assert!(!a.text().contains(ALICE_PW));
+    assert!(!contacts().contains("bob"));
+    a.type_keys("\x11"); // Ctrl-Q
+    a.finish();
+    b.type_line("/quit");
+    b.finish();
+}
+
 /// `run`, on a computer whose user's own folders are all in `user`.
 fn run_as(user: &Path, home: &Path, args: &[&str], input: &str) -> Output {
     let mut command = chatty(home);
@@ -849,7 +907,8 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
     assert!(chosen.status.success() && text(&chosen).contains("no way back"), "{}", text(&chosen));
     std::fs::write(home.join("notes.txt"), "mine").unwrap();
 
-    let open = || {
+    let key = std::fs::read(home.join("identity.key")).unwrap();
+    let open = |attacked: bool| {
         let mut chat = Terminal::start_with(&home, "chat", "stty cols 90 rows 24; echo pid=$$; exec ", |command| {
             command
                 .env("CHATTY_TOR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake-tor.sh"))
@@ -861,6 +920,14 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
                 .env_remove("CHATTY_ALLOW_DEBUGGING")
                 .env("TERM", "xterm-256color");
         });
+        if attacked {
+            // What was found the last time comes before the page that asks for the passphrase.
+            chat.expect("Press Enter to go on");
+            let said = chat.text();
+            assert!(said.contains("Chatty stopped itself on") && !said.contains("Welcome back"), "{said}");
+            assert!(said.contains("debugger is attached") || said.contains("the network part was changed"), "{said}");
+            chat.type_keys("\r");
+        }
         chat.expect("Welcome back");
         let shown = chat.text();
         let starter = shown.split("pid=").nth(1).unwrap().lines().next().unwrap().trim();
@@ -873,7 +940,7 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
         (chat, pid)
     };
 
-    let (mut chat, pid) = open();
+    let (mut chat, pid) = open(false);
     // Nobody pulls the files from under an open chat.
     let refused = run(&home, &["wipe", "--yes"], "");
     assert!(!refused.status.success() && text(&refused).contains("Chatty is open in"), "{}", text(&refused));
@@ -890,7 +957,9 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
         let shown = chat.finish();
         assert!(!shown.contains("Erasing.") && home.join("identity.key").exists() && home.join("store.json").exists(), "{shown}");
         // Strangers speak to the network part: that it says so must not cost you your key.
-        let (mut watched, pid) = open();
+        assert!(std::fs::read(home.join("identity.key")).unwrap() == key, "the key file was changed");
+        let (mut watched, pid) = open(true);
+        assert!(!home.join("attack-note").exists(), "it was said, and the keys were opened since");
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let starter = stat.rsplit_once(')').unwrap().1.split_ascii_whitespace().nth(1).unwrap();
         let children = std::fs::read_to_string(format!("/proc/{starter}/task/{starter}/children")).unwrap();
@@ -902,7 +971,7 @@ fn an_open_chat_erases_itself_by_the_panic_key_or_after_a_countdown() {
         watched.expect("watched by another program");
         let shown = watched.finish();
         assert!(!shown.contains("press Ctrl-C") && home.join("identity.key").exists(), "{shown}");
-        (chat, _) = open();
+        (chat, _) = open(true);
     } else {
         eprintln!("skipped: no ptrace on a closed process here");
     }

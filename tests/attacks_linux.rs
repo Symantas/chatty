@@ -486,12 +486,13 @@ impl Memory {
         regions.collect()
     }
 
-    /// How often `text` is in what Chatty can write to, or has closed for now (a small region): as UTF-8, or a character at a time as the input line keeps it.
+    /// How often `text` is in what Chatty can write to, or has closed for now (a small region): as UTF-8, a character at a time as an
+    /// input line would keep it, or a cell for each as it is drawn.
     fn count(&self, text: &str) -> usize {
         let wide: Vec<u8> = text.chars().flat_map(|c| u32::from(c).to_le_bytes()).collect();
         let regions = self.regions(|access, size| access.starts_with("rw") || size <= 16 * 4096);
         assert!(regions.iter().map(Vec::len).sum::<usize>() > 100_000, "the memory could be read");
-        regions.iter().map(|region| occurrences(region, text.as_bytes()) + occurrences(region, &wide)).sum()
+        regions.iter().map(|region| occurrences(region, text.as_bytes()) + occurrences(region, &wide) + drawn(region, text)).sum()
     }
 }
 
@@ -503,6 +504,13 @@ fn read_without_a_file(pid: u32, address: usize, buffer: &mut [u8]) -> std::io::
     // SAFETY: writes only to `buffer`, at most its length. The other address is only read, by the kernel.
     let read = unsafe { libc::process_vm_readv(pid as libc::pid_t, &here, 1, &there, 1, 0) };
     usize::try_from(read).map_err(|_| std::io::Error::last_os_error())
+}
+
+/// How often `text` stands in the cells of a window in `data`: each begins with its character, and they are aligned.
+fn drawn(data: &[u8], text: &str) -> usize {
+    let (cell, text) = (std::mem::size_of::<ratatui::buffer::Cell>(), text.as_bytes());
+    let starts = (0..data.len().saturating_sub(cell * text.len())).step_by(8).filter(|at| data[*at] == text[0]);
+    starts.filter(|at| text.iter().enumerate().all(|(i, c)| data[at + i * cell] == *c)).count()
 }
 
 /// How often `wanted` is in `data`. (The C library's search: Rust's own would be slow in a debug build.)
@@ -755,7 +763,7 @@ fn chatty_runs_in_a_sandbox() {
     closed(if free > 0 { Outcome::GotIn(proof) } else { Outcome::Refused(proof) });
 }
 
-// --- weakness 5: a locked chat ---------------------------------------------------------------
+// --- weakness 5, closed: a locked chat ---------------------------------------------------------------
 
 /// Alice in a chat, and an attacker who is root with its memory open.
 fn read_by_root() -> Result<(Lab, Window, Attacker), Outcome> {
@@ -799,7 +807,7 @@ fn a_locked_chat_keeps_the_draft() {
         window.lock();
         Ok(kept(&window, "the draft", || attacker.count(&draft)))
     };
-    open_until("phase 4", attack().unwrap_or_else(|cannot| cannot));
+    closed(attack().unwrap_or_else(|cannot| cannot));
 }
 
 #[test]
@@ -820,5 +828,44 @@ fn a_locked_chat_keeps_a_message_that_came_since() {
         window.terminal.expect(&unread); // it had come
         Ok(outcome)
     };
-    open_until("phase 4", attack().unwrap_or_else(|cannot| cannot));
+    closed(attack().unwrap_or_else(|cannot| cannot));
+}
+
+/// All files in a folder and the folders in it, in bytes.
+fn size_of(folder: &Path) -> u64 {
+    let entries = std::fs::read_dir(folder).unwrap().flatten();
+    entries.map(|entry| if entry.path().is_dir() { size_of(&entry.path()) } else { entry.metadata().map_or(0, |file| file.len()) }).sum()
+}
+
+/// What a friend writes to a locked Chatty stays in its memory: none of it is written to the disk.
+#[test]
+fn a_flood_at_a_locked_chat_writes_to_the_disk() {
+    const LINES: u64 = 80; // (many more at once, and bob's own Chatty refuses some)
+    const EACH: u64 = 1900;
+    let attack = || {
+        let (mut lab, mut window, _attacker) = read_by_root()?;
+        window.lock();
+        let parts: Vec<u32> = family(window.pid).into_iter().chain([window.pid]).filter(|pid| is_chatty(*pid)).collect();
+        let written = || -> u64 {
+            let of = |pid: &u32| {
+                let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+                io.lines().find_map(|line| line.strip_prefix("write_bytes: ")?.parse::<u64>().ok()).unwrap_or(0)
+            };
+            parts.iter().map(of).sum()
+        };
+        let before = (size_of(&lab.alice()), written());
+        for n in 0..LINES {
+            lab.bob.type_line(&format!("{n} {}", "x".repeat(EACH as usize)));
+        }
+        let last = canary();
+        lab.bob.type_line(&last);
+        std::thread::sleep(Duration::from_secs(3)); // (its count is drawn a digit at a time: nothing to wait for)
+        let after = (size_of(&lab.alice()), written());
+        window.unlock();
+        window.terminal.expect(&last); // they had come
+        let grown = after.0.saturating_sub(before.0).max(after.1.saturating_sub(before.1));
+        let proof = format!("{} kB of messages came while it was locked, and {} kB were written", LINES * EACH / 1000, grown / 1000);
+        Ok(if grown > LINES * EACH / 10 { Outcome::GotIn(proof) } else { Outcome::Refused(proof) })
+    };
+    closed(attack().unwrap_or_else(|cannot| cannot));
 }

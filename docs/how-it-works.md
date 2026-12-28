@@ -26,12 +26,12 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    that secret sealed under your recovery code, which has 128 random bits: the
    code stands in for the computer, never for the passphrase.
 2. **Handshake.** Each conversation starts with two key exchanges at once,
-   X25519 and ML-KEM-768, whose fresh *ephemeral* keys are **signed** with the
-   identity keys, in three messages: the initiator's X25519 and ML-KEM keys
+   X25519 and ML-KEM-768, whose fresh *ephemeral* keys are **signed** with
+   [helper keys](#the-helper-key), in three messages: the initiator's X25519 and ML-KEM keys
    (*init*); the friend's X25519 key and a secret only the initiator's ML-KEM
    key opens, with a hash of the init (*reply*); and the initiator signing the
-   hashes of both (*confirm*). Chatty checks every signature against the key you verified by
-   comparing safety numbers, so a man-in-the-middle cannot produce them.
+   hashes of both (*confirm*). Chatty checks every signature, through the certificate
+   that comes with it, against the key you verified by comparing safety numbers, so a man-in-the-middle cannot produce them.
    Each side starts using the new session only once the friend has signed
    *its own* fresh key: an old or delayed handshake message, replayed by a
    relay at any time (even after a restart), is answered at most, and never
@@ -122,10 +122,10 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    1. the visitor says only that they know whose inbox they want: an HMAC under
       a key made from the owner's identity key, which is in the invite code. A
       visitor who gets that wrong is turned away and learns nothing;
-   2. the inbox signs that it is its owner's. If the signature isn't that
-      friend's, the visitor hangs up, having said nothing of who they are, and
+   2. the inbox signs, with its owner's [helper key](#the-helper-key), that it is its owner's.
+      If the signature isn't that friend's, the visitor hangs up, having said nothing of who they are, and
       you are warned;
-   3. the visitor gives their name and key, and signs both together with the
+   3. the visitor gives their name and key, and signs both, with a helper key too, together with the
       owner's key, the inbox's name (the address they dialed) and fresh random
       numbers from both;
    4. the inbox lets them in, or not.
@@ -168,7 +168,11 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    The last part carries the SHA-256 of the whole file. Only files from
    verified contacts are accepted, at most 3 at once from each, over all your links to them, none larger
    than 1 GB (or `--max-file-size`), and none that would leave less than
-   1 GB free on your disk. The parts must add up to the size the
+   1 GB free on your disk. While your window is locked, at most 1 GB of each
+   friend's files is written, over all your links to them, counted anew at each lock. What counts is what
+   was written, not the size that a file claims: so a friend can't find out for less than 1 GB whether
+   you are locked. A file beyond that is cut off, also in the middle. Whoever sends a file that is refused, for
+   whatever reason, is told only that you take no more files right now. The parts must add up to the size the
    first one announced and arrive in order; they are written to a private
    temporary file, not kept in memory, and the file only gets its name
    once the checksum matches, marked as coming from the internet (Windows'
@@ -317,6 +321,40 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    inbox belongs to one person, so Chatty neither saves nor dials one that is
    your own or that another contact has already.
 
+### The helper key
+
+A chat has to sign each login and each handshake, for as long as it runs. Your identity key doesn't stay
+in memory for that. When you type your passphrase, it signs a **certificate** for a new Ed25519 key, the helper key, and is
+wiped. The helper key then signs in its place.
+
+- **What a certificate says:** the helper key, since when it counts and until when, and whose it is. It
+  counts for a day after the unlock, from the last full hour: 24 to 25 hours in all. Chatty refuses one that would count for longer
+  or that names more of the time than the hour, and a login or handshake that the identity key signed itself.
+- **In every signature:** what is signed holds the certificate too, so no other can be put in its
+  place. Every message brings its own, so a new helper key in the middle of a handshake breaks nothing.
+- **A new one at each unlock.** Friends see the certificate, so a change at once would show them when you
+  unlocked. The old key goes on signing until the next full hour if it still counts, and is wiped then.
+- **What it opened ends with it.** A login and a session last until the first of the two helper keys that opened them runs
+  out, and 10 minutes more, also if nothing is said. Then both sides end them, by the clock and by the time that went by. For
+  an open chat you notice nothing of this: in the last hour each side renews its own part with its new key. A login is signed
+  again on the same connection, and a session gives way to a new one. The 10 minutes are there because a
+  new key may start only as the old one ends.
+- **After a day it signs nothing more.** Chatty asks for your passphrase before that, and goes offline
+  without it ([what you see](using-chatty.md#once-a-day)).
+- **What it can't do:** change your contacts or groups, sign an invite code or make another helper key. A running chat asks for
+  your passphrase for each change of that kind.
+
+Whoever steals your helper key, from memory, can log in and start new handshakes as you until its day is over, and stay for
+10 minutes after that at most. That goes on after you lock, unlock or quit, as nothing takes a certificate back. They can't read chats that you have, nor pose
+to you as your friends.
+
+Each side looks at **its own clock** to see whether a certificate counts. It allows 10 minutes at the start, for clocks that differ a
+little, and nothing at the end. If the time doesn't fit, there is no connection, and Chatty says that a clock is wrong; it
+believes that only from an inbox that proved whose it is. If your clock is set back, old helper keys of your friends
+count for you again, stolen ones too.
+
+### Libraries
+
 All cryptography comes from widely used, audited Rust libraries: the
 [RustCrypto](https://github.com/RustCrypto) and
 [dalek](https://github.com/dalek-cryptography) crates for the end-to-end
@@ -459,8 +497,13 @@ before use.
   once the re-key completes: a relay can hold back the handshake, and then
   what you write waits, unsent, once the old session has reached its limit
   (you are warned after a minute). Confirmations, which say nothing you
-  wrote, still use it. Someone who has your unlocked identity key can simply run new
-  handshakes as you.
+  wrote, still use it. Someone who has your helper key can run new handshakes as you
+  until its day is over (what they opened ends 10 minutes later), and someone who has your identity key can for as long as you use it.
+- **A clock that is set back.** Your Chatty then takes helper keys of your friends that had run out, so
+  one that was stolen counts again. Let your computer set its clock by itself, and look at it if
+  Chatty says that a clock is wrong.
+- **A friend who spends 1 GB to learn whether you are locked.** While you are, Chatty saves no more than that
+  from each friend, and a friend whose Chatty is changed can see where it stops. You see a notice of the refused file.
 - **Skipped verification.** If you add a contact without comparing the safety
   number (or with `--yes`), you are trusting whoever handed you the key.
 - **Denial of service by the relay.** A malicious relay can always drop
@@ -508,6 +551,7 @@ These gaps are known, and a change to Chatty could close or narrow them:
 - **An old contact list put back** is noticed only by this computer's keyring
   (see "Your contact list" above). Friends could notice too, if your Chatty
   told theirs, encrypted, which version of its list is the newest.
-- **Malware that gets to your unlocked identity key can copy it.** If the key
+- **Malware that gets to your identity key as you unlock Chatty can copy it.** It is in memory only for that moment,
+  and when you confirm a change of your contacts. If the key
   were kept in a hardware token, such as a security key, malware could use it
   while it's plugged in, but not take it away.

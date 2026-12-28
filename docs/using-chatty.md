@@ -54,11 +54,17 @@ of the chat then says how many are gone, and whose they were.
   again. Not every terminal tells Chatty that you left: in tmux, turn on
   `focus-events`.
 - **Locked.** After 10 minutes without a key or click, or at once with Ctrl-L,
-  Chatty asks for your passphrase. Friends can still reach you meanwhile. The
+  Chatty asks for your passphrase. Friends can still reach you meanwhile, for the
+  rest of [the day](#once-a-day). The
   messages you had read are gone after that. Those you haven't read wait for
-  you, and so does what you had half typed.
+  you, and so does what you had half typed: encrypted, until your passphrase opens
+  them ([what that can't hide](memory-protection.md#what-a-locked-window-still-holds)).
+  A passphrase you leave half typed is forgotten after a minute. It also locks when the computer
+  goes to sleep, when you lock your desktop, and when another user comes to the
+  front ([how, and where it can't](memory-protection.md#when-the-computer-sleeps-or-you-lock-it)).
 - **Cleared.** A message goes an hour after you read it: after it was on the
-  screen, and you did something. `/clear` forgets a chat at once, and
+  screen, and you did something. `/clear` forgets a chat at once, with what you
+  had half typed there, and
   `/clear all` every chat. Your friends keep their own copies. Security warnings
   stay in Home until you clear it.
 
@@ -67,8 +73,27 @@ Chatty still runs and you copied nothing else. On Windows it stays out of the
 clipboard's history and off your other devices. On Linux, Chatty asks for that
 where `wl-copy` can pass it on.
 
-The simple view (`--simple`) and plain output can't do any of this, except for
-the clipboard: what they print stays in your terminal.
+### Once a day
+
+Chatty needs your passphrase once a day, also if its window never locks: the key that shows friends that it's you counts for a
+day only ([why](how-it-works.md#the-helper-key)). Every time you unlock the window, a new day begins.
+
+- An hour before, it tells you. To get it done then, type `/lock` and your passphrase.
+- Ten minutes before, the window locks.
+- If you don't type it in time, you go offline: friends can't reach you, and chats that are open end. Type it, and
+  you are online again.
+
+The simple view and plain output can't ask for it. They tell you, and go offline after a day: leave with `/quit`,
+and start Chatty again.
+
+**The clocks have to be right,** on your computer and your friend's. If they differ too much, you can't connect, and
+Chatty says so: check the date, the time and the time zone on both. Don't set a clock back for longer than you must, as
+[old keys count again](how-it-works.md#threat-model) then.
+
+### In the simple view
+
+The simple view (`--simple`) and plain output can't cover, lock or clear anything: what they print
+stays in your terminal. Only the clipboard is looked after there too.
 
 You can change the times, or turn each of these off: see [Settings](#settings).
 
@@ -82,7 +107,7 @@ If you'd rather type than use the menu:
 | `/msg bob hi` | send one message without switching |
 | `/send photo.jpg`, `/send bob photo.jpg` | send a photo, without its hidden details |
 | `/send! report.pdf`, `/send! bob report.pdf` | send any other file, as it is |
-| `/clear`, `/clear all` | forget the messages of this chat, or of all, in this window |
+| `/clear`, `/clear all` | forget the messages of this chat, or of all, in this window, and what is half typed there |
 | `/lock` | hide the chats until you type your passphrase |
 | `/offline`, `/online` | [appear offline](#appearing-offline), and show yourself again |
 | `/invite` | your invite code and safety number |
@@ -91,6 +116,9 @@ If you'd rather type than use the menu:
 | `/remove bob` | forget a contact |
 | `/newgroup friends bob carol`, `/groupadd friends dave` | groups (each member creates the same group on their side) |
 | `/contacts`, `/help`, `/quit` | |
+
+A change to your friends or groups needs your passphrase each time: Chatty asks for it on a page of its own, and Esc leaves
+everything as it was. The simple view and plain output can't ask, and name the command for a terminal instead.
 
 If a contact and a group share a name, `@bob` means the contact and `[bob]`
 the group, as in `/msg @bob hi`.
@@ -127,6 +155,10 @@ something when opened, such as programs, installers, web pages and older Office
 documents, get a `_` added (`setup.exe_`, `letter.doc_`), and on Windows every file is marked as downloaded from the
 internet, so Windows warns before opening it. Treat them like email
 attachments.
+
+While Chatty is locked, it saves at most 1 GB of files from each friend, so that nobody can fill or wear out your disk while
+you are away. What is beyond that is refused, also in the middle of a file, and you see a notice. Your friend is told only that
+you take no more files right now, and can send it again later.
 
 To change the size limit, start the chat with `chatty chat
 --max-file-size 4000` (in MB). Both of you need the same setting.

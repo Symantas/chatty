@@ -399,7 +399,7 @@ mod linux {
 
         /// Chatty has ended, with `code`. End the rest, and say how all of it ended.
         fn end(mut self, code: i32) -> i32 {
-            use crate::integrity::{DEBUGGED_EXIT, TAMPER_EXIT};
+            use crate::integrity::{Finding, DEBUGGED_EXIT, TAMPER_EXIT};
             while crate::integrity::stopping() {
                 std::thread::sleep(Duration::from_millis(100)); // another thread ended them, and will end this process
             }
@@ -413,9 +413,11 @@ mod linux {
             let failed = self.failed.map(|(part, how, _)| (part, how));
             if let Some((part, TAMPER_EXIT | DEBUGGED_EXIT)) = failed {
                 eprintln!("chatty: {part} was changed or watched by another program, so Chatty stopped.");
+                serving.leave_note(Finding::PartStopped(part.to_string()));
             }
             // Only the part with your keys can say so: who gets into another must not have your key erased.
             if code == DEBUGGED_EXIT {
+                serving.leave_note(Finding::Debugger(Part::KeyHolder.to_string()));
                 if let Some(home) = serving.to_erase() {
                     crate::cli::count_down(&home);
                 }
@@ -729,7 +731,7 @@ mod windows {
 
     /// Wait until Chatty and its other parts have ended: one goes with the others. How all of it ended.
     fn wait(chatty: &Owned, workers: &[Working; 2], serving: &Serving) -> i32 {
-        use crate::integrity::{DEBUGGED_EXIT, TAMPER_EXIT};
+        use crate::integrity::{Finding, DEBUGGED_EXIT, TAMPER_EXIT};
         let all = [chatty.0, workers[0].worker.handle(), workers[1].worker.handle()];
         let mut until = None; // once another part has ended: only Chatty itself is waited for
         let code = loop {
@@ -760,10 +762,12 @@ mod windows {
                 changed = true;
                 let found = found.get().map(|found| format!(" ({found})")).unwrap_or_default();
                 eprintln!("chatty: {part} was changed or watched by another program{found}, so Chatty stopped.");
+                serving.leave_note(Finding::PartStopped(part.to_string()));
             }
         }
         // (Only the part with your keys is believed that a debugger was there: whoever is in another could say so, too.)
         if code == DEBUGGED_EXIT {
+            serving.leave_note(Finding::Debugger(Part::KeyHolder.to_string()));
             if let Some(home) = serving.to_erase() {
                 crate::cli::count_down(&home); // (in a window of its own, which goes on after this process)
             }

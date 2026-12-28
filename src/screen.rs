@@ -82,6 +82,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// How a part of a line looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Style {
     Plain,
     Time,
@@ -96,6 +97,9 @@ pub enum Style {
 }
 
 impl Style {
+    const ALL: [Style; 8] =
+        [Style::Plain, Style::Time, Style::Sender, Style::Group, Style::Notice, Style::Warning, Style::File, Style::Own];
+
     /// The terminal's escape sequence for it (only Chatty's own text is ever styled).
     pub fn ansi(self) -> &'static str {
         match self {
@@ -153,6 +157,31 @@ impl Line {
 
     pub fn text(&self) -> String {
         self.parts.iter().map(|(_, text)| text.as_str()).collect()
+    }
+
+    /// Its parts as bytes, to be encrypted: the style, the length and the text of each.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(self.parts.iter().map(|(_, text)| 5 + text.len()).sum()));
+        for (style, text) in &self.parts {
+            bytes.push(*style as u8);
+            // (nothing here comes near 4 GB)
+            bytes.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_be_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        bytes
+    }
+
+    /// The parts that [`Line::to_bytes`] wrote. Which chat it belongs to is not in them.
+    pub fn from_bytes(mut bytes: &[u8]) -> Option<Line> {
+        let mut parts = Vec::new();
+        while let Some((style, rest)) = bytes.split_first() {
+            let style = Style::ALL.into_iter().find(|known| *known as u8 == *style)?;
+            let (length, rest) = rest.split_first_chunk()?;
+            let (text, rest) = rest.split_at_checked(usize::try_from(u32::from_be_bytes(*length)).ok()?)?;
+            parts.push((style, std::str::from_utf8(text).ok()?.to_owned()));
+            bytes = rest;
+        }
+        Some(Line::new(parts))
     }
 
     /// The line with its styles, as escape sequences for a terminal.
@@ -268,6 +297,12 @@ pub trait Screen: Send + Sync {
     /// Hide the chats until your passphrase is typed; false if this screen can't.
     fn lock(&self) -> bool {
         false
+    }
+
+    /// Ask for your passphrase, saying `why`, until `check` accepts one. False if you would rather not, or
+    /// Chatty locked meanwhile. None if this screen can't ask that.
+    fn passphrase_for(&self, _why: String, _check: crate::app::Check) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async { None })
     }
 
     /// Forget what was said; false if this screen can't: what is printed stays printed.
@@ -524,6 +559,17 @@ mod tests {
         assert!(notice("WARNING: invalid handshake").is_warning());
         assert_eq!(chat_key("bob", false), "bob");
         assert_eq!(chat_key("friends", true), "#friends");
+    }
+
+    #[test]
+    fn a_line_comes_back_from_its_bytes() {
+        let line = Line::new(Style::ALL.iter().map(|style| (*style, format!("{style:?} ž"))).collect());
+        let bytes = line.to_bytes();
+        assert_eq!(Line::from_bytes(&bytes), Some(line));
+        assert_eq!(Line::from_bytes(&[]), Some(Line::new(vec![])));
+        assert!([&bytes[..bytes.len() - 1], &[9, 0, 0, 0, 0], &[0, 0], &[0, 255, 255, 255, 255], &[0, 0, 0, 0, 1, 0xff]]
+            .iter()
+            .all(|bytes| Line::from_bytes(bytes).is_none()));
     }
 
     #[test]
