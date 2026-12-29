@@ -38,8 +38,8 @@ pub(crate) use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
 };
 pub(crate) use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW, Thread32First, Thread32Next, MODULEENTRY32W,
-    PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Thread32First, Thread32Next, MODULEENTRY32W, TH32CS_SNAPMODULE,
+    TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 pub(crate) use windows_sys::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP};
 pub(crate) use windows_sys::Win32::System::Memory::{
