@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. Free for noncommercial use: PolyForm Noncommercial 1.0.0. See the file LICENSE beside src/.
+// Copyright (c) 2026 Symantas. MIT or Apache 2.0, as you choose: see LICENSE-MIT and LICENSE-APACHE beside src/.
 
 //! Reads what a person types at a terminal, or what a program sends through a pipe, and keeps
 //! no copy of it: every buffer in here is overwritten as soon as its bytes were handed on.

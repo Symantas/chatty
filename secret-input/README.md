@@ -56,13 +56,10 @@ It has not been audited by anyone outside the project.
 
 ## License
 
-Free for any noncommercial purpose, under the
-[PolyForm Noncommercial License 1.0.0](https://github.com/Symantas/chatty/blob/main/secret-input/LICENSE).
-You may use it, change it and pass it on. To make money with it, in a product or
-at a company, [ask me](https://github.com/Symantas) for permission first.
-
-This is not an open source license: a project whose own license allows commercial
-use can't pass that right on for this library.
+Open source, under the
+[MIT license](https://github.com/Symantas/chatty/blob/main/secret-input/LICENSE-MIT) or the
+[Apache License 2.0](https://github.com/Symantas/chatty/blob/main/secret-input/LICENSE-APACHE),
+as you choose. The rest of Chatty is not open source.
 
 ## Where it comes from
 

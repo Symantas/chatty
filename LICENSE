@@ -17,8 +17,8 @@ What others made keeps its own license, and this file does not change that:
 - the font Atkinson Hyperlegible Next, under the license in
   assets/AtkinsonHyperlegibleNext-LICENSE.txt
 
-The library in secret-input/ has a license of its own, secret-input/LICENSE: it
-is free for noncommercial use. What this file forbids does not apply to it.
+The library in secret-input/ is open source, under the licenses in that folder:
+MIT or Apache 2.0, as you choose. What this file forbids does not apply to it.
 
 Linux loads a kernel guard only under the GPL. So bpf/chatty_guard.bpf.c, the
 program built from it (src/guard/chatty_guard.bpf.o) and its test bpf/check.c

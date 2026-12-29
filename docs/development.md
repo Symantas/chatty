@@ -208,4 +208,4 @@ The kernel guard's C source, `bpf/chatty_guard.bpf.c`, is compiled ahead of
 time into `src/guard/chatty_guard.bpf.o`, so building Chatty needs no clang.
 The kernel loads such programs only under a GPL-compatible licence: that file
 and `bpf/check.c` are `GPL-2.0-only`. `secret-input/` is
-free for noncommercial use (`secret-input/LICENSE`). For the rest of Chatty all rights are reserved (`LICENSE`).
+open source, under MIT or Apache 2.0. For the rest of Chatty all rights are reserved (`LICENSE`).

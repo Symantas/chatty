@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. Free for noncommercial use: PolyForm Noncommercial 1.0.0. See the file LICENSE beside src/.
+// Copyright (c) 2026 Symantas. MIT or Apache 2.0, as you choose: see LICENSE-MIT and LICENSE-APACHE beside src/.
 
 //! What the bytes of a terminal mean: UTF-8, control characters, and the escape sequences of
 //! xterm and those that follow it. The bytes come from outside: whatever they are, this never

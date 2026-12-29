@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. Free for noncommercial use: PolyForm Noncommercial 1.0.0. See the file LICENSE beside src/.
+// Copyright (c) 2026 Symantas. MIT or Apache 2.0, as you choose: see LICENSE-MIT and LICENSE-APACHE beside src/.
 
 //! Lines of standard input, read byte by byte: so nothing is read ahead, and no buffer keeps a
 //! line that came before. (A program started later gets what comes after it, too.)
