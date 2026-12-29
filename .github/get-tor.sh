@@ -6,7 +6,7 @@ version=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' src/tor_bundle.rs
 file=tor-expert-bundle-linux-$(uname -m)-$version.tar.gz
 home="target/tmp/data with tor/chatty/tor"
 work=$(mktemp -d)
-for try in 1 2 3; do
+for _ in 1 2 3; do
     for site in https://dist.torproject.org/torbrowser https://archive.torproject.org/tor-package-archive/torbrowser; do
         if curl -sSf --max-time 30 -o "$work/$file" "$site/$version/$file" && grep -q "$(sha256sum "$work/$file" | cut -d' ' -f1)" src/tor_bundle.rs; then
             mkdir -p "$home/$version" && chmod 700 "$home" "$home/$version"
