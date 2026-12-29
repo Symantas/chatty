@@ -9,6 +9,10 @@ What each version of Chatty brought, newest first.
 - An open chat that nobody writes in uses about half the processor time that it did, and a third less memory, so it is easier on a laptop's battery. Chatty still compares all of its code every two seconds, in each of its parts.
 - In the terminal, Chatty sleeps until you press a key instead of looking ten times a second.
 
+### Fixed
+
+- On Windows, a Chatty that was ended by force in the instant in which it started could leave a process behind that never ran.
+
 ## 0.8.2
 
 ### New

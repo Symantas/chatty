@@ -243,6 +243,31 @@ fn a_worker_ends_with_the_launcher() {
 }
 
 /// Windows shows a container none of its own threads, so the launcher looks for ones that another program put there.
+/// The starter and the launcher may be ended at any moment while they make the next process.
+#[test]
+fn a_process_stays_only_once_it_runs() {
+    let program = system32().expect("System32").join("cmd.exe");
+    // SAFETY: our own handles, which may wait, to a process that we made and to its first thread.
+    let ends_within = |process: &Owned, time: u32| unsafe { WaitForSingleObject(process.0, time) } == WAIT_OBJECT_0;
+    for runs in [false, true] {
+        let job = UntilItRuns::new().unwrap();
+        let line = wide("cmd /d /k"); // (halted here for good: whether it stays does not hang on what it does)
+        let (end, _other) = one_way().unwrap();
+        let given = inheritable(end.0);
+        let (standard, handles) = ([null_mut(); 3], &[given.0]);
+        let new = New { program: &program, line, standard, handles, job: job.handle(), worker: None };
+        let (process, _thread) = new.create(None).map_err(|(why, _)| why).unwrap();
+        assert!(!ends_within(&process, 0));
+        match runs {
+            true => job.it_runs().unwrap(),
+            false => drop(job),
+        }
+        assert_eq!(ends_within(&process, if runs { 500 } else { 20_000 }), !runs, "runs: {runs}");
+        // SAFETY: as above.
+        unsafe { TerminateProcess(process.0, 1) };
+    }
+}
+
 #[test]
 fn a_thread_put_into_a_worker_is_found() {
     let (worker, _link) = worker(Part::Network, "waiting_worker", &[]);
