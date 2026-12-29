@@ -308,6 +308,8 @@ jobs:
       - name: install.bat downloads the latest release, even with a login to GitHub that no longer works
         shell: pwsh
         run: |
+          curl.exe -fsSL -o "$env:RUNNER_TEMP\latest" "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/SHA256SUMS"
+          if ($LASTEXITCODE -ne 0) { echo 'no release yet: nothing to download'; exit 0 }
           # In place of gh, GitHub's command: says that it is logged in, then fails.
           $gh = Join-Path $env:RUNNER_TEMP 'gh'
           New-Item -ItemType Directory -Path $gh | Out-Null
@@ -422,6 +424,9 @@ jobs:
           $chatty --version
       - name: install.sh downloads the latest release, even with a login to GitHub that no longer works
         run: |
+          if ! curl -fsSL -o "$RUNNER_TEMP/latest" "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/SHA256SUMS"; then
+            echo "no release yet: nothing to download"; exit 0
+          fi
           # In place of gh, GitHub's command: says that it is logged in, then fails.
           mkdir "$RUNNER_TEMP/gh"
           printf '#!/bin/sh\n[ "$1 $2" = "auth token" ]\n' > "$RUNNER_TEMP/gh/gh"

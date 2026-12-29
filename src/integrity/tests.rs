@@ -573,7 +573,9 @@ mod linux_only {
             }
             assert!(!watching());
             let refused = store.unlock(b"passphrase").map(drop).unwrap_err().to_string();
-            assert!(refused.contains("Too many open files") && refused.contains("Your keys stay locked"), "{refused}");
+            // (by its number: musl has other words for it)
+            let none_left = format!("(os error {})", libc::EMFILE);
+            assert!(refused.contains(&none_left) && refused.contains("Your keys stay locked"), "{refused}");
             return;
         }
         assert!(in_child("linux_only::keys_stay_locked_if_the_watchdog_cannot_start").success());
