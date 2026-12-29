@@ -6,7 +6,7 @@ What each version of Chatty brought, newest first.
 
 ### Faster
 
-- An open chat that nobody writes in uses less of the processor (about 40% less on Linux, a quarter less on Windows) and less memory, so it is easier on a laptop's battery. Chatty still compares all of its code every two seconds, in each of its parts.
+- An open chat that nobody writes in uses less of the processor (about 40% less, on Linux and on Windows) and less memory, so it is easier on a laptop's battery. Chatty still compares all of its code every two seconds, in each of its parts.
 - In the terminal on Linux and macOS, Chatty sleeps until you press a key instead of looking ten times a second.
 
 ### Fixed

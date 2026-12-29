@@ -23,6 +23,12 @@ To measure what an open chat that nobody writes in costs (Linux), with nothing e
 cargo test --release --test idle -- --ignored --nocapture
 ```
 
+What each step of the watchdog's look costs on Windows:
+
+```sh
+cargo test --release --lib what_each_step_of_a_look_costs -- --ignored --nocapture
+```
+
 ## Checks and releases
 
 CI (`.github/workflows/tests.yml`) runs the tests once on Linux and once on
