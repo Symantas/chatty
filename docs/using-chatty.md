@@ -381,13 +381,13 @@ certainly not a program that only has a spy tool's name. More in
 
 ## Settings
 
-In the window, the sliders over your chats open Settings:
+In the window, Settings is under your chats:
 
 | | |
 |---|---|
 | Chatty Guard | whether [the extra layers](installing.md#turning-protection-on) are on, what is missing, and turning them on or off |
 | Friends can reach you | off: you [appear offline](#appearing-offline) |
-| Hide chats when you switch windows | whether Chatty is covered while another window is in front |
+| When you switch to another window | hide the chats until you come back, lock Chatty until you type your passphrase, or do nothing |
 | Lock when unused | after 10 or 30 minutes, or never by itself |
 | Forget messages you have read | after 15 minutes or an hour, or when it locks |
 | Passphrase, Recovery code | change it, or make a new code |

@@ -162,7 +162,7 @@ fn what_a_friend_writes_stays_in_a_bubble_and_is_no_button() {
         .shapes
         .iter()
         .filter_map(|shape| match shape {
-            Shape::Fill { area, color, .. } if *color == crate::surface::colors::RAISED => Some(*area),
+            Shape::Fill { area, radius, .. } if radius.contains(&crate::ui::theme::TAIL) => Some(*area),
             _ => None,
         })
         .collect();
@@ -307,7 +307,7 @@ fn a_window_that_is_not_in_front_shows_nothing_and_the_first_click_only_brings_i
     at.happens(FromWindow::Front(false));
     let text = at.text();
     assert!(at.look().files.is_some(), "a file can be dropped from the window in front");
-    assert!(text.contains("covered") && !text.contains("bob") && !text.contains("secret"), "{text}");
+    assert!(text.contains("Your chats are hidden") && !text.contains("bob") && !text.contains("secret"), "{text}");
     at.happens(FromWindow::Pointer { what: Pointer::Pressed, x: 100, y: 140 });
     at.happens(FromWindow::Pointer { what: Pointer::Released, x: 100, y: 140 });
     assert!(at.state().current().unwrap().name() == "bob" && at.text().contains("a secret"));
@@ -623,16 +623,33 @@ fn while_it_starts_the_window_says_what_it_waits_for() {
 fn a_changed_setting_shows_at_once() {
     let mut at = At::bobs();
     at.state().own().go(Page::Settings);
-    at.click("Hide chats when you switch windows");
+    at.click("Hide the chats");
+    at.click("Lock Chatty");
     let (number, act) = at.act().unwrap();
-    assert!(matches!(act, Act::Choose(Choice::Cover(false))) && at.state().habits.cover, "not before it is kept");
+    assert!(matches!(act, Act::Choose(Choice::Away(Away::Lock))) && !at.state().habits.lock_away, "not before it is kept");
     at.came(number, Came::Done);
-    assert!(!at.state().habits.cover);
-    at.click("Hide chats when you switch windows");
+    assert!(at.state().habits.lock_away && at.state().habits.cover);
+    assert!(at.text().contains("Lock Chatty"));
+    at.click("Lock Chatty");
+    at.click("Do nothing");
     let (number, act) = std::iter::from_fn(|| at.act()).find(|(_, act)| matches!(act, Act::Choose(_))).unwrap();
-    assert!(matches!(act, Act::Choose(Choice::Cover(true))));
+    assert!(matches!(act, Act::Choose(Choice::Away(Away::Stay))));
     at.came(number, Came::Refused(String::new()));
-    assert!(!at.state().habits.cover);
+    assert!(at.state().habits.lock_away);
+}
+
+/// Whatever page is open: only the passphrase brings the chats back.
+#[test]
+fn it_locks_as_you_leave_if_you_chose_that() {
+    for lock in [false, true] {
+        let mut at = At::bobs();
+        at.state().own().go(Page::Settings);
+        at.state().habits.lock_away = lock;
+        at.happens(FromWindow::Front(false));
+        at.happens(FromWindow::Front(true));
+        assert_eq!(at.state().door.lock.is_some(), lock);
+        assert_eq!(at.text().contains("Chatty is locked"), lock);
+    }
 }
 
 #[test]
@@ -730,6 +747,10 @@ fn pictures() {
     at.click("More for bob");
     save(&mut at, "menu");
     at.press(KeyCode::Esc);
+    let send = at.state().own().hands.spots().iter().find(|spot| spot.name == "Settings").unwrap().whole;
+    at.happens(FromWindow::Pointer { what: Pointer::Moved, x: send.x as i16 + 4, y: send.y as i16 + 4 });
+    at.happens(FromWindow::Pointer { what: Pointer::Moved, x: 915, y: 25 });
+    save(&mut at, "tip");
     at.app.show(notice("WARNING: a program on this computer that can read other programs' memory is running: gdb"));
     save(&mut at, "warning");
     at.state().own().size = (480, 420);

@@ -518,7 +518,7 @@ fn who_is_chosen_has_a_tick_and_what_opens_a_menu_an_arrow() {
     desk.tap(Tap::Person("bob".into()));
     assert_eq!(count(&desk, Icon::Tick), 1);
     desk.settings(all_set(Guard::Off));
-    assert_eq!(count(&desk, Icon::Down), 2);
+    assert_eq!(count(&desk, Icon::Down), 3);
 }
 
 #[test]

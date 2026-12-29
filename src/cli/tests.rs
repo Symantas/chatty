@@ -1620,7 +1620,7 @@ fn whether_friends_can_reach_you_is_said_or_why_not() {
 #[test]
 fn settings_are_chosen_with_your_passphrase() {
     let mut sh = in_window();
-    for choice in [Choice::Cover(false), Choice::LockAfter(3), Choice::ClearAfter(0)] {
+    for choice in [Choice::Away(crate::app::Away::Stay), Choice::LockAfter(3), Choice::ClearAfter(0)] {
         sh.needs_passphrase(|| Act::Choose(choice));
         done(sh.act(Act::Choose(choice), &[PW]).1);
         let (asked, came) = sh.act(Act::Choose(choice), &[]);
@@ -1688,7 +1688,7 @@ fn a_recovery_code_counts_only_once_it_is_typed_back() {
     shown(&mut sh);
     done(sh.act(Act::CodeDropped, &[]).1);
     assert_eq!(kept(), 1);
-    sh.act(Act::Choose(Choice::Cover(false)), &[PW]);
+    sh.act(Act::Choose(Choice::Away(crate::app::Away::Stay)), &[PW]);
     assert!(!sh.store.protection().unwrap().cover, "your key still opens");
 }
 

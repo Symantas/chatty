@@ -216,47 +216,71 @@ fn settings(own: &Own, pen: &mut Pen<'_, '_>) {
         pen.gap(EDGE);
     }
     let known = own.settings.as_ref();
-    match known.map(|known| &known.guard) {
-        None => pen.block("Chatty Guard", "One moment ...", None),
-        Some(Guard::Off) => {
-            let enable = ("Enable", Button::Main, Tap::Go(Page::Guard));
-            pen.block("Chatty Guard is off", "Extra layers against spy tools and malware.", Some(enable));
+    pen.card(|pen| {
+        pen.gap(NEAR);
+        match known.map(|known| &known.guard) {
+            None => pen.block("Chatty Guard", "One moment ...", None),
+            Some(Guard::Off) => {
+                let enable = ("Enable", Button::Main, Tap::Go(Page::Guard));
+                pen.block("Chatty Guard is off", "Extra layers against spy tools and malware.", Some(enable));
+            }
+            Some(Guard::Partly(missing)) => {
+                let missing = if missing.is_empty() { "Something is missing.".into() } else { format!("Missing: {}.", missing.join(", ")) };
+                pen.block("Chatty Guard is partly on", &missing, Some(("Try again", Button::Main, Tap::Guard(true))));
+                pen.buttons(vec![("Turn off", Button::Word, Tap::Guard(false))]);
+            }
+            Some(Guard::On(without)) => {
+                let about = without.as_deref().unwrap_or("All its extra layers are on.");
+                pen.block("Chatty Guard is on", about, Some(("Turn off", Button::Soft, Tap::Guard(false))));
+            }
         }
-        Some(Guard::Partly(missing)) => {
-            let missing = if missing.is_empty() { "Something is missing.".into() } else { format!("Missing: {}.", missing.join(", ")) };
-            pen.block("Chatty Guard is partly on", &missing, Some(("Try again", Button::Main, Tap::Guard(true))));
-            pen.buttons(vec![("Turn off", Button::Word, Tap::Guard(false))]);
-        }
-        Some(Guard::On(without)) => {
-            let about = without.as_deref().unwrap_or("All its extra layers are on.");
-            pen.block("Chatty Guard is on", about, Some(("Turn off", Button::Soft, Tap::Guard(false))));
-        }
-    }
+        pen.gap(NEAR);
+    });
     pen.gap(GROUPS);
     pen.small("Privacy");
     pen.gap(MENU_PAD + 1);
     let state = pen.state;
-    pen.row("Friends can reach you", End::Switch(view::reachable(state), Tap::Reach));
-    let cover = state.habits.cover;
-    pen.row("Hide chats when you switch windows", End::Switch(cover, Tap::Choose(Choice::Cover(!cover))));
-    for (name, pop) in [("Lock when unused", Pop::LockAfter), ("Forget messages you have read", Pop::ClearAfter)] {
-        pen.row(name, End::Choice(&called(pop, minutes(state, pop)), Tap::Pick(pop)));
-    }
+    pen.card(|pen| {
+        pen.row("Friends can reach you", End::Switch(view::reachable(state), Tap::Reach));
+        let away = away_now(state);
+        pen.row("When you switch to another window", End::Choice(away_name(away), Tap::Pick(Pop::Away)));
+        for (name, pop) in [("Lock when unused", Pop::LockAfter), ("Forget messages you have read", Pop::ClearAfter)] {
+            pen.row(name, End::Choice(&called(pop, minutes(state, pop)), Tap::Pick(pop)));
+        }
+    });
     pen.gap(GROUPS);
     pen.small("Your account");
     pen.gap(MENU_PAD + 1);
-    pen.row("Passphrase", End::Word("Change", Tap::Go(Page::Passphrase)));
-    if let Some(known) = known {
-        let make = |name| End::Word(name, Tap::Go(Page::Code(Step::Ask)));
-        let code =
-            known.recovery.map_or(End::Quiet("Not on this computer"), |there| make(if there { "Make a new one" } else { "Make one" }));
-        pen.row("Recovery code", code);
-        let bridges = if known.bridges.is_empty() { "Set up" } else { "Change" };
-        pen.row("Bridges, for where Tor is blocked", End::Word(bridges, Tap::Go(Page::Bridges)));
-        pen.row("Profiles", End::Word("Open", Tap::Go(Page::Profiles)));
-    }
+    pen.card(|pen| {
+        pen.row("Passphrase", End::Word("Change", Tap::Go(Page::Passphrase)));
+        if let Some(known) = known {
+            let make = |name| End::Word(name, Tap::Go(Page::Code(Step::Ask)));
+            let code =
+                known.recovery.map_or(End::Quiet("Not on this computer"), |there| make(if there { "Make a new one" } else { "Make one" }));
+            pen.row("Recovery code", code);
+            let bridges = if known.bridges.is_empty() { "Set up" } else { "Change" };
+            pen.row("Bridges, for where Tor is blocked", End::Word(bridges, Tap::Go(Page::Bridges)));
+            pen.row("Profiles", End::Word("Open", Tap::Go(Page::Profiles)));
+        }
+    });
     pen.gap(GROUPS);
     pen.buttons(vec![("Erase your keys from this computer", Button::Danger, Tap::Erase)]);
+}
+
+fn away_now(state: &State) -> Away {
+    match (state.habits.lock_away, state.habits.cover) {
+        (true, _) => Away::Lock,
+        (_, true) => Away::Hide,
+        _ => Away::Stay,
+    }
+}
+
+fn away_name(away: Away) -> &'static str {
+    match away {
+        Away::Hide => "Hide the chats",
+        Away::Lock => "Lock Chatty",
+        Away::Stay => "Do nothing",
+    }
 }
 
 /// What a time is set to. 0: never by itself.
@@ -281,6 +305,10 @@ fn called(pop: Pop, minutes: u32) -> String {
 pub(super) fn choices(state: &State, pop: Pop) -> Vec<(String, Choice, bool)> {
     let usual = match pop {
         Pop::Chat => return vec![],
+        Pop::Away => {
+            let now = away_now(state);
+            return [Away::Hide, Away::Lock, Away::Stay].map(|away| (away_name(away).to_owned(), Choice::Away(away), away == now)).into();
+        }
         Pop::LockAfter => [10, 30, 0],
         Pop::ClearAfter => [60, 15, 0],
     };

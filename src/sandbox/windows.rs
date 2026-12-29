@@ -124,8 +124,9 @@ pub fn enter(part: Part, _allowed: &Allowed) -> Result<(), String> {
 
 /// What Windows can't do.
 pub(super) const NOT_ALL: &str =
-    "Windows can't keep the part with your keys from files and connections, but only from starting a program by itself: it could \
-     have Windows or another program of yours do that";
+    "for the part with your keys only partly: it can't start a program by itself, but Windows can't keep it from files and \
+     connections, nor from having another program of yours start one. The parts that speak to the internet, handle files and draw \
+     the window can do none of that";
 
 /// Nor what it does in a terminal.
 const DRAWS: &str = "With --terminal, it also needs the part of Windows that draws windows, to know your keyboard";
@@ -134,8 +135,8 @@ const DRAWS: &str = "With --terminal, it also needs the part of Windows that dra
 /// and nothing takes these limits away again.
 pub(super) fn state() -> super::State {
     match only_process() {
-        Ok(()) if win32k_is_closed().is_ok() => super::State::NotHere(NOT_ALL.into()),
-        Ok(()) => super::State::NotHere(format!("{NOT_ALL}. {DRAWS}")),
+        Ok(()) if win32k_is_closed().is_ok() => super::State::Partly(NOT_ALL.into()),
+        Ok(()) => super::State::Partly(format!("{NOT_ALL}. {DRAWS}")),
         Err(why) => super::State::Open(format!("{} may start programs: {why}", Part::KeyHolder)),
     }
 }

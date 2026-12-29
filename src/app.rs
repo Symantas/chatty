@@ -74,7 +74,7 @@ use kept::{Input, Kept, Said};
 use private::{Door, Habits, Panic, Trying};
 use waiting::Waiting;
 
-pub use acts::{Act, Came, Choice, Compare, Guard, Settings, Wish};
+pub use acts::{Act, Away, Came, Choice, Compare, Guard, Settings, Wish};
 pub use private::{Answer, Check, Erase};
 
 pub const HOME: &str = "Home";

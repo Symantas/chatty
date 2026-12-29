@@ -38,15 +38,15 @@ fn ring_of(state: &State, chat: Option<&Conversation>) -> ([u8; 8], crate::look:
         Some(chat) => sha256(chat.name().as_bytes()).first_chunk().copied(),
     }
     .unwrap_or_default();
-    let color = if chat.is_some() { RINGS[usize::from(seed[7]) % RINGS.len()] } else { colors::YOU_WORD };
+    let color = if chat.is_some() { RINGS[usize::from(seed[7]) % RINGS.len()] } else { colors::YOU };
     let letter = chat.map_or(HOME_NAME, Conversation::name).chars().next().unwrap_or(' ').to_uppercase().collect();
     (seed, color, letter)
 }
 
 /// The ring of someone in a list: for the pages too.
 pub(super) fn small_ring(state: &State, sheet: &mut Sheet<'_, Tap>, x: i32, y: i32, size: i32, chat: Option<&Conversation>) {
-    let (seed, color, letter) = ring_of(state, chat);
-    sheet.ring(x, y, size, seed, color, Some(&letter));
+    let (_, color, letter) = ring_of(state, chat);
+    sheet.face(x, y, size, color, &letter);
 }
 
 /// What Chatty itself said is under this name.
@@ -269,18 +269,27 @@ impl State {
             (Icon::Lock, "Lock now", Tap::Lock),
         ];
         let edge = (SLIM - BUTTON) / 2;
-        // The buttons are over the list, or in a narrow window under it.
-        let list = if slim {
-            at(0, edge, room.w, (room.h - 2 * edge - 3 * BUTTON).max(0))
-        } else {
-            sheet.text(at(EDGE, 0, room.w - EDGE - 3 * BUTTON - edge, BAR), BODY, Weight::Bold, colors::TEXT, "Chats");
-            at(0, BAR, room.w, (room.h - BAR).max(0))
-        };
-        for (n, (icon, name, tap)) in icons.into_iter().enumerate() {
-            let n = n as i32;
-            let (x, y) = if slim { (edge, list.bottom() + edge + n * BUTTON) } else { (room.w - edge - (3 - n) * BUTTON, edge) };
+        // The buttons are under the list, and with room for it each says what it does: whoever takes the lock for the settings is
+        // asked for a passphrase again and again. Only adding someone is over the list.
+        let under = 2 * edge + if slim { 3 * BUTTON + GAP } else { 2 * BUTTON };
+        let top = if slim { edge } else { BAR };
+        let list = at(0, top, room.w, (room.h - top - under + if slim { edge } else { 0 }).max(0));
+        if !slim {
+            sheet.text(at(EDGE, 0, room.w - EDGE - BUTTON - edge, BAR), BODY, Weight::Bold, colors::TEXT, "Chats");
+        }
+        let mut y = list.bottom() + edge;
+        for (icon, name, tap) in icons {
             let lit = matches!(&tap, Tap::Go(page) if *page == own.page);
-            sheet.icon(x, y, icon, name, colors::QUIET, lit, tap);
+            if slim {
+                y += if tap == Tap::Lock { GAP } else { 0 };
+                sheet.icon(edge, y, icon, name, colors::QUIET, lit, tap);
+            } else if icon == Icon::Plus {
+                sheet.icon(room.w - edge - BUTTON, (BAR - BUTTON) / 2, icon, name, colors::QUIET, lit, tap);
+                continue;
+            } else {
+                sheet.icon_row(at(edge, y, room.w - 2 * edge, BUTTON), icon, name, colors::QUIET, lit, tap);
+            }
+            y += BUTTON;
         }
         let chats = self.listed();
         let open = self.open_key();
@@ -310,45 +319,62 @@ impl State {
             return; // (only a key goes there: nothing of it is opened)
         }
         if here || over {
-            sheet.fill(place, [0; 4], colors::PANEL);
+            let color = if here { colors::RAISED } else { colors::PANEL };
+            sheet.fill(at(place.x + NEAR, place.y + CLOSE, place.w - 2 * NEAR, place.h - 2 * CLOSE), [ROW_CORNER; 4], color);
         }
         let left = if slim { (place.w - RING) / 2 } else { EDGE };
-        small_ring(self, sheet, left, place.y + (ROW - RING) / 2, RING, chat);
+        let ring = place.y + (ROW - RING) / 2;
+        small_ring(self, sheet, left, ring, RING, chat);
+        let online = chat.filter(|chat| chat.group().is_none()).and_then(|chat| self.chats.as_ref()?.online(chat.name()));
+        if online == Some(true) {
+            let (x, y) = (left + RING - DOT, ring + RING - DOT);
+            sheet.fill(at(x - CLOSE, y - CLOSE, DOT + 2 * CLOSE, DOT + 2 * CLOSE), [(DOT / 2 + CLOSE) as u8; 4], colors::GROUND);
+            sheet.fill(at(x, y, DOT, DOT), [(DOT / 2) as u8; 4], colors::HERE);
+        }
         let new = key.as_ref().and_then(|key| self.unread.iter().find(|(chat, _)| chat == key)).map_or(0, |(_, count)| *count);
         if slim {
             if new > 0 {
-                sheet.fill(at(left + RING - 6, place.y + (ROW - RING) / 2, 8, 8), [4; 4], colors::YOU_WORD);
+                sheet.fill(at(left + RING - 10, ring - 1, DOT, DOT), [(DOT / 2) as u8; 4], colors::YOU_OVER);
             }
             return;
         }
-        let mut right = place.w - EDGE;
+        let right = place.w - EDGE;
+        let (x, y) = (left + RING + SPACE, place.y + (ROW - BODY.line - SMALL.line - CLOSE) / 2);
+        let (under, time) = self.under_name(chat, key.as_deref());
+        // When it came is beside the name, and how many are new beside the last of them.
+        let wide = i32::from(width(&time, TIME.size, Weight::Regular));
+        let color = if new > 0 { colors::YOU_WORD } else { colors::QUIET };
+        sheet.text(at(right - wide, y, wide, BODY.line), TIME, Weight::Regular, color, &time);
+        sheet.text(at(x, y, right - x - wide - GAP, BODY.line), BODY, Weight::Bold, colors::TEXT, name);
+        let mut room = right - x;
+        let second = y + BODY.line + CLOSE;
         if new > 0 {
             let count = if new > 99 { "99+".to_owned() } else { new.to_string() };
-            let wide = i32::from(width(&count, BODY.size, Weight::Bold));
-            right -= wide;
-            sheet.text(at(right, place.y, wide, ROW), BODY, Weight::Bold, colors::YOU_WORD, &count);
-            right -= GAP;
+            let wide = i32::from(width(&count, TIME.size, Weight::Bold));
+            let pill = (wide + 2 * NEAR).max(COUNT);
+            let top = second + (SMALL.line - COUNT) / 2;
+            sheet.fill(at(right - pill, top, pill, COUNT), [(COUNT / 2) as u8; 4], colors::YOU);
+            sheet.text(at(right - pill + (pill - wide) / 2, top, wide, COUNT), TIME, Weight::Bold, colors::TEXT, &count);
+            room -= pill + GAP;
         }
-        let (x, y) = (left + RING + SPACE, place.y + (ROW - 2 * SMALL.line) / 2);
-        let weight = if new > 0 { Weight::Bold } else { Weight::Regular };
-        sheet.text(at(x, y, right - x, SMALL.line), BODY, weight, colors::TEXT, name);
         let color = if new > 0 { colors::TEXT } else { colors::QUIET };
-        sheet.text(at(x, y + SMALL.line, right - x, SMALL.line), SMALL, Weight::Regular, color, &self.under_name(chat, key.as_deref()));
+        sheet.text(at(x, second, room, SMALL.line), SMALL, Weight::Regular, color, &under);
     }
 
-    /// The last thing said in a chat, or else whether anybody is there.
-    fn under_name(&self, chat: Option<&Conversation>, key: Option<&str>) -> String {
+    /// The last thing said in a chat and when, or else whether anybody is there.
+    fn under_name(&self, chat: Option<&Conversation>, key: Option<&str>) -> (String, String) {
         let last = self.lines.get(&key.map(str::to_owned)).and_then(|lines| lines.last());
         if let (Some(last), Some(reader)) = (last, self.seal.reader()) {
             let said = Said::of(&last.open(&reader, &kept::place(key)));
             let text = said.text.replace('\n', " ");
             return match said.by {
-                Some(by) if by.you => format!("You: {text}"),
-                Some(by) if chat.is_some_and(|chat| chat.group().is_some()) => format!("{}: {text}", by.name),
-                _ => text,
+                Some(by) if by.you => (format!("You: {text}"), by.time),
+                Some(by) if chat.is_some_and(|chat| chat.group().is_some()) => (format!("{}: {text}", by.name), by.time),
+                Some(by) => (text, by.time),
+                None => (text, String::new()),
             };
         }
-        chat.map_or_else(String::new, |chat| self.who_is_there(chat))
+        (chat.map_or_else(String::new, |chat| self.who_is_there(chat)), String::new())
     }
 
     fn who_is_there(&self, chat: &Conversation) -> String {
@@ -415,7 +441,6 @@ impl State {
         sheet.fill(at(room.x, 0, room.w, BAR), [0; 4], colors::PANEL);
         let (x, right) = (room.x + CHAT_EDGE, room.right() - LEAST - BUTTON);
         let name = chat.map_or(HOME_NAME, Conversation::name);
-        let wide = sheet.text(at(x, 0, right - x - GAP, BAR), TITLE, Weight::Bold, colors::TEXT, name);
         let state = match (self.connection.as_str(), chat) {
             (_, None) => String::new(),
             (HIDDEN, _) => "You appear offline".to_owned(),
@@ -426,8 +451,16 @@ impl State {
             },
             _ => self.waits_for(),
         };
-        let after = x + wide + WORD_PAD;
-        sheet.text(at(after, 0, right - after - GAP, BAR), SMALL, Weight::Regular, colors::QUIET, &state);
+        small_ring(self, sheet, x, (BAR - RING_BAR) / 2, RING_BAR, chat);
+        let x = x + RING_BAR + SPACE;
+        let room = right - x - GAP;
+        if state.is_empty() {
+            sheet.text(at(x, 0, room, BAR), TITLE, Weight::Bold, colors::TEXT, name);
+        } else {
+            let top = (BAR - TITLE.line - SMALL.line) / 2;
+            sheet.text(at(x, top, room, TITLE.line), TITLE, Weight::Bold, colors::TEXT, name);
+            sheet.text(at(x, top + TITLE.line, room, SMALL.line), SMALL, Weight::Regular, colors::QUIET, &state);
+        }
         if self.chats.is_none() {
             return; // it only starts
         }
@@ -555,7 +588,7 @@ impl State {
     // --- the line you write in -------------------------------------------------------------------
 
     fn write_room(room: Box) -> i32 {
-        (room.w - 2 * (LEAST + BUTTON + CLOSE + NEAR + CLOSE)).max(1)
+        (room.w - 2 * LEAST - BUTTON - NEAR - BUTTON - GAP - EDGE).max(1)
     }
 
     fn write_height(&self, room: Box) -> i32 {
@@ -567,17 +600,19 @@ impl State {
 
     fn write_line(&self, own: &mut Own, sheet: &mut Sheet<'_, Tap>, place: Box, chat: Option<&Conversation>) {
         let Some(chat) = chat else { return };
-        sheet.fill(place, [0; 4], colors::GROUND);
+        sheet.fill(place, [0; 4], colors::PANEL);
         let foot = place.bottom() - (BAR + BUTTON) / 2;
-        sheet.icon(place.x + LEAST, foot, Icon::Attach, "Send a photo or file", colors::QUIET, false, Tap::Attach);
+        let line = at(place.x + LEAST, place.y + GAP + CLOSE, place.w - 2 * LEAST - BUTTON - GAP, place.h - 2 * (GAP + CLOSE));
+        sheet.fill(line, [WRITE_ROUND; 4], colors::RAISED);
+        sheet.icon(line.x + CLOSE, foot, Icon::Attach, "Send a photo or file", colors::QUIET, false, Tap::Attach);
         let wide = Self::write_room(place);
-        let inside = at(place.x + LEAST + BUTTON + CLOSE + NEAR, place.y + (BAR - BODY.line) / 2, wide, place.h - BAR + BODY.line);
+        let inside = at(line.x + BUTTON + NEAR, place.y + (BAR - BODY.line) / 2, wide, place.h - BAR + BODY.line);
         let name = format!("Write to {}", chat.name());
         sheet.spot(at(inside.x - NEAR, place.y, wide + 2 * NEAR, place.h), &name, Tap::Write, Kind::Field);
         let text = Zeroizing::new(self.input.value(&self.seal));
         if text.is_empty() {
             // (clear of the cursor, which is 2 wide)
-            sheet.text(at(inside.x + 3, inside.y, wide - 3, BODY.line), BODY, Weight::Regular, colors::QUIET, &name);
+            sheet.text(at(inside.x + 5, inside.y, wide - 5, BODY.line), BODY, Weight::Regular, colors::QUIET, &name);
         }
         let cursor = text.char_indices().nth(self.input.cursor).map_or(text.len(), |(at, _)| at);
         let lines = wrap(&text, BODY.size, Weight::Regular, wide as u16);
@@ -595,7 +630,7 @@ impl State {
             sheet.cursor(inside.x + before, inside.y + (row - first) as i32 * BODY.line);
         }
         sheet.clip = sheet.all;
-        sheet.icon(place.right() - LEAST - BUTTON, foot, Icon::Send, "Send message", colors::YOU_WORD, false, Tap::Send);
+        sheet.round_icon(place.right() - LEAST - BUTTON, foot, Icon::Send, "Send message", !text.is_empty(), Tap::Send);
         sheet.first = Some(Tap::Write);
         if own.pop.is_none() {
             Self::takes_files(own, sheet, place, chat);
@@ -658,7 +693,7 @@ impl State {
         sheet.outline(menu, MENU_CORNER, colors::LINE);
         for (n, (name, tap, danger)) in rows.into_iter().enumerate() {
             let row = at(x + MENU_PAD, y + MENU_PAD + n as i32 * BUTTON, wide - 2 * MENU_PAD, BUTTON);
-            let now = matches!((&tap, pop), (Tap::Choose(choice), Pop::LockAfter | Pop::ClearAfter)
+            let now = matches!((&tap, pop), (Tap::Choose(choice), Pop::Away | Pop::LockAfter | Pop::ClearAfter)
                 if pages::choices(self, pop).iter().any(|(_, known, now)| known == choice && *now));
             if sheet.spot(row, &name, tap, Kind::Button) {
                 sheet.fill(row, [MENU_ROW_CORNER; 4], colors::LINE);
@@ -703,13 +738,13 @@ impl State {
         }
         let head = match (locked, covered) {
             (true, _) => "Chatty is locked",
-            (_, true) => "Chatty is covered",
+            (_, true) => "Your chats are hidden",
             _ => "Your passphrase",
         };
         sheet.text(at(x, y, w, HEAD.line), HEAD, Weight::Bold, colors::TEXT, head);
         y += HEAD.line + MENU_PAD;
         let Some(page) = page else {
-            y += sheet.paragraph(x, y, w, BODY, colors::QUIET, "Come back to this window to see your chats.");
+            y += sheet.paragraph(x, y, w, BODY, colors::QUIET, "Chatty is not locked. Come back to this window to see them.");
             if let Some(waiting) = waiting {
                 y += sheet.paragraph(x, y, w, BODY, colors::QUIET, &waiting);
             }

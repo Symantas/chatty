@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
-use crate::app::{Act, Came, ChatList, Choice, Compare, Guard, Settings};
+use crate::app::{Act, Away, Came, ChatList, Choice, Compare, Guard, Settings};
 use crate::bridges::{self, Bridges};
 use crate::chats::Conversation;
 use crate::crypto::{DeviceKey, PublicIdentity};
@@ -272,8 +272,9 @@ impl ChatShell {
             Choice::LockAfter(most) | Choice::ClearAfter(most) if most > Protection::MOST_MINUTES => {
                 return Ok(refused("that is too long: a week is the most"));
             }
-            Choice::Cover(true) => "to cover your chats while another window is in front".to_owned(),
-            Choice::Cover(false) => "to leave your chats uncovered while another window is in front".to_owned(),
+            Choice::Away(Away::Hide) => "to hide your chats while another window is in front".to_owned(),
+            Choice::Away(Away::Lock) => "to have Chatty lock as soon as another window is in front".to_owned(),
+            Choice::Away(Away::Stay) => "to leave your chats uncovered while another window is in front".to_owned(),
             Choice::LockAfter(0) => "to have Chatty lock only when you lock it".to_owned(),
             Choice::LockAfter(after) => format!("to have Chatty lock after {}", minutes(after)),
             Choice::ClearAfter(0) => "to keep messages until Chatty locks".to_owned(),
@@ -281,7 +282,7 @@ impl ChatShell {
         };
         let change = move |store: &KeyStore| {
             store.change_protection(|chosen| match choice {
-                Choice::Cover(on) => chosen.cover = on,
+                Choice::Away(away) => (chosen.cover, chosen.lock_away) = (away != Away::Stay, away == Away::Lock),
                 Choice::LockAfter(minutes) => chosen.lock_after = minutes,
                 Choice::ClearAfter(minutes) => chosen.clear_after = minutes,
             })
@@ -501,11 +502,16 @@ fn guard_of(agreed: Option<bool>, layers: &[Layer]) -> Guard {
         _ if !missing.is_empty() => Guard::Partly(missing),
         _ => {
             let not_here: Vec<&str> = its().filter(|layer| matches!(layer.state, State::NotHere(_))).map(|layer| layer.name).collect();
-            Guard::On(match &not_here[..] {
+            let lacks = match &not_here[..] {
                 [] => None,
-                ["kernel guard"] if cfg!(windows) => Some("The kernel layer is not available on Windows.".into()),
+                ["kernel guard"] if cfg!(windows) => Some("The kernel layer is not available on Windows.".to_owned()),
                 names => Some(format!("This computer can't run: {}.", names.join(", "))),
-            })
+            };
+            // (a sandbox is all that can be on in part)
+            let weaker = its().any(|layer| matches!(layer.state, State::Partly(_)));
+            let weaker = weaker.then(|| "The sandbox is on, but weaker for the part with your keys than on Linux.".to_owned());
+            let all: Vec<String> = lacks.into_iter().chain(weaker).collect();
+            Guard::On((!all.is_empty()).then(|| all.join(" ")))
         }
     }
 }
@@ -549,6 +555,8 @@ mod tests {
         }
         let no_kernel = guard_of(Some(true), &layers(State::NotHere("no".into()), State::On, State::On));
         assert!(matches!(no_kernel, Guard::On(Some(why)) if why.contains("kernel")));
+        let partly = guard_of(Some(true), &layers(State::NotHere("no".into()), State::On, State::Partly("one part can more".into())));
+        assert!(matches!(partly, Guard::On(Some(why)) if why.contains("sandbox is on") && !why.contains("run: kernel guard, sandbox")));
     }
 
     #[test]

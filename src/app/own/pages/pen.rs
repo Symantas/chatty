@@ -161,6 +161,15 @@ impl Pen<'_, '_> {
         }
     }
 
+    /// What `lay` lays out, on a card: things that belong together.
+    pub fn card(&mut self, lay: impl FnOnce(&mut Self)) {
+        let (x, w, y, under) = (self.x, self.w, self.y, self.sheet.mark());
+        (self.x, self.w, self.y) = (x + CARD_PAD, (w - 2 * CARD_PAD).max(1), y + NEAR);
+        lay(self);
+        (self.x, self.w, self.y) = (x, w, self.y + NEAR);
+        self.sheet.fill_under(under, at(x, y, w, self.y - y), CARD, colors::CARD);
+    }
+
     /// Something with a title, a few words about it, and a button at its side.
     pub fn block(&mut self, title: &str, about: &str, button: Option<(&str, Button, Tap)>) {
         let wide = button.as_ref().map_or(0, |(name, look, _)| Sheet::<Tap>::button_width(name, *look));

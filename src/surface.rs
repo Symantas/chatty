@@ -25,25 +25,34 @@ pub mod colors {
     use super::Rgb;
 
     /// Behind everything, and in what you type into.
-    pub const GROUND: Rgb = (0x1b, 0x1d, 0x1f);
+    pub const GROUND: Rgb = (0x15, 0x18, 0x1c);
     /// Behind a chat, or a page.
-    pub const PANEL: Rgb = (0x23, 0x26, 0x29);
+    pub const PANEL: Rgb = (0x1c, 0x20, 0x25);
     /// What a friend wrote, what is chosen in a list, and a button that is not the next step.
-    pub const RAISED: Rgb = (0x32, 0x36, 0x3a);
-    pub const LINE: Rgb = (0x38, 0x3c, 0x40);
+    pub const RAISED: Rgb = (0x2a, 0x30, 0x37);
+    /// Behind settings that belong together.
+    pub const CARD: Rgb = (0x25, 0x2a, 0x30);
+    pub const LINE: Rgb = (0x37, 0x3e, 0x47);
     /// Around what you type into.
-    pub const EDGE: Rgb = (0x74, 0x7a, 0x80);
-    pub const TEXT: Rgb = (0xe2, 0xe5, 0xe7);
-    pub const QUIET: Rgb = (0xa0, 0xa6, 0xab);
-    /// Behind what you wrote.
-    pub const YOU: Rgb = (0x33, 0x49, 0x5c);
-    /// What you can click: a word, or behind the one button that is the next step.
-    pub const YOU_WORD: Rgb = (0xa3, 0xc1, 0xd8);
+    pub const EDGE: Rgb = (0x72, 0x7c, 0x88);
+    pub const TEXT: Rgb = (0xf1, 0xf4, 0xf7);
+    pub const QUIET: Rgb = (0x9a, 0xa5, 0xb1);
+    /// Behind what you wrote, the one button that is the next step, and a switch that is on.
+    pub const YOU: Rgb = (0x2b, 0x64, 0xc2);
+    /// The same with the mouse on it.
+    pub const YOU_OVER: Rgb = (0x37, 0x72, 0xd3);
+    /// Behind what an icon does, while the mouse is on it.
+    pub const TIP: Rgb = (0x3b, 0x44, 0x4f);
+    /// The letter on a face, and whether they are there.
+    pub const ON_FACE: Rgb = (0xff, 0xff, 0xff);
+    pub const HERE: Rgb = (0x4c, 0xc3, 0x7a);
+    /// A word that you can click.
+    pub const YOU_WORD: Rgb = (0x7f, 0xb4, 0xf5);
     /// On top of [`YOU_WORD`], and the letter on a ring.
     pub const INK: Rgb = (0x14, 0x21, 0x2b);
     /// Only for what is wrong, or can't be undone.
     pub const DANGER: Rgb = (0x4a, 0x2f, 0x2d);
-    pub const DANGER_WORD: Rgb = (0xe5, 0xa5, 0x9b);
+    pub const DANGER_WORD: Rgb = (0xf2, 0x9a, 0x90);
 }
 
 /// The most shapes in a picture, and bytes in one text of it. A picture with more is refused.

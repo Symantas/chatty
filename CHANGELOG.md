@@ -2,6 +2,20 @@
 
 What each version of Chatty brought, newest first.
 
+## 0.8.2
+
+### New
+
+- Settings has "When you switch to another window": hide the chats (as before), lock Chatty at once, or do nothing. Hiding is not locking, and the hidden window now says so.
+- Hold the mouse over a button that is only an icon, and it says what it does.
+
+### Changed
+
+- A new look: round pictures with a letter, a green dot for who is online, the time and the number of new messages beside each chat, blue bubbles for what you wrote, a round line to write in, and settings on cards.
+
+- Settings and Lock have their names beside them, under the chats, so that one is not taken for the other. In a narrow window they are apart, and Settings is a gear.
+- On Windows, Chatty no longer says that it has no sandbox. It has one, which is weaker for the part with your keys than on Linux, and now it says that.
+
 ## 0.8.1
 
 ### Fixed

@@ -15,6 +15,8 @@ pub enum State {
     On,
     /// Off, or not working: why, and what turns it on if anything does.
     Missing(String),
+    /// On, as far as this computer can: what it leaves open.
+    Partly(String),
     /// Nothing that this computer (or this way of running Chatty) can have: why.
     NotHere(String),
 }
@@ -30,6 +32,7 @@ impl fmt::Display for Layer {
         match &self.state {
             State::On => write!(f, "{}: on", self.name),
             State::Missing(why) => write!(f, "{}: MISSING, {why}", self.name),
+            State::Partly(why) => write!(f, "{}: on, but {why}", self.name),
             State::NotHere(why) => write!(f, "{}: not here, {why}", self.name),
         }
     }
@@ -119,11 +122,13 @@ pub fn line(layers: &[Layer]) -> String {
         return format!("Protection: NOT full. Missing: {}. All of it: chatty guard", missing.join("; "));
     }
     let not_here: Vec<&str> = layers.iter().filter(|layer| matches!(layer.state, State::NotHere(_))).map(|layer| layer.name).collect();
-    if not_here.is_empty() {
-        "Protection: full".into()
-    } else {
-        format!("Protection: full, as far as this computer can. It has no {}. Why: chatty guard", not_here.join(", no "))
+    let partly: Vec<&str> = layers.iter().filter(|layer| matches!(layer.state, State::Partly(_))).map(|layer| layer.name).collect();
+    if not_here.is_empty() && partly.is_empty() {
+        return "Protection: full".into();
     }
+    let has_no = if not_here.is_empty() { String::new() } else { format!(" It has no {}.", not_here.join(", no ")) };
+    let weaker = if partly.is_empty() { String::new() } else { format!(" Weaker here: {}.", partly.join(", ")) };
+    format!("Protection: full, as far as this computer can.{has_no}{weaker} Why: chatty guard")
 }
 
 #[cfg(target_os = "linux")]
@@ -180,7 +185,9 @@ fn sandbox(parts: Option<sandbox::State>, shown: Shown, files: Result<(), String
     match (parts, files) {
         (Some(sandbox::State::Limited), _) => Some(State::On),
         (Some(sandbox::State::Open(why)), _) => Some(State::Missing(why)),
+        (Some(sandbox::State::Partly(why)), _) => Some(State::Partly(why)),
         (Some(sandbox::State::NotHere(why)), _) => Some(State::NotHere(why)),
+        (None, Err(why)) if cfg!(windows) => Some(State::Partly(why)),
         (None, Err(why)) => Some(State::NotHere(why)),
         (None, Ok(())) if shown == Shown::Nowhere => None,
         (None, Ok(())) => Some(State::Missing("this chat is one process, which may do all that you may".into())),
@@ -321,7 +328,12 @@ mod tests {
         assert!(matches!(of(Some(Open("x".into())), Shown::Window), Some(State::Missing(_))));
         assert!(matches!(of(None, Shown::Lines), Some(State::Missing(_))));
         assert_eq!(of(None, Shown::Nowhere), None, "a command is no chat");
-        assert_eq!(sandbox(None, Shown::Nowhere, Err("old".into())), Some(State::NotHere("old".into())));
+        let old = if cfg!(windows) { State::Partly("old".into()) } else { State::NotHere("old".into()) };
+        assert_eq!(sandbox(None, Shown::Nowhere, Err("old".into())), Some(old));
+        let partly = sandbox(Some(sandbox::State::Partly("one part can more".into())), Shown::Window, Ok(())).unwrap();
+        let line = line(&[Layer { name: "sandbox", state: partly.clone() }]);
+        assert!(line.contains("Weaker here: sandbox") && !line.contains("no sandbox"), "{line}");
+        assert_eq!(Layer { name: "sandbox", state: partly }.to_string(), "sandbox: on, but one part can more");
     }
 
     #[test]
