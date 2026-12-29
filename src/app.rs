@@ -37,8 +37,11 @@
 //! formatting has colours. The mouse clicks and scrolls here; to select text,
 //! hold Shift while you drag, which leaves it to your terminal.
 
+mod acts;
 mod kept;
+mod own;
 mod private;
+mod waiting;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -51,8 +54,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style as Look};
 use ratatui::text::{Line as Row, Span};
 use secret_input::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use unicode_width::UnicodeWidthChar;
+use zeroize::Zeroizing;
 
 use crate::chats::Conversation;
 use crate::crypto::{Identity, PublicIdentity};
@@ -68,7 +72,9 @@ use crate::seal::{Seal, SealError};
 use crate::window::{self, gather, Question, Window};
 use kept::{Input, Kept, Said};
 use private::{Door, Habits, Panic, Trying};
+use waiting::Waiting;
 
+pub use acts::{Act, Came, Choice, Compare, Guard, Settings, Wish};
 pub use private::{Answer, Check, Erase};
 
 pub const HOME: &str = "Home";
@@ -114,12 +120,13 @@ pub trait ChatList: Send + Sync {
 }
 
 /// What you do in the window that the chat has to know, handled in the order you do it.
-#[derive(Debug, PartialEq)]
 enum Typed {
     Line(String),
     /// You opened another chat (None: Home): what you type from now on goes
     /// there, but not what you typed before, even if it still waits.
     Opened(Option<Conversation>),
+    /// A button of Chatty's own window: the number of what it asks for (see [`waiting`]), and for its answer.
+    Do(u32),
     Leave,
 }
 
@@ -258,6 +265,8 @@ fn sent(glide: &mut Option<Glide>, goal: f32, still: bool) -> f32 {
 }
 
 struct State {
+    /// The pages of Chatty's own window. None: this is a terminal.
+    own: Option<own::Own>,
     /// Opens the lines and what you type, until the window locks.
     seal: Seal,
     title: String,
@@ -291,6 +300,10 @@ struct State {
     /// What you typed after an answer, and for which chat, until it can be put with the draft there.
     ahead: Option<(Option<String>, Input)>,
     answering: bool,
+    /// What the chat has not taken yet, from Chatty's own window.
+    waiting: Waiting,
+    /// You leave.
+    left: watch::Sender<bool>,
     habits: Habits,
     door: Door,
     panic: Panic,
@@ -353,7 +366,7 @@ impl State {
         if open == self.input_of {
             return;
         }
-        if let Some(open) = &open {
+        if let Some(open) = open.as_ref().filter(|_| self.own.is_none()) {
             self.unread.retain(|(chat, _)| chat != open);
         }
         let left = std::mem::replace(&mut self.input_of, open);
@@ -371,10 +384,11 @@ impl State {
         let open = self.open_key();
         let kept = if copy { Kept::copy } else { Kept::new }(&self.seal, line, &kept::place(chat.as_deref()));
         self.door.came += u64::from(kept.number().is_some());
+        let back = self.reads_back();
         let lines = self.lines.entry(chat.clone()).or_default();
         lines.push(kept);
         // While you read back, what you read stays where it is: for so long a chat may hold twice as much.
-        let most = if chat == open && self.scrolled > 0 { 2 * KEEP_LINES } else { KEEP_LINES };
+        let most = if chat == open && back { 2 * KEEP_LINES } else { KEEP_LINES };
         while lines.len() - usize::from(lines[0].gone.is_some()) > most {
             let Some(dropped) = kept::drop_one(lines) else { break };
             self.door.let_go(&dropped);
@@ -382,6 +396,10 @@ impl State {
         if chat == open {
             self.arrive();
         }
+    }
+
+    fn reads_back(&self) -> bool {
+        self.scrolled > 0 || self.own.as_ref().is_some_and(|own| own.up > 0)
     }
 
     /// The open chat has a new line at its end: what is above it moves up, softly.
@@ -418,6 +436,12 @@ impl State {
         let here = self.open_key();
         match line.chat.clone() {
             // notices go where you are looking...
+            // (in its own window a warning stands over the chat, and is kept in Chatty's own)
+            None if self.own.is_some() && line.is_warning() => {
+                self.warn(&line.text());
+                self.add(None, &line, false);
+            }
+            None if self.own.is_some() => self.add(here, &line, false),
             None => {
                 if here.is_some() {
                     self.add(None, &line, true); // ...and to Home, which has them all
@@ -427,7 +451,7 @@ impl State {
                 }
                 self.add(here, &line, false);
             }
-            Some(chat) if Some(&chat) == here.as_ref() => self.add(here, &line, false),
+            Some(chat) if Some(&chat) == here.as_ref() && self.sees() => self.add(here, &line, false),
             Some(chat) => {
                 let incoming = line.incoming;
                 self.add(Some(chat.clone()), &line, false);
@@ -439,6 +463,11 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Whether the end of the open chat is before you. In a terminal it is, or you are told what came below.
+    fn sees(&self) -> bool {
+        self.own.as_ref().is_none_or(|own| own.page == own::Page::Chat && own.up == 0 && !self.hidden())
     }
 
     /// The chat waits for a line, or for the answer to a question.
@@ -490,13 +519,14 @@ impl State {
         if self.chats.is_none() {
             return;
         }
-        if let Some(key) = key_of(conversation.as_ref()) {
+        // (in its own window: once its end is on the screen)
+        if let Some(key) = key_of(conversation.as_ref()).filter(|_| self.own.is_none()) {
             self.unread.retain(|(chat, _)| *chat != key);
         }
         self.opened = Some(conversation.clone());
         let _ = typed.send(Typed::Opened(conversation));
         self.follow();
-        if self.connection != "disconnected" {
+        if self.connection != "disconnected" && self.own.is_none() {
             self.warning = None; // seen: it stays in its chat, and in Home
         }
         self.scrolled = 0;
@@ -532,6 +562,9 @@ impl State {
     }
 
     fn scroll(&mut self, rows: isize) {
+        if self.own.is_some() {
+            return; // (it is laid out in points, and sees to it itself)
+        }
         let (width, height) = self.room;
         let all = self.rows(width.max(1), usize::MAX, usize::MAX).len();
         self.scrolled = (self.scrolled as isize + rows).clamp(0, all.saturating_sub(height) as isize) as usize;
@@ -741,6 +774,10 @@ pub struct ChatApp {
     redraw: Arc<Notify>,
     leaving: Arc<AtomicBool>,
     running: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Chatty's own, until it is drawn in.
+    window: Mutex<Option<crate::ui::Window>>,
+    /// Why that one is gone, if you did not close it.
+    failed: Arc<Mutex<Option<String>>>,
     /// Told when what was drawn before a lock is gone from memory.
     wiped: Arc<Condvar>,
 }
@@ -750,6 +787,7 @@ impl ChatApp {
         let (typed, lines) = mpsc::unbounded_channel();
         let redraw = Arc::new(Notify::new());
         let state = State {
+            own: None,
             seal: Seal::new(),
             title: title.to_owned(),
             connection: "connecting".into(),
@@ -770,6 +808,8 @@ impl ChatApp {
             drafts: HashMap::new(),
             ahead: None,
             answering: false,
+            waiting: Waiting::default(),
+            left: watch::Sender::default(),
             habits: Protection::default().into(),
             door: Door::default(),
             panic: Panic::default(),
@@ -795,8 +835,23 @@ impl ChatApp {
             redraw,
             leaving: Arc::new(AtomicBool::new(false)),
             running: Mutex::new(None),
+            window: Mutex::new(None),
+            failed: Arc::default(),
             wiped: Arc::default(),
         }
+    }
+
+    /// The chat in Chatty's own window.
+    pub fn in_window(title: &str, window: crate::ui::Window) -> ChatApp {
+        let app = ChatApp::new(title);
+        app.state.lock().unwrap().own = Some(own::Own::new(window.size()));
+        *app.window.lock().unwrap() = Some(window);
+        app
+    }
+
+    /// The chat that has this number in [`crate::surface::FilesTo`].
+    pub fn chat_numbered(&self, number: u32) -> Option<Conversation> {
+        self.state.lock().unwrap().chat_numbered(number)
     }
 
     pub fn attach(&self, chats: Arc<dyn ChatList>) {
@@ -865,6 +920,24 @@ impl ChatApp {
         }
     }
 
+    /// Whether Chatty is locked, each time that changes.
+    pub fn locks(&self) -> watch::Receiver<bool> {
+        self.state.lock().unwrap().door.now.subscribe()
+    }
+
+    /// Wait until you leave, whatever the chat does meanwhile.
+    pub async fn left(&self) {
+        let mut left = self.state.lock().unwrap().left.subscribe();
+        if left.wait_for(|left| *left).await.is_err() {
+            std::future::pending().await
+        }
+    }
+
+    /// Why its own window is gone, if you did not close it.
+    pub fn failure(&self) -> Option<String> {
+        self.failed.lock().unwrap().take()
+    }
+
     /// Something the window shows has changed.
     pub fn redraw(&self) {
         self.redraw.notify_one();
@@ -879,13 +952,25 @@ impl ChatApp {
         let (state, typed, redraw, leaving) = (self.state.clone(), self.typed.clone(), self.redraw.clone(), self.leaving.clone());
         *OPEN.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&self.state);
         let wiped = self.wiped.clone();
+        let window = self.window.lock().unwrap().take();
+        let failed = self.failed.clone();
         *running = Some(tokio::spawn(async move {
-            let ended = run(state.clone(), typed.clone(), redraw, leaving, wiped).await;
+            let ended = match window {
+                Some(window) => {
+                    let ended = own::run(window, state.clone(), typed.clone(), redraw, leaving, wiped).await;
+                    ended.or_else(|e| {
+                        *failed.lock().unwrap() =
+                            Some(format!("Chatty's window ended by itself, and the chat with it ({e}). Open it again to chat"));
+                        Ok(())
+                    })
+                }
+                None => run(state.clone(), typed.clone(), redraw, leaving, wiped).await,
+            };
             state.lock().unwrap().door.asks = None; // nobody can answer any more
             if let Err(e) = ended {
                 eprintln!("the chat window failed: {e}");
             }
-            let _ = typed.send(Typed::Leave);
+            state.lock().unwrap().leave(&typed);
         }));
     }
 
@@ -895,9 +980,16 @@ impl ChatApp {
             match lines.recv().await? {
                 Typed::Line(line) => return Some(line),
                 Typed::Opened(chat) => self.turn_to(chat),
+                Typed::Do(number) => self.not_now(number, "A question came first. Try again."),
                 Typed::Leave => return None,
             }
         }
+    }
+
+    /// What this number stands for is not done.
+    fn not_now(&self, number: u32, why: &str) {
+        drop(self.state.lock().unwrap().waiting.take(number));
+        self.came(number, Came::Refused(why.into()));
     }
 
     /// All that you typed before you opened `chat` is handled: the next line goes there.
@@ -920,8 +1012,8 @@ impl Screen for ChatApp {
         self.redraw.notify_one();
     }
 
-    fn lock(&self) -> bool {
-        ChatApp::lock(self, "")
+    fn lock(&self, why: &str) -> bool {
+        ChatApp::lock(self, why)
     }
 
     fn passphrase_for(&self, why: String, check: Check) -> BoxFuture<'_, Option<bool>> {
@@ -963,6 +1055,7 @@ impl Screen for ChatApp {
                     Typed::Line(line) if line.trim().is_empty() => {}
                     Typed::Line(line) => early.push(line),
                     Typed::Opened(chat) => self.turn_to(chat),
+                    Typed::Do(number) => self.not_now(number, ""),
                     Typed::Leave => left = true,
                 }
             }
@@ -977,9 +1070,65 @@ impl Screen for ChatApp {
         })
     }
 
+    fn next_wish(&self, prompt: String) -> BoxFuture<'_, Option<Wish>> {
+        Box::pin(async move {
+            if self.state.lock().unwrap().own.is_none() {
+                return self.read_line(prompt).await.map(Wish::Line);
+            }
+            if self.leaving.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.start();
+            let mut lines = self.lines.lock().await;
+            loop {
+                match lines.recv().await {
+                    Some(Typed::Line(line)) => return Some(Wish::Line(line)),
+                    Some(Typed::Do(number)) => {
+                        let act = self.state.lock().unwrap().waiting.take(number);
+                        if let Some(act) = act {
+                            return Some(Wish::Act(number, act));
+                        }
+                    }
+                    Some(Typed::Opened(chat)) => self.turn_to(chat),
+                    Some(Typed::Leave) | None => {
+                        self.leaving.store(true, Ordering::SeqCst);
+                        return None;
+                    }
+                }
+            }
+        })
+    }
+
+    fn came(&self, number: u32, came: Came) {
+        let typed = self.typed.clone();
+        self.state.lock().unwrap().came(number, came, &typed);
+        self.redraw.notify_one();
+    }
+
+    fn ready(&self, number: u32) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let mut locks = self.locks();
+            let open = locks.wait_for(|locked| !*locked).await.is_ok();
+            open && self.state.lock().unwrap().waiting.holds(number)
+        })
+    }
+
+    fn message(&self, number: u32) -> Option<Zeroizing<String>> {
+        let state = self.state.lock().unwrap();
+        state.waiting.text(&state.seal, number).filter(|_| state.door.lock.is_none())
+    }
+
     fn connection_lost(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if self.running.lock().unwrap().is_none() || self.leaving.load(Ordering::SeqCst) {
+                return;
+            }
+            if self.state.lock().unwrap().own.is_some() {
+                self.set_connection("disconnected");
+                self.show(notice("WARNING: Chatty is disconnected. Close the window, and open Chatty again"));
+                while let Some(Wish::Act(number, _)) = self.next_wish(String::new()).await {
+                    self.came(number, Came::Refused("Chatty is disconnected. Close the window, and open Chatty again.".into()));
+                }
                 return;
             }
             {
@@ -1007,6 +1156,10 @@ impl Screen for ChatApp {
             let running = self.running.lock().unwrap().take();
             if let Some(running) = running {
                 let _ = running.await;
+            }
+            // (it was never opened: whoever says why may need it)
+            if let Some(window) = self.window.lock().unwrap().take() {
+                crate::ui::leave(window);
             }
         })
     }
@@ -1261,9 +1414,7 @@ fn act(state: &mut State, action: Action, typed: &Typing) {
         },
         Action::Lock => drop(state.lock("")),
         Action::Erase => state.panic.ask(Instant::now()),
-        Action::Quit => {
-            let _ = typed.send(Typed::Leave);
-        }
+        Action::Quit => state.leave(typed),
     }
 }
 
@@ -1308,12 +1459,10 @@ fn handle_key(state: &mut State, key: KeyEvent, typed: &Typing) {
         KeyCode::Down if alt => state.move_chat(1, typed),
         KeyCode::Up if alt => state.move_chat(-1, typed),
         KeyCode::Char('l') if control => drop(state.lock("")),
-        KeyCode::Char('q') if control => {
-            let _ = typed.send(Typed::Leave);
-        }
+        KeyCode::Char('q') if control => state.leave(typed),
         KeyCode::Char('c') | KeyCode::Char('d') if control => {
             if typed_nothing {
-                let _ = typed.send(Typed::Leave);
+                state.leave(typed);
             } else {
                 state.input.set(&state.seal, ""); // first a half-typed line goes, then the chat
             }
@@ -1824,6 +1973,23 @@ fn draw_menu(canvas: &mut Canvas, state: &mut State, at: &Places) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    impl std::fmt::Debug for Typed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Typed::Line(line) => write!(f, "Line({line:?})"),
+                Typed::Opened(chat) => write!(f, "Opened({chat:?})"),
+                Typed::Do(number) => write!(f, "Do({number})"),
+                Typed::Leave => write!(f, "Leave"),
+            }
+        }
+    }
+
+    impl PartialEq for Typed {
+        fn eq(&self, other: &Typed) -> bool {
+            format!("{self:?}") == format!("{other:?}")
+        }
+    }
     use crate::crypto::Identity;
     use crate::screen::Style;
 

@@ -590,7 +590,9 @@ pub(crate) mod windows {
     /// For whatever is made without an access list of its own, as threads are: "generic execute" only.
     /// For a thread that is to see it and wait for it, for a process also to end it. (Not numbers: Windows
     /// gives this list to things of every kind, and what lets one look at a thread copies a process's handles.)
-    const NEW_SDDL: &str = "D:(A;;GA;;;SY)(A;;GX;;;OW)(A;;GX;;;WD)";
+    /// But one number for ourselves: a thread's THREAD_QUERY_INFORMATION, as a newer Windows says only by that where a
+    /// thread started. No process gets this list: [`while_starting`] puts another in its place, or it is made with its own.
+    const NEW_SDDL: &str = "D:(A;;GA;;;SY)(A;;GX;;;OW)(A;;0x40;;;OW)(A;;GX;;;WD)";
 
     /// Our token: others may ask who we are, and we may also copy it. Nobody may change the list above in it.
     const TOKEN_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x2000e;;;OW)(A;;0x20008;;;WD)";
@@ -876,6 +878,11 @@ pub(crate) mod windows {
 
     /// The threads of a process, by id.
     pub fn threads(process: u32) -> Vec<u32> {
+        // (one question to Windows, where a snapshot takes one for each thread of the whole computer)
+        crate::integrity::threads_now(process).unwrap_or_else(|| threads_by_snapshot(process))
+    }
+
+    fn threads_by_snapshot(process: u32) -> Vec<u32> {
         let mut found = Vec::new();
         // SAFETY: a thread snapshot, walked with a correctly sized entry.
         unsafe {
@@ -900,8 +907,13 @@ pub(crate) mod windows {
     }
 
     pub fn close_threads(process: u32) {
+        close_these(threads(process));
+    }
+
+    /// The same for the threads with these numbers.
+    pub fn close_these(threads: impl IntoIterator<Item = u32>) {
         let Some(list) = AccessList::new(THREAD_SDDL) else { return };
-        for id in threads(process) {
+        for id in threads {
             // SAFETY: opened only to set its access list, then closed. One closed earlier refuses this, and needs nothing.
             let thread = Owned(unsafe { OpenThread(WRITE_DAC, 0, id) });
             if thread.is_open() {
@@ -978,7 +990,7 @@ pub(crate) mod tests {
     #[allow(unsafe_code)]
     fn other_programs_cannot_take_over_chattys_threads() {
         use crate::winapi::*;
-        use windows_sys::Win32::System::Threading::THREAD_SET_CONTEXT;
+        use windows_sys::Win32::System::Threading::{THREAD_QUERY_INFORMATION, THREAD_SET_CONTEXT};
         if std::env::var_os("CHATTY_HARDENING_CHILD").is_none() {
             return in_child("other_programs_cannot_take_over_chattys_threads");
         }
@@ -1002,7 +1014,7 @@ pub(crate) mod tests {
             let _ = wait.recv();
         });
         let id = told.recv().unwrap();
-        assert!(opens(id, THREAD_QUERY_LIMITED_INFORMATION), "it is there");
+        assert!(opens(id, THREAD_QUERY_INFORMATION), "the watchdog can't ask where it started");
         assert!(!opens(id, THREAD_SET_CONTEXT) && !opens(id, WRITE_DAC), "a new thread can be taken over");
         drop(go);
         later.join().unwrap();

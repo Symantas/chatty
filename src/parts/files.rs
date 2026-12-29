@@ -17,18 +17,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio::sync::mpsc;
+
 use super::channel::{self, Channel};
 use super::launcher::Launcher;
-use super::wire::{FileToSend, FromFiles, Id, ToFiles, PIECE};
+use super::wire::{Checks, Confirmed, FileToSend, FromFiles, Id, ToFiles, PIECE};
 use super::{Over, FILES_ENDED, FILES_SILENT};
 use crate::files::{
-    is_name_for, look_at, read_file_at, FileError, Look, NotSaved, OutgoingFile, Prepares, ReadsAt, Saves, SavesHere, TOO_SLOW,
-    TRANSFER_TIMEOUT,
+    is_name_for, look_at, read_file_at, FileError, Look, NotSaved, OutgoingFile, Prepares, ReadsAt, Saves, SavesHere, MAX_FILE_SIZE,
+    TOO_SLOW, TRANSFER_TIMEOUT,
 };
 use crate::sandbox::Allowed;
 
 /// Files that you send at once, at most.
 const MOST_OPEN: usize = 256;
+/// Files that you said yes to in the window, and that the chat has not taken yet. More of them wait in the link.
+const MOST_CHOSEN: usize = 16;
 
 /// So many links does it have with the key holder. The last, on Windows, leads to the launcher (see [`keep`]).
 pub const LINKS: usize = if cfg!(windows) { 4 } else { 3 };
@@ -44,7 +48,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// How often a question waits for its answer, each time for [`channel::TRY`], before only what it is about has
 /// failed. A disk may be slow.
-const SLOW: u32 = 15;
+pub(super) const SLOW: u32 = 15;
 /// And how often without any answer at all, before the chat ends: it says that it lives, but does nothing.
 const STUCK: u32 = 2 * SLOW;
 
@@ -155,7 +159,7 @@ impl Link {
 }
 
 /// Whether this is only that nothing came, or went, in time. (Windows has another word for it.)
-fn is_late(e: &io::Error) -> bool {
+pub(super) fn is_late(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
@@ -167,6 +171,16 @@ fn off_the_runtime<T>(wait: impl FnOnce() -> T) -> T {
         Ok(runtime) if runtime.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(wait),
         _ => wait(),
     }
+}
+
+/// A file that you said yes to in Chatty's own window.
+pub struct Chosen {
+    /// The number of the chat that the window named, from [`FilesTo`](crate::surface::FilesTo). The window part says so, so there
+    /// may be no such chat.
+    pub chat: u32,
+    pub file: Result<OutgoingFile, FileError>,
+    /// It can't be cleaned, and you said yes to that.
+    pub as_is: bool,
 }
 
 /// The part that handles files, as the key holder uses it.
@@ -216,6 +230,27 @@ impl Files {
             downloads,
             next: AtomicU32::new(0),
         })
+    }
+
+    /// The files that you say yes to in Chatty's own window, ready to be sent. Once, and None without such a window.
+    pub fn chosen(&self) -> Option<mpsc::Receiver<Chosen>> {
+        let confirmed = self.launcher.take_confirmed()?;
+        let (tell, chosen) = mpsc::channel(MOST_CHOSEN);
+        let sending = self.sending.clone();
+        let hears = move || {
+            while let Ok(Some((Confirmed { id, chat, name, size, look }, _))) = confirmed.receive() {
+                let as_is = !matches!(look, Look::Cleaned(..));
+                // (from here on, it is closed once nobody has it)
+                let file = Arc::new(Sent { link: sending.clone(), id });
+                let file = OutgoingFile::from_elsewhere(Path::new(&name), size, MAX_FILE_SIZE, as_is, || Ok(look), file);
+                if tell.blocking_send(Chosen { chat, file, as_is }).is_err() {
+                    return;
+                }
+            }
+        };
+        // (without a thread nobody takes any: the chat hears that at once, as when the launcher has ended)
+        let _ = std::thread::Builder::new().name("hears-of-files".into()).spawn(hears);
+        Some(chosen)
     }
 
     /// Who makes and names received files.
@@ -364,17 +399,28 @@ pub(super) fn keep(asked: &Channel, gives: &Channel) -> io::Result<()> {
 }
 
 /// Be the part that handles files, until the key holder is gone. The files to send come from the `launcher`; the received
-/// ones go into `downloads`, or on Windows into what comes over the link `begun`.
+/// ones go into `downloads`, or on Windows into what comes over the link `begun`. With a window of Chatty's own, the files to
+/// send come over `checks` alone: see [`Checks`](super::wire::Checks).
 pub fn run(
     [receiving, sending, alive]: [Channel; 3],
     launcher: Channel,
     #[cfg(not(windows))] downloads: PathBuf,
     #[cfg(windows)] begun: Channel,
+    checks: Option<Channel>,
 ) -> io::Result<()> {
     let thread = |name: &str| std::thread::Builder::new().name(name.into());
     thread("alive").spawn(move || while let Ok(true) = answer(&alive, |asked| (asked == ToFiles::Alive).then_some(FromFiles::Done)) {})?;
+    let open = Given::default();
+    let launcher = match checks {
+        Some(checks) => {
+            let given = open.clone();
+            thread("checks").spawn(move || check(&checks, &given))?;
+            None
+        }
+        None => Some(launcher),
+    };
     let sends = thread("sends").spawn(move || {
-        let mut files = Sending { launcher, open: HashMap::new() };
+        let files = Sending { launcher, open };
         while answer(&sending, |asked| files.answer(asked))? {}
         Ok::<_, io::Error>(())
     })?;
@@ -470,78 +516,150 @@ enum Open {
     Photo(Vec<u8>),
 }
 
-/// The files that you send, by the numbers that the key holder gave them.
+impl Open {
+    fn read_at(&self, data: &mut [u8], offset: u64) -> io::Result<usize> {
+        match self {
+            Open::File(file) => read_file_at(file, data, offset),
+            Open::Photo(photo) => {
+                let from = usize::try_from(offset).ok().and_then(|offset| photo.get(offset..)).unwrap_or_default();
+                let count = from.len().min(data.len());
+                data[..count].copy_from_slice(&from[..count]);
+                Ok(count)
+            }
+        }
+    }
+}
+
+/// All that the key holder can read, by the numbers that its questions have.
+type Given = Arc<Mutex<HashMap<Id, Arc<Open>>>>;
+
+/// What it says of a file that can't be read, or that is not there for who asks.
+fn not_read(e: &io::Error) -> FromFiles {
+    FromFiles::NotRead(e.raw_os_error().unwrap_or(UNREADABLE))
+}
+
+/// Look at the files that you pick or drop in Chatty's own window, as the launcher asks, until it is gone. The one that you
+/// are asked about is only here. Your yes puts it where the key holder can read it.
+fn check(checks: &Channel, given: &Given) {
+    let mut in_question: Option<(Id, Open)> = None;
+    while let Ok(Some((asked, file))) = checks.receive() {
+        let answer = match (asked, file) {
+            (Checks::Look { id }, Some(file)) => {
+                in_question = None;
+                let file = file.file();
+                match file.metadata().and_then(|info| look_at(&file, info.len())) {
+                    Ok((look, photo)) => {
+                        in_question = Some((id, photo.map_or(Open::File(file), Open::Photo)));
+                        FromFiles::Seen(look)
+                    }
+                    Err(e) => not_read(&e),
+                }
+            }
+            (Checks::Give { id }, _) => {
+                let mut given = lock(given);
+                match in_question.take_if(|(asked, _)| *asked == id) {
+                    Some((_, file)) if given.len() < MOST_OPEN => {
+                        given.insert(id, Arc::new(file));
+                        FromFiles::Done
+                    }
+                    _ => FromFiles::NotRead(UNREADABLE),
+                }
+            }
+            // (also one that was given, but too late for the launcher to say so)
+            (Checks::Close { id }, _) => {
+                in_question.take_if(|(asked, _)| *asked == id);
+                lock(given).remove(&id);
+                FromFiles::Done
+            }
+            (Checks::Look { .. }, None) => return, // (no link lets that through)
+        };
+        if checks.send(&answer, None).is_err() {
+            return;
+        }
+    }
+}
+
+/// The files that you send, as the key holder asks for them.
 struct Sending {
-    launcher: Channel,
-    open: HashMap<Id, Open>,
+    /// Who opens the ones that the key holder names. None: they come from the window, and only your yes brings one here
+    /// ([`check`]). So one that is not here is never waited for.
+    launcher: Option<Channel>,
+    open: Given,
 }
 
 impl Sending {
-    fn fetch(&mut self, id: Id) -> Option<()> {
-        fetch(id, &self.launcher, &mut self.open, Open::File)
+    fn fetch(&self, id: Id) -> Option<()> {
+        let Some(launcher) = &self.launcher else { return Some(()) };
+        fetch(id, launcher, &mut lock(&self.open), |file| Arc::new(Open::File(file)))
+    }
+
+    fn file(&self, id: Id) -> Option<Arc<Open>> {
+        lock(&self.open).get(&id).cloned()
     }
 
     /// None: it is not for this link.
-    fn answer(&mut self, asked: ToFiles) -> Option<FromFiles> {
+    fn answer(&self, asked: ToFiles) -> Option<FromFiles> {
+        let with_window = self.launcher.is_none();
         let done = match asked {
+            // (what comes from the window was looked at already)
+            ToFiles::Look { .. } if with_window => return Some(FromFiles::NotRead(UNREADABLE)),
             ToFiles::Look { id } => {
                 self.fetch(id)?;
-                let open = &mut self.open;
-                let Some(Open::File(file)) = open.get(&id) else { return None };
+                let open = self.file(id)?;
+                let Open::File(file) = &*open else { return None };
                 file.metadata().and_then(|info| look_at(file, info.len())).map(|(look, photo)| {
                     if let Some(photo) = photo {
-                        open.insert(id, Open::Photo(photo));
+                        lock(&self.open).insert(id, Arc::new(Open::Photo(photo)));
                     }
                     FromFiles::Seen(look)
                 })
             }
             ToFiles::Read { id, offset, length } => {
+                let Some(open) = self.file(id) else { return with_window.then_some(FromFiles::NotRead(UNREADABLE)) };
                 let mut data = vec![0; (length as usize).min(PIECE)];
-                let read = match self.open.get(&id)? {
-                    Open::File(file) => read_file_at(file, &mut data, offset),
-                    Open::Photo(photo) => {
-                        let from = usize::try_from(offset).ok().and_then(|offset| photo.get(offset..)).unwrap_or_default();
-                        let count = from.len().min(data.len());
-                        data[..count].copy_from_slice(&from[..count]);
-                        Ok(count)
-                    }
-                };
-                read.map(|count| {
+                open.read_at(&mut data, offset).map(|count| {
                     data.truncate(count);
                     FromFiles::Data(data)
                 })
             }
             ToFiles::Close { id } => {
                 self.fetch(id)?;
-                self.open.remove(&id);
+                lock(&self.open).remove(&id);
                 Ok(FromFiles::Done)
             }
             _ => return None,
         };
-        Some(done.unwrap_or_else(|e| FromFiles::NotRead(e.raw_os_error().unwrap_or(UNREADABLE))))
+        Some(done.unwrap_or_else(|e| not_read(&e)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::launcher::{lanes, Pids, Serving};
-    use super::super::wire::{FromLauncher, NetworkGets, ToLauncher};
+    use super::super::launcher::{lanes, Dialogs, OfWindow, Pids, Serving};
+    use super::super::wire::{FromLauncher, NetworkGets, StartSays, ToLauncher, WindowAsks, WindowGets};
     use super::*;
     use crate::clean::tests::jpeg_photo;
-    use crate::files::{human_size, MAX_FILE_SIZE};
+    use crate::files::human_size;
 
     /// The key holder's side, with the other two as they are (but not limited: this is one process).
     fn parts(dir: &Path) -> (Files, Over) {
+        parts_beside(dir, None)
+    }
+
+    /// The same with Chatty's own window, if there is one, and the other end of what its files are looked at over.
+    fn parts_beside(dir: &Path, window: Option<(OfWindow, Channel)>) -> (Files, Over) {
+        let (window, checks) = window.unzip();
+        let has_window = window.is_some();
         let (key_holder, launcher) = lanes().unwrap();
         let (to_network, _) = channel::pair().unwrap();
         let (gives, given) = channel::pair().unwrap();
-        let _serving = Serving::start(key_holder, to_network, Some(gives), Pids::default()).unwrap();
+        let _serving = Serving::beside(key_holder, to_network, Some(gives), Pids::default(), window).unwrap();
         let [(a, x), (b, y), (c, z)] = std::array::from_fn(|_| channel::pair().unwrap());
         #[cfg(not(windows))]
         let links = {
             std::thread::spawn(move || {
                 let folder = begin(&x, |_| Ok(())).unwrap().unwrap();
-                run([x, y, z], given, folder).unwrap();
+                run([x, y, z], given, folder, checks).unwrap();
             });
             [a, b, c]
         };
@@ -549,12 +667,16 @@ mod tests {
         let links = {
             let ((gives, begun), (keeps, asked)) = (channel::pair().unwrap(), channel::pair().unwrap());
             _serving.save(asked, gives).unwrap();
-            std::thread::spawn(move || run([x, y, z], given, begun).unwrap());
+            std::thread::spawn(move || run([x, y, z], given, begun, checks).unwrap());
             [a, b, c, keeps]
         };
         let over = Over::default();
-        let launcher = Arc::new(Launcher::new(launcher).unwrap());
+        let launcher = Arc::new(Launcher::beside(launcher, has_window).unwrap());
         (Files::start(links, launcher, &dir.join("home"), &dir.join("in"), over.clone()).unwrap(), over)
+    }
+
+    fn sent(file: &OutgoingFile) -> Vec<u8> {
+        file.parts().unwrap().flat_map(|part| part.unwrap().data).collect()
     }
 
     #[test]
@@ -566,7 +688,6 @@ mod tests {
             std::fs::write(&path, data).unwrap();
             path
         };
-        let sent = |file: &OutgoingFile| file.parts().unwrap().map(|part| part.unwrap().data).collect::<Vec<_>>().concat();
         let photo = jpeg_photo(1);
         let cleaned = files.for_sending(&path("me.jpg", &photo), MAX_FILE_SIZE, false).unwrap();
         let here = OutgoingFile::for_sending(&path("me.jpg", &photo), MAX_FILE_SIZE, false).unwrap();
@@ -753,6 +874,95 @@ mod tests {
         let (FileToSend { id: 5 }, Some(_)) = given.receive().unwrap().unwrap() else { panic!("no file") };
         network.wait_at_most(std::time::Duration::from_secs(1)).unwrap();
         assert!(network.receive::<NetworkGets>().is_err(), "nor does the network part");
+    }
+
+    /// Chatty's own window, whose person picks `picked`: this end of its link to the launcher, and what the others need.
+    fn window(picked: Vec<PathBuf>) -> (Channel, (OfWindow, Channel)) {
+        let ((window, ours), (checks, checked)) = (channel::pair().unwrap(), channel::pair().unwrap());
+        let picked = Mutex::new(picked.into_iter());
+        let pick = Box::new(move || Ok(lock(&picked).next()));
+        let dialogs = Dialogs { pick, confirm: Box::new(|_| Ok(false)), own: Vec::new() };
+        let start = Box::new(|_| StartSays::Done { restarts: false });
+        (ours, (OfWindow { window: Arc::new(window), checks, dialogs, start }, checked))
+    }
+
+    #[test]
+    fn what_you_say_yes_to_in_the_window_comes_whole_and_is_closed_once_nobody_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (photo, notes) = (dir.path().join("me at home.jpg"), dir.path().join("my notes.bin"));
+        let data: Vec<u8> = (0..700_001u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&photo, jpeg_photo(1)).unwrap();
+        std::fs::write(&notes, &data).unwrap();
+        let (window, others) = window(vec![photo.clone(), notes.clone(), notes.clone()]);
+        let (files, over) = parts_beside(dir.path(), Some(others));
+        let mut chosen = files.chosen().unwrap();
+        assert!(files.chosen().is_none(), "once");
+        let pick = || match window.ask(&WindowAsks::Pick).unwrap() {
+            Some(WindowGets::File { id, name, size, look, agreed: false }) => (id, name, size, look),
+            other => panic!("{other:?}"),
+        };
+        let gone = |id| assert_eq!(files.sending.ask(&ToFiles::Read { id, offset: 0, length: 1 }), Ok(FromFiles::NotRead(UNREADABLE)));
+
+        let here = OutgoingFile::for_sending(&photo, MAX_FILE_SIZE, false).unwrap();
+        let (id, name, size, look) = pick();
+        assert!(name == "me at home.jpg" && size == jpeg_photo(1).len() as u64);
+        assert!(matches!(look, Look::Cleaned(_, size) if size == here.size));
+        assert!(chosen.try_recv().is_err());
+        window.send(&WindowAsks::Send { id, chat: 7 }, None).unwrap();
+        let Chosen { chat: 7, file: Ok(file), as_is: false } = chosen.blocking_recv().unwrap() else { panic!("another") };
+        assert!(file.cleaned && file.name == here.name && file.size == here.size && sent(&file) == sent(&here));
+        drop(file);
+        gone(id);
+
+        let (id, name, size, look) = pick();
+        assert_eq!((&*name, size, look), ("my notes.bin", data.len() as u64, Look::NoPhoto));
+        window.send(&WindowAsks::Send { id, chat: 8 }, None).unwrap();
+        let Chosen { chat: 8, file: Ok(file), as_is: true } = chosen.blocking_recv().unwrap() else { panic!("another") };
+        assert!(!file.cleaned && file.name == "file" && sent(&file) == data);
+        drop(file);
+        gone(id);
+
+        // One that the chat does not take any more.
+        drop(chosen);
+        let (id, ..) = pick();
+        window.send(&WindowAsks::Send { id, chat: 8 }, None).unwrap();
+        // (the launcher goes on once the file is given, so this comes after that)
+        assert_eq!(window.ask(&WindowAsks::Pick).unwrap(), Some(WindowGets::Nothing));
+        let asked = std::time::Instant::now();
+        while files.sending.ask(&ToFiles::Read { id, offset: 0, length: 1 }) != Ok(FromFiles::NotRead(UNREADABLE)) {
+            assert!(asked.elapsed().as_secs() < 10, "it stays open");
+            std::thread::yield_now();
+        }
+        assert!(!over.is_over());
+    }
+
+    #[test]
+    fn what_the_chat_hears_of_files_ends_with_the_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let (files, _over) = parts(dir.path());
+        assert!(files.chosen().is_none(), "without a window there are none");
+        let (kept, launcher) = lanes().unwrap();
+        let mut chosen = Files { launcher: Arc::new(Launcher::beside(launcher, true).unwrap()), ..files }.chosen().unwrap();
+        drop(kept);
+        assert!(chosen.blocking_recv().is_none());
+    }
+
+    /// With a window, the key holder can name no file, and has no clipboard.
+    #[test]
+    fn beside_a_window_the_key_holder_can_have_nothing_opened_or_pasted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        std::fs::write(&path, "x").unwrap();
+        let (_window, (of_window, _checked)) = window(Vec::new());
+        let (key_holder, launcher) = lanes().unwrap();
+        let (to_network, _network) = channel::pair().unwrap();
+        let (gives, given) = channel::pair().unwrap();
+        Serving::beside(key_holder, to_network, Some(gives), Pids::default(), Some(of_window)).unwrap();
+        let launcher = Launcher::beside(launcher, true).unwrap();
+        assert!(launcher.open_to_send(5, &path).is_err());
+        assert!(given.receive::<FileToSend>().unwrap().is_none(), "nor does the part that handles files get it");
+        assert!(!launcher.copy("chatty3.x") && launcher.paste().is_empty());
+        assert!(launcher.is_alive());
     }
 
     /// What the part gets of a file that a friend sends you: it writes into it, and that is all.

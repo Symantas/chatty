@@ -221,6 +221,17 @@ impl Input {
         });
     }
 
+    /// Text that was taken comes back, before what was typed since.
+    pub fn put_back(&mut self, seal: &Seal, old: &str) {
+        self.edit(seal, |text, cursor| {
+            let between = if text.is_empty() { "" } else { " " };
+            let old: Vec<char> = old.chars().chain(between.chars()).collect();
+            *cursor += old.len();
+            text.splice(..0, old);
+        });
+        self.browsing = None;
+    }
+
     pub fn take(&mut self, seal: &Seal) -> String {
         let value = self.value(seal);
         if !value.trim().is_empty() {

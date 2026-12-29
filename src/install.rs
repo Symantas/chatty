@@ -92,6 +92,8 @@ impl Place {
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:CHATTY_ENTRY)
 $link.TargetPath = $env:CHATTY_PROGRAM
 $link.Description = 'Private chat for you and a few friends'
+# Before Windows 11 24H2, Windows opens a console that Chatty can only leave: minimized, so it doesn't flash up.
+$link.WindowStyle = if ([Environment]::OSVersion.Version.Build -ge 26100) { 1 } else { 7 }
 $link.Save()
 $bin = Split-Path $env:CHATTY_PROGRAM
 $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')

@@ -16,7 +16,7 @@
 //! The pages only ask and show: what they lead to (making keys, installing,
 //! adding a friend) is done by a [`Host`], in a thread of its own so the window
 //! never freezes. A terminal too small for this, or a pipe, gets the questions
-//! as plain text instead (`cli::cmd_setup`).
+//! as plain text instead (`cli::cmd_setup`). Chatty's own window has pages of its own: [`own`].
 
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -37,6 +37,8 @@ use crate::protocol::MAX_USERNAME;
 use crate::rings::{self, cast, Gallery, Moving, Scene, Seed};
 use crate::window::{self, gather, Question, Window};
 use crate::words;
+
+pub mod own;
 
 /// The smallest window the pages fit in.
 pub const SMALLEST: (u16, u16) = (64, 22);

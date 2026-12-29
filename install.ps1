@@ -8,8 +8,8 @@
 # archive), else the latest release, downloaded and checked against the
 # release's SHA-256 checksums. Without one it stops and says so. With -Source,
 # it builds Chatty instead, from the source next to this file or the newest,
-# downloaded, which needs Rust. Then it puts chatty.exe on your PATH and, the
-# first time, starts Chatty's setup. It never replaces Chatty with an older
+# downloaded, which needs Rust. Then it puts chatty.exe on your PATH and in your
+# Start menu and, the first time, opens Chatty. It never replaces Chatty with an older
 # version unless you ask. A locked Chatty ('chatty guard on') upgrades itself, with
 # your permission: it asks GitHub which SHA-256 the new program must have, and puts it
 # in its place. The new one is not run from your folders, where another program
@@ -29,6 +29,7 @@
 # Everything goes into %LOCALAPPDATA%\chatty: chatty.exe in bin\, which is
 # added to your own PATH, and a source build in build\ (built with Rust's
 # cargo, using exactly the dependency versions and checksums in Cargo.lock).
+# The entry in the Start menu is Chatty.lnk, in your own part of it.
 # Nothing outside your user profile is touched; no administrator rights needed.
 # (Plain ASCII on purpose: Windows PowerShell 5.1 reads this file in the ANSI code page.)
 param([switch]$Source, [switch]$NoSetup, [switch]$AllowOlder, [switch]$AllowElsewhere, [switch]$AllowAdmin)
@@ -330,16 +331,32 @@ try {
 # This window too: chatty works here at once.
 if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -eq $bin })) { $env:Path = "$env:Path;$bin" }
 
-# The first time, in a terminal: start Chatty's setup right away.
+# Its entry in your Start menu, which opens Chatty's window (as src/install.rs makes it).
+$entry = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Chatty.lnk'
+$hasEntry = $false
+try {
+    New-Item -ItemType Directory -Force -Path (Split-Path $entry) -ErrorAction Stop | Out-Null
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($entry)
+    $link.TargetPath = if ($isLocked) { $locked } else { $command }
+    $link.Description = 'Private chat for you and a few friends'
+    # Before Windows 11 24H2, Windows opens a console that Chatty can only leave: minimized, so it doesn't flash up.
+    $link.WindowStyle = if ([Environment]::OSVersion.Version.Build -ge 26100) { 1 } else { 7 }
+    $link.Save()
+    $hasEntry = $true
+} catch {
+    Say "could not add Chatty to your Start menu ($_). Start it with: chatty"
+}
+
+# The first time, and not for a script: open Chatty right away.
 $chattyHome = if ($env:CHATTY_HOME) { $env:CHATTY_HOME } else { Join-Path $env:USERPROFILE '.chatty' }
 $console = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
 if (-not $NoSetup -and $console -and -not (Test-Path (Join-Path $chattyHome 'identity.key'))) {
     Write-Host ''
-    Say 'starting Chatty. From now on, start it with: chatty'
-    Write-Host ''
-    & $command
+    Write-Host 'Done. Chatty opens now. From then on, open it from your Start menu.' -ForegroundColor Green
+    # (from its entry, it is on its own: closing this window doesn't close it)
+    if ($hasEntry) { Start-Process -FilePath $entry } else { & $command }
 } else {
     Write-Host ''
-    Write-Host 'Done. Type chatty to start (in a terminal window opened before now: close it and open a new one).' -ForegroundColor Green
+    Write-Host 'Done. Open Chatty from your Start menu, or type chatty (in a terminal window opened before now: close it and open a new one).' -ForegroundColor Green
 }
 if (-not $Piped) { exit 0 }

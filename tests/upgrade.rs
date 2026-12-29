@@ -78,7 +78,7 @@ impl Homes {
 
     fn command(&self, name: &str, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_chatty"));
-        command.arg("--home").arg(self.home(name)).args(args);
+        command.arg("--terminal").arg("--home").arg(self.home(name)).args(args);
         // Nothing of the person who runs the tests: neither their folder nor their keyring.
         command.env("HOME", self.dir.path()).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
         command.env_remove("LD_LIBRARY_PATH"); // cargo sets it for its tests; Chatty asks before it goes on with it

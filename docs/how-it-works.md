@@ -158,7 +158,8 @@ protocol trusts it with nothing, as when Chatty still had shared relays
    when a new one appears: Tor uploads one at each start and every hour or two, and
    the network keeps it for three hours
    ([what that means](connecting.md#what-others-can-still-see)).
-8. **Files.** `/send` sends only photos, and cleans them first. A photo (JPEG, PNG or WebP, told
+8. **Files.** `/send` sends only photos, and cleans them first. (The window on Windows has you confirm each
+   file, and sends what it can't clean only with "Send as it is".) A photo (JPEG, PNG or WebP, told
    by its content) is written anew with only the parts that make up the
    picture, taken from a list of what may stay; of its metadata, only the
    orientation is kept. Anything else is refused unless you insist
@@ -468,7 +469,7 @@ before use.
   ([more, and what to do](connecting.md#what-others-can-still-see)).
 - **What your files say about you**, beyond the hidden details of a photo.
   What it shows stays, and so do traces and marks in the picture itself. Files
-  sent with `/send!` go out as they are, if they can't be cleaned.
+  sent with `/send!` or "Send as it is" go out as they are, if they can't be cleaned.
 - **Metadata, against someone who watches both ends.** Only the friend you
   write to sees that you write, when and how much. Someone who can watch both
   your network and your friend's could match the timing and size of what goes
@@ -491,8 +492,8 @@ before use.
   (`./install.sh --source`) from a commit you checked. The jobs that build a
   release can't publish anything, so a dependency gone bad can't replace the
   files of other releases, and GitHub attests which workflow made each file
-  ([how to check](installing.md#checking-a-download)). CI runs `cargo audit` against
-  `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.
+  ([how to check](installing.md#checking-a-download)). Once a week CI runs
+  `cargo audit` against `Cargo.lock` for known vulnerabilities. Nothing can stop a friend from taking a screenshot.
   Re-keying only heals after a one-off theft of *session* keys, and only
   once the re-key completes: a relay can hold back the handshake, and then
   what you write waits, unsent, once the old session has reached its limit

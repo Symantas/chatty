@@ -122,7 +122,7 @@ const ASKED: &str = "tie-asked";
 /// that unlocked it and the chat can go on with it.
 pub(super) fn offer_tie(store: &KeyStore) -> Result<Option<Arc<Identity>>> {
     let note = store.home.join(ASKED);
-    if !interactive() || !store.exists() || note.exists() || store.is_tied().unwrap_or(true) || !store.can_tie() {
+    if windowed() || !interactive() || !store.exists() || note.exists() || store.is_tied().unwrap_or(true) || !store.can_tie() {
         return Ok(None);
     }
     println!("Chatty can now tie your key to this computer. Then a stolen copy of your Chatty");

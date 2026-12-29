@@ -6,3 +6,7 @@
 # What released versions wrote, byte for byte.
 tests/upgrade/** -text
 tests/upgrade/make.sh text eol=lf
+
+# Fonts, byte for byte.
+*.ttf binary
+*.qoi binary

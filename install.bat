@@ -6,7 +6,7 @@ rem checked). With /source it builds Chatty from source instead, which needs Rus
 rem from https://rustup.rs (with the Visual Studio C++ build tools it offers).
 rem
 rem   install.bat          waits for a key at the end, so the window stays open
-rem   install.bat /quiet   does not wait, nor start Chatty's setup (for scripts)
+rem   install.bat /quiet   does not wait, nor open Chatty (for scripts)
 rem   install.bat /source  builds from source (may be combined with /quiet)
 rem   install.bat /older   replaces Chatty even with an older version
 rem   install.bat /elsewhere   replaces a locked Chatty even with a program that is

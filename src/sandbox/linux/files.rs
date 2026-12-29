@@ -145,6 +145,7 @@ fn list(part: Part, allowed: &Allowed) -> Result<Vec<(PathBuf, u64, bool)>, Stri
     match part {
         Part::Launcher => return Err("it starts programs, which have their own files".into()),
         Part::Network => {}
+        Part::Window => return Err("there is none here".into()),
         Part::Files => {
             let downloads = allowed.downloads.clone().ok_or("nobody said where received files go")?;
             holds_nothing_that_runs(&downloads)?;

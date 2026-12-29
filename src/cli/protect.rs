@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use crate::app::Guard;
 use crate::hardening::harden_process;
 use crate::keystore::Protection;
 use crate::{guard, install, lockdown};
@@ -45,6 +46,13 @@ impl Missing {
             (true, true) if closed => None,
             _ => Some(Missing::Lock),
         }
+    }
+
+    /// What to call it, for a person.
+    fn names(self, running_locked: bool) -> Vec<String> {
+        let locked = (!running_locked || self == Missing::Lock).then(|| "its locked program".to_owned());
+        let guard = (self == Missing::Guard).then(|| "its kernel guard".to_owned());
+        locked.into_iter().chain(guard).collect()
     }
 
     fn command(self, starts_services: bool) -> &'static [&'static str] {
@@ -102,7 +110,7 @@ pub(super) fn agreed() -> Option<bool> {
 }
 
 /// What a Chatty that you said yes to starts the locked one with, before anything else.
-const AGREED: &str = "--agreed";
+pub(crate) const AGREED: &str = "--agreed";
 
 /// Take [`AGREED`] off what Chatty was started with.
 pub(super) fn hear_answer(arguments: &mut Vec<String>) {
@@ -120,11 +128,59 @@ pub(super) fn without_answer(arguments: &mut Vec<String>) -> bool {
     answered
 }
 
+/// Chatty Guard as it is before your keys are open, for the first page.
+pub(super) fn guard_so_far() -> Guard {
+    if agreed() != Some(true) {
+        return Guard::Off;
+    }
+    match missing_here() {
+        None => Guard::On(None),
+        Some(missing) => Guard::Partly(missing.names(lockdown::running_locked())),
+    }
+}
+
+fn missing_here() -> Option<Missing> {
+    if is_root() {
+        None // (root's Chatty is not where a lock leads you to)
+    } else {
+        Missing::here()
+    }
+}
+
+/// What turning it on takes here.
+pub(super) fn guard_takes() -> own::Takes {
+    let missing = missing_here();
+    own::Takes { permission: missing.is_some(), kernel: missing == Some(Missing::Guard) }
+}
+
+/// You chose Enable, in Chatty's own window: turn on what needs no permission, and ask for the rest. True: Chatty restarts now.
+pub(super) fn agree_in_window(store: &KeyStore) -> std::result::Result<bool, String> {
+    answered(true);
+    if store.exists() {
+        look_from_now_on(store);
+    }
+    crate::integrity::watch_others(true);
+    if missing_here().is_none() {
+        return Ok(false);
+    }
+    enable_guard()
+}
+
+/// Have the system's part of Chatty Guard done, with an administrator's permission. True: Chatty restarts as the locked
+/// program. It may take as long as you take to answer. An error: why it is not done.
+fn enable_guard() -> std::result::Result<bool, String> {
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(launcher) = crate::parts::launcher() {
+        return launcher.guard(true);
+    }
+    Err("nothing here can ask for that permission".into())
+}
+
 /// Do what you just answered, in your (unlocked) signed store. Once: what you choose after that stays.
 pub(super) fn follow_answer(store: &KeyStore) -> Result<()> {
     static DONE: AtomicBool = AtomicBool::new(false);
     match agreed() {
-        Some(true) if !DONE.swap(true, Ordering::SeqCst) => turn_on(store),
+        Some(true) if !DONE.swap(true, Ordering::SeqCst) => Ok(turn_on(store)?),
         // (What was on in a Chatty you use already stays on: a no is to more, not to that.)
         Some(false) if store.protection()?.agreed != Some(false) => Ok(store.change_protection(|chosen| chosen.agreed = Some(false))?),
         _ => Ok(()),
@@ -132,7 +188,7 @@ pub(super) fn follow_answer(store: &KeyStore) -> Result<()> {
 }
 
 /// All that the page promises and your store decides.
-fn turn_on(store: &KeyStore) -> Result<()> {
+pub(super) fn turn_on(store: &KeyStore) -> std::result::Result<(), KeyStoreError> {
     store.change_protection(|chosen| {
         let usual = Protection::default();
         (chosen.agreed, chosen.cover) = (Some(true), true);
@@ -190,7 +246,7 @@ fn to_ask(set_up: bool, noted: Option<&str>, unlocked: bool) -> bool {
 /// Ask a person who opens Chatty, once. With a yes, Chatty goes on as the protected program.
 pub(super) fn offer_protection(store: &KeyStore) {
     let set_up = store.exists();
-    let missing = if is_root() { None } else { Missing::here() }; // (root's Chatty is not where a lock leads you to)
+    let missing = missing_here();
     if !interactive() || !to_ask(set_up, noted().as_deref(), missing.is_some() && !lockdown::running_locked()) {
         return;
     }
@@ -272,7 +328,7 @@ fn run_guard(command: &[&str]) -> Result<()> {
 /// `chatty guard on`: the same page, at any time, and everything on that is off.
 pub(super) fn cmd_guard_on(yes: bool, store: &Arc<KeyStore>) -> Result<()> {
     harden_process();
-    let missing = if is_root() { None } else { Missing::here() };
+    let missing = missing_here();
     if !yes {
         println!("{}", page(missing, !install::installed()));
         if !interactive() {

@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthChar;
 use zeroize::Zeroizing;
 
+use crate::app::{Came, Wish};
 use crate::look::{columns, wrap_words};
 use crate::protocol::{is_blank, shown};
 
@@ -289,13 +290,31 @@ pub trait Screen: Send + Sync {
     /// The next line typed, or None when the user is done (end of input).
     fn read_line(&self, prompt: String) -> BoxFuture<'_, Option<String>>;
 
+    /// What you want next: a line, or in Chatty's own window what a button does. None when you are done.
+    fn next_wish(&self, prompt: String) -> BoxFuture<'_, Option<Wish>> {
+        Box::pin(async move { self.read_line(prompt).await.map(Wish::Line) })
+    }
+
+    /// What came of the act with this number.
+    fn came(&self, _number: u32, _came: Came) {}
+
+    /// Wait until the message with this number may be sent: not while Chatty is locked. False if there is none any more.
+    fn ready(&self, _number: u32) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    /// Its text, encrypted here until now. None while Chatty is locked, and if there is none any more.
+    fn message(&self, _number: u32) -> Option<Zeroizing<String>> {
+        None
+    }
+
     /// The next yes-or-no prompt answers `question` (a screen that offers
     /// the answers shows it with them). Told directly, not guessed from the
     /// last notice: a notice from the network can arrive in between.
     fn asking(&self, _question: &str) {}
 
-    /// Hide the chats until your passphrase is typed; false if this screen can't.
-    fn lock(&self) -> bool {
+    /// Hide the chats until your passphrase is typed, and say `why`; false if this screen can't.
+    fn lock(&self, _why: &str) -> bool {
         false
     }
 

@@ -9,6 +9,8 @@
 //! What comes from the network part may be a stranger's by now. So it has no words, only numbers from a
 //! list, and its names are checked here, before anything else sees them.
 
+mod window;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +25,8 @@ use crate::protocol::{check_server_name, check_username, printable};
 use crate::tor::{Memory, Place};
 use crate::tor_auth::{Access, ClientSecret};
 use crate::triggers::{Watching, Why};
+
+pub use window::{Checks, Confirmed, StartAsks, StartSays, WindowAsks, WindowGets, MAX_SIDE, MAX_TYPED};
 
 pub const HEADER: usize = 5;
 /// After the header, for most: an inbox's certificate and key are the longest.
@@ -113,6 +117,10 @@ impl Out {
     fn bytes(&mut self, value: &[u8]) {
         self.number(value.len() as u32);
         self.fixed(value);
+    }
+
+    fn yes(&mut self, value: bool) {
+        self.byte(value.into());
     }
 
     fn words(&mut self, value: &str) {
@@ -1437,16 +1445,7 @@ impl Wire for FromFiles {
                 out.byte(which);
                 out.long(number);
             }
-            FromFiles::Seen(look) => {
-                let (which, size) = match look {
-                    Look::NoPhoto => (0, 0),
-                    Look::TooLarge => (1, 0),
-                    Look::Unreadable => (2, 0),
-                    Look::Cleaned(kind, size) => (3 + place(&KINDS, kind), *size),
-                };
-                out.byte(which);
-                out.long(size);
-            }
+            FromFiles::Seen(look) => out.look(look),
             FromFiles::Data(data) => out.bytes(data),
             FromFiles::NotRead(number) => out.number(*number as u32),
         }
@@ -1472,13 +1471,7 @@ impl Wire for FromFiles {
                     _ => return Err(Malformed),
                 })
             }
-            6 => FromFiles::Seen(match (body.byte()?, body.long()?) {
-                (0, 0) => Look::NoPhoto,
-                (1, 0) => Look::TooLarge,
-                (2, 0) => Look::Unreadable,
-                (which @ 3.., size) => Look::Cleaned(*KINDS.get(usize::from(which - 3)).ok_or(Malformed)?, size),
-                _ => return Err(Malformed),
-            }),
+            6 => FromFiles::Seen(body.look()?),
             7 => FromFiles::Data(body.bytes(PIECE)?.to_vec()),
             8 => FromFiles::NotRead(body.number()? as i32),
             _ => return Err(Malformed),

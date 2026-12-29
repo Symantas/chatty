@@ -18,6 +18,9 @@ administrator rights, except to upgrade a [locked Chatty](#locking-the-program).
 
 If there's nothing to download, they say so and install nothing.
 
+On Windows, the installer also puts Chatty in your Start menu, and opens it the first
+time.
+
 Pass options with `sh -s --` when piping:
 `curl -fsSL .../install.sh | sh -s -- --source`. Other options are
 `--no-modify-path` and `--no-setup` (`install.bat /quiet` on Windows).
@@ -26,12 +29,21 @@ They never replace Chatty with an older version, unless you add
 `--allow-older` (`install.bat /older`). Run them as yourself, not with `sudo`
 or in an administrator's window.
 
+## Opening it on Windows
+
+From the Start menu, Chatty opens without a console window. Before Windows 11 24H2,
+Windows opens one all the same: Chatty closes it at once, and you see a button in the
+taskbar for a moment. If Chatty can't start, a message box says why.
+
+`chatty` in a terminal does the same, and the terminal waits until you close Chatty.
+`chatty --terminal` chats in the terminal itself.
+
 ## Without an installer
 
 Download the archive for your computer from the
 [latest release](https://github.com/Symantas/chatty/releases/latest), unpack
-it and open `chatty.exe` (on Linux, run `./chatty`). It offers to install
-itself, on the first page.
+it and open `chatty.exe`, which also installs itself as you set it up. On Linux, run
+`./chatty`, which offers to on its first page.
 
 Chatty isn't signed with a paid certificate, so Windows may stop a
 downloaded copy: click "More info", then "Run anyway".
@@ -62,6 +74,8 @@ source on a Mac.
 
 Run the installer again. Your identity, contacts and address stay.
 
+**From 0.7 to 0.8:** everyone has to upgrade. Your codes, contacts and safety numbers stay.
+
 **From 0.6 to 0.7:** everyone has to upgrade and
 [swap new invite codes once](connecting.md#coming-from-06-or-older). Your contacts and
 safety numbers stay.
@@ -73,16 +87,22 @@ already chatted without a relay, nothing changes, and 0.5 can chat with 0.4.
 
 ## Turning protection on
 
-The first time you open Chatty, one page says how it protects itself on this
-computer, and what stops working for that. Press Enter to agree, and all of it is on:
+Closed memory, separate processes and their limits need no permission, and are always on.
+**Chatty Guard** adds the rest:
 
 - it [looks for spy tools and devices](memory-protection.md#3-watching-for-spy-tools-and-devices)
   while it is open;
 - its program is [locked](#locking-the-program);
-- on Linux, its [kernel guard](memory-protection.md#4-the-kernel-guard-linux) loads at every start;
-- it has its place among your programs.
+- on Linux, its [kernel guard](memory-protection.md#4-the-kernel-guard-linux) loads at every start.
 
-Each time you open your chats, a line says "Protection: full", or what is missing
+**In the window on Windows** it is off until you click Enable, on the first page or in
+Settings. A page says what changes. Then Windows asks for your permission, and Chatty
+restarts. If you refuse, Settings says "partly on", what is missing, and offers to try
+again. Turning it off takes your passphrase. The installer neither turns it on nor asks.
+
+**In a terminal,** a page offers it the first time you open Chatty: press Enter to agree.
+
+In a terminal, each time you open your chats, a line says "Protection: full", or what is missing
 and why. `chatty guard` shows the list, `chatty guard on` turns on what is
 off, and `chatty guard off` turns protection off, with your passphrase.
 
@@ -90,7 +110,7 @@ off, and `chatty guard off` turns protection off, with your passphrase.
 
 Chatty installs into a folder of yours, where malware running as you could swap
 it for a fake that asks for your passphrase. Locked, it is in a folder that only
-an administrator can change. The page above does that. To do only this:
+an administrator can change. Chatty Guard does that. To do only this:
 
 ```sh
 chatty guard lock          # move it where only an administrator can change it
@@ -130,8 +150,8 @@ with administrator rights can change anything.
 | source builds | `%LOCALAPPDATA%\chatty\build` | `~/.local/share/chatty/build` |
 | identity, contacts, your address | `%USERPROFILE%\.chatty` | `~/.chatty` |
 | files from friends | `Downloads\chatty` | `~/Downloads/chatty` |
-| [other profiles](using-chatty.md#separate-profiles), with their files | `%USERPROFILE%\.chatty\profiles` | `~/.chatty/profiles` |
-| empty folders that Windows keeps for Chatty's own processes; any erase removes them | `%LOCALAPPDATA%\Packages\chatty.network`, `chatty.files` | |
+| [other profiles](using-chatty.md#separate-profiles), with their files | `%USERPROFILE%\.chatty-profiles` | `~/.chatty-profiles` |
+| empty folders that Windows keeps for Chatty's own processes; any erase removes them | `%LOCALAPPDATA%\Packages\chatty.network`, `chatty.files`, `chatty.window` | |
 
 ## Uninstalling
 
@@ -159,8 +179,8 @@ To remove the program by hand and keep your identity:
   shell's startup file.
 
 This leaves your identity and contacts in `~/.chatty`
-(`%USERPROFILE%\.chatty` on Windows), other profiles included. Delete that folder
-too if you are done with them, or better, run `chatty wipe --all` before you remove
+(`%USERPROFILE%\.chatty` on Windows), and other profiles in `.chatty-profiles`
+beside it. Delete both folders too if you are done with them, or better, run `chatty wipe --all` before you remove
 the program: that also clears your keyring. Nobody can bring them back.
 
 ## Your files
@@ -195,14 +215,15 @@ public key.
 Where there is a keyring, setup ties your key to your computer: opening it then
 takes your passphrase and a secret that only the keyring has, so a copy of your
 Chatty folder can't be opened elsewhere. If you set up with 0.5.0 or older, Chatty
-asks you once; `chatty recovery-code` does it at any time.
+asks you once in a terminal. "Recovery code" in the window's Settings, or `chatty recovery-code`,
+does it at any time.
 
 You get a **recovery code**, and type it back once. Write it on paper. Without
 the keyring's secret, only that code together with your passphrase opens your
 key, so keep the code *and* a copy of your Chatty folder somewhere else.
 
-- **A new computer, or a lost keyring:** put the folder in place, then run
-  `chatty recover`. Where there is no keyring, your passphrase alone protects
+- **A new computer, or a lost keyring:** put the folder in place, then choose
+  "I have a recovery code" on the first page of the window, or run `chatty recover`. Where there is no keyring, your passphrase alone protects
   the key from then on.
 - **Someone may have seen the code:** `chatty recovery-code` makes a new one, and
   the old one stops working for the key file you have now.

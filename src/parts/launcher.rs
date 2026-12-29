@@ -10,6 +10,9 @@
 //!
 //! The key holder has a link for each kind of thing ([`Lanes`]), so that a slow one holds up no other. It does
 //! all this in blocking threads, one for each link, as it has nothing else to do.
+//!
+//! With a window of Chatty's own ([`OfWindow`]), the launcher opens only the files that you pick or drop there, and only your yes
+//! in the window lets the key holder have one ([`picks`]). The key holder names none then, and the clipboard is the window's.
 
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
@@ -21,6 +24,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use zeroize::Zeroizing;
+
+#[cfg(windows)]
+pub(crate) mod dialog;
+pub(crate) mod picks;
+pub(crate) mod starts;
+
+pub use picks::Dialogs;
 
 use super::channel::{self, Channel, Handed};
 use super::wire::*;
@@ -57,15 +67,19 @@ pub struct Lanes {
     locks: Channel,
     /// For the last word of the key holder. It ends with it.
     last: Channel,
+    /// For what you have it start with a button. (Windows asks you first, which takes as long as you do.)
+    starts: Channel,
+    /// Only the launcher speaks here, of each file that you said yes to in the window.
+    confirmed: Channel,
 }
 
 /// So many are they.
-pub(super) const LANES: usize = 8;
+pub(super) const LANES: usize = 10;
 
 /// One end of each, always in the same order.
 impl From<[Channel; LANES]> for Lanes {
-    fn from([quick, tor, keyring, clipboard, erase, looks, locks, last]: [Channel; LANES]) -> Lanes {
-        Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last }
+    fn from([quick, tor, keyring, clipboard, erase, looks, locks, last, starts, confirmed]: [Channel; LANES]) -> Lanes {
+        Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last, starts, confirmed }
     }
 }
 
@@ -73,7 +87,8 @@ impl From<[Channel; LANES]> for Lanes {
 pub fn lanes() -> io::Result<(Lanes, Lanes)> {
     let [(a, t), (b, u), (c, v), (d, w)] = [channel::pair()?, channel::pair()?, channel::pair()?, channel::pair()?];
     let [(e, x), (f, y), (g, z), (h, s)] = [channel::pair()?, channel::pair()?, channel::pair()?, channel::pair()?];
-    Ok(([a, b, c, d, e, f, g, h].into(), [t, u, v, w, x, y, z, s].into()))
+    let [(i, q), (j, r)] = [channel::pair()?, channel::pair()?];
+    Ok(([a, b, c, d, e, f, g, h, i, j].into(), [t, u, v, w, x, y, z, s, q, r].into()))
 }
 
 /// A link on which the key holder asks. None once an answer did not come: a late one would be taken for the next.
@@ -113,6 +128,9 @@ pub struct Launcher {
     locks: Mutex<Option<Channel>>,
     /// (Without a lock: who has this process halted would have what is held in it, too.)
     last: Channel,
+    starts: Lane,
+    confirmed: Mutex<Option<Channel>>,
+    has_window: bool,
 }
 
 const OTHER_ANSWER: &str = "the part of Chatty that started it gave another answer";
@@ -127,12 +145,18 @@ pub fn does_the_rest() -> Option<&'static Arc<Launcher>> {
 
 impl Launcher {
     pub fn new(lanes: Lanes) -> io::Result<Launcher> {
-        let Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last } = lanes;
+        Launcher::beside(lanes, false)
+    }
+
+    /// `window`: Chatty has a window of its own.
+    pub fn beside(lanes: Lanes, window: bool) -> io::Result<Launcher> {
+        let Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last, starts, confirmed } = lanes;
         quick.wait_at_most(channel::TRY)?;
         // (The others may wait for you, as the keyring does when it asks for its password.)
         tor.wait_at_most(channel::TRY)?;
-        let [quick, tor, keyring, clipboard, erase] = [quick, tor, keyring, clipboard, erase].map(Lane::new);
-        Ok(Launcher { quick, tor, keyring, clipboard, erase, looks: Mutex::new(Some(looks)), locks: Mutex::new(Some(locks)), last })
+        let [quick, tor, keyring, clipboard, erase, starts] = [quick, tor, keyring, clipboard, erase, starts].map(Lane::new);
+        let [looks, locks, confirmed] = [Some(looks), Some(locks), window.then_some(confirmed)].map(Mutex::new);
+        Ok(Launcher { quick, tor, keyring, clipboard, erase, looks, locks, last, starts, confirmed, has_window: window })
     }
 
     fn ask(&self, what: &ToLauncher) -> Result<FromLauncher, String> {
@@ -167,6 +191,36 @@ impl Launcher {
     /// Where it asks this process to lock. Once: whoever takes this answers.
     pub(super) fn take_locks(&self) -> Option<Channel> {
         lock(&self.locks).take()
+    }
+
+    /// Where it tells of the files that you said yes to in the window. Once, and None without a window.
+    pub(super) fn take_confirmed(&self) -> Option<Channel> {
+        lock(&self.confirmed).take()
+    }
+
+    /// Whether Chatty has a window of its own. (It reads the clipboard then, and copies to it.)
+    pub fn has_window(&self) -> bool {
+        self.has_window
+    }
+
+    /// Have it do what Chatty Guard needs an administrator for, or undo it. It waits for your answer to Windows.
+    /// True: Chatty's program is somewhere else now, so the launcher ends all of this Chatty, and starts that one.
+    pub fn guard(&self, on: bool) -> Result<bool, String> {
+        match self.starts.ask(&StartAsks::Guard(on), 1)? {
+            StartSays::Done { restarts } => Ok(restarts),
+            StartSays::Not { why } => Err(why),
+        }
+    }
+
+    /// Open the profile `name` in a window of its own. `new`: make it first.
+    pub fn open_profile(&self, name: &str, new: bool) -> Result<(), String> {
+        if name != crate::profiles::DEFAULT {
+            crate::profiles::check_name(name).map_err(|e| e.to_string())?;
+        }
+        match self.starts.ask(&StartAsks::Profile { name: name.to_owned(), new }, 1)? {
+            StartSays::Done { .. } => Ok(()),
+            StartSays::Not { why } => Err(why),
+        }
     }
 
     /// Open the place where your inbox takes connections from Tor, for the network part. Says where it is.
@@ -317,6 +371,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What the launcher has to do with Chatty's own window, where there is one.
+pub struct OfWindow {
+    /// To the window part, for [`WindowAsks`] and [`WindowGets`].
+    pub window: Arc<Channel>,
+    /// To the part that handles files, for [`Checks`].
+    pub checks: Channel,
+    pub dialogs: Dialogs,
+    /// Starts what a button is for. It is asked only after a click or key of the person's in the window, once for each.
+    pub start: Box<dyn Fn(StartAsks) -> StartSays + Send>,
+}
+
 /// What the launcher does, for as long as the others ask.
 pub struct Serving(Arc<State>, SystemTime);
 
@@ -341,10 +406,17 @@ impl Serving {
     /// Answer the key holder and the network part, each link in a thread of its own. Only the part that handles
     /// files asks for nothing.
     pub fn start(lanes: Lanes, network: Channel, files: Option<Channel>, pids: Pids) -> io::Result<Serving> {
+        Serving::beside(lanes, network, files, pids, None)
+    }
+
+    /// The same, with Chatty's own window, if there is one. That is settled here, for as long as the chat goes on.
+    pub fn beside(lanes: Lanes, network: Channel, files: Option<Channel>, pids: Pids, window: Option<OfWindow>) -> io::Result<Serving> {
+        // (what the window is for is refused to the key holder on the links that it has for a terminal)
+        let (has_window, files) = (window.is_some(), files.filter(|_| window.is_none()));
         let (state, begun) = (Arc::new(State::default()), SystemTime::now());
         let network = Arc::new(network);
         let thread = |name: &str| std::thread::Builder::new().name(name.into());
-        let Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last } = lanes;
+        let Lanes { quick, tor, keyring, clipboard, erase, looks, locks, last, starts, confirmed } = lanes;
         let mut looks = Some(looks);
 
         let (quick_state, to_network) = (state.clone(), network.clone());
@@ -379,6 +451,8 @@ impl Serving {
         thread("for-keyring").spawn(move || answer(&keyring, ask_keyring))?;
         thread("for-clipboard").spawn(move || {
             answer(&clipboard, |asked| match asked {
+                ClipboardAsks::Copy(_) if has_window => ClipboardSays::Copied(false),
+                ClipboardAsks::Paste if has_window => ClipboardSays::Pasted(Zeroizing::default()),
                 ClipboardAsks::Copy(text) => ClipboardSays::Copied(crate::clipboard::copy(&text)),
                 ClipboardAsks::Paste => {
                     let text = crate::clipboard::paste();
@@ -387,6 +461,23 @@ impl Serving {
                 }
             });
         })?;
+        match window {
+            Some(OfWindow { window, checks, dialogs, start }) => {
+                let used = Arc::new(picks::Used::default());
+                let hears = used.clone();
+                thread("for-window").spawn(move || picks::serve(&window, &checks, &confirmed, &hears, &dialogs))?;
+                thread("for-starts").spawn(move || {
+                    answer(&starts, |asked| match used.take() {
+                        true => start(asked),
+                        false => StartSays::Not { why: "Chatty got no click or key from you for that. Press the button again".into() },
+                    });
+                })?;
+            }
+            None => {
+                let not = || StartSays::Not { why: "only Chatty with a window of its own does that".into() };
+                thread("for-starts").spawn(move || answer(&starts, |_: StartAsks| not()))?;
+            }
+        }
         thread("for-locks").spawn(move || {
             if let Some(asker) = triggers::Asker::once_it_can_lock(locks) {
                 triggers::system::watch(asker);

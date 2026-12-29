@@ -3,11 +3,13 @@
 //! Command-line interface: `chatty <command>`. Run `chatty --help` for usage.
 
 mod account;
+mod act;
 mod administrator;
 mod args;
 mod ask;
 mod bridges;
 mod contacts;
+mod doing;
 mod inbox;
 mod onion;
 mod profiles;
@@ -27,18 +29,22 @@ use clap::Parser;
 use crate::client::ClientError;
 use crate::hardening::harden_process;
 use crate::keystore::{KeyStore, KeyStoreError};
-use crate::window;
+use crate::welcome::own;
+use crate::{ui, window};
 
 use account::*;
+pub use act::*;
 use administrator::*;
 pub use args::*;
 pub use ask::*;
 use bridges::*;
 use contacts::*;
+use doing::Doing;
 pub use inbox::*;
 pub(crate) use onion::INBOX_DIR;
 use onion::*;
 use profiles::*;
+pub(crate) use protect::AGREED;
 use protect::*;
 use run::*;
 pub use setup::*;
@@ -81,6 +87,49 @@ error_from!(KeyStoreError, std::io::Error, ClientError, crate::invite::InviteErr
 
 type Result<T> = std::result::Result<T, CliError>;
 
+/// Whether all is asked and said in Chatty's own window, and nothing in a terminal. (Not while someone draws in it.)
+fn windowed() -> bool {
+    ui::open().map(ui::leave).is_some()
+}
+
+/// Do `what` in Chatty's own window, if there is one.
+fn in_window<T>(what: impl FnOnce(&mut ui::Window) -> T) -> Option<T> {
+    let mut window = ui::open()?;
+    let done = what(&mut window);
+    ui::leave(window);
+    Some(done)
+}
+
+/// Say why Chatty ends: in its own window until that is closed, or in the terminal. Whether it was in the window.
+fn say_error(error: &str) -> bool {
+    let said = in_window(|window| own::trouble(window, &for_window(error)).is_ok()) == Some(true);
+    if !said {
+        eprintln!("error: {error}");
+    }
+    said
+}
+
+/// A sentence for Chatty's own window, where there are no commands.
+fn for_window(text: &str) -> String {
+    let text = if text.contains("'chatty recover'") {
+        "This computer's keyring does not have what your key is tied to. Your recovery code opens it, together with your passphrase"
+    } else {
+        text
+    };
+    let text = [
+        ("To tie it later: chatty recovery-code", "To tie it later, make a recovery code in Settings"),
+        ("make a new profile instead: chatty profile create NAME", "make a new profile instead, in Settings"),
+    ]
+    .into_iter()
+    .fold(text.to_owned(), |text, (command, button)| text.replace(command, button));
+    let mut letters = text.chars();
+    let mut text: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
+    if !text.ends_with(['.', '!', '?', ':']) {
+        text.push('.');
+    }
+    text
+}
+
 /// Close Chatty to other programs before it reads or asks anything, if `command`
 /// handles secrets: the sooner, the less another program can get ready. And say
 /// now, not after you typed your passphrase, if your keys cannot be unlocked.
@@ -90,6 +139,8 @@ fn protect_early(command: &Command, store: &KeyStore) -> Result<()> {
         Command::Guard { .. } | Command::Profile { .. } => return Ok(()),
         // It opens nothing, and must work next to a spy tool too.
         Command::Wipe(_) => return Ok(()),
+        // In its own window nothing of Chatty Guard is on until you turn it on there.
+        Command::Setup if windowed() => crate::integrity::watch_others(agreed() == Some(true)),
         // As you answered just now. (A script is not asked: it is told what is on.)
         Command::Setup => crate::integrity::watch_others(agreed() != Some(false)),
         _ if !store.exists() => return Ok(()), // it only says that you are not set up
@@ -110,13 +161,31 @@ pub(crate) fn for_administrator(argv: &[String]) -> bool {
     argv.first().is_some_and(|first| first == AS_ADMINISTRATOR)
 }
 
+/// What `argv` asks for, if it can lead to a chat.
+fn chat_asked(argv: &[String]) -> Option<Cli> {
+    let mut argv = argv.to_vec();
+    without_answer(&mut argv);
+    let cli = Cli::try_parse_from(std::iter::once("chatty".to_owned()).chain(argv)).ok()?;
+    let chats = matches!(
+        cli.command,
+        None | Some(Command::Chat(_) | Command::Setup | Command::Profile { action: Some(ProfileAction::Create { .. }) })
+    );
+    chats.then_some(cli)
+}
+
 /// Whether `argv` can lead to a chat, which needs Chatty's other parts.
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn may_chat(argv: &[String]) -> bool {
-    let mut argv = argv.to_vec();
-    without_answer(&mut argv);
-    let Ok(cli) = Cli::try_parse_from(std::iter::once("chatty".to_owned()).chain(argv)) else { return false };
-    matches!(cli.command, None | Some(Command::Chat(_) | Command::Setup | Command::Profile { action: Some(ProfileAction::Create { .. }) }))
+    chat_asked(argv).is_some()
+}
+
+/// Whether what `argv` leads to is shown in Chatty's own window, and in no terminal. Only Windows has that window so far.
+pub fn own_window(argv: &[String]) -> bool {
+    cfg!(windows) && wants_window(argv)
+}
+
+fn wants_window(argv: &[String]) -> bool {
+    chat_asked(argv).is_some_and(|cli| !cli.terminal && !matches!(cli.command, Some(Command::Chat(ChatArgs { simple: true, .. }))))
 }
 
 /// Run `chatty` with `argv` (without the program's name); returns the exit status.
@@ -150,10 +219,14 @@ pub fn main(argv: Vec<String>) -> i32 {
     crate::integrity::before_stop(crate::tor::stop_all);
     let opened = cli.command.is_none();
     let home = cli.home.clone().unwrap_or_else(default_home);
-    // An erase that was cut short comes before anything else, also of a profile that is half gone.
-    let named = cli.profile.as_ref().and_then(|name| crate::profiles::path(crate::profiles::base(&home), name).ok());
     // (Not in what only leads to administrator rights: that has no business in your folders.)
-    let _open = if matches!(&cli.command, Some(Command::Guard { action: Some(action) }) if action.for_administrators()) {
+    let for_administrators = matches!(&cli.command, Some(Command::Guard { action: Some(action) }) if action.for_administrators());
+    if !for_administrators && !matches!(cli.command, Some(Command::Wipe(_))) {
+        move_beside(&home);
+    }
+    // An erase that was cut short comes before anything else, also of a profile that is half gone.
+    let named = cli.profile.as_ref().and_then(|name| crate::profiles::path(&crate::profiles::base(&home), name).ok());
+    let _open = if for_administrators {
         None
     } else {
         match finish_wipe(named.as_ref().unwrap_or(&home), opened, matches!(cli.command, Some(Command::Wipe(_)))) {
@@ -171,13 +244,13 @@ pub fn main(argv: Vec<String>) -> i32 {
     let home = match home {
         Ok(home) => home,
         Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
+            // (the launcher shows a failure itself, unless it was shown)
+            return u8::from(!say_error(&e.to_string())).into();
         }
     };
     let store = Arc::new(KeyStore::new(home));
     let command = command.unwrap_or_else(|| if store.exists() { Command::Chat(ChatArgs::default()) } else { Command::Setup });
-    if matches!(command, Command::Setup | Command::Chat(_)) {
+    if matches!(command, Command::Setup | Command::Chat(_)) && !windowed() {
         offer_protection(&store);
     }
     let result = protect_early(&command, &store).and_then(|()| keep_apart(&command, &store)).and_then(|()| match &command {
@@ -206,12 +279,12 @@ pub fn main(argv: Vec<String>) -> i32 {
             130
         }
         Err(CliError::Message(e)) => {
-            eprintln!("error: {e}");
-            if cfg!(windows) && opened && interactive() {
+            let said = say_error(&e);
+            if !said && cfg!(windows) && opened && interactive() {
                 // Opened from the Start menu, the window would close before you can read why.
                 let _ = ask("\nPress Enter to close.");
             }
-            1
+            u8::from(!said).into()
         }
     }
 }

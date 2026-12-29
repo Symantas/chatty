@@ -232,7 +232,7 @@ pub(super) fn cmd_wipe(args: &WipeArgs, store: &Arc<KeyStore>) -> Result<()> {
     }
     let others = profiles::others(&home)?.len();
     if args.all {
-        home = profiles::base(&home).to_owned(); // all, whichever one you are in
+        home = profiles::base(&home); // all, whichever one you are in
     }
     let homes = wipe::homes(&home, args.all)?;
     let received = received_in(&homes);
@@ -331,7 +331,9 @@ pub(super) fn cmd_guard_erase(on: bool, store: &Arc<KeyStore>) -> Result<()> {
 /// Windows the countdown gets a window of its own, and this returns.
 pub(crate) fn count_down(home: &Path) {
     let say = |text: &str| drop(writeln!(std::io::stderr(), "{text}"));
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    // (Chatty's own window has no terminal, but on Windows the countdown brings its own.)
+    let own_window = super::own_window(&std::env::args().skip(1).collect::<Vec<_>>());
+    if !own_window && (!std::io::stdin().is_terminal() || !std::io::stderr().is_terminal()) {
         return say("Your key was not erased from the disk: without a terminal you could not stop that.");
     }
     let (Ok(program), Ok(home)) = (std::env::current_exe(), std::path::absolute(home)) else { return };

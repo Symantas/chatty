@@ -19,11 +19,13 @@ CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput
 
 ## Checks and releases
 
-CI (`.github/workflows/tests.yml`) runs the tests on Linux and Windows, on
-the latest stable Rust and on 1.89, the oldest supported. It also checks
-lints and formatting, audits dependencies, and runs both installers. It tests
-the kernel guard for real in a virtual machine, and rebuilds its compiled file
-to compare it with the one in the repository.
+CI (`.github/workflows/tests.yml`) runs the tests once on Linux and once on
+Windows for each change. It also checks lints, formatting and that Rust 1.89,
+the oldest supported, can build it, and runs both installers. It tests the
+kernel guard for real in a virtual machine, and rebuilds its compiled file to
+compare it with the one in the repository. What takes long runs once a week, or
+by hand from the Actions page: the tests of the release build, with Rust 1.89
+and on ARM too, the proofs of `formal/`, and the audit of the dependencies.
 
 To release, bump `version` in `Cargo.toml` and merge to `main`.
 `release.yml` then builds and tests Linux (x86-64, ARM64) and Windows
@@ -43,7 +45,7 @@ installers refuse.
 `formal/` holds models of the login and the handshake, which
 [ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/) proves against an
 attacker who controls everything in between. `formal/run.sh` proves them in a
-few minutes, and checks that versions weakened on purpose fail. CI runs it too.
+few minutes, and checks that versions weakened on purpose fail. CI runs it once a week.
 If you change what the login or the handshake sends, signs or derives keys
 from, change the model with it: nothing checks that the two agree.
 [formal/README.md](../formal/README.md) says what is proved, and what isn't.
@@ -68,6 +70,15 @@ from, change the model with it: nothing checks that the two agree.
 - **A part's limits are lists** (`src/sandbox/linux/calls.rs`, and `files.rs` beside it). If a change of yours needs a new
   system call, Chatty ends with "asked the system for something that it never needs (system call 41)". Think first whether that part should do this
   at all, or have the launcher do it. The tests in `src/sandbox/linux/tests.rs` try what must stay refused.
+
+## Looking at the window
+
+Its pages are drawn without Windows, so you can look at them anywhere:
+
+```sh
+mkdir /tmp/pages
+PICTURES=/tmp/pages CHATTY_PICTURES=/tmp/pages cargo test --lib -- app::own welcome:: --ignored
+```
 
 ## The attacks
 
@@ -96,8 +107,11 @@ cargo test --test 'attacks_*' -- --nocapture | grep '^attack: '
 | have it run without a sandbox | refused | not tried |
 | have it start without its starter, with a planted variable | no such variable | refused |
 | find a draft, or a message that came since, in a locked Chatty | refused | not tried |
-| read the terminal | gets in: phase 5 (a message) | gets in: phase 5 (a friend's name) |
-| take a picture of the window | not tried | gets in: phase 5 (a friend's name) |
+| read the terminal | gets in: phase 5 (a message) | gets in with `--terminal`: phase 5 (a friend's name) |
+| take a picture of the terminal | not tried | gets in with `--terminal`: phase 5 (a friend's name) |
+| from inside the part with your keys, have any file of yours opened to be sent | gets in: phase 5 | refused with the window, gets in with `--terminal` |
+| from there, read the clipboard without a paste | gets in: phase 5 | refused with the window, gets in with `--terminal` |
+| from there, read another profile's files | refused | gets in, until Windows can keep a part from files |
 | switch protections off with `CHATTY_` variables | refused, or named | refused, or named (two of them tried) |
 | have it start next to a program that looks into others, with a planted `not-watching` file | you are asked first | you are asked first |
 
@@ -160,6 +174,11 @@ its test with the fix, not before.
 | `src/look.rs`, `src/rings.rs` | colours and drawing, the rings of light |
 | `secret-input/` | reading keys, pastes and lines, without keeping a copy: a package of its own that knows nothing of Chatty |
 | `src/window.rs`, `src/motion.rs` | the full-screen window and the mouse, and how things glide |
+| `src/surface.rs`, `src/surface/` | Chatty's own window: the shapes it is drawn from, drawing them, what the window part decides itself (`desk.rs`), and Windows' side of it |
+| `src/ui.rs`, `src/ui/` | buttons, fields and layout for that window |
+| `src/app/own.rs`, `src/app/own/`, `src/app/acts.rs`, `src/cli/act.rs` | the chat and the pages in that window, and what their buttons ask of the chat |
+| `src/welcome/own.rs` | that window's pages before the chat: the first start, unlocking, a recovery code |
+| `src/console.rs`, `assets/chatty.manifest` | no console on Windows for a Chatty opened from the menu, and a message box for what goes wrong before it has a window |
 | `src/starter.rs` | the small process that creates the real Chatty, which is closed from its first instruction (Windows, Linux) |
 | `src/sandbox/windows.rs` | the limits of each of Chatty's processes on Windows, and the pipes between them |
 | `src/parts.rs`, `src/parts/` | the processes of a chat: the one that speaks to the network has no keys, and the messages between them (Linux, Windows) |
@@ -171,11 +190,11 @@ its test with the fix, not before.
 `tests/` holds the integration tests: the program run for real (`cli.rs`),
 every place that opens a connection (`only_tor.rs`), clients against real and malicious relays (`client.rs`), an inbox's limits
 (`server.rs`), friends linked over Tor (`mesh.rs`), appearing offline (`offline.rs`), separate profiles (`profiles.rs`), Tor (`tor.rs`), damaged input
-(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew), file speed (`throughput.rs`), the processes of a chat (`parts.rs`), and attacks (`attacks_*.rs`, see above). Those that need a real Tor skip
+(`fuzz.rs`), homes that earlier releases made (`upgrade.rs`; `upgrade/make.sh` makes them anew), file speed (`throughput.rs`), the processes of a chat (`parts.rs`), the window's process on Windows (`window_windows.rs`), that it opens without a console (`console_windows.rs`), and attacks (`attacks_*.rs`, see above). Those that need a real Tor skip
 themselves where no recent `tor` is installed; with `CI=1` they get Chatty's
 own from torproject.org.
 
 The kernel guard's C source, `bpf/chatty_guard.bpf.c`, is compiled ahead of
 time into `src/guard/chatty_guard.bpf.o`, so building Chatty needs no clang.
 The kernel loads such programs only under a GPL-compatible licence: that file
-and `bpf/check.c` are `GPL-2.0-only`. For the rest of Chatty all rights are reserved.
+and `bpf/check.c` are `GPL-2.0-only`. For the rest of Chatty all rights are reserved (`LICENSE`).

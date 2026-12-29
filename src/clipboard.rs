@@ -15,6 +15,9 @@ const CLEAR_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Put `text` on the clipboard for a few minutes; false if that did not work.
 pub fn copy(text: &str) -> bool {
+    if is_the_windows() {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     if let Some(launcher) = crate::parts::launcher::does_the_rest() {
         return launcher.copy(text);
@@ -34,6 +37,15 @@ pub fn copy(text: &str) -> bool {
     true
 }
 
+/// With a window of Chatty's own, that one copies ([`ToWindow::Copy`](crate::surface::ToWindow::Copy)) and pastes, when you press
+/// the keys for it. No other part of Chatty gets at the clipboard then.
+fn is_the_windows() -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    return crate::parts::has_window();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    false
+}
+
 /// Empty the clipboard, if it still has `text`: anything else on it is yours.
 fn clear_if(text: &str) {
     // (a program that reads it may add a line's end)
@@ -44,6 +56,9 @@ fn clear_if(text: &str) {
 
 /// What text is on the clipboard, or nothing. (Pasting with the terminal's own keys does not come here.)
 pub fn paste() -> Zeroizing<String> {
+    if is_the_windows() {
+        return Zeroizing::default();
+    }
     // (on Windows it takes a program to read it; to put text there, it does not)
     #[cfg(any(target_os = "linux", windows))]
     if let Some(launcher) = crate::parts::launcher::does_the_rest() {

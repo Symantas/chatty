@@ -9,6 +9,12 @@
 //! | network | speaks to Tor and to whoever dials you: SOCKS, TLS, and all of your inbox | keys that open messages, or a file |
 //! | files | reads the files that you send, cleans your photos, and saves what you get | keys, a connection, or any file but these |
 //!
+//! With a window of Chatty's own (only on Windows so far) there is one more:
+//!
+//! | Part | Does | Never has |
+//! | --- | --- | --- |
+//! | window | draws the shapes that the key holder lays out, tells it what you type and click, and asks you before a file is sent | keys, a connection or a file. It does see what you type, and what is on the screen |
+//!
 //! They are made before you type a passphrase, so nothing of yours was ever in the others' memory, and
 //! have one link ([`channel`]) for each two that speak to each other. What goes over it is in [`wire`],
 //! and is read as if a stranger sent it: the network part is there to be broken into, not the key holder.
@@ -38,10 +44,12 @@ pub mod launcher;
 pub mod network;
 #[cfg(windows)]
 pub mod start;
+#[cfg(any(target_os = "linux", windows))]
+pub mod window;
 pub mod wire;
 
 #[cfg(any(target_os = "linux", windows))]
-pub use mine::{give, take, take_locks, Ended, Others, Over};
+pub use mine::{give, has_window, launcher, take, take_locks, take_window, Ended, Others, Over};
 #[cfg(any(target_os = "linux", windows))]
 use mine::{FILES_ENDED, FILES_SILENT};
 
@@ -55,8 +63,9 @@ pub const TRIES: u32 = 6;
 /// The key holder's ends of its links.
 #[cfg(any(target_os = "linux", windows))]
 mod mine {
-    use super::{channel::Channel, launcher::Launcher};
-    use std::sync::{Arc, Mutex};
+    use super::{channel::Channel, launcher::Launcher, window::Pane};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, Weak};
     use tokio::sync::watch;
 
     pub const FILES_ENDED: &str = "the part of Chatty that handles files has ended";
@@ -114,25 +123,51 @@ mod mine {
 
     /// The other parts, as the key holder reaches them.
     pub struct Others {
-        pub launcher: Launcher,
+        pub launcher: Arc<Launcher>,
         pub network: Channel,
         pub files: [Channel; super::files::LINKS],
     }
 
     static OTHERS: Mutex<Option<Others>> = Mutex::new(None);
+    static LAUNCHER: Mutex<Weak<Launcher>> = Mutex::new(Weak::new());
+    static WINDOW: Mutex<Option<Pane>> = Mutex::new(None);
+    static HAS_WINDOW: AtomicBool = AtomicBool::new(false);
 
-    /// For the starter, in the key holder.
-    pub fn give(others: Others) {
-        *OTHERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(others);
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// For the starter, in the key holder. Without a `window` of Chatty's own, the terminal is what you see.
+    pub fn give(others: Others, window: Option<Pane>) {
+        *lock(&LAUNCHER) = Arc::downgrade(&others.launcher);
+        *lock(&OTHERS) = Some(others);
+        HAS_WINDOW.store(window.is_some(), Ordering::SeqCst);
+        *lock(&WINDOW) = window;
     }
 
     /// The other parts, for the one chat that they are there for. None if the starter made none.
     pub fn take() -> Option<Others> {
-        OTHERS.lock().unwrap_or_else(|e| e.into_inner()).take()
+        lock(&OTHERS).take()
+    }
+
+    /// Chatty's own window, for the one who draws in it. None: there is none, or it was taken. It is there before you type
+    /// a passphrase, and so before the chat [takes](take) the rest.
+    pub fn take_window() -> Option<Pane> {
+        lock(&WINDOW).take()
+    }
+
+    /// Whether Chatty has a window of its own, also once that was taken.
+    pub fn has_window() -> bool {
+        HAS_WINDOW.load(Ordering::SeqCst)
+    }
+
+    /// The launcher, also before the chat [takes](take) the rest. None: this Chatty has none, or it is gone.
+    pub fn launcher() -> Option<Arc<Launcher>> {
+        lock(&LAUNCHER).upgrade()
     }
 
     /// Where the launcher says that Chatty is to lock, before the chat [takes](take) the rest: the window is there first.
     pub fn take_locks() -> Option<Channel> {
-        OTHERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.launcher.take_locks()
+        lock(&OTHERS).as_ref()?.launcher.take_locks()
     }
 }

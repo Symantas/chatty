@@ -10,11 +10,14 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::LazyLock;
-use windows_sys::Win32::Foundation::HMODULE;
+use std::time::Instant;
+use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HMODULE};
 use windows_sys::Win32::System::Memory::VirtualQueryEx;
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcessModules, K32GetModuleFileNameExW, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
+use windows_sys::Win32::System::Threading::THREAD_QUERY_INFORMATION;
 
 /// Read our own memory without crashing if it is gone (a module unloaded).
 fn read_own(address: u64, buffer: &mut [u8]) -> bool {
@@ -305,44 +308,103 @@ struct ThreadEntry {
     Reserved: [usize; 3],
 }
 
-/// Our threads: the number of each, and where it started. Asked for all processes at once, so no
-/// thread has to be opened: whoever makes one in Chatty also chooses its access list.
-fn thread_starts() -> Option<Vec<(usize, usize)>> {
+/// Where a thread started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    At(usize),
+    /// Neither Windows' table nor the thread itself says so: whoever makes one in Chatty also chooses its access list.
+    Hidden,
+}
+
+/// Our threads: the number of each, and where it started.
+fn thread_starts() -> Option<Vec<(usize, Start)>> {
     thread_starts_of(std::process::id())
 }
 
-fn thread_starts_of(process_id: u32) -> Option<Vec<(usize, usize)>> {
+/// The threads of a process, by the table of all processes, for which no thread has to be opened. A newer Windows (seen with 11
+/// 26H2) leaves the addresses in it empty for ordinary programs: then each thread is asked.
+fn thread_starts_of(process_id: u32) -> Option<Vec<(usize, Start)>> {
+    let told = |(id, start)| match start {
+        0 => ask_start(id).map(|start| (id, start)),
+        start => Some((id, Start::At(start))),
+    };
+    Some(thread_table(process_id, INTERVAL / 2)?.into_iter().filter_map(told).collect())
+}
+
+/// Where the thread `id` started, asked of itself. None: it has ended meanwhile.
+fn ask_start(id: usize) -> Option<Start> {
+    // SAFETY: only for asking; Owned closes it.
+    let thread = Owned(unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, id as u32) });
+    if !thread.is_open() {
+        let gone = std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+        return (!gone).then_some(Start::Hidden);
+    }
+    let mut start = 0usize;
+    // SAFETY: an open thread, and room for one address, with its size.
+    let status = unsafe {
+        NtQueryInformationThread(thread.0, ThreadQuerySetWin32StartAddress, (&raw mut start).cast(), size_of::<usize>() as u32, null_mut())
+    };
+    Some(if status >= 0 && start != 0 { Start::At(start) } else { Start::Hidden })
+}
+
+/// The threads of all processes, each as its process, its number and where it started, and when Windows was asked.
+type ThreadTable = Option<(Instant, Vec<(usize, usize, usize)>)>;
+
+/// The last one. Windows takes a while to make it, and the launcher needs it for each part.
+static THREADS: Mutex<ThreadTable> = Mutex::new(None);
+
+/// The threads of the process, by a table that is no older than `at_most`: the number of each, and where it started.
+fn thread_table(process_id: u32, at_most: Duration) -> Option<Vec<(usize, usize)>> {
+    let mut last = lock(&THREADS);
+    // SAFETY: plain numbers.
+    let me = unsafe { (GetProcessId(GetCurrentProcess()) == process_id).then(|| GetCurrentThreadId() as usize) };
+    // (one without this process, or without the thread that asks for its own, is from before it started)
+    let has = |&(process, id, _): &(usize, usize, usize)| process == process_id as usize && me.is_none_or(|me| me == id);
+    let lacks = |all: &[(usize, usize, usize)]| !all.iter().any(has);
+    if last.as_ref().is_none_or(|(at, all)| at.elapsed() >= at_most || lacks(all)) {
+        *last = Some((Instant::now(), all_threads()?));
+    }
+    let (_, all) = last.as_ref()?;
+    let own: Vec<_> = all.iter().filter(|(process, ..)| *process == process_id as usize).map(|&(_, id, start)| (id, start)).collect();
+    (!own.is_empty()).then_some(own)
+}
+
+/// The numbers of the threads that the process has now.
+pub(crate) fn threads_now(process_id: u32) -> Option<Vec<u32>> {
+    Some(thread_table(process_id, Duration::ZERO)?.into_iter().map(|(id, _)| id as u32).collect())
+}
+
+fn all_threads() -> Option<Vec<(usize, usize, usize)>> {
     const EXTENDED_PROCESSES: SYSTEM_INFORMATION_CLASS = 57; // SystemExtendedProcessInformation
     let table = system_table(EXTENDED_PROCESSES, 1 << 20)?;
     let size = size_of_val(&table[..]);
-    let mut at = 0;
+    let (mut at, mut found) = (0, Vec::new());
     while at + size_of::<ProcessEntry>() <= size {
         // SAFETY: an entry that lies within the table, of plain numbers.
         let process = unsafe { table.as_ptr().cast::<u8>().add(at).cast::<ProcessEntry>().read_unaligned() };
-        if process.UniqueProcessId == process_id as usize {
-            let threads = at + size_of::<ProcessEntry>();
-            let count = (process.NumberOfThreads as usize).min((size - threads) / size_of::<ThreadEntry>());
-            return Some(
-                (0..count)
-                    .map(|i| {
-                        // SAFETY: `count` such entries of plain numbers fit into the table after the process.
-                        let thread = unsafe { table.as_ptr().cast::<u8>().add(threads).cast::<ThreadEntry>().add(i).read_unaligned() };
-                        (thread.UniqueThread, thread.Win32StartAddress)
-                    })
-                    .collect(),
-            );
-        }
+        let threads = at + size_of::<ProcessEntry>();
+        let count = (process.NumberOfThreads as usize).min((size - threads) / size_of::<ThreadEntry>());
+        found.extend((0..count).map(|i| {
+            // SAFETY: `count` such entries of plain numbers fit into the table after the process.
+            let thread = unsafe { table.as_ptr().cast::<u8>().add(threads).cast::<ThreadEntry>().add(i).read_unaligned() };
+            (process.UniqueProcessId, thread.UniqueThread, thread.Win32StartAddress)
+        }));
         if process.NextEntryOffset == 0 {
             break;
         }
         at += process.NextEntryOffset as usize;
     }
-    None
+    Some(found)
 }
+
+/// By process, its threads that hide where they started, and since when.
+static HIDDEN: Mutex<BTreeMap<u32, BTreeMap<usize, Instant>>> = Mutex::new(BTreeMap::new());
 
 /// Whether Windows says where our threads started.
 pub fn sees_threads() -> bool {
-    thread_starts().is_some_and(|threads| !threads.is_empty())
+    // SAFETY: a plain number.
+    let own = unsafe { GetCurrentThreadId() } as usize;
+    thread_starts().is_some_and(|threads| threads.iter().any(|&(id, start)| id == own && start != Start::Hidden))
 }
 
 /// Threads of ours that started outside every program file: those another
@@ -354,12 +416,14 @@ fn injected_threads() -> Vec<String> {
     outside_programs(unsafe { GetCurrentProcess() }, thread_starts().unwrap_or_default())
 }
 
-/// Close the threads of the part that `process` opens to other programs, and see whether one was put into it.
+/// See whether a thread was put into the part that `process` opens, and close its threads to other programs.
 /// An error: that, or why it can't be told.
 pub(crate) fn threads_of_part(process: HANDLE) -> Result<(), String> {
     // SAFETY: only asks which process it is.
     let id = unsafe { GetProcessId(process) };
-    crate::hardening::windows::close_threads(id);
+    if let Some(threads) = thread_table(id, INTERVAL / 2) {
+        crate::hardening::windows::close_these(threads.into_iter().map(|(id, _)| id as u32));
+    }
     let threads = thread_starts_of(id).filter(|threads| !threads.is_empty());
     let threads = threads.ok_or("Windows does not show the part's threads (NtQuerySystemInformation)")?;
     match outside_programs(process, threads) {
@@ -369,17 +433,33 @@ pub(crate) fn threads_of_part(process: HANDLE) -> Result<(), String> {
 }
 
 /// Those of `threads` that started outside every program file loaded in `process`.
-fn outside_programs(process: HANDLE, threads: Vec<(usize, usize)>) -> Vec<String> {
+/// And those that hide where they started, if they still do after a while: Windows itself puts one into Chatty for a moment when
+/// you press Ctrl-C or close a console.
+fn outside_programs(process: HANDLE, threads: Vec<(usize, Start)>) -> Vec<String> {
+    // SAFETY: only asks which process it is.
+    let process_id = unsafe { GetProcessId(process) };
+    let mut all = lock(&HIDDEN);
+    let before = all.remove(&process_id).unwrap_or_default();
+    let hidden = threads.iter().filter(|(_, start)| *start == Start::Hidden);
+    let hidden: BTreeMap<_, _> = hidden.map(|(id, _)| (*id, before.get(id).copied().unwrap_or_else(Instant::now))).collect();
+    all.insert(process_id, hidden.clone());
+    drop(all);
+    let too_long = |id: usize| hidden.get(&id).is_some_and(|since| since.elapsed() >= INTERVAL / 2);
     let outside = |start: usize| {
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: only describes the address space of that process, into a struct we own.
         let answered = unsafe { VirtualQueryEx(process, start as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
-        start != 0 && answered && info.Type != MEM_IMAGE
+        answered && info.Type != MEM_IMAGE
     };
     threads
         .into_iter()
-        .filter(|(_, start)| outside(*start))
-        .map(|(id, start)| format!("thread {id} started at {start:#x}, outside every program file (put there by another process?)"))
+        .filter_map(|(id, start)| match start {
+            Start::At(start) if outside(start) => {
+                Some(format!("thread {id} started at {start:#x}, outside every program file (put there by another process?)"))
+            }
+            Start::Hidden if too_long(id) => Some(format!("thread {id} hides where it started (put there by another process?)")),
+            _ => None,
+        })
         .collect()
 }
 

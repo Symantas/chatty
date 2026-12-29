@@ -14,8 +14,6 @@ use std::time::SystemTime;
 
 use tokio::sync::oneshot;
 
-use zeroize::Zeroizing;
-
 use super::*;
 use crate::cli::{empty_secret, push_secret, Typed as Passphrase, MAX_SECRET_BYTES};
 use crate::keystore::Protection;
@@ -39,8 +37,22 @@ pub(super) struct Habits {
 impl From<Protection> for Habits {
     /// From your signed store, and nothing else: a variable could come from any program of yours.
     fn from(chosen: Protection) -> Habits {
-        let minutes = |minutes: u32| (minutes > 0).then(|| Duration::from_secs(60 * u64::from(minutes)));
         Habits { cover: chosen.cover, lock_after: minutes(chosen.lock_after), clear_after: minutes(chosen.clear_after) }
+    }
+}
+
+fn minutes(minutes: u32) -> Option<Duration> {
+    (minutes > 0).then(|| Duration::from_secs(60 * u64::from(minutes)))
+}
+
+impl Habits {
+    /// What your store has kept just now.
+    pub fn take(&mut self, choice: Choice) {
+        match choice {
+            Choice::Cover(on) => self.cover = on,
+            Choice::LockAfter(after) => self.lock_after = minutes(after),
+            Choice::ClearAfter(after) => self.clear_after = minutes(after),
+        }
     }
 }
 
@@ -53,11 +65,11 @@ impl ChatApp {
 
 /// The page that asks for your passphrase, instead of the chats.
 pub(super) struct Page {
-    why: Vec<String>,
-    secret: Zeroizing<String>,
+    pub why: Vec<String>,
+    pub secret: Zeroizing<String>,
     alt_gr: Zeroizing<String>,
-    said: String,
-    busy: bool,
+    pub said: String,
+    pub busy: bool,
 }
 
 /// More reasons to lock than this are not kept.
@@ -86,7 +98,7 @@ impl Page {
 
 /// The same page, while Chatty is not locked: something you do needs your passphrase.
 pub(super) struct Asks {
-    page: Page,
+    pub page: Page,
     check: Check,
     answer: oneshot::Sender<bool>,
 }
@@ -138,6 +150,8 @@ pub(super) struct Door {
     pub drain: bool,
     /// Told as it locks and opens.
     pub told: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    /// The same, for who waits for it.
+    pub now: watch::Sender<bool>,
     /// Lines that came since it locked, and how many of them went again.
     pub came: u64,
     gone: u64,
@@ -150,13 +164,14 @@ impl Door {
     }
 
     fn tell(&self, locked: bool) {
+        self.now.send_replace(locked);
         if let Some(told) = &self.told {
             told(locked);
         }
     }
 
     /// The page that is there, the lock's first.
-    fn page(&mut self) -> Option<(&mut Page, Which)> {
+    pub fn page(&mut self) -> Option<(&mut Page, Which)> {
         let asks = self.asks.as_mut().map(|asks| (&mut asks.page, Which::Asks));
         self.lock.as_mut().map(|page| (page, Which::Lock)).or(asks)
     }
@@ -166,7 +181,10 @@ impl Door {
 pub type Erase = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// What you type after Ctrl-X to erase your keys.
-const WORD: &str = "erase";
+pub(super) const WORD: &str = "erase";
+/// What it means.
+pub(super) const GOES: &str =
+    "Your identity, contacts, groups, settings and address go, for good. Files you received, the program and your other profiles stay.";
 /// How long Chatty waits for it.
 const PANIC_FOR: Duration = Duration::from_secs(10);
 /// Nobody types the word faster than this. On Windows a paste comes key by key, all at once.
@@ -244,6 +262,11 @@ impl Panic {
         std::mem::take(&mut self.meant).then(|| self.erase.clone())?
     }
 
+    /// How much of the word is typed.
+    pub fn typed(&self) -> &'static str {
+        &WORD[..self.asked.map_or(0, |(_, typed)| typed)]
+    }
+
     /// The page instead of the chats.
     pub fn draw(&self, buf: &mut Buffer) {
         let area = buf.area;
@@ -253,10 +276,9 @@ impl Panic {
         let room = (i32::from(area.width) - x - 2).clamp(1, 60) as usize;
         canvas.text(x, y, "Erase your keys from this computer?", bold(ALARM));
         y += 2;
-        y = canvas.paragraph(x, y, room, "Your identity, contacts, groups, settings and address go, for good. Files you received, the program and your other profiles stay.", ink(ASH)) + 1;
+        y = canvas.paragraph(x, y, room, GOES, ink(ASH)) + 1;
         y = canvas.paragraph(x, y, room, &format!("To do it now, type: {WORD}"), bold(BONE)) + 1;
-        let typed = self.asked.map_or(0, |(_, typed)| typed);
-        canvas.text(x, y, &WORD[..typed], bold(ALARM));
+        canvas.text(x, y, self.typed(), bold(ALARM));
         canvas.text(x, y + 2, "Any other key: nothing is erased.", ink(ASH));
     }
 }
@@ -294,6 +316,10 @@ impl State {
         }
         // Shown, but maybe to an empty chair: it waits for you.
         self.lines.values_mut().flatten().for_each(|kept| kept.drawn = false);
+        if let Some(own) = &mut self.own {
+            own.close();
+        }
+        self.waiting.lock();
         self.wipe_window();
         crate::hardening::scrub_stack();
         self.door.tell(true);
@@ -315,6 +341,9 @@ impl State {
     /// Everything goes, and nothing brings it back: see [`super::wipe_now`].
     pub(super) fn wipe(&mut self) {
         self.seal.wipe();
+        if let Some(own) = &mut self.own {
+            own.close();
+        }
         self.wipe_window();
         self.motion = Motion { still: true, ..Motion::default() };
         [self.door.lock.as_mut(), self.door.asks.as_mut().map(|asks| &mut asks.page)].into_iter().flatten().for_each(Page::forget_typed);
@@ -337,9 +366,11 @@ impl State {
                 [self.warning.as_mut(), self.asking.as_mut(), menu].into_iter().flatten().for_each(|said| said.settle(&reader));
                 let ahead = self.ahead.as_mut().map(|(_, input)| input);
                 self.drafts.values_mut().chain([&mut self.input]).chain(ahead).for_each(|input| input.settle(&reader));
+                self.waiting.settle(&reader);
             }
             self.seal.settle();
             self.join_ahead();
+            self.give_back();
             let (came, gone) = (std::mem::take(&mut self.door.came), std::mem::take(&mut self.door.gone));
             wrong |= came != gone;
             if wrong {
@@ -439,12 +470,16 @@ impl State {
             Event::FocusLost => {
                 if self.habits.cover && !self.door.away {
                     self.door.away = true;
+                    let place = self.own.as_ref().and_then(|own| own.hands.place());
                     self.wipe_window();
+                    if let Some(own) = &mut self.own {
+                        own.before = place;
+                    }
                 }
                 return true;
             }
             Event::FocusGained => {
-                self.door.away = false;
+                self.uncover();
                 return true;
             }
             Event::Resize(..) => return true,
@@ -454,7 +489,7 @@ impl State {
             _ => {}
         }
         // Some terminals do not say that you are back, but only you can type.
-        let was_away = std::mem::take(&mut self.door.away);
+        let was_away = self.uncover();
         if self.door.page().is_some() {
             self.stay();
             self.type_passphrase(event, typed);
@@ -467,9 +502,18 @@ impl State {
         was_away && matches!(event, Event::Mouse(_)) // a click on what could not be seen
     }
 
+    /// You are back: whether the chats were covered. The keyboard is where it was.
+    fn uncover(&mut self) -> bool {
+        if let Some(own) = &mut self.own {
+            let before = own.before.take();
+            own.hands.come_back(before);
+        }
+        std::mem::take(&mut self.door.away)
+    }
+
     /// What AltGr types in your passphrase, as [`Passphrase`] needs to know it.
     pub(super) fn hear(&mut self, events: &[Event]) {
-        if let Some((lock, _)) = self.door.page() {
+        if let Some((lock, _)) = self.door.page().filter(|(page, _)| !page.busy) {
             events.iter().filter_map(Event::as_key_event).for_each(|key| Passphrase::heard(&mut lock.alt_gr, &key));
         }
     }
@@ -478,7 +522,7 @@ impl State {
         if let Event::Key(key) = event {
             if leaves(key) {
                 self.end_asking(false);
-                let _ = typed.send(Typed::Leave);
+                self.leave(typed);
                 return;
             }
         }
@@ -515,7 +559,8 @@ impl State {
     pub(super) fn tidy(&mut self, now: Instant, clock: SystemTime) {
         if let Some(after) = self.habits.clear_after {
             let old = |at: Instant| now.saturating_duration_since(at) >= after;
-            if self.drop_lines(|kept| kept.read.is_some_and(old)) {
+            // (its own window gets a picture without them, and you go on with what you do there)
+            if self.drop_lines(|kept| kept.read.is_some_and(old)) && self.own.is_none() {
                 self.wipe_window();
             }
             for input in self.drafts.values_mut().chain([&mut self.input]) {
@@ -526,6 +571,9 @@ impl State {
         let idle = now.saturating_duration_since(active).max(clock.duration_since(active_clock).unwrap_or_default());
         if let Some((page, _)) = self.door.page().filter(|_| idle >= HALF_TYPED) {
             page.forget_typed();
+        }
+        if let Some(own) = self.own.as_mut().filter(|_| idle >= HALF_TYPED) {
+            own.forget_secrets();
         }
         if self.door.lock.is_none() && self.habits.lock_after.is_some_and(|after| idle >= after) {
             self.lock("");
@@ -584,16 +632,19 @@ impl State {
     }
 
     /// Everything that was drawn goes from memory, not only from the screen.
-    fn wipe_window(&mut self) {
+    pub(super) fn wipe_window(&mut self) {
         (self.shown, self.before, self.over) = (None, None, None);
         (self.motion.page, self.motion.menu) = (None, None);
         self.spots.clear();
         self.hint.clear();
+        if let Some(own) = &mut self.own {
+            own.hands.forget();
+        }
         self.door.forget = true;
     }
 
     /// Messages that wait for you.
-    fn waiting(&self) -> usize {
+    pub(super) fn waiting(&self) -> usize {
         self.lines.values().flatten().filter(|kept| kept.incoming && !kept.drawn && kept.read.is_none()).count()
     }
 

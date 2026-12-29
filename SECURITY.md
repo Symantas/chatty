@@ -2,9 +2,9 @@
 
 Chatty is a personal project. Its cryptography comes from widely used,
 audited Rust libraries, but the way Chatty puts them together (the
-handshake, the ratchet, the relay protocol, the key file) has not been
-reviewed by independent experts. Please read the README's
-[threat model](README.md#threat-model) before relying on it.
+handshake, the ratchet, the protocol between friends, the key file) has not been
+reviewed by independent experts. Please read the
+[threat model](docs/how-it-works.md#threat-model) before relying on it.
 
 ## Reporting a vulnerability
 
@@ -14,7 +14,7 @@ Please report it privately, not in a public issue:
 
 Helpful to include:
 
-- what an attacker can do, and what they need first (a malicious relay, a
+- what an attacker can do, and what they need first (a place in the network, a
   friend's invite code, access to your computer, ...);
 - the Chatty version (`chatty --version`) and operating system;
 - steps or a test that shows it, if you have them.

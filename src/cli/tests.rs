@@ -18,6 +18,9 @@ use super::*;
 use crate::crypto::SCRYPT_LOG_N_MIN;
 use crate::keystore::NullAnchor;
 
+#[cfg(any(target_os = "linux", windows))]
+mod doing;
+
 const PW: &[u8] = b"correct horse battery";
 
 /// A store at `home` for alice: no keyring, the cheapest key derivation.
@@ -44,6 +47,8 @@ struct Recording {
     asked: Mutex<Vec<String>>,
     lines: Mutex<Vec<Line>>,
     replies: Mutex<Vec<String>>,
+    /// The message that waits to be sent.
+    written: Mutex<Option<String>>,
 }
 
 impl Recording {
@@ -69,6 +74,14 @@ impl Screen for Recording {
         let mut replies = self.replies.lock().unwrap();
         let answer = if replies.is_empty() { None } else { Some(replies.remove(0)) };
         Box::pin(async move { answer })
+    }
+
+    fn ready(&self, _: u32) -> BoxFuture<'_, bool> {
+        Box::pin(async { self.written.lock().unwrap().is_some() })
+    }
+
+    fn message(&self, _: u32) -> Option<zeroize::Zeroizing<String>> {
+        self.written.lock().unwrap().take().map(Into::into)
     }
 
     fn passphrase_for(&self, why: String, check: Check) -> BoxFuture<'_, Option<bool>> {
@@ -978,7 +991,7 @@ fn clear_and_lock_are_for_the_full_window() {
         fn read_line(&self, _prompt: String) -> BoxFuture<'_, Option<String>> {
             Box::pin(async { None })
         }
-        fn lock(&self) -> bool {
+        fn lock(&self, _why: &str) -> bool {
             self.0.lock().unwrap().push(None);
             true
         }
@@ -999,7 +1012,7 @@ fn clear_and_lock_are_for_the_full_window() {
 
     let window = Arc::new(Window::default());
     let state = Arc::new(ChatState { store: sh.store.clone(), current: Mutex::new(None), linked: None });
-    let mut shell = ChatShell::new(sh.client.clone(), state.clone(), window.clone(), MAX_FILE_SIZE);
+    let shell = ChatShell::new(sh.client.clone(), state.clone(), window.clone(), MAX_FILE_SIZE);
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     runtime.block_on(async {
         shell.handle_line("/clear").await;
@@ -1088,9 +1101,9 @@ impl Messenger for Hidden {
 }
 
 impl Appear for Hidden {
-    fn appear(&self, _: bool) -> BoxFuture<'_, String> {
+    fn appear(&self, _: bool) -> BoxFuture<'_, std::result::Result<String, String>> {
         *self.before.lock().unwrap() = Some(self.dialed.lock().unwrap().len());
-        Box::pin(async { "done".into() })
+        Box::pin(async { Ok("done".into()) })
     }
 }
 
@@ -1099,7 +1112,7 @@ fn going_offline_calls_off_all_that_waits_to_be_sent() {
     let sh = Shell::new();
     let mesh = Arc::new(Hidden::default());
     let state = Arc::new(ChatState { store: sh.store.clone(), current: Mutex::new(None), linked: None });
-    let mut shell = ChatShell::new(mesh.clone(), state, sh.screen.clone(), MAX_FILE_SIZE).with_presence(mesh.clone());
+    let shell = ChatShell::new(mesh.clone(), state, sh.screen.clone(), MAX_FILE_SIZE).with_presence(mesh.clone());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let said = |text: &str| sh.screen.lines.lock().unwrap().iter().filter(|line| line.text().contains(text)).count();
     runtime.block_on(async {
@@ -1277,4 +1290,540 @@ fn you_are_asked_once_a_day_and_go_on_once_you_typed_it() {
         assert_eq!(step(day).await, [Some(Left::Nothing)]);
         watching.abort();
     });
+}
+
+#[test]
+fn a_chat_has_a_window_of_its_own_unless_you_want_the_terminal() {
+    let wants = |line: &str| wants_window(&line.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+    for window in ["", "chat", "chat --offline", "setup", "--profile work", "profile create work", "--agreed", "--agreed chat"] {
+        assert!(wants(window), "{window}");
+    }
+    for terminal in [
+        "--terminal",
+        "--terminal chat",
+        "chat --terminal",
+        "setup --terminal",
+        "chat --simple",
+        "--agreed --terminal",
+        "guard",
+        "add x",
+        "contacts",
+        "nonsense",
+        "--help",
+    ] {
+        assert!(!wants(terminal), "{terminal}");
+    }
+    assert!(cfg!(windows) || !own_window(&[]));
+}
+
+// --- the buttons of Chatty's own window ---------------------------------------------
+
+use crate::app::{Act, Came, ChatList, Choice, Compare, Guard, Settings};
+use crate::vault::MemoryKeeper;
+
+/// Notes what it is asked for, with whether your store said by then that Chatty Guard is on, and answers with `answer`.
+struct Starts {
+    store: Arc<KeyStore>,
+    asked: Mutex<Vec<String>>,
+    answer: std::result::Result<bool, String>,
+}
+
+impl Launches for Starts {
+    fn guard(&self, on: bool) -> std::result::Result<bool, String> {
+        let agreed = self.store.protection().unwrap().agreed;
+        self.asked.lock().unwrap().push(format!("guard {on}, signed: {agreed:?}"));
+        self.answer.clone()
+    }
+
+    fn open_profile(&self, name: &str, new: bool) -> std::result::Result<(), String> {
+        self.asked.lock().unwrap().push(format!("profile {name}, new: {new}"));
+        self.answer.clone().map(drop)
+    }
+}
+
+/// A chat as it runs in Chatty's own window.
+fn in_window() -> Shell {
+    let mut sh = running();
+    sh.shell = std::mem::replace(&mut sh.shell, Shell::new().shell).for_window(true);
+    sh
+}
+
+/// The same, with a keyring, which is returned.
+fn with_keyring() -> (Shell, MemoryKeeper) {
+    let mut sh = in_window();
+    let (home, keeper) = (sh.store.home.clone(), MemoryKeeper::default());
+    let kept = keeper.clone();
+    let store = move || {
+        let store = KeyStore::with_anchor(&home, Box::new(NullAnchor)).with_kdf_cost(SCRYPT_LOG_N_MIN);
+        Arc::new(store.with_keeper(Box::new(kept.clone())))
+    };
+    let chats = store();
+    let identity = chats.unlock(PW).unwrap();
+    helper_for(&chats, identity).unwrap();
+    let state = Arc::new(ChatState { store: chats.clone(), current: Mutex::new(None), linked: None });
+    let shell = ChatShell::new(sh.client.clone(), state, sh.screen.clone(), MAX_FILE_SIZE);
+    sh.shell = shell.for_app(true).for_window(true).with_stores(store);
+    sh.store = chats;
+    (sh, keeper)
+}
+
+fn typed(text: &[u8]) -> Typed {
+    Typed { text: zeroize::Zeroizing::new(String::from_utf8(text.to_vec()).unwrap()), ..Typed::default() }
+}
+
+fn secret(text: &str) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(text.to_owned())
+}
+
+impl Shell {
+    /// Press a button, with these passphrases. What was asked, and what came of it.
+    fn act(&mut self, act: Act, passphrases: &[&'static [u8]]) -> (Vec<String>, Came) {
+        *self.screen.passphrases.lock().unwrap() = Some(passphrases.to_vec());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let came = runtime.block_on(self.shell.act(act));
+        (std::mem::take(&mut *self.screen.asked.lock().unwrap()), came)
+    }
+
+    /// Write this to `to`, and what came of it.
+    fn write(&mut self, to: Conversation, text: &str) -> Came {
+        *self.screen.written.lock().unwrap() = Some(text.to_owned());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(self.shell.write(1, to))
+    }
+
+    /// The store file, which changes with every change.
+    fn bytes(&self) -> Vec<u8> {
+        std::fs::read(self.store.home.join("store.json")).unwrap()
+    }
+
+    /// This takes the passphrase: without one, and with a wrong one, nothing changes, and nothing is said of it.
+    fn needs_passphrase(&mut self, act: impl Fn() -> Act) {
+        let before = self.bytes();
+        for tried in [&[][..], &[&b"wrong"[..]]] {
+            let (asked, came) = self.act(act(), tried);
+            assert!(asked.len() == 1 && asked[0].starts_with("Your passphrase, to "), "{asked:?}");
+            assert_eq!(why_not(came), "", "you know why");
+            assert!(self.bytes() == before, "changed after all: {asked:?}");
+        }
+    }
+
+    /// This is refused before you are asked for anything.
+    fn refuses(&mut self, act: Act) -> String {
+        let before = self.bytes();
+        let (asked, came) = self.act(act, &[PW]);
+        let why = why_not(came);
+        assert!(asked.is_empty() && self.bytes() == before, "{why}: {asked:?}");
+        assert!(why.ends_with('.') && !why.starts_with(char::is_lowercase), "no sentence: {why}");
+        why
+    }
+}
+
+/// What came of it, in a word and what is said.
+fn told(came: Came) -> (&'static str, String) {
+    match came {
+        Came::Done => ("done", String::new()),
+        Came::Sent(line) => ("sent", line.text()),
+        Came::Said(text) => ("said", text),
+        Came::Refused(why) => ("refused", why),
+        Came::Compare(compare) => ("compare", format!("{compare:?}")),
+        Came::Address { name, had, new, .. } => ("address", format!("{name}: {had} to {new}")),
+        Came::Code(code) => ("code", code.to_string()),
+        Came::Talk(chat) => ("talk", chat.to_string()),
+        Came::Settings(settings) => ("settings", format!("{settings:?}")),
+    }
+}
+
+fn why_not(came: Came) -> String {
+    match told(came) {
+        ("refused", why) => why,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+fn done(came: Came) {
+    assert_eq!(told(came), ("done", String::new()));
+}
+
+fn said(came: Came) -> String {
+    match told(came) {
+        ("said", text) => text,
+        other => panic!("nothing said: {other:?}"),
+    }
+}
+
+fn look(sh: &mut Shell) -> Settings {
+    match sh.act(Act::Look, &[]) {
+        (asked, Came::Settings(settings)) if asked.is_empty() => *settings,
+        (asked, other) => panic!("{asked:?} {:?}", told(other)),
+    }
+}
+
+/// Another address than [`inbox`] gives.
+fn other_inbox(byte: u8) -> Relay {
+    Relay::new(&(crate::tor_auth::base32(&[&[byte; 34][..], &[3]].concat()) + ".onion"), 7878, Some([byte; 32])).unwrap()
+}
+
+fn code_at(name: &str, identity: &Identity, inbox: Relay) -> String {
+    let client = crate::tor_auth::ClientSecret::new(|secret| *secret = [5; 32]).public();
+    Invite::new(name, identity, inbox, client).encode()
+}
+
+#[test]
+fn what_you_write_in_the_window_is_never_a_command() {
+    let mut sh = in_window();
+    let to = |name: &str| Conversation::Direct(name.into());
+    assert_eq!(why_not(sh.write(to("nobody"), "hi")), "Not sent: nobody is gone.");
+    for text in ["/remove bob", "/quit", "/msg carol hi"] {
+        assert_eq!(told(sh.write(to("bob"), text)), ("sent", format!("[12:00] you: {text}")));
+    }
+    let sent: Vec<_> = sh.sent().into_iter().map(|(to, _, text)| (to, text)).collect();
+    assert_eq!(sent, ["/remove bob", "/quit", "/msg carol hi"].map(|text| (names(&["bob"]), text.to_owned())));
+    assert!(sh.store.contact("bob").unwrap().is_some());
+}
+
+#[test]
+fn a_friend_is_added_after_comparing_and_with_your_passphrase() {
+    let mut sh = in_window();
+    let dave = Identity::generate();
+    let code = code("dave", &dave, 1).encode();
+    let (asked, came) = sh.act(Act::Check(code.clone()), &[PW]);
+    let (theirs, yours) = (dave.public().fingerprint(), sh.store.public_key().unwrap().fingerprint());
+    let Came::Compare(compare) = came else { panic!("{:?}", told(came)) };
+    assert_eq!(compare, Compare { name: "dave".into(), theirs: theirs.clone(), yours, code: Some(code.clone()) });
+    assert!(asked.is_empty() && sh.store.contact("dave").unwrap().is_none(), "looking adds nobody");
+
+    sh.needs_passphrase(|| Act::Add(code.clone()));
+    assert!(sh.store.contact("dave").unwrap().is_none());
+    let (asked, came) = sh.act(Act::Add(code.clone()), &[b"wrong", PW]);
+    assert!(asked.len() == 1 && asked[0].contains(&theirs), "{asked:?}");
+    assert_eq!(told(came), ("talk", "dave".into()));
+    assert_eq!((sh.store.contact("dave").unwrap(), sh.store.inbox("dave").unwrap()), (Some(*dave.public()), Some(inbox(1))));
+    assert_eq!(sh.shell.current(), Some(Conversation::Direct("dave".into())));
+    let last = sh.screen.lines.lock().unwrap().last().cloned().unwrap();
+    assert!(last.chat.as_deref() == Some("dave") && last.text().contains("needs your invite code too"), "{last:?}");
+    // The same code once more: there is nothing to ask.
+    done(sh.act(Act::Check(code.clone()), &[]).1);
+    done(sh.act(Act::Add(code), &[]).1);
+}
+
+#[test]
+fn codes_that_are_wrong_or_could_mislead_are_refused_before_anything_is_asked() {
+    let mut sh = in_window();
+    let dave = Identity::generate();
+    sh.act(Act::Add(code("dave", &dave, 1).encode()), &[PW]);
+    let own = sh.store.invite().unwrap().encode();
+    let mut forged = code("eve", &Identity::generate(), 1);
+    forged.inbox = other_inbox(2);
+    for (code, why) in [
+        ("nonsense".to_owned(), "invite code"),
+        (own, "your own code"),
+        (forged.encode(), "signature does not match"),
+        (code("dave", &Identity::generate(), 1).encode(), "another dave already"),
+        (code("eve", &Identity::generate(), 1).encode(), "the one you have for dave"),
+        (code_at("eve", &Identity::generate(), own_inbox()), "is your own"),
+    ] {
+        for act in [Act::Check(code.clone()), Act::Add(code.clone()), Act::Readdress { code: code.clone(), had: String::new() }] {
+            let said = sh.refuses(act);
+            assert!(said.contains(why), "{why}: {said}");
+        }
+    }
+    let stranger = code_at("eve", &Identity::generate(), other_inbox(2));
+    assert!(sh.refuses(Act::Readdress { code: stranger, had: String::new() }).contains("nobody you have"));
+    assert_eq!(sh.store.contacts().unwrap().into_keys().collect::<Vec<_>>(), ["bob", "carol", "dave"]);
+}
+
+#[test]
+fn a_changed_address_is_taken_only_instead_of_the_one_that_was_shown() {
+    let mut sh = in_window();
+    let dave = Identity::generate();
+    sh.act(Act::Add(code("dave", &dave, 1).encode()), &[PW]);
+    let new = code_at("dave", &dave, other_inbox(2));
+    let (had, new_ends) = (address_ends(&inbox(1)), address_ends(&other_inbox(2)));
+    for act in [Act::Check(new.clone()), Act::Add(new.clone())] {
+        let (asked, came) = sh.act(act, &[PW]);
+        assert_eq!((asked.len(), told(came)), (0, ("address", format!("dave: {had} to {new_ends}"))));
+    }
+    assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
+    sh.needs_passphrase(|| Act::Readdress { code: new.clone(), had: had.clone() });
+    let (_, came) = sh.act(Act::Readdress { code: new.clone(), had: "another one".into() }, &[PW]);
+    let why = why_not(came);
+    assert!(why.contains("changed in the meantime") && sh.store.inbox("dave").unwrap() == Some(inbox(1)), "{why}");
+    let text = said(sh.act(Act::Readdress { code: new, had }, &[PW]).1);
+    assert!(text.starts_with("Saved dave's address.") && !text.contains("/invite"), "{text}");
+    assert_eq!(sh.store.inbox("dave").unwrap(), Some(other_inbox(2)));
+}
+
+#[test]
+fn a_friend_without_an_address_gets_the_one_in_their_code() {
+    let mut sh = in_window();
+    let dave = Identity::generate();
+    let elsewhere = store_at(&sh.store.home);
+    elsewhere.unlock(PW).unwrap();
+    elsewhere.add_contact("dave", *dave.public()).unwrap();
+    let code = code("dave", &dave, 1).encode();
+    sh.needs_passphrase(|| Act::Check(code.clone()));
+    assert!(said(sh.act(Act::Check(code), &[PW]).1).starts_with("Saved dave's address."));
+    assert_eq!(sh.store.inbox("dave").unwrap(), Some(inbox(1)));
+}
+
+#[test]
+fn numbers_removing_and_groups_from_the_window() {
+    let mut sh = in_window();
+    assert_eq!(sh.refuses(Act::Numbers("nobody".into())), "You have no contact called nobody.");
+    assert_eq!(sh.refuses(Act::Remove("nobody".into())), "You have no contact called nobody.");
+    let (_, came) = sh.act(Act::Numbers("bob".into()), &[]);
+    let Came::Compare(compare) = came else { panic!("{:?}", told(came)) };
+    assert_eq!((compare.theirs, compare.code), (sh.store.contact("bob").unwrap().unwrap().fingerprint(), None));
+
+    let pair = |members: &[&str]| Act::NewGroup { name: "pair".into(), members: names(members) };
+    assert!(sh.refuses(pair(&[])).contains("who is in the group"));
+    sh.refuses(pair(&["nobody"]));
+    sh.refuses(Act::NewGroup { name: "bob".into(), members: names(&["carol"]) });
+    sh.needs_passphrase(|| pair(&["bob"]));
+    assert_eq!(told(sh.act(pair(&["bob"]), &[PW]).1), ("talk", "pair".into()));
+    let grow = |member: &str| Act::GroupAdd { group: "pair".into(), member: member.into() };
+    sh.refuses(grow("nobody"));
+    sh.needs_passphrase(|| grow("carol"));
+    done(sh.act(grow("carol"), &[PW]).1);
+    let before = Conversation::group_chat("pair", names(&["bob"])).unwrap(); // (as you saw it when you wrote this)
+    assert_eq!(told(sh.write(before, "hi both")).0, "sent");
+    assert_eq!(sh.sent(), vec![(names(&["bob", "carol"]), Some("pair".into()), "hi both".into())]);
+
+    sh.shell.state.open(Some(Conversation::Direct("bob".into())));
+    sh.needs_passphrase(|| Act::Remove("bob".into()));
+    assert!(sh.shell.current().is_some());
+    assert!(said(sh.act(Act::Remove("bob".into()), &[PW]).1).starts_with("Removed bob. "));
+    assert!(sh.store.contact("bob").unwrap().is_none() && sh.shell.current().is_none());
+}
+
+#[test]
+fn nothing_is_done_with_a_store_that_was_changed_by_another() {
+    let mut sh = in_window();
+    crate::keystore::tests::swap_contact_key(&sh.store, "bob", *Identity::generate().public());
+    let code = code("dave", &Identity::generate(), 1).encode();
+    for act in [Act::Numbers("bob".into()), Act::Check(code.clone()), Act::Add(code), Act::Remove("bob".into()), Act::Look] {
+        let why = sh.refuses(act);
+        assert!(why.contains("modified outside Chatty"), "{why}");
+    }
+}
+
+#[test]
+fn whether_friends_can_reach_you_is_said_or_why_not() {
+    let mut sh = in_window();
+    assert_eq!(sh.refuses(Act::Reach(false)), "Not possible here.");
+    let mesh = Arc::new(Hidden::default());
+    sh.shell = std::mem::replace(&mut sh.shell, Shell::new().shell).with_presence(mesh.clone());
+    assert_eq!(said(sh.act(Act::Reach(false), &[]).1), "Done.");
+    assert_eq!(*mesh.before.lock().unwrap(), Some(0));
+}
+
+#[test]
+fn settings_are_chosen_with_your_passphrase() {
+    let mut sh = in_window();
+    for choice in [Choice::Cover(false), Choice::LockAfter(3), Choice::ClearAfter(0)] {
+        sh.needs_passphrase(|| Act::Choose(choice));
+        done(sh.act(Act::Choose(choice), &[PW]).1);
+        let (asked, came) = sh.act(Act::Choose(choice), &[]);
+        assert!(asked.is_empty(), "it is so already");
+        done(came);
+    }
+    let chosen = sh.store.protection().unwrap();
+    assert_eq!((chosen.cover, chosen.lock_after, chosen.clear_after), (false, 3, 0));
+    assert!(sh.refuses(Act::Choose(Choice::LockAfter(u32::MAX))).contains("a week"));
+}
+
+#[test]
+fn another_passphrase_needs_the_one_you_have_and_is_hard_to_guess() {
+    const NEW: &str = "vivid otter plank mosaic drum";
+    let mut sh = in_window();
+    let key = || std::fs::read(sh.store.home.join("identity.key")).unwrap();
+    let before = key();
+    let home = sh.store.home.clone();
+    let opens = |passphrase: &[u8]| store_at(&home).unlock(passphrase).is_ok();
+    assert!(sh.refuses(Act::Passphrase(typed(PW), secret("password"))).contains("too easy to guess"));
+    assert!(sh.refuses(Act::Passphrase(typed(PW), secret(&"x7 ".repeat(1000)))).contains("too long"));
+    assert!(sh.refuses(Act::Passphrase(typed(b"wrong"), secret(NEW))).contains("rong passphrase"));
+    assert!(std::fs::read(home.join("identity.key")).unwrap() == before && opens(PW));
+    assert!(said(sh.act(Act::Passphrase(typed(PW), secret(NEW)), &[]).1).starts_with("Your passphrase is changed."));
+    assert!(!opens(PW) && opens(NEW.as_bytes()));
+}
+
+#[test]
+fn a_recovery_code_counts_only_once_it_is_typed_back() {
+    let (mut sh, keeper) = with_keyring();
+    let kept = || keeper.0.lock().unwrap().len();
+    let shown = |sh: &mut Shell| match told(sh.act(Act::NewCode(typed(PW)), &[]).1) {
+        ("code", code) => code,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(look(&mut sh).recovery, Some(false));
+    assert!(sh.refuses(Act::CodeWritten(secret("x"))).contains("Make a new one"));
+    assert!(sh.refuses(Act::NewCode(typed(b"wrong"))).contains("rong passphrase") && kept() == 0);
+
+    // Not after all, another one, and the end of the chat: no secret stays.
+    shown(&mut sh);
+    assert_eq!(kept(), 1);
+    done(sh.act(Act::CodeDropped, &[]).1);
+    assert_eq!(kept(), 0);
+    let first = shown(&mut sh);
+    let second = shown(&mut sh);
+    assert_eq!(kept(), 1);
+    assert!(sh.refuses(Act::CodeWritten(secret(&first))).contains("another code"));
+    sh.refuses(Act::CodeWritten(secret("abc")));
+    sh.feed(&[]); // (which closes the chat)
+    assert!(kept() == 0 && !sh.store.is_tied().unwrap());
+    sh.refuses(Act::CodeWritten(secret(&second)));
+    shown(&mut sh);
+    drop(std::mem::replace(&mut sh.shell, Shell::new().shell));
+    assert_eq!(kept(), 0, "also if the chat just ends");
+
+    let (mut sh, keeper) = with_keyring();
+    let kept = || keeper.0.lock().unwrap().len();
+    let code = shown(&mut sh);
+    sh.refuses(Act::CodeWritten(secret("abc")));
+    said(sh.act(Act::CodeWritten(secret(&code.to_lowercase())), &[]).1);
+    assert!(sh.store.is_tied().unwrap() && kept() == 1);
+    assert_eq!(look(&mut sh).recovery, Some(true));
+    // One that is dropped leaves the one that counts alone.
+    shown(&mut sh);
+    done(sh.act(Act::CodeDropped, &[]).1);
+    assert_eq!(kept(), 1);
+    sh.act(Act::Choose(Choice::Cover(false)), &[PW]);
+    assert!(!sh.store.protection().unwrap().cover, "your key still opens");
+}
+
+#[test]
+fn without_a_keyring_there_is_no_recovery_code() {
+    let mut sh = in_window();
+    assert_eq!(look(&mut sh).recovery, None);
+    assert!(sh.refuses(Act::NewCode(typed(PW))).contains("no keyring"));
+}
+
+#[test]
+fn bridges_are_read_before_they_are_used() {
+    const BRIDGE: &str = "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+    let mut sh = in_window();
+    done(sh.act(Act::Bridges(" \n".into()), &[]).1);
+    let why = sh.refuses(Act::Bridges(format!("{BRIDGE}\nnot a bridge")));
+    assert!(why.starts_with("Line 2"), "{why}");
+    sh.needs_passphrase(|| Act::Bridges(BRIDGE.into()));
+    assert!(said(sh.act(Act::Bridges(format!("Bridge {BRIDGE}\n")), &[PW]).1).contains("only through these bridges"));
+    assert_eq!(look(&mut sh).bridges, BRIDGE);
+    let (asked, came) = sh.act(Act::Bridges(BRIDGE.into()), &[]);
+    assert!(asked.is_empty(), "they are the same");
+    done(came);
+    // The file that they came from is moved only once your passphrase is there: it would be read again.
+    let file = sh.store.home.join("bridges.txt");
+    std::fs::write(&file, BRIDGE).unwrap();
+    sh.needs_passphrase(|| Act::Bridges(String::new()));
+    assert!(file.exists());
+    let text = said(sh.act(Act::Bridges(String::new()), &[PW]).1);
+    assert!(text.contains("without bridges") && text.contains("old-bridges.txt") && !file.exists(), "{text}");
+    assert_eq!(look(&mut sh).bridges, "");
+}
+
+/// The window's chat, with a launcher that answers this.
+fn with_launcher(answer: std::result::Result<bool, String>) -> (Shell, Arc<Starts>) {
+    let mut sh = in_window();
+    let starts = Arc::new(Starts { store: sh.store.clone(), asked: Mutex::default(), answer });
+    sh.shell = std::mem::replace(&mut sh.shell, Shell::new().shell).with_launcher(Some(starts.clone()));
+    (sh, starts)
+}
+
+#[test]
+fn chatty_guard_is_signed_first_and_then_the_launcher_does_its_part() {
+    let mut sh = in_window();
+    for on in [true, false] {
+        assert!(sh.refuses(Act::Guard(on)).contains("can't turn Chatty Guard o"));
+    }
+    let (mut sh, starts) = with_launcher(Ok(true));
+    sh.act(Act::Choose(Choice::LockAfter(0)), &[PW]);
+    sh.needs_passphrase(|| Act::Guard(true));
+    assert!(starts.asked.lock().unwrap().is_empty());
+    assert_eq!(said(sh.act(Act::Guard(true), &[PW]).1), "Chatty starts again now.");
+    let chosen = sh.store.protection().unwrap();
+    assert_eq!((chosen.agreed, chosen.lock_after, sh.store.watch().unwrap(), sh.store.devices().unwrap()), (Some(true), 10, true, true));
+    // Trying again asks for no passphrase, as nothing more is to be signed. Turning it off always does.
+    assert!(sh.act(Act::Guard(true), &[]).0.is_empty());
+    sh.needs_passphrase(|| Act::Guard(false));
+    sh.act(Act::Guard(false), &[PW]);
+    assert!(!sh.store.watch().unwrap() && !sh.store.devices().unwrap());
+    assert_eq!(look(&mut sh).guard, Guard::Off);
+    sh.needs_passphrase(|| Act::Guard(false));
+    let on = "guard true, signed: Some(true)";
+    assert_eq!(*starts.asked.lock().unwrap(), [on, on, "guard false, signed: Some(false)"]);
+
+    let (mut sh, _) = with_launcher(Err("Windows was not given permission".into()));
+    let text = said(sh.act(Act::Guard(true), &[PW]).1);
+    assert_eq!(text, "Not all of Chatty Guard is on. Windows was not given permission.");
+    assert!(matches!(look(&mut sh).guard, Guard::Partly(missing) if missing.iter().any(|what| what == "locked program")));
+    let (mut sh, _) = with_launcher(Ok(false));
+    done(sh.act(Act::Guard(true), &[PW]).1);
+}
+
+#[test]
+fn profiles_are_opened_by_the_launcher_and_only_by_a_name() {
+    let mut sh = in_window();
+    assert!(sh.refuses(Act::OpenProfile("work".into())).contains("can't open another profile"));
+    let (mut sh, starts) = with_launcher(Ok(false));
+    for name in ["", "..", "a/b", "Work", "--home", "default"] {
+        for act in [Act::OpenProfile(name.into()), Act::NewProfile(name.into())] {
+            sh.refuses(act);
+        }
+    }
+    let work = sh.store.home.join("profiles").join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    store_at(&work).create("mallard", PW).unwrap();
+    let settings = look(&mut sh);
+    assert_eq!((settings.profile.as_str(), settings.others), ("default", names(&["work"])));
+    assert!(sh.refuses(Act::NewProfile("work".into())).contains("called work already"));
+    assert!(starts.asked.lock().unwrap().is_empty());
+    done(sh.act(Act::OpenProfile("work".into()), &[]).1);
+    done(sh.act(Act::NewProfile("club".into()), &[]).1);
+    assert_eq!(*starts.asked.lock().unwrap(), ["profile work, new: false", "profile club, new: true"]);
+    let (mut sh, _) = with_launcher(Err("it did not start".into()));
+    assert_eq!(sh.refuses(Act::OpenProfile("work".into())), "It did not start.");
+}
+
+#[test]
+fn a_file_chosen_in_the_window_goes_to_its_chat_and_uncleaned_only_if_you_agreed() {
+    let sh = in_window();
+    let (notes, photo) = (sh._dir.path().join("notes.txt"), sh._dir.path().join("Anna.png"));
+    std::fs::write(&notes, b"hello").unwrap();
+    std::fs::write(&photo, crate::clean::tests::png_photo(6)).unwrap();
+    let open = |path: &Path, insist| OutgoingFile::for_sending(path, MAX_FILE_SIZE, insist).map_err(|e| e.to_string());
+    let bob = || Some(Conversation::Direct("bob".into()));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        for (to, file, as_is, why) in [
+            (bob(), open(&notes, true), false, "could not be taken out"),
+            (bob(), open(&notes, false), false, "not sent:"),
+            (None, open(&photo, false), false, "is gone"),
+            (Some(Conversation::Direct("nobody".into())), open(&photo, false), false, "is gone"),
+        ] {
+            sh.shell.send_chosen(to, file, as_is);
+            let last = sh.screen.last();
+            assert!(last.starts_with("* not sent:") && last.contains(why) && !last.contains("/send"), "{last}");
+        }
+        assert!(sh.client.files.lock().unwrap().is_empty());
+        sh.shell.send_chosen(bob(), open(&photo, false), false);
+        // The members are those in your store, not those of when it was chosen.
+        sh.shell.send_chosen(Some(Conversation::group_chat("friends", names(&["bob"])).unwrap()), open(&notes, true), true);
+        sh.shell.close().await;
+    });
+    let files = sh.client.files.lock().unwrap().clone();
+    assert_eq!(files, [("bob", "photo.png"), ("friends", "file.txt")].map(|(to, name)| (to.to_owned(), name.to_owned())));
+}
+
+#[test]
+fn a_window_greets_with_its_only_friend_and_no_words() {
+    let sh = in_window();
+    sh.shell.greet();
+    assert!(sh.shell.current().is_none() && sh.screen.texts().is_empty());
+    let elsewhere = store_at(&sh.store.home);
+    elsewhere.unlock(PW).unwrap();
+    elsewhere.remove_contact("carol").unwrap();
+    sh.shell.greet();
+    assert_eq!(sh.shell.current(), Some(Conversation::Direct("bob".into())));
+    assert!(sh.screen.texts().is_empty());
 }

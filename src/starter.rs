@@ -39,7 +39,7 @@
 /// None: this process is Chatty itself. To be called before anything else, and before there is a thread.
 pub fn run(arguments: &[String]) -> Option<i32> {
     #[cfg(windows)]
-    return windows::run(arguments);
+    return crate::parts::launcher::dialog::run(arguments).or_else(|| windows::run(arguments));
     #[cfg(target_os = "linux")]
     return linux::run(arguments);
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -164,8 +164,8 @@ mod linux {
         let Some(chatty) = child(&before)? else {
             crate::hardening::closed_by_starter();
             if let Some(Links { key_holder, .. }) = links {
-                let launcher = Launcher::new(key_holder.launcher).map_err(|e| e.to_string())?;
-                crate::parts::give(crate::parts::Others { launcher, network: key_holder.network, files: key_holder.files });
+                let launcher = std::sync::Arc::new(Launcher::new(key_holder.launcher).map_err(|e| e.to_string())?);
+                crate::parts::give(crate::parts::Others { launcher, network: key_holder.network, files: key_holder.files }, None);
             }
             return Ok(None);
         };
@@ -289,7 +289,7 @@ mod linux {
             Ok(())
         })?;
         let Some(folder) = folder else { return Ok(()) }; // there was no chat
-        crate::parts::files::run(key_holder, launcher, folder).map_err(|e| e.to_string())
+        crate::parts::files::run(key_holder, launcher, folder, None).map_err(|e| e.to_string())
     }
 
     /// Give up all that a part does not need: the terminal, the folder, every open file but these links, and (by
@@ -509,9 +509,15 @@ mod linux {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
+    use crate::console::Kept;
     use crate::hardening::windows as closed;
-    use crate::parts::launcher::{Pids, Serving};
+    use crate::parts::channel::Channel;
+    use crate::parts::launcher::picks::own_folders;
+    use crate::parts::launcher::starts::Starts;
+    use crate::parts::launcher::{dialog, Dialogs, OfWindow, Pids, Serving};
     use crate::parts::start::{self as parts, Ends, Made, Working};
+    use crate::parts::window::HUNG;
+    use crate::parts::wire::WindowGets;
     use crate::sandbox::windows::{inheritable, one_way, New, RULES};
     use crate::sandbox::{Allowed, Part};
     use crate::winapi::*;
@@ -519,7 +525,7 @@ mod windows {
     use std::io::{Error, Read, Write};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr::null_mut;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
@@ -571,13 +577,13 @@ mod windows {
         let begun = match set {
             Some(pipe) if !open => begin(pipe.trim_start_matches(AGAIN)),
             Some(_) if again => Err(format!("the variable {PIPE} was set, or Windows did not close it")),
-            set => match start(set.is_some(), None) {
+            set => match start(set.is_some(), None, None, crate::cli::own_window(arguments)) {
                 Ok(code) => return Some(code),
                 Err(why) => Err(format!("its starter could not make it so ({why})")),
             },
         };
         if begun == Ok(false) && crate::cli::may_chat(arguments) {
-            return Some(launch());
+            return Some(launch(crate::cli::own_window(arguments)));
         }
         let _ = CLOSED_FROM_START.set(begun.map(drop));
         None
@@ -601,7 +607,18 @@ mod windows {
         let ends = Ends::told(ends);
         let has_parts = ends.is_some();
         if let Some(ends) = ends {
-            crate::parts::give(ends.others().map_err(|e| format!("its links to its other parts: {e}"))?);
+            let (others, window) = ends.others().map_err(|e| format!("its links to its other parts: {e}"))?;
+            let has_window = window.is_some();
+            crate::parts::give(others, window);
+            // Nothing of yours has come here yet. With a window this process has no use for that part of Windows, and does not go on
+            // with it.
+            if has_window {
+                if let Err(why) = crate::sandbox::windows::close_win32k() {
+                    let _ =
+                        writeln!(std::io::stderr(), "error: Windows does not limit {}, so Chatty does not start: {why}", Part::KeyHolder);
+                    std::process::exit(NOT_LIMITED);
+                }
+            }
         }
         let watch = std::thread::Builder::new().name("chatty-starter".into()).spawn(move || {
             let _ = pipe.read(&mut [0]); // nothing more comes: it returns when the starter has ended
@@ -611,14 +628,20 @@ mod windows {
         watch.map(|_| has_parts).map_err(|e| format!("the system refuses it a thread: {e}"))
     }
 
-    /// Be the launcher of a chat: make its other parts, and wait for how it ends. It never goes on in one process.
-    fn launch() -> i32 {
-        parts::make(|part| vec![if part == Part::Network { "network" } else { "files" }])
-            .and_then(|made| start(false, Some(made)))
-            .unwrap_or_else(|why| {
-                let _ = writeln!(std::io::stderr(), "error: Chatty can't start in parts that have limits, so it does not start: {why}");
-                1
-            })
+    /// Be the launcher of a chat: make its other parts, and wait for how it ends. It never goes on in one process. Whether Chatty has
+    /// a window of its own is settled here, by how it was started: no part can change it.
+    fn launch(window: bool) -> i32 {
+        let named = |part| vec![crate::sandbox::windows::name_of(part).unwrap_or("part")];
+        let starts = window.then(|| Arc::new(Starts::new(&given_arguments())));
+        parts::make(named, window).and_then(|made| start(false, Some(made), starts, false)).unwrap_or_else(|why| {
+            let why = format!("Chatty can't start in parts that have limits, so it does not start: {why}");
+            let _ = writeln!(std::io::stderr(), "error: {why}"); // (without a terminal, `console` shows it)
+            1
+        })
+    }
+
+    fn given_arguments() -> Vec<std::ffi::OsString> {
+        std::env::args_os().skip(1).collect()
     }
 
     // --- the starter's side, and the launcher's ---
@@ -633,8 +656,9 @@ mod windows {
     }
 
     /// Create Chatty, closed, and wait for how it ends. An error: it never ran.
-    /// For a chat, `made` are its other parts, which run already (see [`crate::parts`]).
-    fn start(again: bool, made: Option<Made>) -> Result<i32, String> {
+    /// For a chat, `made` are its other parts, which run already (see [`crate::parts`]), and with a window `starts` is for its buttons.
+    /// `shows_window`: it is a launcher that will have one.
+    fn start(again: bool, made: Option<Made>, starts: Option<Arc<Starts>>, shows_window: bool) -> Result<i32, String> {
         closed::restrict_access();
         closed::protect_threads();
         let failed = |what: &str| format!("{what}: {}", Error::last_os_error());
@@ -652,15 +676,27 @@ mod windows {
             value
         };
         // SAFETY: only asks for the handles this process has.
-        let standard = unsafe { [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| to_give(GetStdHandle(which))) };
+        let mut standard = unsafe { [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| GetStdHandle(which)) };
+        // With a window, the key holder says what goes wrong to a pipe of its own: it can't hold up this process, nor speak for it.
+        let (words, its) = starts.as_ref().and_then(|_| Kept::pipe()).unzip();
+        if starts.is_some() {
+            standard[2] = its.as_ref().map_or(null_mut(), |its: &Owned| its.0);
+        }
+        let standard = standard.map(&mut to_give);
+        drop(its);
         let pipe = to_give(theirs.0);
         drop(theirs);
         let (mut others, mut ends) = (None, [null_mut(); Ends::COUNT]);
-        if let Some(Made { workers, to_key_holder, to_network, to_files, saves, key_holder }) = made {
+        if let Some(Made { workers, to_key_holder, to_network, to_files, saves, window, key_holder }) = made {
             ends = key_holder.handles().map(&mut to_give);
-            others = Some((workers, to_key_holder, to_network, to_files, saves));
+            others = Some((workers, to_key_holder, to_network, to_files, saves, window));
         } // (here the key holder's own ends close: while this process held one, nobody would see it end)
-        if pipe.is_null() || (others.is_some() && ends.iter().any(|end| end.is_null())) {
+        if pipe.is_null() || {
+            // (the last ones are for a window)
+            let (needed, of_window) = Ends::both(&ends);
+            let has_window = others.as_ref().is_some_and(|(.., window)| window.is_some());
+            others.is_some() && needed.iter().chain(of_window.iter().filter(|_| has_window)).any(|end| end.is_null())
+        } {
             return Err(failed("a pipe for it"));
         }
         let given: Vec<HANDLE> = handles.iter().map(|handle| handle.0).collect();
@@ -685,23 +721,44 @@ mod windows {
             closed::while_starting(create).map_err(|e| e.to_string())?
         });
         std::env::remove_var(PIPE);
-        let made = made.and_then(|(process, thread)| close_and_run(process, thread, &mut ours, ends)).inspect_err(|_| {
+        let made = made.and_then(|(process, thread)| {
+            if shows_window {
+                // SAFETY: only asks which process it is.
+                dialog::may_come_to_front(unsafe { GetProcessId(process.0) }); // (the launcher then lets the window)
+            }
+            close_and_run(process, thread, &mut ours, ends)
+        });
+        let made = made.inspect_err(|_| {
             // SAFETY: only takes back the function given above.
             unsafe { SetConsoleCtrlHandler(Some(leave_it_to_chatty), 0) };
         })?;
         drop(handles); // so that whoever reads what Chatty says sees where it ends
-        let Some((workers, to_key_holder, to_network, to_files, (keeps, begun))) = others else { return Ok(ended(&made, INFINITE)) };
+        let Some((workers, to_key_holder, to_network, to_files, (keeps, begun), window)) = others else {
+            return Ok(ended(&made, INFINITE));
+        };
         // From here on, this process does what the others may not.
         let limited = crate::sandbox::enter(Part::Launcher, &Allowed::default());
         // SAFETY: only asks which process it is.
         let pids = Pids { key_holder: unsafe { GetProcessId(made.0) }, network: workers[0].worker.id(), files: workers[1].worker.id() };
+        let (window, checks) = window.map(|(window, checks)| (Arc::new(window), checks)).unzip();
+        let of_window = window.clone().zip(checks).zip(starts.clone()).map(|((window, checks), starts)| OfWindow {
+            window,
+            checks,
+            dialogs: Dialogs {
+                pick: Box::new(dialog::pick),
+                confirm: Box::new(|file| dialog::confirm(&file.question())),
+                own: own_folders(&given_arguments()),
+            },
+            start: Box::new(move |asked| starts.answer(asked)),
+        });
         let serve = || {
-            let serving = Serving::start(to_key_holder, to_network, Some(to_files), pids)?;
+            let serving = Serving::beside(to_key_holder, to_network, Some(to_files), pids, of_window)?;
             serving.save(keeps, begun)?;
             Ok(serving)
         };
         let serving = limited.and_then(|()| serve().map_err(|e: Error| e.to_string())).inspect_err(|_| end(&made))?;
-        Ok(wait(&made, &workers, &serving))
+        let beside = window.zip(starts).map(|(window, starts)| Beside { window, starts, words });
+        Ok(wait(&made, &workers, &serving, beside))
     }
 
     /// Wait until `process` has ended, or that long, and say how it did.
@@ -724,15 +781,33 @@ mod windows {
     /// How long Chatty has to end by itself once another part has ended, and to say so.
     const LAST_WORDS: Duration = Duration::from_secs(10);
 
+    /// And before it is started again as another program: by then it has locked.
+    const LAST_WISHES: Duration = Duration::from_secs(3);
+    /// How long the window may take to tell why Chatty ended, before it counts as hanging, and then to be closed.
+    const TOLD_WITHIN: Duration = Duration::from_secs(2);
+    const READ_WITHIN: u32 = 60 * 60 * 1000;
+    /// How the key holder ends if Windows does not limit it.
+    const NOT_LIMITED: i32 = 96;
+
+    /// Chatty's own window, and what its buttons start.
+    struct Beside {
+        window: Arc<Channel>,
+        starts: Arc<Starts>,
+        /// What the key holder said to nobody.
+        words: Option<Kept>,
+    }
+
     /// How often to look, meanwhile, whether Chatty said that a debugger is on it, in milliseconds.
     const LOOK_EVERY: u32 = 500;
     /// How long to wait for the end of a Chatty that a debugger may hold on to, in milliseconds.
     const HELD: u32 = 2_000;
 
     /// Wait until Chatty and its other parts have ended: one goes with the others. How all of it ended.
-    fn wait(chatty: &Owned, workers: &[Working; 2], serving: &Serving) -> i32 {
+    fn wait(chatty: &Owned, workers: &[Working], serving: &Serving, beside: Option<Beside>) -> i32 {
         use crate::integrity::{Finding, DEBUGGED_EXIT, TAMPER_EXIT};
-        let all = [chatty.0, workers[0].worker.handle(), workers[1].worker.handle()];
+        let all: Vec<HANDLE> = [chatty.0].into_iter().chain(workers.iter().map(|working| working.worker.handle())).collect();
+        let restarts = || beside.as_ref().is_some_and(|beside| beside.starts.restarts());
+        let mut why = Vec::new(); // said in the terminal, if there is one, and in the window
         let mut until = None; // once another part has ended: only Chatty itself is waited for
         let code = loop {
             if serving.is_debugged() {
@@ -740,9 +815,14 @@ mod windows {
                 ended(chatty, HELD);
                 break DEBUGGED_EXIT;
             }
+            if until.is_none() && restarts() {
+                until = Some(Instant::now() + LAST_WISHES);
+            }
             if until.is_some_and(|until| Instant::now() >= until) {
                 end(chatty);
-                eprintln!("chatty: a part of Chatty has ended, so all of it has. Open it again to chat.");
+                if !restarts() {
+                    why.push("a part of Chatty has ended, so all of it has. Open it again to chat.".to_owned());
+                }
                 break ended(chatty, HELD);
             }
             let these = if until.is_some() { 1 } else { all.len() as u32 };
@@ -755,15 +835,26 @@ mod windows {
         };
         serving.end();
         // (They end by themselves once Chatty has, and else as this process forgets them.)
-        let mut changed = false;
+        let (mut changed, mut hung) = (false, false);
         for Working { part, worker, found } in workers {
             let ended = worker.ended().map(|code| code as i32);
+            hung |= *part == Part::Window && ended == Some(HUNG as i32);
             if matches!(ended, Some(TAMPER_EXIT | DEBUGGED_EXIT)) {
                 changed = true;
                 let found = found.get().map(|found| format!(" ({found})")).unwrap_or_default();
-                eprintln!("chatty: {part} was changed or watched by another program{found}, so Chatty stopped.");
+                why.push(format!("{part} was changed or watched by another program{found}, so Chatty stopped."));
                 serving.leave_note(Finding::PartStopped(part.to_string()));
             }
+        }
+        if hung {
+            why = vec!["Chatty's window did not answer any more, so Chatty has locked and ended. Open it again to chat.".to_owned()];
+        }
+        if code == DEBUGGED_EXIT {
+            why.push(format!("another program watched {}, so Chatty stopped.", Part::KeyHolder));
+        } else if code == NOT_LIMITED {
+            why.push(format!("Windows does not limit {}, so Chatty does not start.", Part::KeyHolder));
+        } else if beside.is_some() && code != 0 && why.is_empty() && !restarts() {
+            why.push("Chatty has ended because of an error. Open it again to chat.".to_owned());
         }
         // (Only the part with your keys is believed that a debugger was there: whoever is in another could say so, too.)
         if code == DEBUGGED_EXIT {
@@ -771,6 +862,12 @@ mod windows {
             if let Some(home) = serving.to_erase() {
                 crate::cli::count_down(&home); // (in a window of its own, which goes on after this process)
             }
+        }
+        if let Some(beside) = &beside {
+            return leave(beside, workers, &why, code);
+        }
+        why.iter().for_each(|why| eprintln!("chatty: {why}"));
+        if code == DEBUGGED_EXIT {
             return TAMPER_EXIT;
         }
         if changed {
@@ -778,6 +875,61 @@ mod windows {
         } else {
             code // (Chatty itself knows whether it ended as it should)
         }
+    }
+
+    /// The chat has ended: go on as another program, if that was asked for, or tell the person `why` it ended, in the window if that still
+    /// answers. (Without a reason the window just goes, with this process.) How this process ends: with an error only if the person was
+    /// not told, as `console` shows then what was said.
+    fn leave(beside: &Beside, workers: &[Working], why: &[String], code: i32) -> i32 {
+        let window = workers.iter().find(|working| working.part == Part::Window).map(|working| &working.worker);
+        if beside.starts.restarts() {
+            // All of this one is gone before the next begins. It has nothing left to do: Chatty itself has ended.
+            for Working { worker, .. } in workers {
+                worker.end(0);
+                worker.has_ended_within(HELD);
+            }
+            if let Err(e) = beside.starts.go_on(&given_arguments()) {
+                eprintln!("chatty: Chatty's program is in another place now, but it can't be started: {e}. Open Chatty again.");
+                return 1;
+            }
+            return 0;
+        }
+        // What is written here comes last: the window comes first, and nothing that is said there waits for this.
+        let say = || {
+            let words = beside.words.as_ref().map(|words| crate::console::last_lines(&words.said())).unwrap_or_default();
+            let mut errors = std::io::stderr();
+            for why in why {
+                let _ = writeln!(errors, "chatty: {why}");
+            }
+            for line in words.lines() {
+                let _ = writeln!(errors, "{} said: {line}", Part::KeyHolder);
+            }
+        };
+        if why.is_empty() {
+            say();
+            return code;
+        }
+        let why = &capital(&why.join(" "));
+        let tells = || {
+            beside.window.wait_at_most(TOLD_WITHIN)?;
+            beside.window.send(&WindowGets::Over { why: why.clone() }, None)
+        };
+        match window.filter(|window| window.ended().is_none()) {
+            Some(window) if tells().is_ok() => {
+                window.has_ended_within(READ_WITHIN);
+                say();
+                0
+            }
+            _ => {
+                say();
+                code.max(1)
+            }
+        }
+    }
+
+    fn capital(text: &str) -> String {
+        let mut letters = text.chars();
+        letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
     }
 
     /// Close Chatty's token, give up what we may do to it, and let it run: what is left can only wait

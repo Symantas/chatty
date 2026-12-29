@@ -2,7 +2,7 @@
 
 //! The limits of Chatty's processes on Windows.
 //!
-//! # The workers: `Network` and `Files`
+//! # The workers: `Network`, `Files` and `Window`
 //!
 //! The launcher creates each of them in a container of Windows' own (an AppContainer) that is allowed nothing:
 //! it opens no file or key of yours, no connection, not even to this computer, and none of your other programs.
@@ -11,7 +11,9 @@
 //!
 //! * A job, which ends the worker when the launcher ends, however that happens, and allows it no second process.
 //!   Windows refuses it child processes by a rule of the process, too.
-//! * The part of Windows' kernel that draws windows (win32k), in which many holes were found, is closed to it.
+//! * The part of Windows' kernel that draws windows (win32k), in which many holes were found, is closed to it. (Not to
+//!   `Window`, which is there to draw one. So what it hears from the key holder is only shapes and texts, and nobody else speaks to it
+//!   but the launcher.)
 //! * All the rules that Chatty itself has from its first instruction, and the same closed access lists.
 //!
 //! So a worker can use only what the launcher hands it: its links, and what is passed to it later
@@ -27,10 +29,14 @@
 //!
 //! # The key holder
 //!
+//! With a window of Chatty's own, win32k is closed to it too, before it has a name, a passphrase or a key ([`close_win32k`]). In a
+//! terminal it is not: which letter a key with Ctrl stands for on your keyboard, only that part of Windows can tell.
+//!
 //! It puts itself into a job that allows no second process, once the chat begins. (It keeps your rights, so it could
 //! still have Windows, or another program of yours, start one. The job doesn't see that.) The launcher starts Tor, erases, and
 //! reads the clipboard, which takes a program. What this one can do itself, it does, so that nobody else sees it: it
-//! asks the keyring, puts text on the clipboard, and looks at your other programs and who has a handle to it.
+//! asks the keyring, puts text on the clipboard (with a window, that one does), and looks at your other programs and who has a
+//! handle to it.
 //! It keeps its access to your files, which the key store and the keyring need, and Windows has no way of giving
 //! up connections alone. So that it opens none is up to its code.
 //!
@@ -99,7 +105,14 @@ pub fn enter(part: Part, _allowed: &Allowed) -> Result<(), String> {
     closed::keep_rules()?;
     match part {
         Part::Launcher => Ok(()),
-        Part::KeyHolder => no_more_processes(),
+        Part::KeyHolder => {
+            // (with a window it was closed before there was anything to keep)
+            if crate::parts::has_window() {
+                win32k_is_closed()?;
+            }
+            no_more_processes()
+        }
+        Part::Window => is_contained(),
         Part::Network | Part::Files => {
             close_win32k()?;
             is_contained()
@@ -112,20 +125,27 @@ pub(super) const NOT_ALL: &str =
     "Windows can't keep the part with your keys from files and connections, but only from starting a program by itself: it could \
      have Windows or another program of yours do that";
 
+/// Nor what it does in a terminal.
+const DRAWS: &str = "With --terminal, it also needs the part of Windows that draws windows, to know your keyboard";
+
 /// How far the parts are limited, for the key holder to say. The others looked themselves, before they went on ([`enter`]),
 /// and nothing takes these limits away again.
 pub(super) fn state() -> super::State {
     match only_process() {
-        Ok(()) => super::State::NotHere(NOT_ALL.into()),
+        Ok(()) if win32k_is_closed().is_ok() => super::State::NotHere(NOT_ALL.into()),
+        Ok(()) => super::State::NotHere(format!("{NOT_ALL}. {DRAWS}")),
         Err(why) => super::State::Open(format!("{} may start programs: {why}", Part::KeyHolder)),
     }
 }
 
 /// From now on this process can't start another.
 fn no_more_processes() -> Result<(), String> {
+    let job = new_job(JOB_OBJECT_LIMIT_ACTIVE_PROCESS)?;
     // SAFETY: a handle that is always valid, to this process. The job stays when our handle to it is closed:
     // it lasts as long as a process is in it, and then nobody can open it to change it.
-    new_job(JOB_OBJECT_LIMIT_ACTIVE_PROCESS, unsafe { GetCurrentProcess() })?;
+    if unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) } == 0 {
+        return Err(failed("putting it into a job"));
+    }
     only_process()
 }
 
@@ -148,19 +168,22 @@ fn only_process() -> Result<(), String> {
 
 /// No more calls to the part of the kernel that draws windows. Not when the worker is created: then a DLL that
 /// needs it would end the process without a word. Nothing has reached the worker from outside yet.
-fn close_win32k() -> Result<(), String> {
+pub(crate) fn close_win32k() -> Result<(), String> {
     let on = 1u32; // DisallowWin32kSystemCalls
-    let mut set = 0u32;
-    // SAFETY: the policy is a single DWORD of flags, passed and written by pointer with its size.
-    unsafe {
-        if SetProcessMitigationPolicy(ProcessSystemCallDisablePolicy, (&raw const on).cast(), 4) == 0 {
-            return Err(failed("closing win32k (did a DLL load that needs it, as user32.dll?)"));
-        }
-        if GetProcessMitigationPolicy(GetCurrentProcess(), ProcessSystemCallDisablePolicy, (&raw mut set).cast(), 4) == 0 {
-            return Err(failed("asking whether win32k is closed"));
-        }
+                   // SAFETY: the policy is a single DWORD of flags, passed by pointer with its size.
+    if unsafe { SetProcessMitigationPolicy(ProcessSystemCallDisablePolicy, (&raw const on).cast(), 4) } == 0 {
+        return Err(failed("closing win32k (did a DLL load that needs it, as user32.dll?)"));
     }
-    (set & on != 0).then_some(()).ok_or_else(|| "win32k is still open to it".into())
+    win32k_is_closed()
+}
+
+fn win32k_is_closed() -> Result<(), String> {
+    let mut set = 0u32;
+    // SAFETY: the policy is a single DWORD of flags, written by pointer with its size.
+    if unsafe { GetProcessMitigationPolicy(GetCurrentProcess(), ProcessSystemCallDisablePolicy, (&raw mut set).cast(), 4) } == 0 {
+        return Err(failed("asking whether win32k is closed"));
+    }
+    (set & 1 != 0).then_some(()).ok_or_else(|| "win32k is still open to it".into())
 }
 
 /// Whether Windows made this process with the limits of a worker.
@@ -196,8 +219,8 @@ fn ask_token(what: TOKEN_INFORMATION_CLASS, name: &str) -> Result<u32, String> {
     Ok(buffer[0] as u32)
 }
 
-/// A new job with these limits, with `process` in it.
-fn new_job(limits: JOB_OBJECT_LIMIT, process: HANDLE) -> Result<Owned, String> {
+/// A new job with these limits, for one process.
+fn new_job(limits: JOB_OBJECT_LIMIT) -> Result<Owned, String> {
     let mut set = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     set.BasicLimitInformation.LimitFlags = limits;
     set.BasicLimitInformation.ActiveProcessLimit = 1;
@@ -209,9 +232,6 @@ fn new_job(limits: JOB_OBJECT_LIMIT, process: HANDLE) -> Result<Owned, String> {
         }
         if SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const set).cast(), size_of_val(&set) as u32) == 0 {
             return Err(failed("the limits of a job"));
-        }
-        if AssignProcessToJobObject(job.0, process) == 0 {
-            return Err(failed("putting it into a job"));
         }
         Ok(job)
     }
@@ -346,13 +366,17 @@ impl Drop for Container {
 
 /// Take away what Windows keeps of the workers' containers. For an erase: the next chat has them made anew.
 pub fn forget() -> Result<(), String> {
-    [Part::Network, Part::Files].into_iter().try_for_each(|part| Container::of(part)?.delete())
+    WORKERS.into_iter().try_for_each(|part| Container::of(part)?.delete())
 }
 
-fn name_of(part: Part) -> Result<&'static str, String> {
+const WORKERS: [Part; 3] = [Part::Network, Part::Files, Part::Window];
+
+/// What a list of programs shows of it, too.
+pub(crate) fn name_of(part: Part) -> Result<&'static str, String> {
     match part {
         Part::Network => Ok("network"),
         Part::Files => Ok("files"),
+        Part::Window => Ok("window"),
         Part::Launcher | Part::KeyHolder => Err(format!("{part:?} is no worker")),
     }
 }
@@ -376,8 +400,9 @@ pub(crate) struct New<'a> {
     pub standard: [HANDLE; 3],
     /// All that it gets of our handles.
     pub handles: &'a [HANDLE],
-    /// For a worker: its container, and its environment (`NAME=value`, each ending with a zero, then one more).
-    pub worker: Option<(&'a Container, Vec<u16>)>,
+    /// For a worker: its container, its environment (`NAME=value`, each ending with a zero, then one more), and its job. It is made in
+    /// that, so that it can't be left behind, halted, if we end before we could put it there.
+    pub worker: Option<(&'a Container, Vec<u16>, HANDLE)>,
 }
 
 impl New<'_> {
@@ -397,8 +422,11 @@ impl New<'_> {
         info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         [info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError] = self.standard;
         let mut flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+        if !crate::console::here() {
+            flags |= DETACHED_PROCESS; // or an older Windows would open one for it
+        }
         let (mut environment, mut folder) = (null(), None);
-        let container = self.worker.as_ref().map(|(container, block)| {
+        let container = self.worker.as_ref().map(|(container, block, _)| {
             flags |= CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS; // no console: that would be a way to you
             environment = block.as_ptr().cast::<c_void>();
             folder = system32().map(|folder| folder.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>()); // one that it can open
@@ -408,9 +436,10 @@ impl New<'_> {
         let no_children = 1u32; // PROCESS_CREATION_CHILD_PROCESS_RESTRICTED
         let mut made = PROCESS_INFORMATION::default();
         let mut size = 0;
-        const ATTRIBUTES: u32 = 4;
+        const ATTRIBUTES: u32 = 5;
+        let job = self.worker.as_ref().map(|&(_, _, job)| job);
         // SAFETY: the list of attributes gets the room it asks for, aligned for pointers. What it points to
-        // (`handles`, `rules`, `container`, `no_children`) and everything else lives until the process is made.
+        // (`handles`, `rules`, `container`, `no_children`, `job`) and everything else lives until the process is made.
         unsafe {
             InitializeProcThreadAttributeList(null_mut(), ATTRIBUTES, 0, &mut size); // says how much room
             let mut room = vec![0usize; size.div_ceil(size_of::<usize>())];
@@ -427,7 +456,8 @@ impl New<'_> {
                     let size = size_of::<SECURITY_CAPABILITIES>();
                     set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, (&raw const *container).cast(), size)
                         && set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, (&raw const no_children).cast(), 4)
-                });
+                })
+                && job.as_ref().is_none_or(|job| set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const *job).cast(), size_of::<HANDLE>()));
             let (program, line, start) = (program.as_ptr(), line.as_mut_ptr(), (&raw const info).cast());
             let (for_process, for_thread) = (&for_process.attributes(), &for_thread.attributes());
             let folder = folder.as_ref().map_or(null(), |folder| folder.as_ptr());
@@ -525,7 +555,10 @@ fn start_in(
     let block: String = environment.iter().map(|(name, value)| format!("{name}={value}\0")).collect();
     // (none of our own arguments has a space or a quote in it)
     let line = wide(&["chatty"].iter().chain(arguments).copied().collect::<Vec<_>>().join(" "));
-    let new = New { program: &program, line, standard: [null_mut(); 3], handles: &handles, worker: Some((container, wide(&block))) };
+    let limits = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    let job = new_job(limits)?;
+    let worker = Some((container, wide(&block), job.0));
+    let new = New { program: &program, line, standard: [null_mut(); 3], handles: &handles, worker };
     let mut tries = 0;
     let mut not_made = String::new();
     let (process, thread) = loop {
@@ -549,15 +582,13 @@ fn start_in(
         }
     };
     let limited = closed::close_token(process.0).and_then(|_| {
-        let limits = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-        let job = new_job(limits, process.0)?;
         // SAFETY: our own handle to its first thread, halted since it was made.
         match unsafe { ResumeThread(thread.0) } {
             u32::MAX => Err(failed("letting it run")),
-            _ => Ok(job),
+            _ => Ok(()),
         }
     });
-    let job = limited.inspect_err(|_| {
+    limited.inspect_err(|_| {
         // SAFETY: it never ran.
         unsafe { TerminateProcess(process.0, 1) };
     })?;
@@ -590,10 +621,26 @@ impl Worker {
         self.process.ended()
     }
 
+    /// Wait for its end, but no longer than so many milliseconds.
+    pub fn has_ended_within(&self, at_most: u32) -> bool {
+        // SAFETY: our own handle, which may wait.
+        unsafe { WaitForSingleObject(self.handle(), at_most) == WAIT_OBJECT_0 }
+    }
+
     /// Hand it what `handle` opens: a pipe's end, a file. It can do with it what this handle can, no more. The number
     /// is what the worker knows it by, to be told over its link.
     pub fn give(&self, handle: Owned) -> io::Result<u64> {
         hand_over(self.handle(), handle)
+    }
+
+    /// End it. What the launcher finds then is this code.
+    pub fn end(&self, code: u32) {
+        self.process.end(code);
+    }
+
+    /// A handle that is good for ending it, and for nothing else.
+    pub fn may_be_ended(&self) -> io::Result<Owned> {
+        weaker(self.handle(), PROCESS_TERMINATE)
     }
 
     /// For [`hand_over`] to this worker, and good for nothing less: who has it can take what the worker has, too.
@@ -604,9 +651,13 @@ impl Worker {
 
 /// See [`Worker::may_be_given`].
 pub(crate) fn may_be_given(process: HANDLE) -> io::Result<Owned> {
+    weaker(process, PROCESS_DUP_HANDLE)
+}
+
+fn weaker(process: HANDLE, may: PROCESS_ACCESS_RIGHTS) -> io::Result<Owned> {
     let mut copy = null_mut();
     // SAFETY: a weaker copy of a handle of our own.
-    match unsafe { DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &mut copy, PROCESS_DUP_HANDLE, 0, 0) } {
+    match unsafe { DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &mut copy, may, 0, 0) } {
         0 => Err(Error::last_os_error()),
         _ => Ok(Owned(copy)),
     }
@@ -634,7 +685,7 @@ pub fn asked() -> Option<Result<(Part, Vec<Owned>), String>> {
     std::env::remove_var(PART);
     let told = told.to_string_lossy();
     let (part, links) = told.split_once(' ').unwrap_or((&told, ""));
-    let part = [Part::Network, Part::Files].into_iter().find(|&known| name_of(known) == Ok(part));
+    let part = WORKERS.into_iter().find(|&known| name_of(known) == Ok(part));
     let links: Option<Vec<u64>> = links.split(' ').map(|link| link.parse().ok().filter(|&link| link != 0)).collect();
     let told = part.zip(links).map(|(part, links)| (part, links.into_iter().map(given).collect()));
     Some(told.ok_or_else(|| format!("the variable {PART} was set")))
@@ -708,6 +759,16 @@ impl Offer {
             _ if client != by => Err(Error::other("another program took this pipe")),
             _ => Ok(self.ours),
         }
+    }
+}
+
+/// The number of the process that made this pipe: the launcher made all that a worker begins with. 0: Windows doesn't say.
+pub(crate) fn made_by(end: &Owned) -> u32 {
+    let mut server = 0;
+    // SAFETY: our own handle; the number goes to a variable of ours.
+    match unsafe { GetNamedPipeServerProcessId(end.0, &mut server) } {
+        0 => 0,
+        _ => server,
     }
 }
 

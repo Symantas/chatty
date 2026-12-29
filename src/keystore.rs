@@ -679,6 +679,8 @@ impl RollbackAnchor for MemoryAnchor {
 pub struct KeyringAnchor {
     /// The home's name in the keyring.
     path: String,
+    /// The name it had before it was moved out of the default profile's, and that place (see `crate::profiles`).
+    before: Option<(String, PathBuf)>,
     keyring: Box<dyn Keyring>,
 }
 
@@ -741,6 +743,35 @@ impl KeyringAnchor {
             .set(name, &format!("{version}:{digest}"))
             .map_err(|e| KeyStoreError::unavailable(format!("cannot save the rollback anchor in your OS keyring: {e}")))
     }
+
+    /// What an earlier version anchored under the name that this home had before it was moved. An entry that is
+    /// another identity's says nothing of `own`. One that doesn't say whose it is counts: at worst a store is
+    /// refused that could be taken, and never the other way round.
+    fn get_before(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
+        let Some((name, _)) = &self.before else { return Ok(None) };
+        // (first whether there is any, as there mostly is none)
+        match self.get(name) {
+            Ok(None) => Ok(None),
+            found => match self.keyring.get(&owner_name(name)) {
+                Ok(Some(owner)) if owner != own.hex() => Ok(None),
+                _ => found,
+            },
+        }
+    }
+
+    /// The name from before is of no more use once the entries of `own` are written. Not another identity's, nor
+    /// one that may be of a home which is in that place now. It may stay, too: an erase finds it.
+    fn drop_before(&self, own: &PublicIdentity) {
+        let Some((name, place)) = &self.before else { return };
+        let ours = match self.keyring.get(&owner_name(name)) {
+            Ok(Some(owner)) => owner == own.hex(),
+            Ok(None) => matches!(self.keyring.get(name), Ok(Some(_))) && !is_there(&place.join(IDENTITY)),
+            Err(_) => false,
+        };
+        if ours && self.keyring.remove(name).is_ok() {
+            let _ = self.keyring.remove(&owner_name(name));
+        }
+    }
 }
 
 /// The name an identity has in the keyring. No path looks like it.
@@ -758,47 +789,78 @@ fn owner_name(path: &str) -> String {
 impl RollbackAnchor for KeyringAnchor {
     fn load(&self, own: &PublicIdentity) -> Result<Option<(u64, String)>, KeyStoreError> {
         let name = identity_name(own);
-        let (by_identity, by_path) = (self.get(&name)?, self.get(&self.path)?);
-        match (by_identity, by_path) {
-            // Only an earlier version was here so far, or was again since.
-            (known, Some((version, digest))) if known.as_ref().is_none_or(|(newest, _)| version > *newest) => {
+        let mut known = self.get(&name)?;
+        // Only an earlier version was here so far, or was again since.
+        for (version, digest) in [self.get(&self.path)?, self.get_before(own)?].into_iter().flatten() {
+            if known.as_ref().is_none_or(|(newest, _)| version > *newest) {
                 self.set(&name, version, &digest)?;
-                Ok(Some((version, digest)))
+                known = Some((version, digest));
             }
-            (known, _) => Ok(known),
         }
+        Ok(known)
     }
 
     fn store(&self, own: &PublicIdentity, version: u64, digest: &str) -> Result<(), KeyStoreError> {
         self.set(&identity_name(own), version, digest)?;
         self.set(&self.path, version, digest)?;
         // Only an erase needs this one: nothing depends on it, so it may fail.
-        let (owner, own) = (owner_name(&self.path), own.hex());
+        let (owner, identity, own) = (owner_name(&self.path), own, own.hex());
         if !matches!(self.keyring.get(&owner), Ok(Some(known)) if known == own) {
             let _ = self.keyring.set(&owner, &own);
         }
+        self.drop_before(identity);
         Ok(())
     }
 
     /// The owner goes last: cut short, this can be done again.
     fn forget(&self) -> Result<bool, KeyStoreError> {
         let failed = |e| KeyStoreError::unavailable(format!("cannot remove the rollback anchor from your OS keyring: {e}"));
-        let owner = self.keyring.get(&owner_name(&self.path)).map_err(failed)?;
-        let own = owner.and_then(|hex| PublicIdentity::from_hex(&hex).ok());
+        let owner_of = |name: &str| self.keyring.get(&owner_name(name)).map(|hex| hex.filter(|hex| PublicIdentity::from_hex(hex).is_ok()));
+        let mut own = owner_of(&self.path).map_err(failed)?;
+        let mut names = vec![&self.path];
         // Nothing here at all: also nothing that could be left.
-        let known = own.is_some() || self.keyring.get(&self.path).map_err(failed)?.is_none();
-        if let Some(own) = own {
-            self.keyring.remove(&identity_name(&own)).map_err(failed)?;
+        let mut nothing = self.keyring.get(&self.path).map_err(failed)?.is_none();
+        // It was moved, and nothing was saved since: all is under the name from before. (Unless another home is there.)
+        if let Some((name, place)) = &self.before {
+            let owner = owner_of(name).map_err(failed)?;
+            if own.is_none() || owner.is_none() || own == owner {
+                nothing &= self.keyring.get(name).map_err(failed)?.is_none();
+                if !is_there(&place.join(IDENTITY)) {
+                    names.push(name);
+                    own = own.or(owner);
+                }
+            }
         }
-        self.keyring.remove(&self.path).map_err(failed)?;
-        self.keyring.remove(&owner_name(&self.path)).map_err(failed)?;
-        Ok(known)
+        let own = own.and_then(|hex| PublicIdentity::from_hex(&hex).ok());
+        if let Some(own) = &own {
+            self.keyring.remove(&identity_name(own)).map_err(failed)?;
+        }
+        for name in &names {
+            self.keyring.remove(name).map_err(failed)?;
+        }
+        for name in &names {
+            self.keyring.remove(&owner_name(name)).map_err(failed)?;
+        }
+        Ok(own.is_some() || nothing)
     }
 }
 
 /// The name a home has in the keyring: its full, resolved path (as earlier versions named it).
 fn anchor_name(home: &Path) -> String {
-    let resolved = fs::canonicalize(home).unwrap_or_else(|_| std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf()));
+    keyring_name(&fs::canonicalize(home).unwrap_or_else(|_| std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf())))
+}
+
+/// The name that [`anchor_name`] gave the home of a profile before it was moved, and that place. It is there no
+/// more, so what it was in is resolved instead: the default profile's home, or (if that is erased) the folder around it.
+fn name_before(home: &Path) -> Option<(String, PathBuf)> {
+    let place = crate::profiles::place_before(home)?;
+    let base = place.ancestors().nth(2)?;
+    let around = || Some(fs::canonicalize(base.parent()?).ok()?.join(base.file_name()?));
+    let resolved = fs::canonicalize(base).ok().or_else(around).or_else(|| std::path::absolute(base).ok())?;
+    Some((keyring_name(&resolved.join(place.strip_prefix(base).ok()?)), place))
+}
+
+fn keyring_name(resolved: &Path) -> String {
     let text = resolved.to_string_lossy().into_owned();
     // Windows' canonical form starts with \\?\, which Python's resolve() did not write.
     text.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(text)
@@ -832,7 +894,7 @@ pub fn default_anchor(home: &Path) -> Box<dyn RollbackAnchor> {
     };
     match entry.get_password() {
         Err(e) if keyring_missing(&e) => Box::new(NullAnchor), // and the user is told
-        _ => Box::new(KeyringAnchor { path, keyring: Box::new(OsKeyring) }),
+        _ => Box::new(KeyringAnchor { path, before: name_before(home), keyring: Box::new(OsKeyring) }),
     }
 }
 
@@ -3115,7 +3177,7 @@ pub(crate) mod tests {
     impl FakeKeyring {
         /// The store in `home`, as Chatty opens it with this keyring.
         fn store_at(&self, home: &Path) -> KeyStore {
-            let anchor = KeyringAnchor { path: anchor_name(home), keyring: Box::new(self.clone()) };
+            let anchor = KeyringAnchor { path: anchor_name(home), before: name_before(home), keyring: Box::new(self.clone()) };
             KeyStore::with_anchor(home, Box::new(anchor)).with_kdf_cost(SCRYPT_LOG_N_MIN)
         }
     }
@@ -3170,6 +3232,93 @@ pub(crate) mod tests {
         *keyring.0.lock().unwrap() = all;
         keyring.0.lock().unwrap().remove(&owner_name(&anchor_name(&home)));
         assert!(!keyring.store_at(&home).forget_anchor().unwrap());
+    }
+
+    /// A profile that was set up in the default one's home (alice's), then moved out of it. Its first store.json, and
+    /// what the keyring holds since before the move.
+    fn moved_profile(keyring: &FakeKeyring, dir: &Path) -> (PathBuf, PublicIdentity, Vec<u8>) {
+        let (home, before) = (dir.join("home"), dir.join("home/profiles/work"));
+        fs::create_dir_all(&before).unwrap();
+        keyring.store_at(&home).create("alice", b"pw").unwrap();
+        let store = keyring.store_at(&before);
+        let own = *store.create("mallard", b"pw").unwrap().public();
+        let old = fs::read(before.join(STORE)).unwrap();
+        store.add_contact("bob", key()).unwrap();
+        store.add_contact("dave", key()).unwrap();
+        assert_eq!(crate::profiles::move_beside(&home).len(), 1);
+        let moved = dir.join("home-profiles/work");
+        assert!(moved.join(STORE).exists() && !before.exists());
+        (moved, own, old)
+    }
+
+    #[test]
+    fn a_moved_profile_is_guarded_as_before_whatever_the_keyring_knew_of_it() {
+        // By its identity too, or only by its path, as earlier versions wrote it, with and without whose it is.
+        for (by_identity, owner) in [(true, true), (false, true), (false, false)] {
+            let (dir, keyring) = (tempfile::tempdir().unwrap(), FakeKeyring::default());
+            let (moved, own, old) = moved_profile(&keyring, dir.path());
+            let name = name_before(&moved).unwrap().0;
+            let entries = || keyring.0.lock().unwrap();
+            assert!(entries().contains_key(&name), "{name}");
+            if !by_identity {
+                entries().remove(&identity_name(&own));
+            }
+            if !owner {
+                entries().remove(&owner_name(&name));
+            }
+            let new = fs::read(moved.join(STORE)).unwrap();
+            fs::write(moved.join(STORE), &old).unwrap();
+            let refused = keyring.store_at(&moved).unlock(b"pw").map(drop);
+            assert!(refused.as_ref().is_err_and(|e| e.0.contains("rolled back")), "{by_identity} {owner} {refused:?}");
+            fs::write(moved.join(STORE), &new).unwrap();
+            let store = keyring.store_at(&moved);
+            store.unlock(b"pw").unwrap();
+            // The names from before go once there are new ones.
+            store.add_contact("carol", key()).unwrap();
+            assert!(!entries().keys().any(|name| name.contains("profiles") && !name.contains("home-profiles")));
+            assert!(entries().contains_key(&anchor_name(&moved)));
+            keyring.store_at(&moved).unlock(b"pw").unwrap();
+            fs::write(moved.join(STORE), &new).unwrap();
+            assert!(keyring.store_at(&moved).unlock(b"pw").is_err());
+        }
+    }
+
+    #[test]
+    fn what_the_keyring_knows_of_another_home_in_the_old_place_stays_with_that() {
+        let (dir, keyring) = (tempfile::tempdir().unwrap(), FakeKeyring::default());
+        let (moved, ..) = moved_profile(&keyring, dir.path());
+        // An earlier version makes one of the same name there, and has saved more often.
+        keyring.store_at(&moved).forget_anchor().unwrap();
+        let before = dir.path().join("home/profiles/work");
+        fs::create_dir_all(&before).unwrap();
+        let other = keyring.store_at(&before);
+        other.create("heron", b"pw").unwrap();
+        for name in ["bob", "carol", "dave"] {
+            other.add_contact(name, key()).unwrap();
+        }
+        let theirs = keyring.0.lock().unwrap().clone();
+        let store = keyring.store_at(&moved);
+        store.unlock(b"pw").unwrap();
+        store.add_contact("carol", key()).unwrap();
+        assert!(theirs.iter().all(|(name, value)| keyring.0.lock().unwrap().get(name) == Some(value)));
+        assert!(keyring.store_at(&moved).forget_anchor().unwrap());
+        assert_eq!(*keyring.0.lock().unwrap(), theirs);
+    }
+
+    #[test]
+    fn an_erase_after_a_move_leaves_nothing_in_the_keyring() {
+        let (dir, keyring) = (tempfile::tempdir().unwrap(), FakeKeyring::default());
+        let (moved, own, _) = moved_profile(&keyring, dir.path());
+        let all = keyring.0.lock().unwrap().clone();
+        let before = name_before(&moved).unwrap().0;
+        // Not opened since, and cut short after any of its entries.
+        for gone in [vec![], vec![identity_name(&own)], vec![identity_name(&own), before.clone()]] {
+            *keyring.0.lock().unwrap() = all.clone();
+            gone.iter().for_each(|name| drop(keyring.0.lock().unwrap().remove(name)));
+            assert!(keyring.store_at(&moved).forget_anchor().unwrap());
+            let left = keyring.0.lock().unwrap().clone();
+            assert!(left.len() == 3 && !left.keys().any(|name| name.contains("profiles") || *name == identity_name(&own)), "{left:?}");
+        }
     }
 
     #[test]

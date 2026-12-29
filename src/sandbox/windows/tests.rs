@@ -143,7 +143,7 @@ fn hostile_code_in_a_worker_gets_nowhere() {
     let said = String::from_utf8_lossy(&ordinary.stderr) + String::from_utf8_lossy(&ordinary.stdout);
     assert!(ordinary.status.success(), "the control failed: {said}");
 
-    for part in [Part::Network, Part::Files] {
+    for part in WORKERS {
         let (worker, link) = worker(part, "hostile_worker", &variables);
         let said = runtime().block_on(async {
             let mut link = near(link).unwrap();
@@ -270,7 +270,7 @@ fn a_closed_process_starts_workers() {
         return;
     }
     let starts = |when: &str| {
-        for part in [Part::Network, Part::Files] {
+        for part in WORKERS {
             let (_link, theirs) = pipe().unwrap();
             let arguments = only("waiting_worker");
             let started = start(part, &arguments.each_ref().map(String::as_str), vec![theirs]);
@@ -334,7 +334,7 @@ fn outside_its_sandbox_a_worker_refuses() {
         return;
     }
     assert!(is_contained().is_err());
-    for part in [Part::Network, Part::Files] {
+    for part in WORKERS {
         assert!(enter(part, &Allowed::default()).is_err(), "{part:?} goes on without its limits");
     }
     for told in ["", "network", "network 0", "network x", "network 8 0", "network 8 x", "network 8 ", "launcher 8", "keyholder 8"] {
@@ -358,6 +358,21 @@ fn the_key_holder_starts_no_more_programs() {
     assert!(before.try_wait().unwrap().is_none(), "what it started before was ended");
     drop(before.stdin.take());
     before.wait().unwrap();
+}
+
+/// With a window of Chatty's own, the key holder gives that part of Windows up before it hears anything.
+#[test]
+fn the_key_holder_can_give_up_win32k_and_keep_to_all_else() {
+    if in_child("the_key_holder_can_give_up_win32k_and_keep_to_all_else") {
+        return;
+    }
+    assert!(win32k_is_closed().is_err());
+    close_win32k().unwrap();
+    enter(Part::KeyHolder, &Allowed::default()).unwrap();
+    assert!(win32k_is_closed().is_ok());
+    // What it still asks Windows for, its watchdog too.
+    assert!(crate::lockdown::program().is_some());
+    crate::integrity::check_now().expect("nothing is wrong with it");
 }
 
 #[test]

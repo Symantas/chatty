@@ -423,12 +423,16 @@ pub fn clean_name(name: &str) -> String {
     if stem.is_empty() {
         stem = "file".into();
     }
-    // Windows ignores spaces at the end of a device's name: "CON .txt" is CON too.
-    let first = stem.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
-    if DEVICES.contains(&first.as_str()) || stem.starts_with('-') {
+    if is_device(&stem) || stem.starts_with('-') {
         stem.insert(0, '_');
     }
     stem + suffix
+}
+
+/// Whether Windows takes `name` for a device. It ignores spaces at the end of a device's name: "CON .txt" is CON too.
+pub(crate) fn is_device(name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
+    DEVICES.contains(&first.as_str())
 }
 
 pub fn human_size(size: u64) -> String {

@@ -606,13 +606,15 @@ fn what_the_parts_of_chatty_say() {
     use chatty::integrity::Finding;
     use chatty::logging::Level;
     use chatty::parts::wire::{
-        Begin, ClipboardAsks, ClipboardSays, Debugged, EraseNow, Erased, FileToSend, FromFiles, FromLauncher, FromNetwork, Kept,
-        KeyringAsks, KeyringSays, LockAsks, LockSays, Looked, NetworkAsks, NetworkGets, NotOpen, Notice, ToFiles, ToLauncher, ToNetwork,
-        TorAsks, TorIs, TorSays, Wire, HEADER,
+        Begin, Checks, ClipboardAsks, ClipboardSays, Confirmed, Debugged, EraseNow, Erased, FileToSend, FromFiles, FromLauncher,
+        FromNetwork, Kept, KeyringAsks, KeyringSays, LockAsks, LockSays, Looked, NetworkAsks, NetworkGets, NotOpen, Notice, StartAsks,
+        StartSays, ToFiles, ToLauncher, ToNetwork, TorAsks, TorIs, TorSays, WindowAsks, WindowGets, Wire, HEADER,
     };
+    use chatty::surface::{Area, FilesTo, FromWindow, Icon, Picture, Pointer, Shape, ToWindow, Weight};
     use chatty::tor::{Memory, Place};
     use chatty::tor_auth::{Access, ClientSecret};
     use chatty::triggers::{Watching, Why};
+    use secret_input::{KeyCode, KeyEvent, KeyModifiers};
 
     fn read<M: Wire>(input: &[u8]) {
         if let Ok(message) = M::decode(input) {
@@ -714,6 +716,67 @@ fn what_the_parts_of_chatty_say() {
         FromFiles::NotRead(5),
     ];
     seeds.extend(from_files.iter().map(|message| message.encode().to_vec()));
+    let (area, color) = (Area { x: -3, y: 40, width: 200, height: 30 }, (1, 2, 255));
+    let text = |text: &str| zeroize::Zeroizing::new(text.to_owned());
+    let shapes = vec![
+        Shape::Fill { area, radius: [1, 2, 3, 4], color },
+        Shape::Outline { area, radius: 9, color },
+        Shape::Text { x: 1, y: 2, size: 14, weight: Weight::Bold, color, within: area, text: text("labas, bob") },
+        Shape::Icon { area, icon: Icon::Send, color },
+        Shape::Ring { area, seed: [7; 8], color, lines: Some(color) },
+        Shape::Cursor { x: 1, y: -1, height: 20 },
+    ];
+    let files = Some(FilesTo { chat: 7, name: text("bob"), strip: area });
+    let to_window = [
+        ToWindow::Show(Picture { number: 1, width: 900, height: 600, shapes, files, alone: Some(400) }),
+        ToWindow::Wipe,
+        ToWindow::PickFile,
+        ToWindow::Copy(text("chatty3.x")),
+        ToWindow::Alive,
+    ];
+    seeds.extend(to_window.iter().map(|message| message.encode().to_vec()));
+    let key = |code, modifiers| FromWindow::Key(KeyEvent::new(code, modifiers));
+    let from_window = [
+        FromWindow::Size { width: 900, height: 600 },
+        key(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        key(KeyCode::F(5), KeyModifiers::NONE),
+        key(KeyCode::PageDown, KeyModifiers::SHIFT),
+        FromWindow::Typed(text("ž")),
+        FromWindow::Pasted(text("two\nlines")),
+        FromWindow::Pointer { what: Pointer::Wheel(-120), x: -1, y: 5 },
+        FromWindow::Pointer { what: Pointer::Pressed, x: 1, y: 5 },
+        FromWindow::Front(true),
+        FromWindow::Closed,
+        FromWindow::Shown(1),
+        FromWindow::Wiped,
+        FromWindow::Alive,
+    ];
+    seeds.extend(from_window.iter().map(|message| message.encode().to_vec()));
+    let photo = Look::Cleaned(chatty::clean::Kind::Png, 9);
+    let window_asks = [
+        WindowAsks::Pick,
+        WindowAsks::Dropped { path: "/home/alice/me.jpg".into(), to: "bob".into() },
+        WindowAsks::Used,
+        WindowAsks::Send { id: 1, chat: 7 },
+        WindowAsks::Leave { id: 1 },
+    ];
+    seeds.extend(window_asks.iter().map(|message| message.encode().to_vec()));
+    let window_gets = [
+        WindowGets::File { id: 1, name: "me.jpg".into(), size: 9, look: photo, agreed: false },
+        WindowGets::Nothing,
+        WindowGets::Refused { why: why() },
+        WindowGets::Warning { why: why() },
+        WindowGets::Over { why: why() },
+    ];
+    seeds.extend(window_gets.iter().map(|message| message.encode().to_vec()));
+    seeds.push(Confirmed { id: 1, chat: 7, name: "me.jpg".into(), size: 9, look: Look::NoPhoto }.encode().to_vec());
+    seeds.extend([Checks::Look { id: 1 }, Checks::Give { id: 1 }, Checks::Close { id: 1 }].map(|message| message.encode().to_vec()));
+    for asked in [StartAsks::Guard(true), StartAsks::Profile { name: "work".into(), new: true }] {
+        seeds.push(asked.encode().to_vec());
+    }
+    for said in [StartSays::Done { restarts: true }, StartSays::Not { why: why() }] {
+        seeds.push(said.encode().to_vec());
+    }
     fuzz("parts::wire", 0x5eed_0014, seeds, |input| {
         // As it is, and with its length put right, or little else would ever be read.
         let mut whole = input.to_vec();
@@ -742,6 +805,14 @@ fn what_the_parts_of_chatty_say() {
             read::<Looked>(input);
             read::<LockAsks>(input);
             read::<LockSays>(input);
+            read::<ToWindow>(input);
+            read::<FromWindow>(input);
+            read::<WindowAsks>(input);
+            read::<WindowGets>(input);
+            read::<Confirmed>(input);
+            read::<Checks>(input);
+            read::<StartAsks>(input);
+            read::<StartSays>(input);
         }
     });
 }

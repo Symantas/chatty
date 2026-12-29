@@ -30,7 +30,7 @@ pub fn stand_in_tor() -> String {
 
 pub fn chatty(home: &Path) -> Command {
     let mut command = Command::new(program());
-    command.arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
+    command.arg("--terminal").arg("--home").arg(home).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME");
     command.env_remove(LIBRARIES);
     command
 }
@@ -38,7 +38,7 @@ pub fn chatty(home: &Path) -> Command {
 /// cargo sets it for its tests; Chatty asks before it goes on with it.
 pub const LIBRARIES: &str = "LD_LIBRARY_PATH";
 
-/// Run `chatty --home home args...` with `input` typed in, to the end.
+/// Run `chatty --terminal --home home args...` with `input` typed in, to the end.
 pub fn run(home: &Path, args: &[&str], input: &str) -> Output {
     let mut child = chatty(home).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // It may be done before it reads this (it refused at once): then nobody takes it.
@@ -195,7 +195,7 @@ impl Terminal {
 
     /// `first` is run in the terminal before Chatty.
     pub fn start_with(home: &Path, args: &str, first: &str, configure: impl FnOnce(&mut Command)) -> Terminal {
-        let command = format!("{first}'{}' --home '{}' {args}", program(), home.display());
+        let command = format!("{first}'{}' --terminal --home '{}' {args}", program(), home.display());
         let mut script = Command::new("script");
         script.args(["-qec", &command, "/dev/null"]).env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME").env_remove(LIBRARIES);
         // Asked already whether to turn protection on.

@@ -19,7 +19,7 @@ const WORK_PW: &str = "four boats under moss";
 
 fn chatty(home: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_chatty"));
-    command.arg("--home").arg(home).args(args);
+    command.arg("--terminal").arg("--home").arg(home).args(args);
     command.env("CHATTY_NO_KEYRING", "1").env_remove("CHATTY_HOME").env_remove("CHATTY_BRIDGES");
     command.env_remove("LD_LIBRARY_PATH"); // cargo sets it for its tests; Chatty asks before it goes on with it
     command.env("HOME", home.parent().unwrap()).env("USERPROFILE", home.parent().unwrap());
@@ -62,7 +62,7 @@ fn two_profiles_have_other_names_and_keys_and_know_nothing_of_each_other() {
     let (done, said) = run(&home, &["profile", "create", "work"], &answers);
     assert!(done, "{said}");
     assert_eq!(said.matches("Another profile of yours is called alice").count(), 2, "{said}");
-    let work = home.join("profiles/work");
+    let work = home.with_file_name("home-profiles").join("work");
     let (one, two) = (opened(&home, PW), opened(&work, WORK_PW));
     assert_eq!((one.username().unwrap().as_str(), two.username().unwrap().as_str()), ("alice", "mallard"));
     assert_ne!(one.public_key().unwrap().raw(), two.public_key().unwrap().raw());
@@ -76,7 +76,7 @@ fn two_profiles_have_other_names_and_keys_and_know_nothing_of_each_other() {
     let (_, listed) = run(&home, &["profile"], "");
     assert!(listed.contains("  default\n") && listed.contains("  work\n") && !listed.contains("alice"), "{listed}");
     #[cfg(unix)]
-    for folder in [home.join("profiles"), work] {
+    for folder in [home.with_file_name("home-profiles"), work] {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700, "{}", folder.display());
     }
@@ -101,10 +101,32 @@ fn a_wrong_or_missing_name_makes_nothing() {
     assert!(!home.exists() && !dir.path().join("elsewhere").exists());
     // One that is there is not made again, nor its key replaced.
     two_profiles(&home);
-    let key = std::fs::read(home.join("profiles/work/identity.key")).unwrap();
+    let key = std::fs::read(home.with_file_name("home-profiles").join("work/identity.key")).unwrap();
     let (done, said) = run(&home, &["profile", "create", "work"], &format!("{PW}\nother\n{PW}\n{PW}\n"));
     assert!(!done && said.contains("already"), "{said}");
-    assert_eq!(std::fs::read(home.join("profiles/work/identity.key")).unwrap(), key);
+    assert_eq!(std::fs::read(home.with_file_name("home-profiles").join("work/identity.key")).unwrap(), key);
+}
+
+#[test]
+fn profiles_that_an_earlier_version_made_are_moved_and_open_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    two_profiles(&home);
+    let (before, beside) = (home.join("profiles/work"), home.with_file_name("home-profiles"));
+    std::fs::create_dir(home.join("profiles")).unwrap();
+    std::fs::rename(beside.join("work"), &before).unwrap();
+    std::fs::remove_dir_all(&beside).unwrap();
+    let work = || run(&home, &["--profile", "work", "contacts"], &format!("{WORK_PW}\n"));
+    // While it is open it stays, and can be used there.
+    let open = chatty::wipe::InUse::share(&before).unwrap();
+    let (done, said) = work();
+    assert!(done && said.contains("it is open") && before.exists(), "{said}");
+    drop(open);
+    let (done, said) = work();
+    assert!(done && said.contains("a folder of their own") && beside.join("work/identity.key").exists(), "{said}");
+    assert!(!home.join("profiles").exists());
+    let (done, said) = work();
+    assert!(done && !said.contains("a folder of their own"), "said once: {said}");
 }
 
 #[test]
@@ -112,9 +134,13 @@ fn a_copied_profile_does_not_start() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     two_profiles(&home);
-    std::fs::create_dir(home.join("profiles/copy")).unwrap();
+    std::fs::create_dir(home.with_file_name("home-profiles").join("copy")).unwrap();
     for file in ["identity.key", "store.json"] {
-        std::fs::copy(home.join("profiles/work").join(file), home.join("profiles/copy").join(file)).unwrap();
+        std::fs::copy(
+            home.with_file_name("home-profiles").join("work").join(file),
+            home.with_file_name("home-profiles").join("copy").join(file),
+        )
+        .unwrap();
     }
     for args in [&["--profile", "copy", "chat"][..], &["--profile", "work", "direct", "on"], &["--profile", "copy", "invite"]] {
         let (done, said) = run(&home, args, &format!("{WORK_PW}\n"));
@@ -133,7 +159,7 @@ fn a_new_profile_goes_through_the_bridges_of_the_other_one() {
     assert!(run(&home, &["bridges", "set", list.to_str().unwrap()], &format!("{PW}\n")).0);
     let (done, said) = run(&home, &["profile", "create", "work"], &format!("{PW}\nmallard\n{WORK_PW}\n{WORK_PW}\n"));
     assert!(done && said.contains("same bridges"), "{said}");
-    assert_eq!(opened(&home.join("profiles/work"), WORK_PW).bridges().unwrap().as_deref(), Some(bridge));
+    assert_eq!(opened(&home.with_file_name("home-profiles").join("work"), WORK_PW).bridges().unwrap().as_deref(), Some(bridge));
     // Without the other's passphrase nobody knows: you are told.
     let (done, said) = run(&home, &["profile", "create", "club"], &format!("\n\nmoth\n{WORK_PW}\n{WORK_PW}\n"));
     assert!(done && said.matches("Not checked").count() == 2 && said.contains("bridges.txt"), "{said}");
@@ -254,7 +280,7 @@ mod over_tor {
         let (a, b) = (&one.inbox, &two.inbox);
         assert!(a.host != b.host && a.fingerprint != b.fingerprint);
         // Each has a Tor of its own, with data of its own, and nothing of the other's is in its folder.
-        let work = home.join("profiles/work");
+        let work = home.with_file_name("home-profiles").join("work");
         for file in ["identity.key", "store.json", "inbox/onion/hostname"] {
             assert_ne!(std::fs::read(home.join(file)).unwrap(), std::fs::read(work.join(file)).unwrap(), "{file}");
         }

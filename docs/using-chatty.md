@@ -3,7 +3,51 @@
 Everything you can do once Chatty runs. To install it and add your first
 friend, start with the [README](../README.md).
 
-## The window
+On Windows, Chatty opens in [a window of its own](#the-window-on-windows). On Linux,
+and with `chatty --terminal` on Windows, it chats [in the terminal](#in-a-terminal).
+Both do the same, unless this page says otherwise.
+
+## The window on Windows
+
+Your chats are on the left, with the last line of each and how many messages are new.
+Click one to open it, write below, and press Enter or the arrow to send. A `/` is a
+letter like any other here: buttons do what commands do in a terminal.
+
+| Button | |
+|---|---|
+| Plus, over the chats | your invite code, and adding a friend from theirs; "Make a group instead" is under it |
+| Sliders | [Settings](#settings) |
+| Lock | lock the window, as Ctrl-L does |
+| Paper clip | send [a photo or file](#files); you can also drop one onto the window |
+| `...` in a chat with a friend | compare numbers again, clear the chat, remove the friend |
+| `...` in a group | add someone, clear the chat |
+
+Notices and warnings are in a chat named "Chatty", which is in the list only when it has
+something. A security warning also stands above your messages until you close it.
+
+Adding or removing a friend, and a change to a group, asks for your passphrase each time.
+When you compare numbers, neither answer is chosen for you, and Enter alone never says that
+they are the same.
+
+| Key | |
+|---|---|
+| Enter | send, or press the button that Tab chose |
+| Tab / Shift-Tab | go through the buttons and fields |
+| Up / Down, with nothing typed; Ctrl-N / Ctrl-P any time | next / previous chat |
+| Page Up / Page Down, or the wheel | read back |
+| Ctrl-V | paste |
+| Esc | close a menu, or go back from a page |
+| Ctrl-L | lock |
+| Ctrl-Q | quit, as closing the window does |
+| Ctrl-X, then the word `erase` | [erase your keys](#erasing-chatty) from this computer, at once |
+
+Chatty asks Windows to leave its window out of screenshots and recordings. If this
+Windows can't do that, a warning says so. Someone can still take a photo of your screen.
+
+Screen readers can't read this window yet: use
+[the simple view](#if-the-window-doesnt-suit-you).
+
+## In a terminal
 
 Your chats are on the left: Home (your invite code and notices), then each
 contact and group, with unread counts. `●` marks friends
@@ -39,8 +83,9 @@ colours, move the cursor or mess with your terminal.
 
 ## Reading a chat
 
-In the window, every row of what a friend wrote starts with a `│`, so that no
-part of a message can pass for a line of somebody else's. In the simple view,
+In the window on Windows, what a friend wrote stays inside its bubble, and your own bubbles
+are blue and on the right. In a terminal, every row of what a friend wrote starts with a `│`.
+So no part of a message can pass for a line of somebody else's. In the simple view,
 the rows after the first are set in. Long runs of spaces are shortened.
 
 A chat keeps 2,000 lines. When it is full, the oldest line goes of whoever wrote the
@@ -51,7 +96,7 @@ of the chat then says how many are gone, and whose they were.
 
 - **Covered.** While another window is in front, Chatty hides your chats and
   says only how many new messages there are. Come back, and they are there
-  again. Not every terminal tells Chatty that you left: in tmux, turn on
+  again. In a terminal, not every one tells Chatty that you left: in tmux, turn on
   `focus-events`.
 - **Locked.** After 10 minutes without a key or click, or at once with Ctrl-L,
   Chatty asks for your passphrase. Friends can still reach you meanwhile, for the
@@ -63,10 +108,10 @@ of the chat then says how many are gone, and whose they were.
   goes to sleep, when you lock your desktop, and when another user comes to the
   front ([how, and where it can't](memory-protection.md#when-the-computer-sleeps-or-you-lock-it)).
 - **Cleared.** A message goes an hour after you read it: after it was on the
-  screen, and you did something. `/clear` forgets a chat at once, with what you
+  screen, and you did something. "Clear this chat" in its `...` menu, or `/clear`, forgets a chat at once, with what you
   had half typed there, and
   `/clear all` every chat. Your friends keep their own copies. Security warnings
-  stay in Home until you clear it.
+  stay in Home (in the window: "Chatty") until you clear it.
 
 An invite code you copy from Chatty leaves the clipboard after 5 minutes, if
 Chatty still runs and you copied nothing else. On Windows it stays out of the
@@ -78,7 +123,7 @@ where `wl-copy` can pass it on.
 Chatty needs your passphrase once a day, also if its window never locks: the key that shows friends that it's you counts for a
 day only ([why](how-it-works.md#the-helper-key)). Every time you unlock the window, a new day begins.
 
-- An hour before, it tells you. To get it done then, type `/lock` and your passphrase.
+- An hour before, it tells you. To get it done then, lock Chatty with Ctrl-L and type your passphrase.
 - Ten minutes before, the window locks.
 - If you don't type it in time, you go offline: friends can't reach you, and chats that are open end. Type it, and
   you are online again.
@@ -97,9 +142,10 @@ stays in your terminal. Only the clipboard is looked after there too.
 
 You can change the times, or turn each of these off: see [Settings](#settings).
 
-## Commands in the chat
+## Commands in a terminal's chat
 
-If you'd rather type than use the menu:
+If you'd rather type than use the menu. (In the window on Windows there are no commands,
+only buttons.)
 
 | Command | |
 |---|---|
@@ -125,8 +171,19 @@ the group, as in `/msg @bob hi`.
 
 ## Files
 
-Send a photo with `/send photo.jpg`, or type `/send ` and drop the photo onto
-the terminal. Files up to 1 GB go in the background while you keep
+**In the window,** click the paper clip. A strip above the writing line then asks "Send photo.jpg to bob?"
+and says whether hidden details are removed. Or drop a file onto the window: then Windows' own message
+box asks that, and shows the file's folder too. Nothing goes before you say yes, for each file.
+
+- The strip's button takes no click or Enter in the first half second, and none from a program that
+  moves your mouse or types for you, such as one for remote help.
+- A file on another computer in your network can't be dropped: pick it with the paper clip.
+- Chatty's own files can't be sent, except those that you received.
+
+**In a terminal,** send a photo with `/send photo.jpg`, or type `/send ` and drop the photo onto
+the terminal.
+
+Files up to 1 GB go in the background while you keep
 chatting, as fast as both connections allow (up to about 24 MB/s).
 
 A JPEG, PNG or WebP photo (up to 100 MB) goes out without what its file says
@@ -137,10 +194,10 @@ shows, and traces in the picture itself, such as those of the camera or a
 hidden watermark.
 
 Chatty can't clean other kinds of files (documents, videos, iPhone's HEIC
-photos), and they can hold your name, your place or your device. `/send`
-refuses them, and also a photo it can't clean because it is damaged, unusual or
-too large. If you want to send one anyway, use `/send!`: it goes out as it is,
-with all its hidden details. For a HEIC photo, save it as a JPEG first.
+photos), and they can hold your name, your place or your device. The same goes for
+a photo that is damaged, unusual or too large. In the window, the strip says so, and
+its button is "Send as it is". In a terminal, `/send` refuses them. If you want to send one anyway,
+use `/send!`: it goes out as it is, with all its hidden details. For a HEIC photo, save it as a JPEG first.
 
 Your friend never sees the file's name on your computer: it arrives as
 `photo.jpg`, or as `file.pdf` for a PDF. A document can still hold its name, or
@@ -148,7 +205,7 @@ yours, inside.
 
 Files from friends are saved to `Downloads/chatty/<friend>/` in your home
 folder (or `~/.chatty/received` if you have no Downloads folder). A
-[profile](#separate-profiles) keeps them in `~/.chatty/profiles/<name>/received`. Chatty
+[profile](#separate-profiles) keeps them in `~/.chatty-profiles/<name>/received`. Chatty
 never opens or runs them, and never overwrites anything: a second
 `photo.jpg` becomes `photo (1).jpg`. The usual kinds of files that run
 something when opened, such as programs, installers, web pages and older Office
@@ -165,16 +222,16 @@ To change the size limit, start the chat with `chatty chat
 
 ## Appearing offline
 
-`/offline` in the chat (it is in the menu too), or `chatty chat --offline` from
-the start, takes your address off Tor. Nobody can reach you, not even with your
+Turn off "Friends can reach you" in the Settings of the window. In a terminal, type `/offline`
+(it is in the menu too). Or start with `chatty chat --offline`. That takes your address off Tor. Nobody can reach you, not even with your
 invite code, and Chatty contacts nobody.
 
 When you write to someone, Chatty connects to them first, which can take a
 minute. **They then see that you are online**, and can answer, until you leave,
-or type `/offline` again. In a group, that goes for every member. A friend who
+or appear offline again. In a group, that goes for every member. A friend who
 also appears offline can't be reached.
 
-`/online` shows you to everybody again. Switching either way restarts Tor, so
+The same switch, or `/online`, shows you to everybody again. Switching either way restarts Tor, so
 files on their way are cut off.
 
 Friends who saw you online see you go. Start with `--offline` if nobody is to
@@ -191,6 +248,7 @@ chatty --profile work         # open it
 chatty profile                # list them
 ```
 
+In the window, Settings has your profiles: open one, or make a new one, there.
 Without `--profile` you get the default one, which you have already. When you
 make another, Chatty asks for the passphrase of each one you have, to be sure
 that the new username is not taken there, and to use the same
@@ -198,7 +256,13 @@ that the new username is not taken there, and to use the same
 
 Chatty keeps them apart: each has its own Tor, with its own way into the
 network, its own certificate and its own folder for files. A copied profile,
-with the same key or address, does not start. The rest is up to you:
+with the same key or address, does not start. Each is a folder in
+`~/.chatty-profiles`, beside that of the default one, `~/.chatty`. (With another
+folder in `CHATTY_HOME` or `--home`, they are beside that, with `-profiles` added to
+its name.) Versions up to 0.7 kept them in `~/.chatty/profiles`: the next start moves
+them, and one that is open, or can't be moved, stays there and works until a later start.
+
+The rest is up to you:
 
 - **Don't be online with both at once.** Whoever has both invite codes can see
   them come and go together. Chatty asks before it does that.
@@ -270,7 +334,10 @@ passphrase: whoever can start Chatty as you could delete the files anyway.
 While a Chatty is open in the same folder, `chatty wipe` erases nothing and says
 so: close that one first. In a script, add `--yes`.
 
-**The panic key.** In the chat window, also while it is locked, press Ctrl-X and
+In the window, "Erase your keys from this computer" at the end of Settings does what the
+panic key does.
+
+**The panic key.** In the chat, also while it is locked, press Ctrl-X and
 type `erase` within 10 seconds. There is no other question. Your key goes first,
 then the rest; received files, the program and other profiles stay. Any other key
 goes back to your chats, and pasting the word does nothing. The simple view has
@@ -302,18 +369,35 @@ certainly not a program that only has a spy tool's name. More in
 ## If the window doesn't suit you
 
 - **Nothing should move:** set `CHATTY_STILL=1`.
-- **Screen readers:** `chatty chat --simple` gives you a plain prompt instead
-  of the full-screen view.
+- **Screen readers:** `chatty chat --simple` gives you a plain prompt in the terminal instead
+  of the window or the full-screen view.
+- **The terminal instead of the window:** `chatty --terminal`, on Windows.
 - **Git Bash:** start Chatty with `winpty chatty`, or your passphrase may
   show as you type it.
 - **Colours:** the rings of light need a terminal with 24-bit colour (Windows
   Terminal, and most on Linux). Others get the same window in plainer colours.
-- **Small windows:** below 64 by 22, or without a terminal, the first run asks
+- **Small terminals:** below 64 by 22, or without a terminal, the first run asks
   plain questions instead of showing its pages.
 
 ## Settings
 
-There is no settings file to edit. What you choose with `chatty guard` and `chatty bridges`
+In the window, the sliders over your chats open Settings:
+
+| | |
+|---|---|
+| Chatty Guard | whether [the extra layers](installing.md#turning-protection-on) are on, what is missing, and turning them on or off |
+| Friends can reach you | off: you [appear offline](#appearing-offline) |
+| Hide chats when you switch windows | whether Chatty is covered while another window is in front |
+| Lock when unused | after 10 or 30 minutes, or never by itself |
+| Forget messages you have read | after 15 minutes or an hour, or when it locks |
+| Passphrase, Recovery code | change it, or make a new code |
+| Bridges | [for where Tor is blocked](connecting.md#where-tor-is-blocked-bridges) |
+| Profiles | [open or make one](#separate-profiles) |
+
+Everything else, such as other times, `guard watch`, `guard devices` and `guard erase`, is a
+[command in the terminal](#commands-in-the-terminal), on Windows too.
+
+There is no settings file to edit. What you choose there, or with `chatty guard` and `chatty bridges`
 is kept in your signed contact list, so only your passphrase changes it. These
 environment variables change how Chatty runs. Any program of yours can set one, so
 none turns a protection off unseen: where one matters, Chatty names it.

@@ -119,35 +119,31 @@ mod windows {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::null_mut;
+    use windows_sys::core::w;
     use windows_sys::Win32::Security::{TokenElevation, TOKEN_ELEVATION};
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING};
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows_sys::Win32::UI::Shell::{
-        FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteExW, SEE_MASK_CLASSKEY, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-        SHELLEXECUTEINFOW,
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
     };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_CLASSKEY, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     fn wide_path(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    /// Asked of Windows, not of %ProgramFiles%, which your programs can set.
+    /// As Windows keeps it for all users, where only an administrator can change it. Not from %ProgramFiles%, which your
+    /// programs can set, and not by the shell's function for it: that needs the part of Windows that draws windows.
     pub fn program_files() -> Option<PathBuf> {
-        let mut path = null_mut();
-        // SAFETY: on success Windows gives a NUL-terminated string, copied and then freed as it asks
-        // (freeing null, after a failure, does nothing).
-        unsafe {
-            let found = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path) >= 0 && !path.is_null();
-            let result = found.then(|| {
-                let length = (0..).take_while(|&i| *path.add(i) != 0).count();
-                PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, length)))
-            });
-            CoTaskMemFree(path.cast());
-            result
-        }
+        let mut path = [0u16; 1024];
+        let mut size = size_of_val(&path) as u32;
+        let (key, value) = (w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion"), w!("ProgramFilesDir"));
+        let only = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY; // a text, and as 64-bit programs see it
+                                                          // SAFETY: names that end with a zero, and at most `size` bytes are written, the length of the buffer.
+        let error = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, value, only, null_mut(), path.as_mut_ptr().cast(), &mut size) };
+        let end = path.iter().position(|&c| c == 0).filter(|_| error == 0)?;
+        Some(PathBuf::from(OsString::from_wide(&path[..end]))).filter(|path| path.is_absolute())
     }
 
     fn system() -> Result<PathBuf, String> {
@@ -341,6 +337,22 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn the_folder_for_programs_is_the_one_that_windows_names() {
+            use windows_sys::Win32::System::Com::CoTaskMemFree;
+            use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+            let mut path = null_mut();
+            // SAFETY: Windows gives a text that ends with a zero, copied and then freed as it asks.
+            let named = unsafe {
+                assert!(SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path) >= 0 && !path.is_null());
+                let length = (0..).take_while(|&at| *path.add(at) != 0).count();
+                let named = OsString::from_wide(std::slice::from_raw_parts(path, length));
+                CoTaskMemFree(path.cast());
+                named
+            };
+            assert_eq!(program_files(), Some(PathBuf::from(named)));
+        }
 
         fn run(program: &Path, parameters: &str) -> Result<i32, String> {
             Ok(Command::new(program).raw_arg(parameters).status().unwrap().code().unwrap())

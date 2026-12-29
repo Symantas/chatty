@@ -1989,11 +1989,12 @@ mod tests {
                 let length = piece.len().min((end - at) as usize);
                 let Ok(got @ 1..) = memory.read_at(&mut piece[..length], at) else { break };
                 for (what, flipped) in flipped {
-                    let first = !flipped[0];
-                    let mut from = 0;
-                    while let Some(next) = first_of(first, &piece[from..got]) {
+                    // (not by a zero: nearly all of the memory is that, and each one would be looked at)
+                    let by = flipped.iter().position(|byte| *byte != !0).unwrap_or(0);
+                    let mut from = by;
+                    while let Some(next) = piece.get(from..got).and_then(|rest| first_of(!flipped[by], rest)) {
                         from += next + 1;
-                        let here = piece[from - 1..got].get(..flipped.len());
+                        let here = piece[from - 1 - by..got].get(..flipped.len());
                         *counts.entry(*what).or_default() +=
                             usize::from(here.is_some_and(|here| here.iter().zip(flipped).all(|(a, b)| *a == !*b)));
                     }
@@ -2031,6 +2032,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_handshake_leaves_no_traces_of_its_secrets() {
+        // In a process of its own: while other tests run, memory comes and goes between the list of it and the look at it, and
+        // a look that finds a hole misses what comes after it.
+        if std::env::var_os("CHATTY_TRACES_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "crypto::tests::a_handshake_leaves_no_traces_of_its_secrets", "--nocapture"]);
+            let out = child.env("CHATTY_TRACES_CHILD", "1").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         fn flip(secret: &[u8]) -> Vec<u8> {
             secret.iter().map(|byte| !byte).collect()
         }

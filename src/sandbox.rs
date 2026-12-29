@@ -43,12 +43,14 @@ use std::sync::Mutex;
 pub enum Part {
     /// Starts the programs that Chatty needs, and opens connections and files for the others. No keys.
     Launcher,
-    /// Your keys, your messages and the window. No network, no other programs, no files but Chatty's own.
+    /// Your keys, your messages, and what you see of them. No network, no other programs, no files but Chatty's own.
     KeyHolder,
     /// What comes from the network, first. No keys and no files.
     Network,
     /// Reads and writes the files that you and your friends send. No keys, no network, no other files.
     Files,
+    /// Chatty's own window: draws what it is sent, and hears what you type. Nothing else. Only on Windows so far.
+    Window,
 }
 
 impl fmt::Display for Part {
@@ -58,6 +60,7 @@ impl fmt::Display for Part {
             Part::KeyHolder => "the part with your keys",
             Part::Network => "the network part",
             Part::Files => "the part that handles files",
+            Part::Window => "Chatty's window",
         })
     }
 }

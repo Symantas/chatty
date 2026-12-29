@@ -187,11 +187,38 @@ fn both_ways_find_the_same_modules() {
 
 #[test]
 fn windows_shows_where_threads_started() {
+    // Also in a thread that started after the last look.
+    thread_starts().unwrap();
+    std::thread::spawn(|| assert!(sees_threads())).join().unwrap();
     let starts = thread_starts().unwrap();
     // SAFETY: a plain number.
     let own = unsafe { GetCurrentThreadId() } as usize;
-    assert!(starts.iter().any(|&(id, start)| id == own && start != 0), "{starts:?}");
+    assert!(starts.iter().any(|&(id, start)| id == own && start != Start::Hidden), "{starts:?}");
+    assert!(starts.iter().all(|&(id, _)| matches!(ask_start(id), None | Some(Start::At(_)))), "asked one by one: {starts:?}");
     assert!(sees_threads() && injected_threads().is_empty());
+}
+
+/// As the one that Windows makes for Ctrl-C does, for a moment.
+#[test]
+fn a_process_that_started_after_the_last_look_is_seen() {
+    assert!(thread_table(std::process::id(), Duration::ZERO).is_some());
+    let mut started =
+        std::process::Command::new("ping").args(["-n", "20", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let seen = thread_table(started.id(), Duration::from_secs(60)).is_some();
+    started.kill().unwrap();
+    started.wait().unwrap();
+    assert!(seen);
+}
+
+#[test]
+fn a_thread_that_goes_on_hiding_where_it_started_is_found() {
+    let look = |threads: &[usize]| outside_programs(null_mut(), threads.iter().map(|&id| (id, Start::Hidden)).collect());
+    let wait = || std::thread::sleep(INTERVAL / 2 + Duration::from_millis(50));
+    assert!(look(&[8, 12]).is_empty() && look(&[8, 12]).is_empty(), "only just there");
+    wait();
+    assert!(look(&[16]).is_empty() && look(&[8]).is_empty(), "gone in between");
+    wait();
+    assert_eq!(look(&[8, 20]).len(), 1);
 }
 
 #[test]

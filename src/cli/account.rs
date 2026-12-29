@@ -66,9 +66,21 @@ pub(super) fn await_permission(store: &KeyStore) {
 /// Whether you were told of an attack, in this process.
 static TOLD: AtomicBool = AtomicBool::new(false);
 
+/// You were told in Chatty's own window, and went on.
+static TOLD_IN_WINDOW: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn told_in_window() {
+    TOLD_IN_WINDOW.store(true, Ordering::SeqCst);
+}
+
+/// What an earlier Chatty found, if it stopped itself and you were not told yet.
+pub(super) fn attack_to_tell() -> Option<String> {
+    crate::integrity::attack_note_here().filter(|_| !TOLD.swap(true, Ordering::SeqCst))
+}
+
 /// Before your passphrase: what an earlier Chatty found, if it stopped itself. `page`: what follows covers the terminal.
 pub(super) fn tell_of_attack(page: bool) {
-    let Some(note) = crate::integrity::attack_note_here().filter(|_| !TOLD.swap(true, Ordering::SeqCst)) else { return };
+    let Some(note) = attack_to_tell() else { return };
     eprintln!("\nWARNING: {note}\n");
     if page {
         let _ = ask("Press Enter to go on.");
@@ -77,7 +89,7 @@ pub(super) fn tell_of_attack(page: bool) {
 
 /// You were told, and opened your keys all the same: it is not said again. (A script doesn't tell you: then it is.)
 fn forget_attack(store: &KeyStore) {
-    if TOLD.load(Ordering::SeqCst) && interactive() {
+    if TOLD_IN_WINDOW.load(Ordering::SeqCst) || TOLD.load(Ordering::SeqCst) && interactive() {
         crate::integrity::forget_attack_note(&store.home);
     }
 }
@@ -89,6 +101,38 @@ pub(super) fn look_from_now_on(store: &KeyStore) {
 
 /// Only that file says not to look at other programs, so far.
 static BY_NOTE: AtomicBool = AtomicBool::new(false);
+
+/// Look for spy tools or not, as the folder of `store` says so far, whatever held before.
+pub(super) fn look_as_noted(store: &KeyStore) {
+    crate::integrity::watch_others(true);
+    BY_NOTE.store(false, Ordering::SeqCst);
+    await_permission(store);
+}
+
+/// If that file has kept Chatty from looking: what has it look, whatever the file says. An error: a tool that runs, and
+/// then it is as before.
+pub(super) fn looks_first() -> Option<own::Looks> {
+    off_by_note().then(|| Arc::new(look_now) as own::Looks)
+}
+
+/// For tests of what that file does: whether Chatty looks holds for the whole process.
+#[cfg(test)]
+pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn look_now() -> std::result::Result<(), String> {
+    crate::integrity::watch_others(true);
+    if let Some(found) = crate::integrity::tools_running() {
+        crate::integrity::watch_others(false);
+        return Err(format!("{found}. Close it, then look again."));
+    }
+    BY_NOTE.store(false, Ordering::SeqCst); // (your signed store says what holds once it is open)
+    Ok(())
+}
+
+/// Whether only that file has kept Chatty from looking so far.
+pub(super) fn off_by_note() -> bool {
+    BY_NOTE.load(Ordering::SeqCst)
+}
 
 /// Before your passphrase: whether it is really you who does not want Chatty to look for spy tools.
 pub(super) fn ask_about_note() -> Result<()> {

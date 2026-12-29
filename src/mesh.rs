@@ -443,7 +443,7 @@ impl Mesh {
     }
 
     /// Dial those, all at once, and wait until each has a link or cannot be reached.
-    async fn reach(&self, conversation: &Conversation) {
+    pub async fn reach(&self, conversation: &Conversation) {
         let mut waiting = Vec::new();
         for name in self.to_dial(conversation) {
             let (done, wait) = oneshot::channel();
@@ -495,6 +495,12 @@ impl Mesh {
     pub async fn send(&self, conversation: &Conversation, text: &str) -> Result<(), ClientError> {
         self.at_home().await;
         self.reach(conversation).await;
+        self.send_now(conversation, text).await
+    }
+
+    /// As [`send`](Self::send), but nobody is dialed for it.
+    pub async fn send_now(&self, conversation: &Conversation, text: &str) -> Result<(), ClientError> {
+        self.at_home().await;
         let (mut failed, mut sent) = (Vec::new(), false);
         let id = new_id(); // one, whatever way each copy goes
         for (client, part) in self.split(conversation) {

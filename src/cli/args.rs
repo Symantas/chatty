@@ -48,6 +48,9 @@ pub struct Cli {
     /// Use this profile instead of your default one (see 'chatty profile')
     #[arg(long, value_name = "NAME", global = true)]
     pub(super) profile: Option<String>,
+    /// Chat in this terminal, not in Chatty's own window (Linux always does)
+    #[arg(long, global = true)]
+    pub(super) terminal: bool,
     #[command(subcommand)]
     pub(super) command: Option<Command>,
 }

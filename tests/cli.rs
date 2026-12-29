@@ -789,11 +789,11 @@ struct Unfinished {
 }
 
 impl Unfinished {
-    const WORK: &str = "profiles/work/identity.key";
+    const WORK: &str = ".chatty-profiles/work/identity.key";
 
     fn new(marker_in: &str) -> Unfinished {
         let here = Unfinished { dir: tempfile::tempdir().unwrap() };
-        for file in [here.home().join("identity.key"), here.home().join(Self::WORK), here.program(), here.photo()] {
+        for file in [here.home().join("identity.key"), here.user().join(Self::WORK), here.program(), here.photo()] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "x").unwrap();
         }
@@ -820,14 +820,14 @@ impl Unfinished {
     }
 
     fn all_beyond_is_there(&self) -> bool {
-        self.photo().exists() && self.program().exists() && self.home().join(Self::WORK).exists()
+        self.photo().exists() && self.program().exists() && self.user().join(Self::WORK).exists()
     }
 }
 
 #[test]
 fn an_unfinished_wipe_takes_nothing_from_elsewhere_if_nobody_agrees() {
     // In the folder itself, and in one of a profile beside it that nobody has open.
-    for marker_in in ["", "profiles/x"] {
+    for marker_in in ["", "../.chatty-profiles/x", "profiles/x"] {
         let here = Unfinished::new(marker_in);
         #[cfg(unix)]
         let _open = {
@@ -852,7 +852,7 @@ fn an_unfinished_wipe_takes_nothing_from_elsewhere_if_nobody_agrees() {
     assert!(!said.status.success() && text(&said).contains("chatty wipe --all --received --program"), "{}", text(&said));
     // As it says.
     let wiped = run_as(&here.user(), &here.home(), &["wipe", "--yes", "--all", "--received", "--program"], "");
-    assert!(!here.photo().exists() && !here.home().exists(), "{}", text(&wiped));
+    assert!(!here.photo().exists() && !here.home().exists() && !here.user().join(".chatty-profiles").exists(), "{}", text(&wiped));
 }
 
 #[cfg(target_os = "linux")]
@@ -861,7 +861,7 @@ fn an_unfinished_wipe_takes_the_rest_once_you_agree() {
     for (answer, more, goes) in [("erase", false, true), ("no", false, false), ("erase", true, false)] {
         let here = Unfinished::new("");
         // Whatever a folder is called.
-        std::fs::create_dir(here.home().join("profiles/a\x1b[2J\nb")).unwrap();
+        std::fs::create_dir(here.user().join(".chatty-profiles/a\x1b[2J\nb")).unwrap();
         let mut terminal = Terminal::start_with(&here.home(), "contacts", "", |command| {
             command.env("HOME", here.user()).env("CHATTY_NO_KEYRING", "1");
         });
@@ -873,7 +873,8 @@ fn an_unfinished_wipe_takes_the_rest_once_you_agree() {
         }
         assert!(!asked.contains("nobody") && !asked.contains("[2J\r\nb"), "{asked:?}");
         if more {
-            std::fs::create_dir(here.home().join("profiles/another")).unwrap(); // you agree to what you were shown
+            std::fs::create_dir(here.user().join(".chatty-profiles/another")).unwrap();
+            // you agree to what you were shown
         }
         terminal.type_keys(&format!("{answer}\r"));
         let said = terminal.finish();

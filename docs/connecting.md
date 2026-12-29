@@ -61,8 +61,8 @@ Your key, contacts, groups and safety numbers stay. But 0.7 needs new codes:
 
 1. You and your friends install the newest Chatty.
 2. Each of you sends the others their new code, which starts with `chatty3.`:
-   `/invite` in the chat, or `chatty invite`.
-3. Add theirs with `/add CODE`. If your friend's key is still the same, there is
+   the plus button in the window, `/invite` in a terminal's chat, or `chatty invite`.
+3. Add theirs in the same place, or with `/add CODE`. If your friend's key is still the same, there is
    nothing to compare again.
 
 Until both of you have done this, you can't see each other. Chatty names the
@@ -76,8 +76,8 @@ host's IP address away. Chatty has no relays any more.
 
 1. Everyone in the group installs the newest Chatty.
 2. Open it. It gets Tor and makes your new invite code.
-3. Send that code to every friend, and add theirs, with `/add CODE` in the
-   chat or `chatty add CODE`. Your contacts and safety numbers stay the same.
+3. Send that code to every friend, and add theirs: with the plus button in the window,
+   `/add CODE` in a terminal's chat, or `chatty add CODE`. Your contacts and safety numbers stay the same.
 
 Until a friend has upgraded, you can't chat with them. The old relay's files,
 in `~/.chatty/relay/`, are no longer used, and you can delete that folder. If you
@@ -87,8 +87,10 @@ forwarded a port to this computer in your router's settings, remove that too.
 
 A bridge is a way into Tor that isn't on any public list, and most make the
 connection look like something else. Get some from
-[bridges.torproject.org](https://bridges.torproject.org) and put them, one on
-each line, in a file named `bridges.txt` in your Chatty folder (`~/.chatty`;
+[bridges.torproject.org](https://bridges.torproject.org). In the window, paste them in
+Settings, under Bridges: they count from the next start.
+
+Without the window, or before Chatty first runs, put them, one on each line, in a file named `bridges.txt` in your Chatty folder (`~/.chatty`;
 make the folder if you haven't run Chatty yet):
 
 ```

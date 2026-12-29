@@ -222,9 +222,38 @@ pub(super) fn check_startup_risks() -> Result<()> {
     ask_about(crate::integrity::startup_risks(), "Unlock your keys anyway?", "stopped: your keys stay locked")
 }
 
-pub(super) fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Result<()> {
+/// Whether to ask about `risks`: once per run.
+fn to_ask_about(risks: &[String]) -> bool {
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if risks.is_empty() || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    !risks.is_empty() && !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// What comes before any passphrase in Chatty's own window: what an earlier Chatty found, and the same risks. False: you
+/// would rather not go on. (Of the note not to look for spy tools its pages only say that Chatty Guard is off.)
+pub(super) fn check_startup_risks_in(window: &mut crate::ui::Window) -> Result<bool> {
+    harden_process();
+    let go_on = |window: &mut _, title: &str, text| {
+        own::question(window, own::Asked { title: title.into(), text, no: "Close Chatty", yes: "Go on" })
+    };
+    if let Some(note) = attack_to_tell() {
+        if !go_on(window, "Chatty stopped itself", vec![for_window(&note)])? {
+            return Ok(false);
+        }
+        told_in_window();
+    }
+    crate::hardening::closed_from_start().map_err(CliError::Message)?;
+    let risks = crate::integrity::startup_risks();
+    if !to_ask_about(&risks) {
+        return Ok(true);
+    }
+    let mut text = vec!["What started Chatty could read your passphrase and keys:".to_owned()];
+    text.extend(risks.iter().map(|risk| for_window(risk)));
+    text.push("If you did not set this up yourself, something on this computer may be spying on programs.".into());
+    Ok(go_on(window, "Unlock your keys anyway?", text)?)
+}
+
+pub(super) fn ask_about(risks: Vec<String>, question: &str, stopped: &str) -> Result<()> {
+    if !to_ask_about(&risks) {
         return Ok(());
     }
     eprintln!("Warning: what started Chatty could read your passphrase and keys:");

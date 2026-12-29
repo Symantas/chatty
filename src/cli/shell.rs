@@ -4,9 +4,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::app::ChatList;
 use crate::chats::Conversation;
@@ -14,7 +15,7 @@ use crate::client::{ClientError, Contacts, Listener};
 use crate::crypto::PublicIdentity;
 use crate::files::{clean_name, file_saved, human_size, FilePart, OutgoingFile, Prepares, PreparesHere};
 use crate::invite::Invite;
-use crate::keystore::{KeyStore, KeyStoreError};
+use crate::keystore::{KeyStore, KeyStoreError, Relay};
 use crate::mesh::Mesh;
 use crate::screen::{chat_key, notice, BoxFuture, Clear, Line, Screen, Style, YES_OR_NO};
 
@@ -95,15 +96,25 @@ pub trait Messenger: Send + Sync {
         progress: Box<dyn FnMut(&FilePart) + Send>,
     ) -> BoxFuture<'static, std::result::Result<(), ClientError>>;
 
+    /// Connect with those in it who must be connected to first.
+    fn reach<'a>(&'a self, _: &'a Conversation) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Send to those who are connected with, and connect with nobody for it.
+    fn send_now<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
+        self.send(conversation, text)
+    }
+
     /// Who must be connected to first, as you appear offline: that takes a while.
     fn to_dial(&self, _: &Conversation) -> Vec<String> {
         vec![]
     }
 }
 
-/// Appearing online or offline: what to say of it once it is done.
+/// Appearing online or offline: what to say of it once it is done, or why it is not.
 pub trait Appear: Send + Sync {
-    fn appear(&self, online: bool) -> BoxFuture<'_, String>;
+    fn appear(&self, online: bool) -> BoxFuture<'_, std::result::Result<String, String>>;
 }
 
 impl Messenger for Mesh {
@@ -119,6 +130,14 @@ impl Messenger for Mesh {
     ) -> BoxFuture<'static, std::result::Result<(), ClientError>> {
         let mesh = self.clone();
         Box::pin(async move { Mesh::send_file(&mesh, &conversation, &file, progress).await })
+    }
+
+    fn reach<'a>(&'a self, conversation: &'a Conversation) -> BoxFuture<'a, ()> {
+        Box::pin(Mesh::reach(self, conversation))
+    }
+
+    fn send_now<'a>(&'a self, conversation: &'a Conversation, text: &'a str) -> BoxFuture<'a, std::result::Result<(), ClientError>> {
+        Box::pin(Mesh::send_now(self, conversation, text))
     }
 
     fn to_dial(&self, conversation: &Conversation) -> Vec<String> {
@@ -149,7 +168,7 @@ pub(super) fn which(name: &str) -> String {
 
 impl ChatState {
     /// The group, or the contact, called `name`.
-    fn find(&self, name: &str, group: bool) -> std::result::Result<Option<Conversation>, KeyStoreError> {
+    pub(super) fn find(&self, name: &str, group: bool) -> std::result::Result<Option<Conversation>, KeyStoreError> {
         if group {
             let members = self.store.group(name)?.filter(|members| !members.is_empty());
             return Ok(members.and_then(|members| Conversation::group_chat(name, members).ok()));
@@ -287,33 +306,95 @@ pub fn typed_path(text: &str) -> PathBuf {
     }
 }
 
-/// Send `text`, and show it as your own line if there is a clock for it.
-async fn deliver(client: &dyn Messenger, screen: &dyn Screen, clock: Option<fn() -> String>, conversation: &Conversation, text: &str) {
-    if let Err(e) = client.send(conversation, text).await {
-        return screen.show(notice(&format!("not sent: {e}")));
+/// What you say, on its way.
+#[derive(Clone)]
+enum Words {
+    Typed(String),
+    /// The message with this number, which the screen keeps encrypted until the moment it can be sent.
+    Kept(u32),
+}
+
+/// What came of it: your own line, or why it was not sent.
+type Sent = std::result::Result<Line, String>;
+
+/// How to send, and to whom.
+struct Way {
+    client: Arc<dyn Messenger>,
+    screen: Arc<dyn Screen>,
+    clock: fn() -> String,
+    conversation: Conversation,
+}
+
+impl Way {
+    /// None if the message is gone.
+    async fn deliver(&self, words: &Words) -> Option<Sent> {
+        let conversation = &self.conversation;
+        match words {
+            Words::Typed(text) => Some(self.sent(text, self.client.send(conversation, text).await)),
+            Words::Kept(number) => loop {
+                if !self.screen.ready(*number).await {
+                    return None;
+                }
+                self.client.reach(conversation).await;
+                // (else Chatty has locked meanwhile)
+                if let Some(text) = self.screen.message(*number) {
+                    return Some(self.sent(&text, self.client.send_now(conversation, &text).await));
+                }
+            },
+        }
     }
-    if let Some(clock) = clock {
-        let mut parts = vec![(Style::Time, format!("[{}] ", clock()))];
+
+    fn sent(&self, text: &str, result: std::result::Result<(), ClientError>) -> Sent {
+        result.map_err(|e| format!("not sent: {e}"))?;
+        let conversation = &self.conversation;
+        let mut parts = vec![(Style::Time, format!("[{}] ", (self.clock)()))];
         if conversation.group().is_some() {
             parts.push((Style::Group, format!("[{conversation}] ")));
         }
         parts.push((Style::Own, "you".into()));
         parts.push((Style::Plain, format!(": {text}")));
-        screen.show(Line::new(parts).in_chat(chat_key(conversation.name(), conversation.group().is_some()), false));
+        Ok(Line::new(parts).in_chat(chat_key(conversation.name(), conversation.group().is_some()), false))
     }
 }
 
 /// Opens your store anew, beside the one in use.
-type Stores = Arc<dyn Fn() -> Arc<KeyStore> + Send + Sync>;
+pub(super) type Stores = Arc<dyn Fn() -> Arc<KeyStore> + Send + Sync>;
 
 /// A change to your store that you asked for.
-type Change = Arc<dyn Fn(&KeyStore) -> std::result::Result<(), KeyStoreError> + Send + Sync>;
+pub(super) type Change = Arc<dyn Fn(&KeyStore) -> std::result::Result<(), KeyStoreError> + Send + Sync>;
 
-/// What came of one.
-enum Changed {
+/// What came of one. Unless it is done, all is as it was.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Changed {
     Done,
-    /// It is as it was, and this is why.
+    /// This is why.
     Refused(String),
+    /// You left the page for your passphrase, or Chatty locked meanwhile.
+    NotTyped,
+    /// This screen has no such page.
+    CannotAsk,
+}
+
+impl Changed {
+    /// Why it is not done, for who typed a command. `command` does the same in a terminal.
+    fn why_not(self, command: &str) -> Option<String> {
+        match self {
+            Changed::Done => None,
+            Changed::Refused(why) => Some(why),
+            Changed::NotTyped => Some("your passphrase was not typed".into()),
+            Changed::CannotAsk => Some(format!("this needs your passphrase: use '{command}' in a terminal")),
+        }
+    }
+}
+
+/// What an invite code is to you.
+pub(super) enum Invited {
+    Yourself,
+    New,
+    /// A contact, with the key you know.
+    Known,
+    /// The name of a contact, with another key.
+    OtherKey,
 }
 
 /// Turns typed lines into actions. Kept apart from networking so it is testable.
@@ -325,24 +406,36 @@ enum Changed {
 pub struct ChatShell {
     client: Arc<dyn Messenger>,
     pub state: Arc<ChatState>,
-    screen: Arc<dyn Screen>,
+    pub(super) screen: Arc<dyn Screen>,
     pub max_file_size: u64,
     ask: bool,
     echo: bool,
     /// The app: Enter on an empty line opens a menu of all you can do.
     menu: bool,
+    /// Chatty's own window, which has buttons: nothing that is said names a command.
+    pub(super) window: bool,
     clock: fn() -> String,
     /// Files being sent, in the background.
-    transfers: Vec<tokio::task::JoinHandle<()>>,
+    transfers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// The last message to each chat that waits for a connection: the next one goes after it.
-    waiting: HashMap<String, tokio::task::JoinHandle<()>>,
+    waiting: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     presence: Option<Arc<dyn Appear>>,
     /// Opens the files that you send, and cleans photos.
     prepares: Arc<dyn Prepares>,
     /// A store of its own, for a change that your passphrase is asked for.
-    stores: Stores,
+    pub(super) stores: Stores,
+    /// What only the launcher can do. None: there is none.
+    pub(super) launches: Option<Arc<dyn Launches>>,
+    /// Has this chat do what the settings of Chatty Guard in your store say now.
+    pub(super) follow_guard: fn(&KeyStore),
+    /// A recovery code that is on the screen, and doesn't count yet.
+    pub(super) code: Mutex<Option<PendingCode>>,
+    /// How often Chatty has locked: a code that was being made meanwhile is not kept.
+    pub(super) locked: AtomicU32,
+    /// Who has it sends, or turns the switch for friends: a message that you wrote after turning it waits for that.
+    pub(super) turn: tokio::sync::Mutex<()>,
     /// Why whatever is being sent, or waits for that, is to stop.
-    stopping: watch::Sender<Option<&'static str>>,
+    stopping: Mutex<watch::Sender<Option<&'static str>>>,
 }
 
 impl ChatShell {
@@ -356,13 +449,19 @@ impl ChatShell {
             ask: true,
             echo: false,
             menu: false,
+            window: false,
             clock,
-            transfers: Vec::new(),
-            waiting: HashMap::new(),
+            transfers: Mutex::default(),
+            waiting: Mutex::default(),
             presence: None,
             prepares: Arc::new(PreparesHere),
             stores: Arc::new(move || Arc::new(KeyStore::new(&home))),
-            stopping: watch::channel(None).0,
+            launches: None,
+            follow_guard: |_| {},
+            code: Mutex::default(),
+            locked: AtomicU32::new(0),
+            turn: tokio::sync::Mutex::default(),
+            stopping: Mutex::new(watch::channel(None).0),
         }
     }
 
@@ -375,6 +474,23 @@ impl ChatShell {
     pub fn for_app(mut self, app: bool) -> ChatShell {
         self.echo = app;
         self.menu = app;
+        self
+    }
+
+    /// For Chatty's own window, if this is it.
+    pub fn for_window(mut self, window: bool) -> ChatShell {
+        self.window = window;
+        self
+    }
+
+    pub fn with_launcher(mut self, launches: Option<Arc<dyn Launches>>) -> ChatShell {
+        self.launches = launches;
+        self
+    }
+
+    /// What has this chat follow the settings of Chatty Guard, once they changed.
+    pub fn with_guard(mut self, follow: fn(&KeyStore)) -> ChatShell {
+        self.follow_guard = follow;
         self
     }
 
@@ -404,11 +520,11 @@ impl ChatShell {
         self.screen.show(line.into());
     }
 
-    fn say(&self, text: &str) {
+    pub(super) fn say(&self, text: &str) {
         self.screen.show(notice(text));
     }
 
-    fn store(&self) -> &KeyStore {
+    pub(super) fn store(&self) -> &KeyStore {
         &self.state.store
     }
 
@@ -427,6 +543,13 @@ impl ChatShell {
             (Ok(c), Ok(g)) => (c.into_keys().collect::<Vec<_>>(), g.into_keys().collect::<Vec<_>>()),
             (Err(e), _) | (_, Err(e)) => return self.say(&format!("cannot use your contact list: {e}")),
         };
+        if self.window {
+            // (it shows all of that by itself)
+            if let [only] = &contacts[..] {
+                self.state.set_current(Some(Conversation::Direct(only.clone())));
+            }
+            return;
+        }
         if contacts.is_empty() {
             let how = if self.menu { "from the menu" } else { "with /add <code>" };
             self.say(&format!("no contacts yet. Send your invite code to a friend, and add theirs here {how}. {}", self.more()));
@@ -456,7 +579,7 @@ impl ChatShell {
     // --- talking -----------------------------------------------------------------
 
     /// Process one line. Returns false when the user wants to quit.
-    pub async fn handle_line(&mut self, line: &str) -> bool {
+    pub async fn handle_line(&self, line: &str) -> bool {
         let line = line.trim();
         if line.is_empty() {
             return true;
@@ -474,7 +597,7 @@ impl ChatShell {
                     Ok(true)
                 }
                 "/lock" => {
-                    if !self.screen.lock() {
+                    if !self.screen.lock("") {
                         self.say("only Chatty's full window can be locked: /quit is as good here");
                     }
                     Ok(true)
@@ -520,25 +643,50 @@ impl ChatShell {
         true
     }
 
-    async fn appear(&mut self, online: bool) {
-        let Some(presence) = self.presence.clone() else { return self.say("not possible here") };
+    async fn appear(&self, online: bool) {
+        if self.presence.is_some() {
+            self.say(if online { "going online..." } else { "going offline..." });
+        }
+        let said = self.be_reached(online).await.unwrap_or_else(|why| why);
+        self.say(&said);
+    }
+
+    pub(super) async fn be_reached(&self, online: bool) -> std::result::Result<String, String> {
+        let _turn = self.turn.lock().await;
+        let presence = self.presence.clone().ok_or("not possible here")?;
         if !online {
             // First: what still waits for a connection would make one afterwards, and show you to them.
             self.stop("you went offline").await;
         }
-        self.say(if online { "going online..." } else { "going offline..." });
-        self.say(&presence.appear(online).await);
+        presence.appear(online).await
     }
 
     /// Send `text`, at once or, if you appear offline and have no connection yet, once there is one.
-    async fn send(&mut self, conversation: &Conversation, text: &str) {
+    async fn send(&self, conversation: &Conversation, text: &str) {
+        let (screen, echo) = (self.screen.clone(), self.echo);
+        let tell = move |sent: Option<Sent>| match sent {
+            Some(Ok(line)) if echo => screen.show(line),
+            Some(Err(why)) => screen.show(notice(&why)),
+            _ => {}
+        };
+        self.send_words(conversation, Words::Typed(text.to_owned()), tell).await;
+    }
+
+    /// Send the message with this number that the screen keeps. What came of it is heard from the receiver.
+    pub(super) async fn send_kept(&self, conversation: &Conversation, number: u32) -> oneshot::Receiver<Option<Sent>> {
+        let (tell, heard) = oneshot::channel();
+        self.send_words(conversation, Words::Kept(number), |sent| drop(tell.send(sent))).await;
+        heard
+    }
+
+    /// `tell` hears what came of it, maybe later. None: the message is gone.
+    async fn send_words(&self, conversation: &Conversation, words: Words, tell: impl FnOnce(Option<Sent>) + Send + 'static) {
         let chat = chat_key(conversation.name(), conversation.group().is_some());
-        let (client, screen, clock) = (self.client.clone(), self.screen.clone(), self.echo.then_some(self.clock));
-        let (conversation, text) = (conversation.clone(), text.to_owned());
-        let before = self.waiting.remove(&chat).filter(|before| !before.is_finished());
-        let to_dial = client.to_dial(&conversation);
+        let way = Way { client: self.client.clone(), screen: self.screen.clone(), clock: self.clock, conversation: conversation.clone() };
+        let before = self.waiting.lock().unwrap().remove(&chat).filter(|before| !before.is_finished());
+        let to_dial = self.client.to_dial(conversation);
         if before.is_none() && to_dial.is_empty() {
-            return deliver(&*client, &*screen, clock, &conversation, &text).await;
+            return tell(way.deliver(&words).await);
         }
         if before.is_none() {
             self.say(&format!(
@@ -546,8 +694,7 @@ impl ChatShell {
                 to_dial.join(", ")
             ));
         }
-        let mut stopping = self.stopping.subscribe();
-        let called_off = self.stopping.subscribe();
+        let (mut stopping, called_off) = (self.stopping(), self.stopping());
         let sending = tokio::spawn(async move {
             let sending = async {
                 if let Some(before) = before {
@@ -556,15 +703,16 @@ impl ChatShell {
                 if called_off.borrow().is_some() {
                     return std::future::pending().await; // the one before ended for that: this one must not begin
                 }
-                deliver(&*client, &*screen, clock, &conversation, &text).await;
+                way.deliver(&words).await
             };
-            tokio::select! {
+            let sent = tokio::select! {
                 biased;
-                () = sending => {}
-                why = reason(&mut stopping) => screen.show(notice(&format!("not sent to {conversation}: {why}"))),
-            }
+                sent = sending => sent,
+                why = reason(&mut stopping) => Some(Err(format!("not sent to {}: {why}", way.conversation))),
+            };
+            tell(sent);
         });
-        self.waiting.insert(chat, sending);
+        self.waiting.lock().unwrap().insert(chat, sending);
     }
 
     fn clear(&self, rest: &str) {
@@ -594,7 +742,7 @@ impl ChatShell {
         Ok(())
     }
 
-    async fn msg(&mut self, rest: &str) -> std::result::Result<(), KeyStoreError> {
+    async fn msg(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
         let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
         if name.is_empty() || text.trim().is_empty() {
             self.say("usage: /msg <contact|group> <text>");
@@ -609,7 +757,7 @@ impl ChatShell {
     }
 
     /// A photo is cleaned first; any other file is sent only if you `insist`.
-    fn send_file(&mut self, rest: &str, insist: bool) -> std::result::Result<(), KeyStoreError> {
+    fn send_file(&self, rest: &str, insist: bool) -> std::result::Result<(), KeyStoreError> {
         if rest.is_empty() {
             let send = if insist { "/send!" } else { "/send" };
             self.say(&format!("usage: {send} <file>, or {send} <contact|group> <file>"));
@@ -636,6 +784,25 @@ impl ChatShell {
                 return Ok(());
             }
         };
+        self.send_prepared(conversation, outgoing);
+        Ok(())
+    }
+
+    /// A file that you chose in Chatty's own window for `conversation`, and agreed to there. `as_is`: also to what it
+    /// says about you, as that can't be taken out.
+    pub(super) fn send_chosen(&self, conversation: Option<Conversation>, file: std::result::Result<OutgoingFile, String>, as_is: bool) {
+        // (as it is now in your store: a contact may be removed since, and a group have others in it)
+        let to = conversation.and_then(|c| self.state.find(c.name(), c.group().is_some()).ok().flatten());
+        let refused = match (to, file) {
+            (_, Err(why)) => why.split(". To send it as it is").next().unwrap_or_default().to_owned(),
+            (None, Ok(_)) => "the chat that you chose it for is gone".into(),
+            (Some(_), Ok(file)) if !file.cleaned && !as_is => "what it says about you could not be taken out of it".into(),
+            (Some(to), Ok(file)) => return self.send_prepared(to, file),
+        };
+        self.say(&format!("not sent: {refused}"));
+    }
+
+    fn send_prepared(&self, conversation: Conversation, outgoing: OutgoingFile) {
         // You see your own name for it, your friend the one that says nothing.
         let own_name = clean_name(&outgoing.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let how = if outgoing.cleaned { "cleaned" } else { "NOT cleaned" };
@@ -644,9 +811,10 @@ impl ChatShell {
             human_size(outgoing.size),
             outgoing.name
         ));
-        let (client, screen, mut stopping) = (self.client.clone(), self.screen.clone(), self.stopping.subscribe());
-        self.transfers.retain(|t| !t.is_finished());
-        self.transfers.push(tokio::spawn(async move {
+        let (client, screen, mut stopping) = (self.client.clone(), self.screen.clone(), self.stopping());
+        let mut transfers = self.transfers.lock().unwrap();
+        transfers.retain(|t| !t.is_finished());
+        transfers.push(tokio::spawn(async move {
             let (name, to) = (own_name, conversation.to_string());
             let mut shown = 0; // percent
             let (progress_screen, progress_name, progress_to) = (screen.clone(), name.clone(), to.clone());
@@ -668,23 +836,27 @@ impl ChatShell {
             };
             screen.show(notice(&said));
         }));
-        Ok(())
     }
 
     /// Stop sending files, and what waits for a connection.
-    pub async fn close(&mut self) {
+    pub async fn close(&self) {
+        self.drop_code().await;
         self.stop("the chat ended").await;
     }
 
-    async fn stop(&mut self, why: &'static str) {
-        let _ = self.stopping.send(Some(why));
-        for (_, waiting) in self.waiting.drain() {
-            let _ = waiting.await;
+    pub(super) async fn stop(&self, why: &'static str) {
+        // (what comes next is not meant)
+        let stopping = std::mem::replace(&mut *self.stopping.lock().unwrap(), watch::channel(None).0);
+        let _ = stopping.send(Some(why));
+        let waiting: Vec<_> = self.waiting.lock().unwrap().drain().map(|(_, waiting)| waiting).collect();
+        let transfers = std::mem::take(&mut *self.transfers.lock().unwrap());
+        for task in waiting.into_iter().chain(transfers) {
+            let _ = task.await;
         }
-        for transfer in self.transfers.drain(..) {
-            let _ = transfer.await;
-        }
-        self.stopping = watch::channel(None).0; // what comes next is not meant
+    }
+
+    fn stopping(&self) -> watch::Receiver<Option<&'static str>> {
+        self.stopping.lock().unwrap().subscribe()
     }
 
     fn verify(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
@@ -740,9 +912,8 @@ impl ChatShell {
     }
 
     /// Change your store. Your identity key signs that, and is not in memory while you chat: so your passphrase is asked
-    /// for, with `why`. What it opens signs this change and nothing else, and is wiped again. `command` does the same
-    /// in a terminal, for a screen that has no page to ask on.
-    async fn change(&self, why: &str, command: &str, change: Change) -> std::result::Result<Changed, KeyStoreError> {
+    /// for, with `why`. What it opens signs this change and nothing else, and is wiped again.
+    pub(super) async fn change(&self, why: &str, change: Change) -> std::result::Result<Changed, KeyStoreError> {
         // All but the signature is looked at first, so that you are not asked in vain.
         match change(self.store()) {
             Ok(()) => return Ok(Changed::Done),
@@ -760,8 +931,8 @@ impl ChatShell {
             },
         );
         match self.screen.passphrase_for(why.to_owned(), check).await {
-            None => return Ok(Changed::Refused(format!("this needs your passphrase: use '{command}' in a terminal"))),
-            Some(false) => return Ok(Changed::Refused("your passphrase was not typed".into())),
+            None => return Ok(Changed::CannotAsk),
+            Some(false) => return Ok(Changed::NotTyped),
             Some(true) => {}
         }
         let came = came.lock().unwrap().take();
@@ -792,7 +963,7 @@ impl ChatShell {
     }
 
     /// Returns Ok(false) when you left the chat instead of answering.
-    async fn add(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
+    async fn add(&self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
         if rest.is_empty() {
             self.say("usage: /add <invite code>   (the chatty3.... line a friend sent you)");
             return Ok(true);
@@ -804,16 +975,30 @@ impl ChatShell {
                 return Ok(true);
             }
         };
-        if invite.username == self.store().username()? || invite.key == self.store().public_key()? {
-            self.say("not added: that is your own invite code. Send it to friends, and add theirs");
-            return Ok(true);
+        match self.invited(&invite)? {
+            Invited::Yourself => self.say("not added: that is your own invite code. Send it to friends, and add theirs"),
+            Invited::Known => {
+                self.say(&format!("{0} is a contact already. /to {0} to talk", invite.username));
+                self.note_address(&invite).await?;
+            }
+            Invited::OtherKey => self.say(&format!(
+                "not added: {0} is already stored with a DIFFERENT key. If you have verified the new one with them, \
+                 /remove {0} first, then add it",
+                invite.username
+            )),
+            Invited::New => return Ok(self.verify_and_add(&invite).await?.is_some()),
         }
-        if self.store().contact(&invite.username)? == Some(invite.key) {
-            self.say(&format!("{0} is a contact already. /to {0} to talk", invite.username));
-            self.note_address(&invite).await?;
-            return Ok(true);
-        }
-        Ok(self.verify_and_add(&invite).await?.is_some())
+        Ok(true)
+    }
+
+    pub(super) fn invited(&self, invite: &Invite) -> std::result::Result<Invited, KeyStoreError> {
+        let own = self.store().snapshot()?;
+        Ok(match own.contacts.get(&invite.username) {
+            _ if invite.username == own.username || invite.key == own.public_key => Invited::Yourself,
+            None => Invited::New,
+            Some(key) if *key == invite.key => Invited::Known,
+            Some(_) => Invited::OtherKey,
+        })
     }
 
     /// Save the address in a contact's invite, and the key they find yours with, if you have
@@ -827,41 +1012,47 @@ impl ChatShell {
                 describe_relay(&invite.inbox)
             ));
         } else if !self.store().snapshot()?.clients.contains_key(name) {
-            let (theirs, key) = (name.clone(), invite.key);
-            let (inbox, client) = (invite.inbox.clone(), invite.client);
-            let change = move |store: &KeyStore| {
-                if store.contact(&theirs)? != Some(key) {
-                    return Err(KeyStoreError::refused(format!("{theirs} is no contact any more")));
-                }
-                store.set_address(&theirs, inbox.clone(), client)
-            };
-            match self.change(&format!("Your passphrase, to save {name}'s address."), "chatty add <code>", Arc::new(change)).await? {
-                Changed::Done => self.say_address(name),
-                Changed::Refused(e) => self.say(&format!("{name}'s address is not saved: {e}")),
+            match self.save_address(invite, |_| true).await?.why_not("chatty add <code>") {
+                None => self.say(&self.address_saved(name)),
+                Some(e) => self.say(&format!("{name}'s address is not saved: {e}")),
             }
         }
         Ok(())
     }
 
-    fn say_address(&self, name: &str) {
-        self.say(&format!(
-            "saved {name}'s address. {name} needs your invite code too, if they do not have it yet (/invite): you find each \
+    /// Take the address in a contact's invite, if their key is still that one, and the address you have for them now is `still` right.
+    pub(super) async fn save_address(
+        &self,
+        invite: &Invite,
+        still: impl Fn(Option<&Relay>) -> bool + Send + Sync + 'static,
+    ) -> std::result::Result<Changed, KeyStoreError> {
+        let (theirs, key) = (invite.username.clone(), invite.key);
+        let (inbox, client) = (invite.inbox.clone(), invite.client);
+        let change = move |store: &KeyStore| {
+            if store.contact(&theirs)? != Some(key) {
+                return Err(KeyStoreError::refused(format!("{theirs} is no contact any more")));
+            }
+            if !still(store.inbox(&theirs)?.as_ref()) {
+                return Err(KeyStoreError::refused("the address that you had changed in the meantime: look at the code again"));
+            }
+            store.set_address(&theirs, inbox.clone(), client)
+        };
+        self.change(&format!("Your passphrase, to save {}'s address.", invite.username), Arc::new(change)).await
+    }
+
+    pub(super) fn address_saved(&self, name: &str) -> String {
+        let how = if self.window { "" } else { " (/invite)" };
+        format!(
+            "saved {name}'s address. {name} needs your invite code too, if they do not have it yet{how}: you find each \
              other only once both have added the other. Tor starts again for it, so other friends go offline for a minute or so"
-        ));
+        )
     }
 
     /// Compare safety numbers with whose invite it is, then add them, with their address. Some(true)
     /// if added, None if you left the chat instead of answering, else Some(false)
     /// (and you are told why).
-    async fn verify_and_add(&mut self, invite: &Invite) -> std::result::Result<Option<bool>, KeyStoreError> {
+    async fn verify_and_add(&self, invite: &Invite) -> std::result::Result<Option<bool>, KeyStoreError> {
         let (name, key) = (invite.username.as_str(), invite.key);
-        if self.store().contact(name)?.is_some() {
-            self.say(&format!(
-                "not added: {name} is already stored with a DIFFERENT key. If you have verified the new one with them, \
-                 /remove {name} first, then add it"
-            ));
-            return Ok(Some(false));
-        }
         if self.needs_terminal("chatty add <code>") {
             return Ok(Some(false));
         }
@@ -882,16 +1073,7 @@ impl ChatShell {
             }
             Some(true) => {}
         }
-        let (theirs, inbox, client) = (name.to_owned(), invite.inbox.clone(), invite.client);
-        let change = move |store: &KeyStore| {
-            store.add_contact(&theirs, key)?;
-            // Both, or neither: you confirmed one thing.
-            store.set_address(&theirs, inbox.clone(), client).inspect_err(|_| {
-                let _ = store.remove_contact(&theirs);
-            })
-        };
-        let why = format!("Your passphrase, to add {name}. Their safety number: {}", key.fingerprint());
-        if let Changed::Refused(e) = self.change(&why, "chatty add <code>", Arc::new(change)).await? {
+        if let Some(e) = self.add_compared(invite).await?.why_not("chatty add <code>") {
             self.say(&format!("{name} not added: {e}"));
             return Ok(Some(false));
         }
@@ -903,11 +1085,25 @@ impl ChatShell {
         } else {
             self.say(&format!("added {name}; talk to them with /to {name}"));
         }
-        self.say_address(name);
+        self.say(&self.address_saved(name));
         Ok(Some(true))
     }
 
-    async fn remove(&mut self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
+    /// Add who sent this invite, and their address. You compared the numbers, and they are the same.
+    pub(super) async fn add_compared(&self, invite: &Invite) -> std::result::Result<Changed, KeyStoreError> {
+        let (theirs, key, inbox, client) = (invite.username.clone(), invite.key, invite.inbox.clone(), invite.client);
+        let why = format!("Your passphrase, to add {theirs}. Their safety number: {}", key.fingerprint());
+        let change = move |store: &KeyStore| {
+            store.add_contact(&theirs, key)?;
+            // Both, or neither: you confirmed one thing.
+            store.set_address(&theirs, inbox.clone(), client).inspect_err(|_| {
+                let _ = store.remove_contact(&theirs);
+            })
+        };
+        self.change(&why, Arc::new(change)).await
+    }
+
+    async fn remove(&self, rest: &str) -> std::result::Result<bool, KeyStoreError> {
         if rest.is_empty() {
             self.say("usage: /remove <contact>");
             return Ok(true);
@@ -929,6 +1125,15 @@ impl ChatShell {
             }
             Some(true) => {}
         }
+        match self.remove_known(rest, key).await?.why_not(&format!("chatty remove-contact {rest}")) {
+            Some(e) => self.say(&format!("kept {rest}: {e}")),
+            None => self.say(&removed(rest)),
+        }
+        Ok(true)
+    }
+
+    /// Remove the contact called `rest`, if that is still the one with this key.
+    pub(super) async fn remove_known(&self, rest: &str, key: PublicIdentity) -> std::result::Result<Changed, KeyStoreError> {
         let name = rest.to_owned();
         let change = move |store: &KeyStore| {
             if store.contact(&name)? != Some(key) {
@@ -936,16 +1141,13 @@ impl ChatShell {
             }
             store.remove_contact(&name)
         };
-        let command = format!("chatty remove-contact {rest}");
-        if let Changed::Refused(e) = self.change(&format!("Your passphrase, to remove {rest}."), &command, Arc::new(change)).await? {
-            self.say(&format!("kept {rest}: {e}"));
-            return Ok(true);
+        let changed = self.change(&format!("Your passphrase, to remove {rest}."), Arc::new(change)).await?;
+        if changed == Changed::Done {
+            if let Some(current) = self.current().filter(|c| c.recipients().iter().any(|r| r == rest)) {
+                self.state.open(current.group().is_some().then_some(current));
+            }
         }
-        if let Some(current) = self.current().filter(|c| c.recipients().iter().any(|r| r == rest)) {
-            self.state.open(current.group().is_some().then_some(current));
-        }
-        self.say(&format!("removed {rest}. Tor starts again so that they no longer find you: other friends go offline for a minute or so"));
-        Ok(true)
+        Ok(changed)
     }
 
     async fn new_group(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
@@ -956,11 +1158,8 @@ impl ChatShell {
             self.say("usage: /newgroup <name> <contact> [<contact>...]");
             return Ok(());
         }
-        let why = format!("Your passphrase, to make the group {name}: {}.", members.join(", "));
         let command = format!("chatty group create {name} {}", members.join(" "));
-        let (group, them) = (name.to_owned(), members.clone());
-        let change = move |store: &KeyStore| store.create_group(&group, &them);
-        if let Changed::Refused(e) = self.change(&why, &command, Arc::new(change)).await? {
+        if let Some(e) = self.make_group(name, &members).await?.why_not(&command) {
             self.say(&format!("no group made: {e}"));
             return Ok(());
         }
@@ -971,6 +1170,12 @@ impl ChatShell {
         Ok(())
     }
 
+    pub(super) async fn make_group(&self, name: &str, members: &[String]) -> std::result::Result<Changed, KeyStoreError> {
+        let why = format!("Your passphrase, to make the group {name}: {}.", members.join(", "));
+        let (group, them) = (name.to_owned(), members.to_vec());
+        self.change(&why, Arc::new(move |store| store.create_group(&group, &them))).await
+    }
+
     async fn group_add(&self, rest: &str) -> std::result::Result<(), KeyStoreError> {
         let (name, member) = rest.split_once(' ').unwrap_or((rest, ""));
         let member = member.trim();
@@ -978,19 +1183,28 @@ impl ChatShell {
             self.say("usage: /groupadd <group> <contact>");
             return Ok(());
         }
-        let (group, them) = (name.to_owned(), member.to_owned());
-        let change = move |store: &KeyStore| store.add_group_member(&group, &them);
-        let (why, command) = (format!("Your passphrase, to add {member} to {name}."), format!("chatty group add {name} {member}"));
-        if let Changed::Refused(e) = self.change(&why, &command, Arc::new(change)).await? {
-            self.say(&format!("not added: {e}"));
-            return Ok(());
+        match self.grow_group(name, member).await?.why_not(&format!("chatty group add {name} {member}")) {
+            Some(e) => self.say(&format!("not added: {e}")),
+            None => self.say(&format!("added {member} to {name}")),
         }
-        if let Some(current) = self.current().filter(|c| c.group() == Some(name)) {
-            self.state.open(Some(current)); // send to the new member too
-        }
-        self.say(&format!("added {member} to {name}"));
         Ok(())
     }
+
+    pub(super) async fn grow_group(&self, name: &str, member: &str) -> std::result::Result<Changed, KeyStoreError> {
+        let (group, them) = (name.to_owned(), member.to_owned());
+        let change = move |store: &KeyStore| store.add_group_member(&group, &them);
+        let changed = self.change(&format!("Your passphrase, to add {member} to {name}."), Arc::new(change)).await?;
+        if changed == Changed::Done {
+            if let Some(current) = self.current().filter(|c| c.group() == Some(name)) {
+                self.state.open(Some(current)); // send to the new member too
+            }
+        }
+        Ok(changed)
+    }
+}
+
+pub(super) fn removed(name: &str) -> String {
+    format!("removed {name}. Tor starts again so that they no longer find you: other friends go offline for a minute or so")
 }
 
 /// Wait until sending is to stop: why.

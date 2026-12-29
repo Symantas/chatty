@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2026 Symantas
-//
 // Chatty's kernel guard: an eBPF LSM program, run by the kernel in ring 0.
 //
 // The kernel accepts LSM programs only under a GPL-compatible licence, so this

@@ -195,14 +195,14 @@ impl Person {
         let over = Over::default();
         #[cfg(windows)]
         let (to_network, launcher) = {
-            let made = chatty::parts::start::make(|_| vec!["--exact", "a_part_of_chatty", "--nocapture"]).unwrap();
+            let made = chatty::parts::start::make(|_| vec!["--exact", "a_part_of_chatty", "--nocapture"], false).unwrap();
             let (pids, (keeps, begun)) = (launcher::Pids::default(), made.saves);
             let serving = launcher::Serving::start(made.to_key_holder, made.to_network, Some(made.to_files), pids).unwrap();
             serving.save(keeps, begun).unwrap();
-            let others = made.key_holder.others().unwrap();
+            let (others, _) = made.key_holder.others().unwrap();
             // (they end with their links)
             std::mem::forget(made.workers);
-            let (launcher, home) = (Arc::new(others.launcher), self._dir.path());
+            let (launcher, home) = (others.launcher, self._dir.path());
             let start = chatty::parts::files::Files::start;
             let handles = start(others.files, launcher.clone(), home, &home.join("downloads"), over.clone()).unwrap();
             *self.handles.lock().unwrap() = Some(Arc::new(handles));
@@ -219,7 +219,7 @@ impl Person {
             let [(a, x), (b, y), (c, z)] = std::array::from_fn(|_| pair().unwrap());
             std::thread::spawn(move || {
                 let folder = files::begin(&x, |_| Ok(())).unwrap().unwrap();
-                files::run([x, y, z], files_to_launcher, folder).unwrap();
+                files::run([x, y, z], files_to_launcher, folder, None).unwrap();
             });
             launcher::Serving::start(launcher_to_us, launcher_to_network, Some(launcher_to_files), launcher::Pids::default()).unwrap();
             let (launcher, home) = (Arc::new(launcher::Launcher::new(to_launcher).unwrap()), self._dir.path());

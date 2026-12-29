@@ -88,7 +88,7 @@ pub(crate) use respond::{give_back_terminal, stopping};
 pub(crate) use respond::{launcher_erases, DEBUGGED_EXIT};
 pub use tools::{known_tool, EXTRA_TOOLS, KNOWN_TOOLS};
 #[cfg(windows)]
-pub(crate) use windows::{asking_windows, threads_of_part};
+pub(crate) use windows::{asking_windows, threads_now, threads_of_part};
 
 /// Set to 1 to allow debugging Chatty, in one built with `--features debugging`. Any other ignores it.
 pub const ALLOW_DEBUGGING: &str = "CHATTY_ALLOW_DEBUGGING";

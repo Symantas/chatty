@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use crate::install::Place;
 use crate::json::{self, Value};
-use crate::keystore::{is_there, no_follow, read_private, sync_parent, write_private, KeyStore};
+use crate::keystore::{is_there, make_private_dir, no_follow, read_private, sync_parent, write_private, KeyStore};
 use crate::profiles::{self, profile_homes};
 use crate::tor_auth;
 
@@ -33,8 +33,6 @@ use crate::tor_auth;
 pub const MARKER: &str = "wipe.pending";
 const FORMAT: &str = "chatty-wipe-v1";
 const KEY: &str = "identity.key";
-/// The folder with the other profiles' homes.
-const PROFILES: &str = "profiles";
 /// How many names of what stays are shown.
 const SHOWN: usize = 20;
 
@@ -185,11 +183,12 @@ pub fn pending(home: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(Some(home.to_path_buf()));
     }
     let main = profiles::base(home);
-    if Marker::read(main)?.is_some_and(|marker| marker.choices.all) {
-        return Ok(Some(main.to_path_buf()));
+    if Marker::read(&main)?.is_some_and(|marker| marker.choices.all) {
+        return Ok(Some(main));
     }
     // Another profile's, whose key is there until somebody goes on. (What is wrong with a marker is said when that one is opened.)
-    let others = std::iter::once(main.to_path_buf()).chain(profile_homes(main).unwrap_or_default());
+    let profiles = profile_homes(&main).unwrap_or_default();
+    let others = std::iter::once(main).chain(profiles);
     Ok(others.into_iter().find(|other| matches!(Marker::read(other), Ok(Some(_)))))
 }
 
@@ -206,6 +205,10 @@ pub fn chosen(home: &Path) -> Result<Choices, String> {
 pub fn start(home: &Path, choices: Choices, tools: &Tools) -> Step<Report> {
     let mut eraser = Eraser { tools, main: home, report: Report::default() };
     let marker = Marker { choices, device: None };
+    if !is_there(home) {
+        // The default one is gone already, and others stay beside it: the marker needs a place all the same.
+        let _ = make_private_dir(home);
+    }
     eraser.mark(home, &marker)?;
     eraser.all(home, marker)?;
     Ok(eraser.report)
@@ -389,6 +392,12 @@ impl Eraser<'_> {
 
     /// The last of a home: its marker, and the folder if nothing else is in it.
     fn unmark(&mut self, home: &Path) -> Step {
+        if !profiles::is_profile(home) {
+            self.profiles_folder(&home.join(profiles::BEFORE))?;
+            if let Some(folder) = profiles::folder(home) {
+                self.profiles_folder(&folder)?;
+            }
+        }
         self.remove(&home.join(format!("{MARKER}.tmp")), false)?;
         self.remove(&home.join(MARKER), false)?;
         self.sync(home);
@@ -396,10 +405,22 @@ impl Eraser<'_> {
         if self.holds_ours(home) && !is_folder(home) {
             self.report.kept.push(format!("{} (a link, and the folder it leads to)", home.display()));
         }
-        if profiles::is_profile(home) {
-            self.remove_folder(&profiles::base(home).join(PROFILES))?;
+        if let Some(folder) = home.parent().filter(|_| profiles::is_profile(home)) {
+            self.profiles_folder(folder)?;
         }
         Ok(())
+    }
+
+    /// The folder of all profiles, if none is in it any more.
+    fn profiles_folder(&mut self, folder: &Path) -> Step {
+        const OURS: [&str; 2] = [profiles::MOVING, profiles::MARK];
+        let names = if is_folder(folder) { names(folder) } else { vec![] };
+        if names.iter().all(|name| OURS.contains(&name.as_str())) {
+            for name in names {
+                self.remove(&folder.join(name), false)?;
+            }
+        }
+        self.remove_folder(folder)
     }
 
     // --- what opens everything else ---
@@ -482,6 +503,10 @@ impl Eraser<'_> {
         for folder in [home, &inbox, &onion, &tor] {
             self.name_what_is_left(folder, &[home, &inbox, &onion, &tor, &received]);
         }
+        let beside = profiles::folder(home).filter(|folder| !profiles::is_profile(home) && is_folder(folder));
+        if let Some(folder) = beside.filter(|_| home == self.main && !choices.all) {
+            self.report.kept.push(format!("{} (your other profiles: 'chatty wipe --all' erases them too)", folder.display()));
+        }
         Ok(())
     }
 
@@ -519,7 +544,7 @@ impl Eraser<'_> {
             }
             let what = match fs::symlink_metadata(&path) {
                 Ok(info) if info.file_type().is_symlink() => " (a link: it was not followed)",
-                Ok(info) if info.is_dir() && name == PROFILES => " (your other profiles: 'chatty wipe --all' erases them too)",
+                Ok(info) if info.is_dir() && name == profiles::BEFORE => " (your other profiles: 'chatty wipe --all' erases them too)",
                 Ok(info) if info.is_dir() => " (a folder)",
                 _ => " (not Chatty's)",
             };
@@ -788,6 +813,7 @@ mod tests {
                 put(&this.received().join(name), "from a friend");
             }
             put(&this.profile().join("received/bob/work.pdf"), "from a friend");
+            put(&this.root().join("home-profiles").join(profiles::MARK), "");
             for name in PROGRAM {
                 put(&this.root().join(name), "program");
             }
@@ -810,7 +836,7 @@ mod tests {
             self.root().join("home")
         }
         fn profile(&self) -> PathBuf {
-            self.home().join("profiles").join("work")
+            self.root().join("home-profiles").join("work")
         }
         fn received_of(&self, home: &Path) -> PathBuf {
             if home == self.home() {
@@ -982,7 +1008,7 @@ mod tests {
         here.check_foreign("after the erase");
         assert_eq!(here.files(), here.names_of_foreign());
         assert!(here.keeper.0.lock().unwrap().is_empty() && here.anchor.0.lock().unwrap().is_none(), "the keyring forgot it all");
-        assert!(!here.profile().exists() && !here.home().join("profiles").exists());
+        assert!(!here.profile().exists() && !here.root().join("home-profiles").exists());
         // What stayed in Chatty's own folders is named.
         let kept = report.kept.join("\n");
         for name in ["notes.txt", "server.key", "store.json.backup"] {
@@ -1027,6 +1053,64 @@ mod tests {
         assert!(!here.profile().join(KEY).exists() && here.home().join(KEY).exists());
     }
 
+    /// Of two profiles, one is still in the default one's home.
+    #[test]
+    fn an_erase_half_way_through_a_move_leaves_no_keys() {
+        let half_moved = || {
+            let here = Computer::new();
+            let late = here.home().join("profiles").join("late");
+            let store = here.store(&late).with_kdf_cost(LOG_N);
+            let (device, _) = store.new_device().unwrap();
+            store.create_tied("heron", b"pw", Some(&device)).unwrap();
+            put(&here.home().join("profiles").join(profiles::MOVING), "");
+            (here, late)
+        };
+        let choices = || Choices { all: true, ..Choices::default() };
+        let (here, _) = half_moved();
+        let (_, steps) = here.with_power(usize::MAX, |tools| start(&here.home(), choices(), tools).unwrap());
+        for cut in 1..=steps {
+            let (here, late) = half_moved();
+            let _ = here.with_power(cut, |tools| start(&here.home(), choices(), tools));
+            // The next start moves nothing before the erase is done.
+            if let Some(home) = pending(&here.home()).unwrap() {
+                assert!(profiles::move_beside(&here.home()).is_empty(), "{cut}");
+                let (report, _) = here.with_power(usize::MAX, |tools| finish(&home, chosen(&home).unwrap(), tools).unwrap());
+                assert!(report.unwrap().unfinished.is_empty(), "{cut}");
+            }
+            for home in [here.home(), here.profile(), late] {
+                assert!(!is_there(&home.join(KEY)) && !is_there(&home.join("store.json")), "{} {cut}", home.display());
+            }
+            assert!(here.keeper.0.lock().unwrap().is_empty(), "{cut}");
+            assert!(!is_there(&here.home().join("profiles")), "{cut}");
+        }
+    }
+
+    #[test]
+    fn the_others_are_erased_after_the_default_one_is_gone() {
+        let here = Computer::new();
+        fs::remove_dir_all(here.home()).unwrap();
+        let (report, _) = here.with_power(usize::MAX, |tools| {
+            start(&here.home(), Choices { all: true, received: vec!["bob".into()], program: false }, tools).unwrap()
+        });
+        assert!(report.unfinished.is_empty() && report.notes.is_empty(), "{report}");
+        assert!(!here.home().exists() && !here.root().join("home-profiles").exists());
+    }
+
+    /// Wherever that home is, and wherever its profiles are.
+    #[test]
+    fn an_erase_of_all_finds_the_profiles_of_a_home_in_a_folder_called_like_one_of_profiles() {
+        let here = Computer::new();
+        let home = here.root().join("my-profiles").join("chatty");
+        let (late, moved) = (home.join("profiles").join("late"), here.root().join("my-profiles").join("chatty-profiles"));
+        for home in [&home, &late, &moved.join("work")] {
+            put(&home.join(KEY), "x");
+        }
+        put(&moved.join(profiles::MARK), "");
+        let (report, _) = here.with_power(usize::MAX, |tools| start(&home, Choices { all: true, ..Choices::default() }, tools).unwrap());
+        assert!(report.unfinished.is_empty() && !here.root().join("my-profiles").join("chatty").exists() && !moved.exists(), "{report}");
+        assert!(here.home().join(KEY).exists() && here.profile().join(KEY).exists(), "another home's");
+    }
+
     #[test]
     fn a_home_with_only_chattys_files_goes_too() {
         let here = Computer::new();
@@ -1046,7 +1130,7 @@ mod tests {
         let after = here.files();
         for file in before
             .iter()
-            .filter(|file| file.starts_with("Downloads") || file.starts_with("home/profiles") || PROGRAM.contains(&file.as_str()))
+            .filter(|file| file.starts_with("Downloads") || file.starts_with("home-profiles") || PROGRAM.contains(&file.as_str()))
         {
             assert!(after.contains(file), "{file} went");
         }
