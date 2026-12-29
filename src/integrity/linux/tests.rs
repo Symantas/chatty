@@ -439,11 +439,11 @@ fn a_program_that_only_root_can_read_is_compared_with_what_root_wrote_down() {
                 let mut copy = original[m.offset as usize..(m.offset + length) as usize].to_vec();
                 copy.resize((m.end - m.start) as usize, 0);
                 let at = copy.as_ptr() as u64;
-                assert_eq!(hash(at, at + length).unwrap(), expected);
+                assert_eq!(sha256(at, at + length).unwrap(), expected);
                 (m.start, m.end) = (at, at + (m.end - m.start));
                 assert!(!matches_file(m).unwrap());
                 copy[length as usize - 1] ^= 1;
-                assert_ne!(hash(at, at + length).unwrap(), expected, "one byte of its code is another");
+                assert_ne!(sha256(at, at + length).unwrap(), expected, "one byte of its code is another");
                 assert!(!matches_file(m).unwrap());
                 m.path += ".gone";
                 assert!(matches_file(m).is_err(), "nothing to compare it with");
@@ -524,4 +524,23 @@ fn refuse_openat2() {
         assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, zero, zero, zero), 0);
         assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER as libc::c_ulong, &program), 0);
     }
+}
+
+/// Each look hashes all of the code: a change of any byte shows, wherever it is in the parts that are read.
+#[test]
+fn a_change_of_any_byte_changes_the_hash() {
+    let mut code = vec![7u8; 2 * PART + 5000];
+    let hash_now = |code: &[u8]| {
+        let start = code.as_ptr() as u64;
+        (hash(start, start + code.len() as u64).unwrap(), sha256(start, start + code.len() as u64).unwrap())
+    };
+    let before = hash_now(&code);
+    assert_eq!(before.1, <[u8; 32]>::from(Sha256::digest(&code)));
+    for at in [0, 1, PART - 1, PART, 2 * PART - 1, 2 * PART, code.len() - 1] {
+        code[at] ^= 1;
+        let now = hash_now(&code);
+        assert!(now.0 != before.0 && now.1 != before.1, "byte {at}");
+        code[at] ^= 1;
+    }
+    assert_eq!(hash_now(&code), before);
 }

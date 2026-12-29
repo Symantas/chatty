@@ -128,15 +128,15 @@ pub fn hash(start: u64, end: u64) -> Option<[u8; 32]> {
 
 /// The hash of whatever is at `start..end` in this process.
 pub fn hash_memory(start: u64, end: u64) -> Option<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; ((end.saturating_sub(start)) as usize).min(1 << 20)];
+    let mut hasher = CodeHasher::new();
+    let mut buffer = vec![0u8; ((end.saturating_sub(start)) as usize).min(PART)];
     let mut at = start;
     while at < end {
         let n = ((end - at) as usize).min(buffer.len());
         if !read_own(at, &mut buffer[..n]) {
             return None; // unloaded: nothing to compare
         }
-        digest(&buffer[..n], &mut hasher);
+        hasher.update(&buffer[..n]);
         at += n as u64;
     }
     Some(hasher.finalize().into())

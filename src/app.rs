@@ -86,6 +86,11 @@ pub const CONNECTED: &str = "connected";
 pub const KEEP_LINES: usize = 2000;
 /// How often the list of chats is read again (changes made in another terminal).
 pub const REFRESH: Duration = Duration::from_secs(3);
+/// How long the terminal's reader waits before it looks whether the chat has ended,
+const READ: Duration = Duration::from_millis(100);
+/// and where it is woken for that.
+#[cfg(unix)]
+const READ_AGAIN: Duration = Duration::from_secs(2);
 
 const MENU_KEY: &str = "F1 menu";
 const KEYS: &str = "   ↑ ↓ friends   PgUp read back   Ctrl-L lock   Ctrl-Q quit";
@@ -1192,9 +1197,17 @@ async fn run(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let reading = stop.clone();
+    // Where the system says when the window gets another size, the reader can sleep until something happens.
+    #[cfg(unix)]
+    let mut resized =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok().filter(|_| secret_input::can_wake());
+    #[cfg(unix)]
+    let wait = if resized.is_some() { READ_AGAIN } else { READ };
+    #[cfg(not(unix))]
+    let wait = READ;
     let reader = std::thread::spawn(move || {
         while !reading.load(Ordering::SeqCst) {
-            if secret_input::poll(Duration::from_millis(100)).unwrap_or(false) {
+            if secret_input::poll(wait).unwrap_or(false) {
                 match secret_input::read() {
                     Ok(event) => {
                         if events_tx.send(Box::new(event)).is_err() {
@@ -1265,7 +1278,18 @@ async fn run(
         let again = moving || changed;
         moved = again;
         changed = true;
+        #[cfg(unix)]
+        let another_size = async {
+            match &mut resized {
+                Some(resized) => drop(resized.recv().await),
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let another_size = std::future::pending::<()>();
         tokio::select! {
+            // (the reader says what it is)
+            () = another_size => secret_input::wake(),
             event = events.recv() => match event {
                 Some(event) => {
                     let mut together = vec![*event];
@@ -1318,6 +1342,7 @@ async fn run(
         }
     };
     stop.store(true, Ordering::SeqCst);
+    secret_input::wake();
     let _ = tokio::task::spawn_blocking(move || reader.join()).await;
     window.close(false);
     if let Some(erasing) = erasing {

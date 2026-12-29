@@ -122,17 +122,33 @@ fn read_own(start: u64, into: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The hash of our memory at `start..end`, to compare with another one from here.
 pub fn hash(start: u64, end: u64) -> io::Result<[u8; 32]> {
+    let mut hasher = CodeHasher::new();
+    read_through(start, end, |part| {
+        hasher.update(part);
+    })?;
+    Ok(hasher.finalize().into())
+}
+
+/// The same as SHA-256, as root wrote it down.
+pub fn sha256(start: u64, end: u64) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
+    read_through(start, end, |part| hasher.update(part))?;
+    Ok(hasher.finalize().into())
+}
+
+/// Hand all of our memory at `start..end` to `take`, in order.
+fn read_through(start: u64, end: u64, mut take: impl FnMut(&[u8])) -> io::Result<()> {
+    let mut buffer = vec![0u8; PART];
     let mut at = start;
     while at < end {
         let n = ((end - at) as usize).min(buffer.len());
         read_own(at, &mut buffer[..n])?;
-        digest(&buffer[..n], &mut hasher);
+        take(&buffer[..n]);
         at += n as u64;
     }
-    Ok(hasher.finalize().into())
+    Ok(())
 }
 
 /// Whether the code of `region` is still in Chatty. A library may be unloaded; code that is there but can't be
@@ -169,7 +185,7 @@ pub fn matches_file(m: &Mapping) -> io::Result<bool> {
             let sums = Sums::of(Path::new(&m.path)).map_err(io::Error::other)?;
             // Code that is not cut into the parts that root saw was made writable since.
             let Some((length, expected)) = sums.code(m.offset, m.end - m.start) else { return Ok(false) };
-            if hash(m.start, m.start + length)? != expected {
+            if sha256(m.start, m.start + length)? != expected {
                 return Ok(false);
             }
             return untouched.ok_or_else(|| io::Error::other("its file can't be read, and the system doesn't say whether it was changed"));

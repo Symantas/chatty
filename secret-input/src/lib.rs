@@ -48,6 +48,21 @@ pub fn poll(within: Duration) -> io::Result<bool> {
     terminal().get_or_insert_with(Terminal::new).poll(within)
 }
 
+/// Have [`wake`] end a [`poll`] from now on. False: it can't, here. Only for a program that then calls it whenever
+/// the terminal's size changes (`SIGWINCH`): `poll` looks at that by itself only seldom from then on, which spares the battery.
+pub fn can_wake() -> bool {
+    #[cfg(unix)]
+    return unix::can_wake();
+    #[cfg(not(unix))]
+    false
+}
+
+/// See [`can_wake`]. From any thread.
+pub fn wake() {
+    #[cfg(unix)]
+    unix::wake();
+}
+
 /// The next event, however long it takes.
 pub fn read() -> io::Result<Event> {
     let mut terminal = terminal();

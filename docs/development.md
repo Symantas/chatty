@@ -17,6 +17,12 @@ To measure file speed through a real inbox:
 CHATTY_BENCH_MB=25 CHATTY_BENCH_RTT_MS=50 cargo test --release --test throughput -- --ignored --nocapture
 ```
 
+To measure what an open chat that nobody writes in costs (Linux), with nothing else running:
+
+```sh
+cargo test --release --test idle -- --ignored --nocapture
+```
+
 ## Checks and releases
 
 CI (`.github/workflows/tests.yml`) runs the tests once on Linux and once on

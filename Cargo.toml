@@ -74,6 +74,11 @@ jiff = { version = "1", default-features = false, features = ["std", "tz-system"
 # How hard a new passphrase is to guess, judged offline.
 zxcvbn = { version = "3.1.2", default-features = false }
 
+# The watchdog hashes all of Chatty's code every two seconds (src/integrity.rs). As strong as SHA-256, and several
+# times faster on these processors, so an open chat takes less from a battery. (On ARM, SHA-256 is the quick one.)
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+blake3 = { version = "1", default-features = false }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
