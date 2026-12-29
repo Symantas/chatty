@@ -1,4 +1,4 @@
-# Build, test and pack Chatty for one platform: a part of release.yml, which says why
+# Build and pack Chatty for one platform: a part of release.yml, which says why
 # this may only read the repository.
 name: build
 
@@ -53,12 +53,9 @@ jobs:
           program=target/${{ inputs.target }}/release/chatty${{ runner.os == 'Windows' && '.exe' || '' }}
           if grep -qa CHATTY_ALLOW_DEBUGGING "$program"; then echo "this program can be debugged"; exit 1; fi
           grep -qaF "chatty-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1);" "$program"
-      - name: Let the test that nothing goes past Tor make a network of its own (Linux)
-        if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Test the build
+      - name: The program starts (its tests ran on the pull request, and run weekly on release builds)
         shell: bash
-        run: cargo test --release --locked --workspace --target ${{ inputs.target }}
+        run: target/${{ inputs.target }}/release/chatty${{ runner.os == 'Windows' && '.exe' || '' }} --help
       - name: Pack (Linux)
         if: runner.os != 'Windows'
         run: |

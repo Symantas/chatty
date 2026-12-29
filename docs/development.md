@@ -28,7 +28,7 @@ by hand from the Actions page: the tests of the release build, with Rust 1.89
 and on ARM too, the proofs of `formal/`, and the audit of the dependencies.
 
 To release, bump `version` in `Cargo.toml` and merge to `main`.
-`release.yml` then builds and tests Linux (x86-64, ARM64) and Windows
+`release.yml` then builds Linux (x86-64, ARM64) and Windows
 binaries, tags the version, and publishes them with the installers and their
 `SHA256SUMS`.
 

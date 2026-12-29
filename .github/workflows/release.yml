@@ -3,12 +3,12 @@
 # Automatic: when `version` in Cargo.toml changes on main, release v<version>
 # is made (its tag too). Pushing a tag such as v0.3.0 releases that tag, and
 # the workflow can also be run by hand on main or on a tag. Each platform's
-# archive is built and tested first. With all of them there, a draft release is
+# archive is built first. With all of them there, a draft release is
 # made that holds them, the installers and SHA256SUMS, and only then is it
 # published: installers never see a release with a file or its checksum missing. A
 # version already released is skipped; a draft left by a failed run is replaced.
 #
-# Building and testing runs code of every dependency, so the jobs that do may
+# Building runs code of every dependency, so the jobs that do may
 # only read this repository. The job that may publish runs none of that code,
 # and takes from each build only the file whose SHA-256 that build reported: a
 # dependency that turned bad can't replace the files of another platform or of a
