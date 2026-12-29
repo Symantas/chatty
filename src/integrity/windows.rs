@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
+use std::sync::atomic::AtomicUsize;
 use std::sync::LazyLock;
 use std::time::Instant;
 use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
@@ -128,15 +129,15 @@ pub fn hash(start: u64, end: u64) -> Option<[u8; 32]> {
 
 /// The hash of whatever is at `start..end` in this process.
 pub fn hash_memory(start: u64, end: u64) -> Option<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; ((end.saturating_sub(start)) as usize).min(1 << 20)];
+    let mut hasher = CodeHasher::new();
+    let mut buffer = vec![0u8; ((end.saturating_sub(start)) as usize).min(PART)];
     let mut at = start;
     while at < end {
         let n = ((end - at) as usize).min(buffer.len());
         if !read_own(at, &mut buffer[..n]) {
             return None; // unloaded: nothing to compare
         }
-        digest(&buffer[..n], &mut hasher);
+        hasher.update(&buffer[..n]);
         at += n as u64;
     }
     Some(hasher.finalize().into())
@@ -229,23 +230,17 @@ pub fn debugger() -> Option<String> {
     None
 }
 
-/// Every process: (id, [program file name]).
+/// Every process, as it is now: (id, [program file name]).
 pub fn processes() -> Vec<(u32, Vec<String>)> {
-    let mut out = Vec::new();
-    // SAFETY: a process snapshot, walked with a correctly sized entry.
-    unsafe {
-        let snapshot = Owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-        if !snapshot.is_open() {
-            return out;
-        }
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot.0, &mut entry);
-        while more != 0 {
-            out.push((entry.th32ProcessID, vec![from_wide(&entry.szExeFile)]));
-            more = Process32NextW(snapshot.0, &mut entry);
-        }
-    }
-    out
+    let mut last = lock(&RUNNING);
+    running(&mut last, |_| false).map(|now| now.programs.iter().map(|(&id, name)| (id, vec![name.clone()])).collect()).unwrap_or_default()
+}
+
+/// The program file names of all processes, those with these numbers among them, if they still run.
+fn names_of<'a>(mut processes: impl Iterator<Item = &'a u32>) -> BTreeMap<u32, String> {
+    let mut last = lock(&RUNNING);
+    let recent = |last: &Running| last.at.elapsed() < INTERVAL / 2 && processes.all(|id| last.programs.contains_key(id));
+    running(&mut last, recent).map(|now| now.programs.clone()).unwrap_or_default()
 }
 
 /// Executable memory that no program file backs: shellcode, a manually
@@ -347,24 +342,35 @@ fn ask_start(id: usize) -> Option<Start> {
     Some(if status >= 0 && start != 0 { Start::At(start) } else { Start::Hidden })
 }
 
-/// The threads of all processes, each as its process, its number and where it started, and when Windows was asked.
-type ThreadTable = Option<(Instant, Vec<(usize, usize, usize)>)>;
+/// What runs on this computer.
+struct Running {
+    /// When Windows was asked.
+    at: Instant,
+    /// The program file name of each process, by its number.
+    programs: BTreeMap<u32, String>,
+    /// The threads of all processes, each as its process, its number and where it started.
+    threads: Vec<(usize, usize, usize)>,
+}
 
-/// The last one. Windows takes a while to make it, and the launcher needs it for each part.
-static THREADS: Mutex<ThreadTable> = Mutex::new(None);
+/// The last answer. Windows takes a while to give it, and one look needs it for several things (the launcher's for each part).
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+/// The last answer if that is `good` enough, or else a new one.
+fn running(last: &mut Option<Running>, good: impl FnOnce(&Running) -> bool) -> Option<&Running> {
+    if !last.as_ref().is_some_and(good) {
+        *last = Some(all_running()?);
+    }
+    last.as_ref()
+}
 
 /// The threads of the process, by a table that is no older than `at_most`: the number of each, and where it started.
 fn thread_table(process_id: u32, at_most: Duration) -> Option<Vec<(usize, usize)>> {
-    let mut last = lock(&THREADS);
+    let mut last = lock(&RUNNING);
     // SAFETY: plain numbers.
     let me = unsafe { (GetProcessId(GetCurrentProcess()) == process_id).then(|| GetCurrentThreadId() as usize) };
     // (one without this process, or without the thread that asks for its own, is from before it started)
     let has = |&(process, id, _): &(usize, usize, usize)| process == process_id as usize && me.is_none_or(|me| me == id);
-    let lacks = |all: &[(usize, usize, usize)]| !all.iter().any(has);
-    if last.as_ref().is_none_or(|(at, all)| at.elapsed() >= at_most || lacks(all)) {
-        *last = Some((Instant::now(), all_threads()?));
-    }
-    let (_, all) = last.as_ref()?;
+    let all = &running(&mut last, |last| last.at.elapsed() < at_most && last.threads.iter().any(has))?.threads;
     let own: Vec<_> = all.iter().filter(|(process, ..)| *process == process_id as usize).map(|&(_, id, start)| (id, start)).collect();
     (!own.is_empty()).then_some(own)
 }
@@ -374,17 +380,28 @@ pub(crate) fn threads_now(process_id: u32) -> Option<Vec<u32>> {
     Some(thread_table(process_id, Duration::ZERO)?.into_iter().map(|(id, _)| id as u32).collect())
 }
 
-fn all_threads() -> Option<Vec<(usize, usize, usize)>> {
+fn all_running() -> Option<Running> {
     const EXTENDED_PROCESSES: SYSTEM_INFORMATION_CLASS = 57; // SystemExtendedProcessInformation
-    let table = system_table(EXTENDED_PROCESSES, 1 << 20)?;
+    static ROOM: AtomicUsize = AtomicUsize::new(1 << 20);
+    let mut found = Running { at: Instant::now(), programs: BTreeMap::new(), threads: Vec::new() };
+    let table = system_table(EXTENDED_PROCESSES, &ROOM)?;
     let size = size_of_val(&table[..]);
-    let (mut at, mut found) = (0, Vec::new());
+    // The name of a program: how long it is, in bytes, and where Windows wrote it, which is in the table.
+    let name = |[length, from]: [usize; 2]| {
+        let length = length & 0xffff;
+        let at = from.checked_sub(table.as_ptr() as usize).filter(|at| at.checked_add(length).is_some_and(|end| end <= size))?;
+        // SAFETY: characters that lie within the table, which are plain numbers.
+        let letter = |i| unsafe { table.as_ptr().cast::<u8>().add(at).cast::<u16>().add(i).read_unaligned() };
+        Some(String::from_utf16_lossy(&(0..length / 2).map(letter).collect::<Vec<u16>>()))
+    };
+    let mut at = 0;
     while at + size_of::<ProcessEntry>() <= size {
         // SAFETY: an entry that lies within the table, of plain numbers.
         let process = unsafe { table.as_ptr().cast::<u8>().add(at).cast::<ProcessEntry>().read_unaligned() };
         let threads = at + size_of::<ProcessEntry>();
         let count = (process.NumberOfThreads as usize).min((size - threads) / size_of::<ThreadEntry>());
-        found.extend((0..count).map(|i| {
+        found.programs.insert(process.UniqueProcessId as u32, name(process.ImageName).unwrap_or_default());
+        found.threads.extend((0..count).map(|i| {
             // SAFETY: `count` such entries of plain numbers fit into the table after the process.
             let thread = unsafe { table.as_ptr().cast::<u8>().add(threads).cast::<ThreadEntry>().add(i).read_unaligned() };
             (process.UniqueProcessId, thread.UniqueThread, thread.Win32StartAddress)
@@ -603,34 +620,47 @@ struct HandleEntry {
     Reserved: u32,
 }
 
-/// One of Windows' own tables, whole, in memory aligned for its entries.
-fn system_table(class: SYSTEM_INFORMATION_CLASS, mut size: usize) -> Option<Vec<u64>> {
+/// One of Windows' own tables, whole, in memory aligned for its entries. `room` is how many bytes to begin with, and then what the next
+/// one will need: Windows makes all of a table again for each try, and memory that is too large costs time as well.
+fn system_table(class: SYSTEM_INFORMATION_CLASS, room: &AtomicUsize) -> Option<Vec<u64>> {
+    const SPARE: usize = 1 << 16;
+    let mut size = room.load(Ordering::Relaxed);
     loop {
         let mut buffer = vec![0u64; size / 8];
         let mut needed = 0u32;
         // SAFETY: the buffer is `size` bytes; the call writes at most that.
         let status = unsafe { NtQuerySystemInformation(class, buffer.as_mut_ptr().cast(), size as u32, &mut needed) };
+        let needed = needed as usize;
         if status == STATUS_INFO_LENGTH_MISMATCH {
-            size = ((needed as usize).max(size * 2) + (1 << 16)) & !7;
+            size = (needed.max(size * 2) + SPARE) & !7;
             if size > 1 << 30 {
                 return None;
             }
             continue;
         }
+        if status >= 0 && needed != 0 {
+            room.store((needed + needed / 16 + SPARE) & !7, Ordering::Relaxed);
+        }
         return (status >= 0).then_some(buffer);
     }
 }
 
-/// Every open handle on the system.
-fn handle_table() -> Option<Vec<HandleEntry>> {
+/// Every open handle on the system: SYSTEM_HANDLE_INFORMATION_EX, which is their count, a reserved number, then the entries.
+struct Handles(Vec<u64>);
+
+impl Handles {
+    fn all(&self) -> &[HandleEntry] {
+        let count = self.0[0] as usize;
+        let room = (size_of_val(&self.0[..]) - 16) / size_of::<HandleEntry>();
+        // SAFETY: the entries start 16 bytes in, and `room` of them fit. They are plain numbers, aligned as those of the table are.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>().add(16).cast::<HandleEntry>(), count.min(room)) }
+    }
+}
+
+fn handle_table() -> Option<Handles> {
     const EXTENDED_HANDLES: SYSTEM_INFORMATION_CLASS = 64; // SystemExtendedHandleInformation
-    let buffer = system_table(EXTENDED_HANDLES, 4 << 20)?;
-    // SYSTEM_HANDLE_INFORMATION_EX: count, reserved, then the entries.
-    let count = buffer[0] as usize;
-    let room = (size_of_val(&buffer[..]) - 16) / size_of::<HandleEntry>();
-    // SAFETY: the entries start 16 bytes in, and `room` of them fit.
-    let entries = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(16).cast::<HandleEntry>(), count.min(room)) };
-    Some(entries.to_vec())
+    static ROOM: AtomicUsize = AtomicUsize::new(4 << 20);
+    system_table(EXTENDED_HANDLES, &ROOM).map(Handles)
 }
 
 /// A process, told apart from a later one that Windows gave the same number.
@@ -707,7 +737,7 @@ pub fn memory_handle_holders() -> Holders {
         }
         let Some(own_user) = User::of(GetCurrentProcess()) else { return blind("Windows does not say which user Chatty runs as") };
         let Some(table) = handle_table() else { return blind("Windows does not show the open handles") };
-        let Some(mine) = table.iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == me.0 as usize) else {
+        let Some(mine) = table.all().iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == me.0 as usize) else {
             return blind("Windows does not show Chatty's own handles");
         };
         // Where Windows still shows kernel addresses, the handle's object says
@@ -715,7 +745,7 @@ pub fn memory_handle_holders() -> Holders {
         // administrator rights), a copy of the handle is asked instead.
         let by_address = !mine.Object.is_null();
         let mut candidates: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        for e in &table {
+        for e in table.all() {
             if e.ObjectTypeIndex == mine.ObjectTypeIndex
                 && e.UniqueProcessId != own as usize
                 && e.GrantedAccess & MEMORY_ACCESS != 0
@@ -724,8 +754,7 @@ pub fn memory_handle_holders() -> Holders {
                 candidates.entry(e.UniqueProcessId as u32).or_default().push(e.HandleValue);
             }
         }
-        let names: BTreeMap<u32, String> =
-            processes().into_iter().map(|(pid, names)| (pid, names.into_iter().next().unwrap_or_default())).collect();
+        let names = names_of(candidates.keys());
         if names.is_empty() {
             return blind("Windows does not show the running programs");
         }
@@ -809,11 +838,11 @@ pub fn foreign_thread_handles() -> Result<Vec<String>, String> {
     // SAFETY: a thread of ours, opened only to be asked, and closed by Owned.
     let mine = Owned(unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) });
     let table = handle_table().ok_or("Windows does not show which programs hold a handle to Chatty's threads")?;
-    let Some(kind) = table.iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == mine.0 as usize) else {
+    let Some(kind) = table.all().iter().find(|e| e.UniqueProcessId == own as usize && e.HandleValue == mine.0 as usize) else {
         return Err("Windows does not show Chatty's own handles".into());
     };
     let mut candidates: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for e in &table {
+    for e in table.all() {
         if e.ObjectTypeIndex == kind.ObjectTypeIndex && e.UniqueProcessId != own as usize && e.GrantedAccess & THREAD_ACCESS != 0 {
             candidates.entry(e.UniqueProcessId as u32).or_default().push(e.HandleValue);
         }
@@ -828,8 +857,7 @@ pub fn foreign_thread_handles() -> Result<Vec<String>, String> {
     };
     // SAFETY: a handle that is always valid, to this process.
     let own_user = User::of(unsafe { GetCurrentProcess() });
-    let names: BTreeMap<u32, String> =
-        processes().into_iter().map(|(pid, names)| (pid, names.into_iter().next().unwrap_or_default())).collect();
+    let names = names_of(candidates.keys());
     let mut found = Vec::new();
     for (pid, handles) in candidates {
         // SAFETY: opened only to copy handles from it, and closed by Owned.

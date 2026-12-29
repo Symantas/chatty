@@ -53,6 +53,7 @@
 //! The parts: `linux` and `windows` do the looking, `tools` knows the spy tools
 //! by name, `respond` tells, locks or stops, `note` tells the next start what it was, and `heartbeat` watches the watchdog.
 
+#[cfg(any(target_os = "linux", not(target_arch = "x86_64")))]
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -570,10 +571,16 @@ pub fn startup_risks() -> Vec<String> {
     risks
 }
 
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-fn digest(bytes: &[u8], hasher: &mut Sha256) {
-    hasher.update(bytes);
-}
+/// What the hashes of [`CodeRegion`]s are made with, which are only ever compared with each other: BLAKE3 or SHA-256,
+/// whichever is quicker on this kind of processor. Nobody can make other code with the same hash, with either.
+#[cfg(target_arch = "x86_64")]
+type CodeHasher = blake3::Hasher;
+#[cfg(not(target_arch = "x86_64"))]
+type CodeHasher = Sha256;
+
+/// Code is read in parts of so many bytes, which stay in the processor's cache until they are hashed.
+#[cfg(any(target_os = "linux", windows))]
+const PART: usize = 128 << 10;
 
 #[cfg(test)]
 mod tests;

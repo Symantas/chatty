@@ -231,3 +231,102 @@ fn tools_that_copy_memory_are_known() {
         assert_eq!(known_tool(file), None);
     }
 }
+
+#[test]
+fn a_table_shows_each_program_by_its_name() {
+    let own = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    let named = |all: Vec<(u32, Vec<String>)>, id: u32| all.into_iter().find(|(pid, _)| *pid == id).map(|(_, names)| names);
+    assert_eq!(named(processes(), std::process::id()), Some(vec![own]));
+    // One that starts after the last table was made is in the next look, and has its name where only names are asked for.
+    let cmd = system32().unwrap().join("cmd.exe");
+    let start = || Command::new(&cmd).args(["/d", "/k"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut started = start();
+    let name = names_of([started.id()].iter()).remove(&started.id());
+    let mut another = start();
+    let seen = named(processes(), another.id());
+    for child in [&mut started, &mut another] {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(name.map(|name| name.to_lowercase()), Some("cmd.exe".into()));
+    assert_eq!(seen.map(|names| names.concat().to_lowercase()), Some("cmd.exe".into()));
+}
+
+#[test]
+fn a_table_is_whole_whatever_room_it_was_given() {
+    const HANDLES: SYSTEM_INFORMATION_CLASS = 64;
+    for given in [64, 4 << 20, 64 << 20] {
+        let room = AtomicUsize::new(given);
+        for _ in 0..2 {
+            let table = Handles(system_table(HANDLES, &room).unwrap());
+            assert_eq!(table.all().len(), table.0[0] as usize, "given {given}");
+            assert!(table.all().iter().any(|e| e.UniqueProcessId == std::process::id() as usize), "given {given}");
+        }
+        let (used, room) = (handle_table().unwrap().0[0] as usize * size_of::<HandleEntry>(), room.into_inner());
+        assert!((used / 2..used * 2 + (1 << 20)).contains(&room), "{room} bytes for {used}, given {given}");
+    }
+}
+
+/// What each step of a look costs. Not part of the normal run:
+///
+///     cargo test --release --lib what_each_step_of_a_look_costs -- --ignored --nocapture
+#[test]
+#[ignore]
+fn what_each_step_of_a_look_costs() {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+
+    fn step(name: &str, mut run: impl FnMut()) {
+        const TIMES: u32 = 40;
+        let cycles = || {
+            let mut cycles = 0;
+            // SAFETY: a handle that is always valid, to this thread, and a number of our own.
+            unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+            cycles
+        };
+        run(); // (what is only set up once does not count)
+        let (before, since) = (cycles(), Instant::now());
+        (0..TIMES).for_each(|_| run());
+        let (used, took) = (cycles() - before, since.elapsed());
+        println!("{name:40} {:8.2} Mcycles {:8.2} ms", used as f64 / 1e6 / f64::from(TIMES), took.as_secs_f64() * 1e3 / f64::from(TIMES));
+    }
+
+    let code = baseline().unwrap();
+    let known: HashSet<String> = modules().into_iter().collect();
+    let table = handle_table().unwrap();
+    // SAFETY: opened only to be found in the table, and closed by Owned.
+    let me = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) });
+    let with_me = handle_table().unwrap();
+    let mine = *with_me.all().iter().find(|e| e.UniqueProcessId == std::process::id() as usize && e.HandleValue == me.0 as usize).unwrap();
+    let opens = |e: &&HandleEntry| e.ObjectTypeIndex == mine.ObjectTypeIndex && e.GrantedAccess & MEMORY_ACCESS != 0;
+    let holders: HashSet<usize> = table.all().iter().filter(opens).map(|e| e.UniqueProcessId).collect();
+    println!(
+        "{} handles, {} of them open a process, held by {} programs; addresses are {}; {} processes; {} KiB of code",
+        table.all().len(),
+        table.all().iter().filter(opens).count(),
+        holders.len(),
+        if mine.Object.is_null() { "hidden" } else { "shown" },
+        processes().len(),
+        code.iter().map(|region| region.end - region.start).sum::<u64>() >> 10
+    );
+    step("names of tools", || drop(crate::integrity::tools::running()));
+    step("  of that: the processes", || drop(processes()));
+    step("handles, all of it", || drop(memory_handle_holders()));
+    step("  of that: the table", || drop(handle_table()));
+    let mut room = vec![0u64; size_of_val(&table.0[..]) / 8 + (1 << 16)];
+    step("  the table, into memory that is there", || {
+        let mut needed = 0;
+        // SAFETY: at most as many bytes as the buffer has are written to it.
+        unsafe { NtQuerySystemInformation(64, room.as_mut_ptr().cast(), size_of_val(&room[..]) as u32, &mut needed) };
+    });
+    step("the table of programs and threads", || drop(all_running()));
+    step("closing our threads", crate::hardening::windows::protect_threads);
+    step("where our threads started", || drop(injected_threads()));
+    step("memory that no file backs", || drop(executable_unbacked_memory()));
+    step("which DLLs are loaded", || drop(new_modules(&known)));
+    step("the hash of the code", || drop(code.iter().filter_map(crate::integrity::changed).collect::<Vec<_>>()));
+    step("the keys", || assert!(crate::locked::verify_all()));
+    crate::hardware::watch(true);
+    step("devices", || drop(crate::hardware::check()));
+    crate::hardware::watch(false);
+}

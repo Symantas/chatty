@@ -518,7 +518,7 @@ mod windows {
     use crate::parts::start::{self as parts, Ends, Made, Working};
     use crate::parts::window::HUNG;
     use crate::parts::wire::WindowGets;
-    use crate::sandbox::windows::{inheritable, one_way, New, RULES};
+    use crate::sandbox::windows::{inheritable, one_way, New, UntilItRuns, RULES};
     use crate::sandbox::{Allowed, Part};
     use crate::winapi::*;
     use std::ffi::c_void;
@@ -706,27 +706,28 @@ mod windows {
         // An older Windows may not know all of these rules: Chatty sets them itself, too, and looks whether they hold.
         let program = std::env::current_exe().map_err(|e| format!("its program: {e}"));
         let made = program.and_then(|program| {
+            let job = UntilItRuns::new()?;
             // SAFETY: Windows' own copy of the command line, which ends with a zero.
             let line = unsafe {
                 let line = GetCommandLineW();
                 (0..).map(|at| *line.add(at)).take_while(|&c| c != 0).chain([0]).collect()
             };
-            let new = New { program: &program, line, standard, handles: &given, worker: None };
+            let new = New { program: &program, line, standard, handles: &given, job: job.handle(), worker: None };
             let create = || {
                 new.create(Some(RULES)).or_else(|(why, code)| match code {
                     Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => new.create(None).map_err(|(why, _)| why),
                     _ => Err(why),
                 })
             };
-            closed::while_starting(create).map_err(|e| e.to_string())?
+            closed::while_starting(create).map_err(|e| e.to_string())?.map(|made| (made, job))
         });
         std::env::remove_var(PIPE);
-        let made = made.and_then(|(process, thread)| {
+        let made = made.and_then(|((process, thread), job)| {
             if shows_window {
                 // SAFETY: only asks which process it is.
                 dialog::may_come_to_front(unsafe { GetProcessId(process.0) }); // (the launcher then lets the window)
             }
-            close_and_run(process, thread, &mut ours, ends)
+            close_and_run(process, thread, job, &mut ours, ends)
         });
         let made = made.inspect_err(|_| {
             // SAFETY: only takes back the function given above.
@@ -934,7 +935,13 @@ mod windows {
 
     /// Close Chatty's token, give up what we may do to it, and let it run: what is left can only wait
     /// for it. If any of that fails, it ends without having run.
-    fn close_and_run(process: Owned, thread: Owned, pipe: &mut impl Write, ends: [HANDLE; Ends::COUNT]) -> Result<Owned, String> {
+    fn close_and_run(
+        process: Owned,
+        thread: Owned,
+        job: UntilItRuns,
+        pipe: &mut impl Write,
+        ends: [HANDLE; Ends::COUNT],
+    ) -> Result<Owned, String> {
         let closed = closed::close_token_of(process.0).and_then(|token| {
             let numbers = [token].into_iter().chain(ends.map(|end| end as usize));
             let numbers: Vec<u8> = numbers.flat_map(|number| (number as u64).to_le_bytes()).collect();
@@ -957,6 +964,7 @@ mod windows {
             unsafe { TerminateProcess(weak.0, 1) };
             return Err(why);
         }
+        job.it_runs()?; // it hears by itself, from the pipe, when this process ends
         Ok(weak)
     }
 }

@@ -224,19 +224,43 @@ fn ask_token(what: TOKEN_INFORMATION_CLASS, name: &str) -> Result<u32, String> {
 
 /// A new job with these limits, for one process.
 fn new_job(limits: JOB_OBJECT_LIMIT) -> Result<Owned, String> {
+    // SAFETY: a job without a name, which Owned closes.
+    let job = Owned(unsafe { CreateJobObjectW(null(), null()) });
+    if !job.is_open() {
+        return Err(failed("a job"));
+    }
+    limit(&job, limits)?;
+    Ok(job)
+}
+
+/// From now on the job has these limits, and no others.
+fn limit(job: &Owned, limits: JOB_OBJECT_LIMIT) -> Result<(), String> {
     let mut set = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     set.BasicLimitInformation.LimitFlags = limits;
     set.BasicLimitInformation.ActiveProcessLimit = 1;
-    // SAFETY: a job without a name, which Owned closes; a structure of our own with its size.
-    unsafe {
-        let job = Owned(CreateJobObjectW(null(), null()));
-        if !job.is_open() {
-            return Err(failed("a job"));
-        }
-        if SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const set).cast(), size_of_val(&set) as u32) == 0 {
-            return Err(failed("the limits of a job"));
-        }
-        Ok(job)
+    // SAFETY: a job of ours, and a structure of our own with its size.
+    match unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const set).cast(), size_of_val(&set) as u32) } {
+        0 => Err(failed("the limits of a job")),
+        _ => Ok(()),
+    }
+}
+
+/// The job of a process that is to outlive this one, or to end by itself, until it runs. A halted process can't end by itself: if we end
+/// before we let it run, however that happens, Windows ends it. What it starts is not in the job.
+pub(crate) struct UntilItRuns(Owned);
+
+impl UntilItRuns {
+    pub fn new() -> Result<UntilItRuns, String> {
+        new_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK).map(UntilItRuns)
+    }
+
+    pub fn handle(&self) -> HANDLE {
+        self.0 .0
+    }
+
+    /// It runs: from now on it is on its own. On an error Windows ends it.
+    pub fn it_runs(self) -> Result<(), String> {
+        limit(&self.0, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
     }
 }
 
@@ -403,9 +427,10 @@ pub(crate) struct New<'a> {
     pub standard: [HANDLE; 3],
     /// All that it gets of our handles.
     pub handles: &'a [HANDLE],
-    /// For a worker: its container, its environment (`NAME=value`, each ending with a zero, then one more), and its job. It is made in
-    /// that, so that it can't be left behind, halted, if we end before we could put it there.
-    pub worker: Option<(&'a Container, Vec<u16>, HANDLE)>,
+    /// Its job. It is made in that, so that it can't be left behind, halted, if we end before we could put it there or let it run.
+    pub job: HANDLE,
+    /// For a worker: its container, and its environment (`NAME=value`, each ending with a zero, then one more).
+    pub worker: Option<(&'a Container, Vec<u16>)>,
 }
 
 impl New<'_> {
@@ -429,7 +454,7 @@ impl New<'_> {
             flags |= DETACHED_PROCESS; // or an older Windows would open one for it
         }
         let (mut environment, mut folder) = (null(), None);
-        let container = self.worker.as_ref().map(|(container, block, _)| {
+        let container = self.worker.as_ref().map(|(container, block)| {
             flags |= CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS; // no console: that would be a way to you
             environment = block.as_ptr().cast::<c_void>();
             folder = system32().map(|folder| folder.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>()); // one that it can open
@@ -440,9 +465,8 @@ impl New<'_> {
         let mut made = PROCESS_INFORMATION::default();
         let mut size = 0;
         const ATTRIBUTES: u32 = 5;
-        let job = self.worker.as_ref().map(|&(_, _, job)| job);
         // SAFETY: the list of attributes gets the room it asks for, aligned for pointers. What it points to
-        // (`handles`, `rules`, `container`, `no_children`, `job`) and everything else lives until the process is made.
+        // (`handles`, `rules`, `container`, `no_children`, `self.job`) and everything else lives until the process is made.
         unsafe {
             InitializeProcThreadAttributeList(null_mut(), ATTRIBUTES, 0, &mut size); // says how much room
             let mut room = vec![0usize; size.div_ceil(size_of::<usize>())];
@@ -460,7 +484,7 @@ impl New<'_> {
                     set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, (&raw const *container).cast(), size)
                         && set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, (&raw const no_children).cast(), 4)
                 })
-                && job.as_ref().is_none_or(|job| set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const *job).cast(), size_of::<HANDLE>()));
+                && set(PROC_THREAD_ATTRIBUTE_JOB_LIST, (&raw const self.job).cast(), size_of::<HANDLE>());
             let (program, line, start) = (program.as_ptr(), line.as_mut_ptr(), (&raw const info).cast());
             let (for_process, for_thread) = (&for_process.attributes(), &for_thread.attributes());
             let folder = folder.as_ref().map_or(null(), |folder| folder.as_ptr());
@@ -560,8 +584,8 @@ fn start_in(
     let line = wide(&["chatty"].iter().chain(arguments).copied().collect::<Vec<_>>().join(" "));
     let limits = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     let job = new_job(limits)?;
-    let worker = Some((container, wide(&block), job.0));
-    let new = New { program: &program, line, standard: [null_mut(); 3], handles: &handles, worker };
+    let worker = Some((container, wide(&block)));
+    let new = New { program: &program, line, standard: [null_mut(); 3], handles: &handles, job: job.0, worker };
     let mut tries = 0;
     let mut not_made = String::new();
     let (process, thread) = loop {
