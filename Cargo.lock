@@ -2228,6 +2228,7 @@ dependencies = [
 name = "secret-input"
 version = "0.1.0"
 dependencies = [
+ "crossterm",
  "libc",
  "windows-sys 0.61.2",
  "zeroize",

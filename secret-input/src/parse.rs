@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. All rights reserved. See the file LICENSE.
+// Copyright (c) 2026 Symantas. Free for noncommercial use: PolyForm Noncommercial 1.0.0. See the file LICENSE beside src/.
 
 //! What the bytes of a terminal mean: UTF-8, control characters, and the escape sequences of
 //! xterm and those that follow it. The bytes come from outside: whatever they are, this never
@@ -13,7 +13,21 @@ const MOST_PASTED: usize = 1 << 20;
 /// No sequence that means anything is longer.
 const LONGEST: usize = 64;
 
-/// Turns bytes into events, and wipes them once it has.
+/// Turns bytes into events, and wipes them once it has. [`crate::read`] does this for standard input; use it
+/// yourself for bytes from elsewhere, such as a terminal at the other end of a connection.
+///
+/// ```
+/// use secret_input::{Event, KeyCode, Parser};
+///
+/// let mut parser = Parser::new();
+/// parser.push(b"\x1b[A"); // what the Up key sends
+/// let event = parser.next_event();
+/// assert!(matches!(event, Some(Event::Key(key)) if key.code == KeyCode::Up));
+/// assert!(parser.next_event().is_none());
+/// ```
+///
+/// An Esc on its own may be the key or the start of more. If [`waits_after_esc`](Parser::waits_after_esc) and nothing
+/// follows for some 20 ms, it was the key: [`take_esc`](Parser::take_esc) gives it to you.
 #[derive(Default)]
 pub struct Parser {
     /// Not understood yet.
@@ -32,10 +46,12 @@ enum Front {
 }
 
 impl Parser {
+    /// One that has seen nothing yet.
     pub fn new() -> Parser {
         Parser { bytes: Wiped::with_capacity(4096), paste: None }
     }
 
+    /// More bytes. Your own copy of them is yours to wipe.
     pub fn push(&mut self, bytes: &[u8]) {
         self.bytes.push(bytes);
     }

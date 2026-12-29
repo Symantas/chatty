@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. All rights reserved. See the file LICENSE.
+// Copyright (c) 2026 Symantas. Free for noncommercial use: PolyForm Noncommercial 1.0.0. See the file LICENSE beside src/.
 
 //! Bytes that are overwritten wherever they were.
 

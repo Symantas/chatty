@@ -83,4 +83,4 @@ Found a security problem? Please [report it privately](SECURITY.md).
 
 ## License
 
-Copyright © 2026 Symantas. All rights reserved. You may read the code here, but you need [my permission](https://github.com/Symantas) to use Chatty or any part of it. The [license](LICENSE) says it in full.
+Copyright © 2026 Symantas. All rights reserved. You may read the code here, but you need [my permission](https://github.com/Symantas) to use Chatty or any part of it. The [license](LICENSE) says it in full. The library [secret-input](secret-input/README.md) in it has [its own](secret-input/LICENSE): it is free for noncommercial use.

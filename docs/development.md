@@ -43,6 +43,10 @@ A separate job does, and it runs none of that code. It also has GitHub attest
 which workflow made each file. Keep the two apart when you change
 `release.yml`. The Rust version in `build.yml` is fixed: raise it by hand.
 
+`secret-input/` is a library that others could use as well. It has a version of
+its own, and nothing publishes it: not `release.yml`, and `publish = false` in its
+`Cargo.toml` refuses it by hand. CI checks that it packs and builds without Chatty.
+
 `.github/test-installers.sh` and `test-installers.ps1` test what the
 installers refuse.
 
@@ -203,4 +207,5 @@ own from torproject.org.
 The kernel guard's C source, `bpf/chatty_guard.bpf.c`, is compiled ahead of
 time into `src/guard/chatty_guard.bpf.o`, so building Chatty needs no clang.
 The kernel loads such programs only under a GPL-compatible licence: that file
-and `bpf/check.c` are `GPL-2.0-only`. For the rest of Chatty all rights are reserved (`LICENSE`).
+and `bpf/check.c` are `GPL-2.0-only`. `secret-input/` is
+free for noncommercial use (`secret-input/LICENSE`). For the rest of Chatty all rights are reserved (`LICENSE`).

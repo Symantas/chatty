@@ -4,11 +4,19 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Reads keys, pastes and lines from a terminal or a pipe, and wipes its own copies of them"
-license-file = "../LICENSE"
-publish = false
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false # until Symantas says so: a version that is out can't be taken back
+readme = "README.md"
+repository = "https://github.com/Symantas/chatty"
+documentation = "https://docs.rs/secret-input"
+keywords = ["terminal", "password", "stdin", "zeroize", "input"]
+categories = ["command-line-interface"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
 [dependencies]
-zeroize = "1"
+zeroize = "1.7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -22,7 +30,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Only for the examples: it turns on raw mode.
+crossterm = { version = "0.29", default-features = false, features = ["windows"] }
+
 [lints.rust]
+missing_docs = "warn"
 unsafe_code = "deny" # only where a module allows it, each block justified
 unsafe_op_in_unsafe_fn = "deny"
 
