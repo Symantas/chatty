@@ -58,11 +58,21 @@ pub enum Act {
     NewProfile(String),
 }
 
+/// What becomes of the chats while another window is in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Away {
+    Stay,
+    /// Until you come back.
+    Hide,
+    /// Until you type your passphrase.
+    Lock,
+}
+
 /// A setting that your signed store keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    /// Hide the chats while another window is in front.
-    Cover(bool),
+    /// While another window is in front.
+    Away(Away),
     /// Minutes. 0: never by itself.
     LockAfter(u32),
     /// Minutes. 0: when it locks.

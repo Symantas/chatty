@@ -28,6 +28,8 @@ pub type Check = Arc<dyn Fn(Passphrase) -> Result<(), String> + Send + Sync>;
 pub(super) struct Habits {
     /// Cover the chats while another window is in front.
     pub cover: bool,
+    /// Lock then, at once.
+    pub lock_away: bool,
     /// Lock after this long without a key or click (None: only when told to).
     pub lock_after: Option<Duration>,
     /// Forget a line this long after you read it (None: when you lock or leave).
@@ -37,7 +39,12 @@ pub(super) struct Habits {
 impl From<Protection> for Habits {
     /// From your signed store, and nothing else: a variable could come from any program of yours.
     fn from(chosen: Protection) -> Habits {
-        Habits { cover: chosen.cover, lock_after: minutes(chosen.lock_after), clear_after: minutes(chosen.clear_after) }
+        Habits {
+            cover: chosen.cover,
+            lock_away: chosen.lock_away,
+            lock_after: minutes(chosen.lock_after),
+            clear_after: minutes(chosen.clear_after),
+        }
     }
 }
 
@@ -49,7 +56,7 @@ impl Habits {
     /// What your store has kept just now.
     pub fn take(&mut self, choice: Choice) {
         match choice {
-            Choice::Cover(on) => self.cover = on,
+            Choice::Away(away) => (self.cover, self.lock_away) = (away != Away::Stay, away == Away::Lock),
             Choice::LockAfter(after) => self.lock_after = minutes(after),
             Choice::ClearAfter(after) => self.clear_after = minutes(after),
         }
@@ -468,6 +475,9 @@ impl State {
     pub(super) fn at_the_door(&mut self, event: &Event, typed: &Typing) -> bool {
         match event {
             Event::FocusLost => {
+                if self.habits.lock_away && self.door.lock.is_none() {
+                    self.lock("");
+                }
                 if self.habits.cover && !self.door.away {
                     self.door.away = true;
                     let place = self.own.as_ref().and_then(|own| own.hands.place());
@@ -1364,9 +1374,12 @@ mod tests {
             change(&mut chosen);
             Habits::from(chosen)
         };
-        assert_eq!(habits(|_| ()), Habits { cover: true, lock_after: Some(Duration::from_secs(600)), clear_after: Some(HOUR) });
+        assert_eq!(
+            habits(|_| ()),
+            Habits { cover: true, lock_away: false, lock_after: Some(Duration::from_secs(600)), clear_after: Some(HOUR) }
+        );
         let never = habits(|chosen| (chosen.cover, chosen.lock_after, chosen.clear_after) = (false, 0, 0));
-        assert_eq!(never, Habits { cover: false, lock_after: None, clear_after: None });
+        assert_eq!(never, Habits { cover: false, lock_away: false, lock_after: None, clear_after: None });
         assert_eq!(habits(|chosen| chosen.lock_after = 2).lock_after, Some(Duration::from_secs(120)));
     }
 

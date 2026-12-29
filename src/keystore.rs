@@ -334,6 +334,8 @@ pub struct Protection {
     pub agreed: Option<bool>,
     /// Cover the chats while another window is in front.
     pub cover: bool,
+    /// Lock as soon as another window is in front.
+    pub lock_away: bool,
     /// Lock the chat window after so many minutes without a key or click. 0: only when told to.
     pub lock_after: u32,
     /// Forget a line so many minutes after you read it. 0: when you lock or leave.
@@ -346,7 +348,7 @@ pub struct Protection {
 
 impl Default for Protection {
     fn default() -> Protection {
-        Protection { agreed: None, cover: true, lock_after: 10, clear_after: 60, own_tor: false, keyring: false }
+        Protection { agreed: None, cover: true, lock_away: false, lock_after: 10, clear_after: 60, own_tor: false, keyring: false }
     }
 }
 
@@ -366,9 +368,12 @@ impl Protection {
                 fields.push((name, Value::int(is)));
             }
         }
-        for (name, is, usual) in
-            [("cover", self.cover, usual.cover), ("keyring", self.keyring, usual.keyring), ("own_tor", self.own_tor, usual.own_tor)]
-        {
+        for (name, is, usual) in [
+            ("cover", self.cover, usual.cover),
+            ("keyring", self.keyring, usual.keyring),
+            ("lock_away", self.lock_away, usual.lock_away),
+            ("own_tor", self.own_tor, usual.own_tor),
+        ] {
             if is != usual {
                 fields.push((name, Value::Bool(is)));
             }
@@ -389,6 +394,7 @@ impl Protection {
                 "clear_after" => read.clear_after = minutes()?,
                 "cover" => read.cover = on()?,
                 "keyring" => read.keyring = on()?,
+                "lock_away" => read.lock_away = on()?,
                 "lock_after" => read.lock_after = minutes()?,
                 "own_tor" => read.own_tor = on()?,
                 _ => return None,
@@ -2242,7 +2248,7 @@ fn relay_text(relay: &Relay) -> String {
 }
 
 /// Every setting of the store, by name, in words.
-fn settings(store: &Snapshot) -> [(&'static str, String); 14] {
+fn settings(store: &Snapshot) -> [(&'static str, String); 15] {
     let or_none = |relay: &Option<Relay>| relay.as_ref().map_or("none".to_owned(), relay_text);
     let on = |on: bool| if on { "on" } else { "off" }.to_owned();
     let minutes = |minutes: u32| if minutes == 0 { "never".to_owned() } else { minutes.to_string() };
@@ -2264,6 +2270,7 @@ fn settings(store: &Snapshot) -> [(&'static str, String); 14] {
             },
         ),
         ("covering your chats behind another window", on(store.protection.cover)),
+        ("locking behind another window", on(store.protection.lock_away)),
         ("locking after minutes away", minutes(store.protection.lock_after)),
         ("forgetting what you read after minutes", minutes(store.protection.clear_after)),
         (
@@ -3768,7 +3775,8 @@ pub(crate) mod tests {
         let (_d, anchor, store) = setup();
         let there = |store: &KeyStore| inner(store).0.iter().any(|(k, _)| k == "protection");
         assert!(store.protection().unwrap() == Protection::default() && !there(&store));
-        let chosen = Protection { agreed: Some(true), cover: false, lock_after: 0, clear_after: 15, own_tor: true, keyring: true };
+        let chosen =
+            Protection { agreed: Some(true), cover: false, lock_away: true, lock_after: 0, clear_after: 15, own_tor: true, keyring: true };
         store.change_protection(|protection| *protection = chosen).unwrap();
         assert_eq!(reopen(&store, &anchor).protection().unwrap(), chosen);
         store.change_protection(|protection| *protection = Protection::default()).unwrap();

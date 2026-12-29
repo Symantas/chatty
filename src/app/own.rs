@@ -86,6 +86,7 @@ pub(super) enum Tap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pop {
     Chat,
+    Away,
     LockAfter,
     ClearAfter,
 }

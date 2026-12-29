@@ -106,6 +106,8 @@ pub enum State {
     Limited,
     /// Not all: which, or what is missing.
     Open(String),
+    /// All, but one of them less than elsewhere, as this system can't do more: which, and what it may.
+    Partly(String),
     /// What this system can't do.
     NotHere(String),
 }

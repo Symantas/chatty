@@ -257,6 +257,8 @@ pub struct Sheet<'a, A> {
     pub files: Option<FilesTo>,
     /// See [`Picture::alone`].
     pub alone: Option<u16>,
+    /// What the icon under the mouse does, and where that is.
+    tip: Option<(Box, String)>,
 }
 
 /// The largest size laid out for a window that says it has this one.
@@ -297,6 +299,7 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
             first: None,
             files: None,
             alone: None,
+            tip: None,
         };
         sheet.fill(all, [0; 4], colors::GROUND);
         sheet
@@ -316,9 +319,24 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
                 self.outline(around, CORNER + 2, colors::YOU_WORD);
             }
         }
+        self.show_tip();
         let (width, height) = (self.all.w as u16, self.all.h as u16);
         let picture = Picture { number: 0, width, height, shapes: self.shapes, files: self.files, alone: self.alone };
         (picture, Laid { spots: self.spots, enter: self.enter, first: self.first })
+    }
+
+    /// Over all else: under the icon, or over it at the end of the window.
+    fn show_tip(&mut self) {
+        let Some((icon, name)) = self.tip.take() else { return };
+        self.clip = self.all;
+        let room = (self.all.w - 2 * (LEAST + FIELD_PAD)).max(1);
+        let wide = i32::from(width(&name, SMALL.size, Weight::Regular)).min(room) + 2 * FIELD_PAD;
+        let high = SMALL.line + 2 * NEAR;
+        let x = (icon.x + (icon.w - wide) / 2).min(self.all.right() - LEAST - wide).max(LEAST);
+        let under = icon.bottom() + MENU_PAD;
+        let y = if under + high <= self.all.bottom() { under } else { icon.y - MENU_PAD - high };
+        self.fill(at(x, y, wide, high), [MENU_CORNER; 4], colors::TIP);
+        self.text(at(x + FIELD_PAD, y, wide - 2 * FIELD_PAD, high), SMALL, Weight::Regular, colors::TEXT, &name);
     }
 
     /// Where keys go.
@@ -340,6 +358,20 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
     pub fn fill(&mut self, place: Box, radius: [u8; 4], color: Rgb) {
         if !place.within(self.clip).is_empty() {
             self.add(Shape::Fill { area: place.area(), radius, color });
+        }
+    }
+
+    /// Where the next shape goes, for [`Sheet::fill_under`].
+    pub fn mark(&self) -> usize {
+        self.shapes.len()
+    }
+
+    /// Behind all that was laid out since `mark`.
+    pub fn fill_under(&mut self, mark: usize, place: Box, radius: u8, color: Rgb) {
+        let before = self.shapes.len();
+        self.fill(place, [radius; 4], color);
+        if self.shapes.len() > before {
+            self.shapes[mark..].rotate_right(1);
         }
     }
 
@@ -387,7 +419,7 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
     /// A menu lies over all that is there: only what comes now can be used, and a click beside it does `close`.
     pub fn over_all(&mut self, close: A) {
         self.spots.clear();
-        (self.enter, self.first, self.clip, self.scrolls) = (None, None, self.all, false);
+        (self.enter, self.first, self.clip, self.scrolls, self.tip) = (None, None, self.all, false, None);
         self.spot(self.all, "", close, Kind::Beside);
     }
 
@@ -408,7 +440,7 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
         let whole = if plain { at(x - WORD_PAD, y, w + 2 * WORD_PAD, BUTTON) } else { place };
         let over = self.spot(whole, name, act, Kind::Button);
         let (weight, behind, color) = match look {
-            Button::Main => (Weight::Bold, Some(colors::YOU_WORD), colors::INK),
+            Button::Main => (Weight::Bold, Some(if over { colors::YOU_OVER } else { colors::YOU }), colors::TEXT),
             Button::Soft => (Weight::Regular, Some(if over { colors::LINE } else { colors::RAISED }), colors::TEXT),
             Button::Word => (Weight::Regular, over.then_some(colors::RAISED), colors::YOU_WORD),
             Button::Danger => (Weight::Regular, over.then_some(colors::DANGER), colors::DANGER_WORD),
@@ -457,10 +489,39 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
     #[allow(clippy::too_many_arguments)]
     pub fn icon(&mut self, x: i32, y: i32, icon: Icon, name: &str, color: Rgb, lit: bool, act: A) {
         let place = at(x, y, BUTTON, BUTTON);
+        let over = self.spot(place, name, act, Kind::Button);
+        if over {
+            self.tip = Some((place, name.to_owned()));
+        }
+        if over || lit {
+            self.fill(place, [CORNER; 4], colors::RAISED);
+        }
+        self.sign(place, icon, if over || lit { colors::TEXT } else { color });
+    }
+
+    /// A round one, for what is done again and again. `ready`: there is something to do it with.
+    pub fn round_icon(&mut self, x: i32, y: i32, icon: Icon, name: &str, ready: bool, act: A) {
+        let place = at(x, y, BUTTON, BUTTON);
+        let over = self.spot(place, name, act, Kind::Button);
+        if over {
+            self.tip = Some((place, name.to_owned()));
+        }
+        let behind = match (ready, over) {
+            (true, true) => colors::YOU_OVER,
+            (true, false) => colors::YOU,
+            _ => colors::RAISED,
+        };
+        self.fill(place, [(BUTTON / 2) as u8; 4], behind);
+        self.sign(place, icon, if ready { colors::TEXT } else { colors::QUIET });
+    }
+
+    /// The same with its name beside it, as wide as `place`.
+    pub fn icon_row(&mut self, place: Box, icon: Icon, name: &str, color: Rgb, lit: bool, act: A) {
         if self.spot(place, name, act, Kind::Button) || lit {
             self.fill(place, [CORNER; 4], colors::RAISED);
         }
-        self.sign(place, icon, color);
+        self.sign(at(place.x, place.y, BUTTON, place.h), icon, color);
+        self.text(at(place.x + BUTTON, place.y, place.w - BUTTON - GAP, place.h), BODY, Weight::Regular, color, name);
     }
 
     fn sign(&mut self, place: Box, icon: Icon, color: Rgb) {
@@ -538,10 +599,10 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
         let (w, h) = SWITCH;
         self.spot(at(x, y, w, BUTTON), name, act, Kind::Button);
         let bar = at(x, y + (BUTTON - h) / 2, w, h);
-        self.fill(bar, [(h / 2) as u8; 4], if on { colors::YOU_WORD } else { OFF });
+        self.fill(bar, [(h / 2) as u8; 4], if on { colors::YOU } else { OFF });
         let knob = h - 2 * SWITCH_PAD;
         let left = if on { bar.right() - SWITCH_PAD - knob } else { bar.x + SWITCH_PAD };
-        let color = if on { colors::INK } else { colors::TEXT };
+        let color = colors::TEXT;
         self.fill(at(left, bar.y + SWITCH_PAD, knob, knob), [(knob / 2) as u8; 4], color);
     }
 
@@ -549,11 +610,19 @@ impl<'a, A: Clone + PartialEq> Sheet<'a, A> {
     pub fn check(&mut self, x: i32, y: i32, on: bool) {
         let place = at(x, y, CHECK, CHECK);
         if on {
-            self.fill(place, [4; 4], colors::YOU_WORD);
-            self.sign(place, Icon::Tick, colors::INK);
+            self.fill(place, [4; 4], colors::YOU);
+            self.sign(place, Icon::Tick, colors::TEXT);
         } else {
             self.outline(place, 4, colors::EDGE);
         }
+    }
+
+    /// Someone in a list: a round picture with the first letter of the name.
+    pub fn face(&mut self, x: i32, y: i32, size: i32, color: Rgb, letter: &str) {
+        self.fill(at(x, y, size, size), [(size / 2) as u8; 4], color);
+        let kind = Type { size: (size * RING_LETTER / 100).clamp(1, 255) as u8, line: size };
+        let wide = i32::from(width(letter, kind.size, Weight::Bold));
+        self.raw_text(at(x + (size - wide) / 2, y, wide, size), kind, Weight::Bold, colors::ON_FACE, letter.to_owned());
     }
 
     /// The ring of a key: with a letter on it, or, large, with the lines cut in.
