@@ -253,6 +253,12 @@ jobs:
           $locked = Join-Path $env:ProgramFiles 'Chatty\chatty.exe'
           $agreed = (Get-FileHash $chatty).Hash
           function UserPath { @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | ForEach-Object { $_.TrimEnd('\') }) }
+          # Windows' antivirus can hold a program for a moment after it was started or written.
+          function OnceFree($do) {
+            for ($try = 1; ; $try++) {
+              try { return & $do } catch [IO.IOException] { if ($try -ge 30) { throw }; "held (try $try): $_"; Start-Sleep 1 }
+            }
+          }
           # While Chatty waits for the answer, another program replaces its file. That one must not be locked, or run.
           $start = [Diagnostics.ProcessStartInfo]::new($chatty, 'guard lock')
           $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
@@ -263,7 +269,7 @@ jobs:
             if ($next -lt 0) { throw "it did not ask: $said" }
             $said += [char]$next
           }
-          Rename-Item $chatty 'aside.exe'
+          OnceFree { Rename-Item -ErrorAction Stop $chatty 'aside.exe' }
           Copy-Item "$env:SystemRoot\System32\whoami.exe" $chatty
           $asking.StandardInput.WriteLine('y')
           $asking.StandardOutput.ReadToEnd()
@@ -271,7 +277,7 @@ jobs:
           Check 'locks' ($asking.ExitCode -eq 0 -and (Test-Path $locked))
           Check 'the program that was agreed to' ((Get-FileHash $locked).Hash -eq $agreed)
           Check 'and leaves nothing else there' (@(Get-ChildItem (Split-Path $locked)).Count -eq 1)
-          Move-Item -Force (Join-Path $bin 'aside.exe') $chatty
+          OnceFree { Move-Item -ErrorAction Stop -Force (Join-Path $bin 'aside.exe') $chatty }
           Check 'PATH leads to the locked one only' ((UserPath) -contains (Split-Path $locked) -and (UserPath) -notcontains $bin)
           $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Chatty.lnk")
           Check 'the Start menu leads to it' ($link.TargetPath -eq $locked)
