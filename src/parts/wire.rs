@@ -26,7 +26,7 @@ use crate::tor::{Memory, Place};
 use crate::tor_auth::{Access, ClientSecret};
 use crate::triggers::{Watching, Why};
 
-pub use window::{Checks, Confirmed, StartAsks, StartSays, WindowAsks, WindowGets, MAX_SIDE, MAX_TYPED};
+pub use window::{Checks, Confirmed, SetupAsks, StartAsks, StartSays, WindowAsks, WindowGets, MAX_SIDE, MAX_TYPED};
 
 pub const HEADER: usize = 5;
 /// After the header, for most: an inbox's certificate and key are the longest.

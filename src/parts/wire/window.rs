@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use secret_input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use zeroize::Zeroizing;
 
-use super::{place, Id, In, Malformed, Out, Wire, KINDS, MAX_CLIPBOARD, MAX_FILE_NAME, MAX_LONG};
+use super::{check_server_name, place, Id, In, Malformed, Out, TorIs, Wire, KINDS, MAX_CLIPBOARD, MAX_FILE_NAME, MAX_LONG};
 use crate::files::Look;
 use crate::look::Rgb;
 use crate::surface::{Area, FilesTo, FromWindow, Icon, Picture, Pointer, Shape, ToWindow, Weight, MAX_SHAPES, MAX_TEXT};
@@ -540,14 +540,28 @@ impl Wire for Checks {
     }
 }
 
-/// The key holder to the launcher: what a button starts, as a Chatty of its own. The command is the launcher's own, so nothing
-/// here names a program, a folder or an option.
+/// The key holder to the launcher: what a button starts, as a Chatty of its own, and what the first run needs. The command is the
+/// launcher's own, so nothing here names a program or an option.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartAsks {
     /// What Chatty Guard needs an administrator for, on or off.
     Guard(bool),
     /// Another profile, in a window of its own. `new`: make it first.
     Profile { name: String, new: bool },
+    /// What the first run needs other programs for.
+    Setup(SetupAsks),
+}
+
+/// The programs that Chatty starts before a chat has begun. With a window, the key holder can start none of them: they would have
+/// its limits, and end at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupAsks {
+    /// Install this Chatty for you.
+    Install,
+    /// Get Chatty's own Tor. `asked`: you know of it, so without a Tor to get it through it may come straight from torproject.org.
+    GetTor { asked: bool },
+    /// Run Tor for a moment, for the address whose keys are in the inbox of this Chatty folder.
+    Address { home: PathBuf, port: u16 },
 }
 
 impl Wire for StartAsks {
@@ -555,6 +569,9 @@ impl Wire for StartAsks {
         match self {
             StartAsks::Guard(_) => 1,
             StartAsks::Profile { .. } => 2,
+            StartAsks::Setup(SetupAsks::Install) => 3,
+            StartAsks::Setup(SetupAsks::GetTor { .. }) => 4,
+            StartAsks::Setup(SetupAsks::Address { .. }) => 5,
         }
     }
 
@@ -564,6 +581,12 @@ impl Wire for StartAsks {
             StartAsks::Profile { name, new } => {
                 out.bytes(name.as_bytes());
                 out.byte((*new).into());
+            }
+            StartAsks::Setup(SetupAsks::Install) => {}
+            StartAsks::Setup(SetupAsks::GetTor { asked }) => out.byte((*asked).into()),
+            StartAsks::Setup(SetupAsks::Address { home, port }) => {
+                out.path(home);
+                out.port(*port);
             }
         }
     }
@@ -579,6 +602,9 @@ impl Wire for StartAsks {
                 }
                 StartAsks::Profile { name: name.to_owned(), new: body.yes()? }
             }
+            3 => StartAsks::Setup(SetupAsks::Install),
+            4 => StartAsks::Setup(SetupAsks::GetTor { asked: body.yes()? }),
+            5 => StartAsks::Setup(SetupAsks::Address { home: body.path()?, port: body.port()? }),
             _ => return Err(Malformed),
         })
     }
@@ -591,6 +617,8 @@ pub enum StartSays {
     Done { restarts: bool },
     /// It is not, and why: you said no to Windows, for one.
     Not { why: String },
+    /// Your address on Tor, and which Tor made it.
+    Address { address: String, tor: TorIs },
 }
 
 impl Wire for StartSays {
@@ -598,6 +626,7 @@ impl Wire for StartSays {
         match self {
             StartSays::Done { .. } => 1,
             StartSays::Not { .. } => 2,
+            StartSays::Address { .. } => 3,
         }
     }
 
@@ -605,6 +634,10 @@ impl Wire for StartSays {
         match self {
             StartSays::Done { restarts } => out.byte((*restarts).into()),
             StartSays::Not { why } => out.words(why),
+            StartSays::Address { address, tor } => {
+                out.bytes(address.as_bytes());
+                tor.write(out);
+            }
         }
     }
 
@@ -612,6 +645,11 @@ impl Wire for StartSays {
         match kind {
             1 => Ok(StartSays::Done { restarts: body.yes()? }),
             2 => Ok(StartSays::Not { why: body.words()? }),
+            3 => {
+                let address = body.text(crate::protocol::MAX_SERVER_NAME)?;
+                check_server_name("host", address).map_err(|_| Malformed)?;
+                Ok(StartSays::Address { address: address.to_owned(), tor: TorIs::read(body)? })
+            }
             _ => Err(Malformed),
         }
     }
@@ -701,6 +739,9 @@ mod tests {
     fn what_is_to_be_started_is_never_an_option_or_a_path() {
         let profile = |name: &str| StartAsks::Profile { name: name.into(), new: true };
         [profile("work"), profile("default"), StartAsks::Guard(true), StartAsks::Guard(false)].into_iter().for_each(again);
+        let home = std::env::temp_dir();
+        let steps = [SetupAsks::Install, SetupAsks::GetTor { asked: true }, SetupAsks::Address { home, port: 7878 }];
+        steps.into_iter().map(StartAsks::Setup).for_each(again);
         for name in ["", "--home", "-x", "a b", "..", "a\\b", "a\"b", "Work"] {
             assert_eq!(StartAsks::decode(&profile(name).encode()), Err(Malformed), "{name:?}");
         }

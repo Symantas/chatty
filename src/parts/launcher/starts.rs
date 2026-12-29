@@ -127,6 +127,7 @@ impl Starts {
                 start(&program, &command).map_err(|e| format!("cannot start another Chatty: {e}"))?;
                 Ok(false)
             }
+            StartAsks::Setup(_) => Err("that is not for a button".into()), // (the launcher does it itself)
         });
         done.map_or_else(|why| StartSays::Not { why }, |restarts| StartSays::Done { restarts })
     }
@@ -526,5 +527,10 @@ mod tests {
         assert_eq!(launcher.guard(true), Ok(false));
         assert_eq!(starts.try_recv(), Ok(StartAsks::Guard(true)));
         assert!(launcher.guard(true).is_err() && starts.try_recv().is_err());
+
+        // What the first run needs, the launcher does itself, and only for a Chatty folder. No button is for that.
+        let missing = std::env::temp_dir().join("chatty-is-not-there");
+        assert!(launcher.make_address(&missing, 7878).unwrap_err().contains("no folder for Chatty"));
+        assert!(launcher.make_address(Path::new("here"), 7878).is_err() && starts.try_recv().is_err());
     }
 }

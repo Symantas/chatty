@@ -170,11 +170,11 @@ impl Pages {
         let mut troubles: Vec<Trouble> = self.not_tied.lock().unwrap().take().into_iter().collect();
         if allowed.install && !install::installed() {
             doing("Installing Chatty");
-            troubles.extend(install::install().err().map(|e| format!("Chatty could not install itself: {e}.")));
+            troubles.extend(install_here().err().map(|e| format!("Chatty could not install itself: {e}.")));
         }
         if store.direct()?.is_none() && tor_bundle::find().is_none() {
-            doing("Getting Tor");
-            let got = tor_bundle::get_asked(&|percent| doing(&format!("Getting Tor from torproject.org: {percent}%")));
+            doing("Getting Tor from torproject.org");
+            let got = get_tor(true, &|percent| doing(&format!("Getting Tor from torproject.org: {percent}%")));
             troubles.extend(got.err().map(|e| format!("Chatty {e}.")));
         }
         let have_tor = tor_bundle::find().is_some();

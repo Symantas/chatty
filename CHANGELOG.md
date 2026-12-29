@@ -2,6 +2,12 @@
 
 What each version of Chatty brought, newest first.
 
+## 0.8.1
+
+### Fixed
+
+- Setting up Chatty in its own window on Windows could not make your address on Tor ("Tor stopped (exit code: 0xc0000142)"). Getting Tor and installing Chatty from that window could fail in the same way.
+
 ## 0.8.0
 
 You and your friends need to upgrade together: this version can't chat with 0.7.
