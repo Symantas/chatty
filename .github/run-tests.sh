@@ -3,6 +3,7 @@
 set -u
 out=$(mktemp -d)
 alone=(--test 'attacks_*' --test chat_windows --test console_windows --test window_windows)  # they use the screen and the clipboard
+limit=$(command -v timeout >/dev/null && [ "$(uname)" = Linux ] && echo timeout --kill-after=5 300)
 quiet=()
 for file in tests/*.rs; do
     name=$(basename "$file" .rs)
@@ -14,7 +15,8 @@ done
 run() { # its name, then what to test
     local name=$1
     shift
-    { cargo test --locked --workspace --no-fail-fast "$@" >"$out/$name" 2>&1; echo $? >"$out/$name.exit"; } &
+    # (one that stands still is ended, so that what it wrote shows which test it was)
+    { $limit cargo test --locked --workspace --no-fail-fast "$@" >"$out/$name" 2>&1; echo $? >"$out/$name.exit"; } &
 }
 run library --lib --bins
 run mesh --test mesh
@@ -30,7 +32,7 @@ for name in library mesh others alone documentation; do
     echo "::endgroup::"
     if [ "$(cat "$out/$name.exit")" != 0 ]; then
         echo "::error::tests failed: $name"
-        grep -aE '^test .* FAILED|panicked at' "$out/$name"
+        grep -aE '^test .* FAILED|panicked at|running for over' "$out/$name"
         failed=1
     fi
 done

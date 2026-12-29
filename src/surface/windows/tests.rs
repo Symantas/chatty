@@ -783,11 +783,15 @@ fn when_another_part_is_gone_the_window_goes_unless_it_is_told_why() {
     opened.held.told.lock().unwrap().push_back(WindowGets::Over { why: "Erased.".into() });
     opened.held.over.store(true, Ordering::SeqCst);
     opened.wake();
-    opened.there(|_| {}); // (so that all of it was heard)
+    // (it may do what it is given here before it looks whether a part is gone)
+    let heard = |_| OPEN.with_borrow(|open| open.as_ref().is_some_and(|open| open.over.get() && open.gone.get().is_some()));
+    let asked = Instant::now();
+    while !opened.there(heard) {
+        assert!(asked.elapsed() < DEADLINE, "it did not hear of it");
+    }
     opened.there(|_| {
         OPEN.with_borrow(|open| {
             let open = open.as_ref().unwrap();
-            assert!(open.over.get() && open.gone.get().is_some());
             open.gone.set(Some(Instant::now())); // its time is up
         });
     });
