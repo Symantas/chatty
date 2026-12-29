@@ -57,9 +57,6 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo CHATTY_TEST_NAMESPACES=1 >> "$GITHUB_ENV"
-      - name: Get Chatty's own Tor (Linux)
-        if: runner.os == 'Linux'
-        run: .github/get-tor.sh
       - name: Build (with exactly the dependencies in Cargo.lock)
         run: cargo build --locked --workspace --all-targets
       - name: Run the tests

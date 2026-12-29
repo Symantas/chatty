@@ -1,6 +1,8 @@
 #!/bin/bash
 # Run all tests that are built, those that don't get in each other's way at the same time.
 set -u
+# Without this, bash has all that it starts at the same time ignore Ctrl-C, and a test that sends that waits for ever.
+[ "$(uname)" = Linux ] && set -m
 out=$(mktemp -d)
 alone=(--test 'attacks_*' --test chat_windows --test console_windows --test window_windows)  # they use the screen and the clipboard
 limit=$(command -v timeout >/dev/null && [ "$(uname)" = Linux ] && echo timeout --kill-after=5 300)
