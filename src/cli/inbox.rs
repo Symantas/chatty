@@ -42,12 +42,51 @@ pub fn address_ends(address: &Relay) -> String {
 /// are kept), and a certificate for its address. Tor runs only for a moment, and nobody can find it then.
 pub(super) fn make_onion(directory: &Path, port: u16) -> Result<Relay> {
     prepare_relay_directory(directory)?; // before Tor writes anything there
-    let service = tor::OnionService::start(directory, port, tor::Place::here(port), false, tor_auth::nobody(), logging::silent())
-        .map_err(CliError::Message)?;
-    let address = service.address.clone();
-    drop(service);
+    let address = match starts_for_us() {
+        #[cfg(any(target_os = "linux", windows))]
+        Some(launcher) => {
+            let directory = std::path::absolute(directory)?;
+            let home = directory.parent().ok_or_else(|| CliError::Message("the inbox is in no folder".into()))?;
+            launcher.make_address(home, port).map_err(CliError::Message)?
+        }
+        _ => {
+            let service = tor::OnionService::start(directory, port, tor::Place::here(port), false, tor_auth::nobody(), logging::silent());
+            service.map_err(CliError::Message)?.address.clone()
+        }
+    };
     let (cert, _) = ensure_certificate(directory, &address)?;
     Relay::new(&address, port, Some(certificate_fingerprint(&cert)?)).map_err(CliError::Message)
+}
+
+/// Who starts other programs in place of this process: with a window of Chatty's own on Windows it can't, as they would have its
+/// limits (see `crate::sandbox::windows::close_win32k`), and Tor, for one, ends at once with those.
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn starts_for_us() -> Option<Arc<crate::parts::launcher::Launcher>> {
+    crate::parts::launcher().filter(|launcher| launcher.has_window())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(super) fn starts_for_us() -> Option<std::convert::Infallible> {
+    None
+}
+
+/// Install this Chatty for you.
+pub(super) fn install_here() -> std::result::Result<(), String> {
+    match starts_for_us() {
+        #[cfg(any(target_os = "linux", windows))]
+        Some(launcher) => launcher.install(),
+        _ => crate::install::install(),
+    }
+}
+
+/// Get Chatty's own Tor: see [`crate::tor_bundle::get_asked`], and if you were not `asked`, [`crate::tor_bundle::get`].
+pub(super) fn get_tor(asked: bool, progress: &dyn Fn(usize)) -> std::result::Result<(), String> {
+    match starts_for_us() {
+        #[cfg(any(target_os = "linux", windows))]
+        Some(launcher) => launcher.get_tor(asked),
+        _ if asked => crate::tor_bundle::get_asked(progress),
+        _ => crate::tor_bundle::get(progress),
+    }
 }
 
 pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {

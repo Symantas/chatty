@@ -273,7 +273,7 @@ pub(super) async fn chat_direct_on(
     let me = store.username()?;
     if tor_bundle::outdated() {
         doing("Getting the new Tor");
-        let got = tokio::task::spawn_blocking(|| tor_bundle::get(&|_| {}));
+        let got = tokio::task::spawn_blocking(|| get_tor(false, &|_| {}));
         if let Some(Ok(Err(e))) = unless_left(app.as_deref(), got).await {
             screen.show(notice(&e));
         }

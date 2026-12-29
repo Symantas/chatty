@@ -31,6 +31,8 @@
 //!
 //! With a window of Chatty's own, win32k is closed to it too, before it has a name, a passphrase or a key ([`close_win32k`]). In a
 //! terminal it is not: which letter a key with Ctrl stands for on your keyboard, only that part of Windows can tell.
+//! A program that it starts would have the same limit, and Tor and PowerShell end at once with it. So with a window the launcher
+//! starts what the first run needs, too.
 //!
 //! It puts itself into a job that allows no second process, once the chat begins. (It keeps your rights, so it could
 //! still have Windows, or another program of yours, start one. The job doesn't see that.) The launcher starts Tor, erases, and

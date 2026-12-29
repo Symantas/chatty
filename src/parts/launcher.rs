@@ -209,6 +209,7 @@ impl Launcher {
         match self.starts.ask(&StartAsks::Guard(on), 1)? {
             StartSays::Done { restarts } => Ok(restarts),
             StartSays::Not { why } => Err(why),
+            StartSays::Address { .. } => Err(OTHER_ANSWER.into()),
         }
     }
 
@@ -220,6 +221,37 @@ impl Launcher {
         match self.starts.ask(&StartAsks::Profile { name: name.to_owned(), new }, 1)? {
             StartSays::Done { .. } => Ok(()),
             StartSays::Not { why } => Err(why),
+            StartSays::Address { .. } => Err(OTHER_ANSWER.into()),
+        }
+    }
+
+    /// Have it install this Chatty: see [`crate::install::install`].
+    pub fn install(&self) -> Result<(), String> {
+        self.set_up(SetupAsks::Install)
+    }
+
+    /// Have it get Chatty's own Tor: see [`tor_bundle::get_asked`], and if you were not `asked`, [`tor_bundle::get`].
+    pub fn get_tor(&self, asked: bool) -> Result<(), String> {
+        self.set_up(SetupAsks::GetTor { asked })
+    }
+
+    fn set_up(&self, what: SetupAsks) -> Result<(), String> {
+        match self.starts.ask(&StartAsks::Setup(what), 1)? {
+            StartSays::Done { .. } => Ok(()),
+            StartSays::Not { why } => Err(why),
+            StartSays::Address { .. } => Err(OTHER_ANSWER.into()),
+        }
+    }
+
+    /// Have it run Tor for a moment, before the chat has begun, to make the address of the inbox in `home`, or to find the one it has.
+    pub fn make_address(&self, home: &Path, port: u16) -> Result<String, String> {
+        match self.starts.ask(&StartAsks::Setup(SetupAsks::Address { home: home.to_owned(), port }), 1)? {
+            StartSays::Address { address, tor } => {
+                tor.remember();
+                Ok(address)
+            }
+            StartSays::Not { why } => Err(why),
+            StartSays::Done { .. } => Err(OTHER_ANSWER.into()),
         }
     }
 
@@ -466,10 +498,12 @@ impl Serving {
                 let used = Arc::new(picks::Used::default());
                 let hears = used.clone();
                 thread("for-window").spawn(move || picks::serve(&window, &checks, &confirmed, &hears, &dialogs))?;
+                let for_starts = state.clone();
                 thread("for-starts").spawn(move || {
-                    answer(&starts, |asked| match used.take() {
-                        true => start(asked),
-                        false => StartSays::Not { why: "Chatty got no click or key from you for that. Press the button again".into() },
+                    answer(&starts, |asked| match asked {
+                        StartAsks::Setup(what) => for_starts.set_up(what).unwrap_or_else(|why| StartSays::Not { why }),
+                        asked if used.take() => start(asked),
+                        _ => StartSays::Not { why: "Chatty got no click or key from you for that. Press the button again".into() },
                     });
                 })?;
             }
@@ -668,6 +702,29 @@ impl State {
         Ok(FromLauncher::Begun { parts: [own, network, files] })
     }
 
+    /// What the first run needs. One click of yours there leads to all of it, so none is asked for here. Once the chat has begun, all
+    /// that is left is a newer Tor, through the one that is there.
+    fn set_up(&self, asked: SetupAsks) -> Result<StartSays, String> {
+        if self.home.get().is_some() && asked != (SetupAsks::GetTor { asked: false }) {
+            return Err("the chat has begun already".into());
+        }
+        match asked {
+            SetupAsks::Install => crate::install::install()?,
+            SetupAsks::GetTor { asked: true } => tor_bundle::get_asked(&|_| {})?,
+            SetupAsks::GetTor { asked: false } => tor_bundle::get(&|_| {})?,
+            SetupAsks::Address { home, port } => {
+                if !home.is_absolute() || !home.is_dir() {
+                    return Err(format!("{} is no folder for Chatty", home.display()));
+                }
+                let folder = home.join(crate::cli::INBOX_DIR);
+                let service =
+                    OnionService::start(&folder, port, Place::here(port), false, crate::tor_auth::nobody(), crate::logging::silent())?;
+                return Ok(StartSays::Address { address: service.address.clone(), tor: TorIs::now() });
+            }
+        }
+        Ok(StartSays::Done { restarts: false })
+    }
+
     fn keep_tor(&self, asked: TorAsks, runs: &mut Option<Runs>) -> Result<TorSays, String> {
         match asked {
             TorAsks::Start { port, access } => {
@@ -843,6 +900,10 @@ mod tests {
         };
         assert!(matches!(begin(&home), Ok(FromLauncher::Begun { .. })));
         assert!(begin(folder).unwrap_err().contains("begun already"));
+        // The first run is over then. All that it still gets is a newer Tor, through the one that is there.
+        let steps = [SetupAsks::Install, SetupAsks::GetTor { asked: true }, SetupAsks::Address { home: home.clone(), port: 7878 }];
+        assert!(steps.into_iter().all(|step| serving.0.set_up(step).unwrap_err().contains("begun already")));
+        assert!(launcher.install().unwrap_err().contains("only Chatty with a window"));
 
         // Nobody can have it connect to anything that isn't Chatty's own Tor.
         assert!(launcher.tor_is_at(Some(Place::here(22))).is_err());

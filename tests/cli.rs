@@ -1021,6 +1021,14 @@ fn the_two_processes_of_chatty_end_and_stop_together() {
     let start = || {
         let mut command = chatty(dir.path());
         command.arg("setup");
+        // Whoever runs the tests may have had Ctrl-C ignored, as a shell does in the background, and Chatty keeps to that.
+        // SAFETY: between fork and exec, this only calls `signal`, which is safe there.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         let mut asks = Running::start(command);
         asks.expect("Your username");
         let starter = libc::pid_t::try_from(asks.child.id()).unwrap();
