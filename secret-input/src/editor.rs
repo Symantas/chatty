@@ -1,6 +1,8 @@
-// Copyright (c) 2026 Symantas. All rights reserved. See the file LICENSE.
+// Copyright (c) 2026 Symantas. MIT or Apache 2.0, as you choose: see LICENSE-MIT and LICENSE-APACHE beside src/.
 
 //! A line being typed: its text, its cursor, and the lines before it.
+
+use std::fmt;
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -41,6 +43,7 @@ impl Drop for Text {
 /// What an event did to the line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Did {
+    /// Nothing that shows.
     Nothing,
     /// The line looks different now.
     Changed,
@@ -50,7 +53,10 @@ pub enum Did {
     Ended,
 }
 
-/// The line at the bottom of a screen that has no window.
+/// The line at the bottom of a screen that has no window: feed it events, draw it, and take the line on Enter.
+///
+/// It keeps the last 100 lines in its history, until it is dropped. So give a passphrase an `Editor` of its own,
+/// and drop that as soon as you have taken the line.
 pub struct Editor {
     text: Text,
     cursor: usize,
@@ -62,7 +68,8 @@ pub struct Editor {
 }
 
 /// How a line looks on the screen, from its first row on.
-#[derive(Debug, PartialEq, Eq)]
+/// `{:?}` does not show its text.
+#[derive(PartialEq, Eq)]
 pub struct Drawn {
     /// Its rows, with `\r\n` between them.
     pub text: Zeroizing<String>,
@@ -70,10 +77,19 @@ pub struct Drawn {
     pub last_row: usize,
     /// Where the cursor belongs.
     pub row: usize,
+    /// See `row`.
     pub column: usize,
 }
 
+impl fmt::Debug for Drawn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Drawn { text, last_row, row, column } = self;
+        write!(f, "Drawn({} bytes, last_row: {last_row}, row: {row}, column: {column})", text.len())
+    }
+}
+
 impl Editor {
+    /// An empty line, of at most `most` characters. What is typed past that is left out.
     pub fn new(most: usize) -> Editor {
         Editor { text: Text::default(), cursor: 0, most, history: Vec::new(), browsing: None }
     }
@@ -93,6 +109,7 @@ impl Editor {
         line
     }
 
+    /// Do what this event asks: type, delete, move, or look through the history. A key let go does nothing.
     pub fn handle(&mut self, event: &Event) -> Did {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
@@ -315,6 +332,14 @@ mod tests {
             editor.take();
         }
         assert_eq!(editor.history.len(), HISTORY);
+    }
+
+    #[test]
+    fn debugging_does_not_show_the_line() {
+        let mut editor = Editor::new(100);
+        type_in(&mut editor, "hunter2");
+        let shown = format!("{:?}", editor.draw("> ", 80, 1, |c| (c, 1)));
+        assert_eq!(shown, "Drawn(9 bytes, last_row: 0, row: 0, column: 9)");
     }
 
     #[test]

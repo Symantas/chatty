@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. All rights reserved. See the file LICENSE.
+// Copyright (c) 2026 Symantas. MIT or Apache 2.0, as you choose: see LICENSE-MIT and LICENSE-APACHE beside src/.
 
 //! Standard input on Linux and macOS.
 #![allow(unsafe_code)]

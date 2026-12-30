@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. All rights reserved. See the file LICENSE.
+// Copyright (c) 2026 Symantas. MIT or Apache 2.0, as you choose: see LICENSE-MIT and LICENSE-APACHE beside src/.
 
 //! Lines of standard input, read byte by byte: so nothing is read ahead, and no buffer keeps a
 //! line that came before. (A program started later gets what comes after it, too.)
@@ -23,6 +23,9 @@ impl std::error::Error for TooLong {}
 
 /// The next line of standard input, without its end, or None at the end of the input. At most
 /// `most` bytes: a longer one is an error ([`TooLong`]), and so is one that is no UTF-8.
+/// What is left of a line that is too long comes as the next one, so don't just ask again.
+///
+/// At a terminal the system shows what is typed: see the [crate's own page](crate#what-it-does-not-do).
 pub fn read_line(most: usize) -> io::Result<Option<Zeroizing<String>>> {
     #[cfg(unix)]
     let mut input = crate::unix::Input::new()?;

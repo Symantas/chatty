@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Symantas. All rights reserved. See the file LICENSE.
+// Copyright (c) 2026 Symantas. MIT or Apache 2.0, as you choose: see LICENSE-MIT and LICENSE-APACHE beside src/.
 
 //! What can happen at a terminal.
 
@@ -7,19 +7,25 @@ use std::ops::{BitOr, BitOrAssign, Deref};
 
 use zeroize::Zeroizing;
 
+/// What came from the terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A key, pressed or (on Windows) let go.
     Key(KeyEvent),
+    /// The mouse, if your program asked the terminal to tell of it.
     Mouse(MouseEvent),
     /// Pasted, if the terminal says so ("bracketed paste").
     Paste(Pasted),
+    /// The terminal's window is the one in use now, if your program asked the terminal to tell of that.
     FocusGained,
+    /// It no longer is.
     FocusLost,
     /// The terminal has another size now: columns and rows.
     Resize(u16, u16),
 }
 
 impl Event {
+    /// The key, if it is one.
     pub fn as_key_event(&self) -> Option<KeyEvent> {
         match self {
             Event::Key(key) => Some(*key),
@@ -58,24 +64,33 @@ impl fmt::Debug for Pasted {
     }
 }
 
+/// A key, and those held with it. It does not wipe itself, and `{:?}` shows its character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KeyEvent {
+    /// Which key.
     pub code: KeyCode,
+    /// What was held down with it.
     pub modifiers: KeyModifiers,
+    /// Whether it was pressed or let go.
     pub kind: KeyEventKind,
 }
 
 impl KeyEvent {
+    /// This key, pressed.
     pub const fn new(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent { code, modifiers, kind: KeyEventKind::Press }
     }
 }
 
+/// Which key it was, or what it typed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)] // named as on the keyboard
 pub enum KeyCode {
+    /// A character. With Control it is the key's own: `c` for Ctrl-C.
     Char(char),
     Enter,
     Tab,
+    /// Shift and Tab.
     BackTab,
     Backspace,
     Delete,
@@ -89,13 +104,17 @@ pub enum KeyCode {
     End,
     PageUp,
     PageDown,
+    /// F1 is `F(1)`.
     F(u8),
 }
 
+/// Whether a key was pressed or let go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeyEventKind {
+    /// Pressed, or held down so that it repeats.
     Press,
-    /// Only Windows tells of this.
+    /// Let go. Only Windows tells of this. (Don't have a terminal report it with kitty's keyboard protocol: that is not
+    /// understood here, and would count as pressed.)
     Release,
 }
 
@@ -104,9 +123,13 @@ pub enum KeyEventKind {
 pub struct KeyModifiers(u8);
 
 impl KeyModifiers {
+    /// None of them.
     pub const NONE: KeyModifiers = KeyModifiers(0);
+    /// Shift.
     pub const SHIFT: KeyModifiers = KeyModifiers(1);
+    /// Alt.
     pub const ALT: KeyModifiers = KeyModifiers(2);
+    /// Control. (On Windows, AltGr is this and Alt together.)
     pub const CONTROL: KeyModifiers = KeyModifiers(4);
 
     /// As terminals write them: one more than the sum of 1, 2 and 4 for these (and more, for others).
@@ -114,6 +137,7 @@ impl KeyModifiers {
         KeyModifiers((number.saturating_sub(1) & 7) as u8)
     }
 
+    /// Whether none is held.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -128,6 +152,7 @@ impl KeyModifiers {
         self.0 & other.0 != 0
     }
 
+    /// These and `other`.
     pub const fn union(self, other: KeyModifiers) -> KeyModifiers {
         KeyModifiers(self.0 | other.0)
     }
@@ -137,6 +162,7 @@ impl KeyModifiers {
         KeyModifiers(self.0 & !other.0)
     }
 
+    /// Take `other` out of these.
     pub fn remove(&mut self, other: KeyModifiers) {
         *self = self.difference(other);
     }
@@ -156,8 +182,9 @@ impl BitOrAssign for KeyModifiers {
     }
 }
 
-/// `column` and `row` count from 0, at the top left.
+/// What the mouse did, and where. `column` and `row` count from 0, at the top left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)] // said above
 pub struct MouseEvent {
     pub kind: MouseEventKind,
     pub column: u16,
@@ -165,11 +192,15 @@ pub struct MouseEvent {
     pub modifiers: KeyModifiers,
 }
 
+/// What the mouse did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)] // they say it themselves
 pub enum MouseEventKind {
     Down(MouseButton),
     Up(MouseButton),
+    /// Moved with this button down.
     Drag(MouseButton),
+    /// Moved with none down.
     Moved,
     ScrollUp,
     ScrollDown,
@@ -177,7 +208,9 @@ pub enum MouseEventKind {
     ScrollRight,
 }
 
+/// A button of the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)] // they say it themselves
 pub enum MouseButton {
     Left,
     Right,
